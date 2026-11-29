@@ -36,7 +36,80 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 | `--daemon` | — | Detach from the terminal (daemonize) |
 | `--debug` | — | Enable debug mode (verbose logging, pprof endpoints) |
 | `--maintenance CMD` | — | Offline maintenance: `backup [file]`, `restore <file>`, `update [cmd]`, `mode <mode>`, `setup` |
-| `--update CMD` | — | Update operations: `check`, `yes`, `branch stable\|beta\|daily` |
+| `--update CMD` | — | Update operations: `check`, `yes`, `branch stable\|beta\|devel` |
+
+## Disaster-Recovery Restore Limits
+
+Restore limits belong in `yaml.d/maintenance.yml` under `server.restore`:
+
+```yaml
+server:
+  restore:
+    max_archive_size: 20GB
+    max_expanded_size: 50GB
+    max_files: 1000000
+    max_path_length: 4096
+```
+
+Archive-size values accept a byte count or a `KB`, `MB`, `GB`, or `TB` suffix.
+The archive limit applies to each file. Expanded-size and entry-count limits
+apply to the combined full base and incremental archive before restore writes
+files; path length is checked for every entry. Invalid or non-positive values
+fall back to these defaults with a warning.
+
+## Update Policy
+
+Update settings are stored under `server.update` in the owning configuration
+area file (`yaml.d/maintenance.yml`). The release channel is `stable`, `beta`,
+or `devel`; `daily`, `rolling`, `dev`, and `development` are accepted aliases
+and are normalized to `devel`. Channels are cumulative: beta includes stable
+releases, and devel includes beta and stable releases.
+
+```yaml
+server:
+  update:
+    branch: stable
+    auto_install: false
+    defer_days: 0
+    cli_min_version: ""
+    agent_min_version: ""
+```
+
+`auto_install` controls scheduled update installation; when false, the
+scheduled task only reports eligible updates. When enabled, a server started
+with system privileges stages the verified release for the next privileged
+startup. systemd, launchd, runit, s6, and FreeBSD rc.d restart after staging;
+OpenRC and SysV wait for the next service restart. User-mode servers and
+Windows services do not replace the server binary automatically. `defer_days`
+(0–365) applies to scheduled stable and beta updates. Manual update checks
+ignore this delay; devel uses the running binary's build epoch instead. The
+minimum client versions are returned by `/api/autodiscover` and are not
+derived from the server version.
+
+On the privileged restart, the server independently fetches the official
+release checksum before replacing its binary. The new process must bind its
+listeners and pass readiness within 60 seconds. If it exits before readiness,
+the next privileged start restores the previous binary and records the
+version-scoped failure in the audit log and admin notification center.
+
+The companion CLI has no channel setting. It follows the release channel
+published by the server it contacts through `/api/autodiscover`.
+
+The CLI download directory and optional authentication requirement belong in
+`yaml.d/maintenance.yml`:
+
+```yaml
+cli:
+  binary_download:
+    dir: "" # empty uses {data_dir}/cli
+    require_auth: false
+```
+
+Provision that directory with one release channel's `caslink-cli-{os}-{arch}`
+files, `version.txt`, and `sha256.txt`. The server verifies each binary against
+the checksum manifest before publishing its version or serving it. When
+`require_auth` is true, the versioned CLI binary download route requires a
+bearer token.
 
 ## Environment Variables
 
@@ -55,8 +128,8 @@ where a matching flag exists.
 | `CASLINK_PORT` | `8080` or `80,443` | Listen on one port or HTTP,HTTPS ports |
 | `CASLINK_LISTEN` | `0.0.0.0` | Listen address; `CASLINK_ADDRESS` is applied afterward if both are set |
 | `CASLINK_ADDRESS` | `[::]` | Listen address |
-| `CASLINK_DOMAIN` | Runtime hostname | Public FQDN / base URL |
-| `CASLINK_FQDN` | Runtime hostname | Public hostname used in generated links |
+| `CASLINK_DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
+| `CASLINK_FQDN` | — | Reference-only hostname stored for the operator; it is not used to build public URLs |
 | `CASLINK_APP_NAME` | `Caslink` | Branding title |
 | `CASLINK_APP_DESCRIPTION` | `URL shortener` | Branding description |
 
@@ -120,8 +193,6 @@ not select the database driver.
 | `CASLINK_MIN_RANDOM_LENGTH` | `6` | Minimum random short-code length |
 | `CASLINK_RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
 | `CASLINK_RATE_LIMIT_REQUESTS` | `120` | Request count used by the configured rate-limit window |
-| `CASLINK_METRICS_ENABLED` | `true` | Enable the `/metrics` endpoint |
-| `CASLINK_METRICS_TOKEN` | `secret` | Bearer token protecting `/metrics` |
 | `CASLINK_GEOIP_ENABLED` | `true` | Enable GeoIP lookups |
 | `CASLINK_ANALYTICS_ENABLED` | `true` | Enable click analytics |
 | `CASLINK_ANONYMIZE_IPS` | `true` | Anonymize IPs in analytics |
@@ -144,7 +215,9 @@ SMTP settings are owned by `yaml.d/notifications.yml` under `server.notification
 
 ### Area files
 
-The application loads YAML files from `{config_dir}/yaml.d/`. Common ownership includes `branding.yml` (`server.branding`, `server.seo`, and `web.ui`), `pages.yml` (`server.pages`), `contact.yml` (`server.contact`), `privacy.yml` (`server.privacy`, `server.compliance`, and tracking), and `notifications.yml` (`server.notifications`). Notification retention is configured by `server.notifications.retention_days` (1–3650 days, default 30) and can be changed in the admin panel. The admin panel writes settings to their owning area file.
+The application loads YAML files from `{config_dir}/yaml.d/`. Common ownership includes `branding.yml` (`server.branding`, `server.seo`, and `web.ui`), `pages.yml` (`server.pages`), `contact.yml` (`server.contact`), `privacy.yml` (`server.privacy`, `server.compliance`, and `server.tracking`), and `notifications.yml` (`server.notifications`). Notification retention is configured by `server.notifications.retention_days` (1–3650 days, default 30) and can be changed in the admin panel. The admin panel writes settings to their owning area file.
+
+Optional analytics are configured under `server.tracking` (`type`, `id`, and `url`) and managed at `/server/{admin_path}/tracking`. Supported types are `google`, `matomo`, `piwik`, `owa`, `fathom`, `plausible`, `umami`, `simple`, and `cloudflare`. Tracking scripts load only after analytics consent; the same-origin script endpoint returns 404 without current consent, and provider scripts are suppressed on Tor and I2P requests. Self-hosted provider URLs must use absolute HTTP or HTTPS URLs without credentials, query strings, or fragments.
 
 ### Server
 
@@ -163,16 +236,16 @@ server:
 
 ### Branding
 
+Branding and theme settings belong in `{config_dir}/yaml.d/branding.yml`; they are not generated in `server.yml`.
+
 ```yaml
 server:
   branding:
     title: Caslink
     tagline: ""
     description: ""
-    logo_url: ""
-    favicon_url: ""
-    default_theme: dark   # dark | light | auto
-    primary_color: ""     # CSS hex colour, e.g. "#58a6ff"
+    logo: ""       # HTTPS URL, data URI, or a file in {config_dir}/assets/
+    favicon: ""    # HTTPS URL, data URI, or a file in {config_dir}/assets/
     content:
       about:
         format: md
@@ -181,9 +254,13 @@ server:
       footer:
         format: html
         body: '<p>Operator-authored footer branding.</p>'
+web:
+  ui:
+    theme: dark    # dark | light | auto
+    accent: ""     # optional #RRGGBB accent; contrast is adjusted per theme
 ```
 
-The Pages editors store About, Privacy, Terms, header, and footer content in `yaml.d/branding.yml`. Page content is sanitized before rendering. About and Privacy extend built-in content; Terms replaces it; header and footer accept HTML fragments only. The editor's reset action removes the entry so the built-in content applies again.
+The Pages editors store About, Privacy, Terms, header, and footer content in `yaml.d/branding.yml`. Page content is sanitized before rendering. About and Privacy extend built-in content; Terms replaces it; header and footer accept HTML fragments only. The editor's reset action removes the entry so the built-in content applies again. Legacy `server.branding.logo_url`, `favicon_url`, `default_theme`, and `primary_color` keys are migration inputs only; use `logo`, `favicon`, `web.ui.theme`, and `web.ui.accent` in new configuration.
 
 ### SEO
 
@@ -296,6 +373,8 @@ server:
     log_rotation_enabled: true
     backup_cron: "0 2 * * *"
     backup_enabled: true
+    backup_hourly_cron: "@hourly"
+    backup_hourly_enabled: false
     ssl_renewal_cron: "0 3 * * *"
     ssl_renewal_enabled: true
     geoip_update_cron: "0 3 * * 0"
@@ -317,6 +396,13 @@ server:
     custom_domain_ssl_renewal_cron: "0 4 * * *"
     custom_domain_ssl_renewal_enabled: true
 ```
+
+The daily task writes a dated full archive and the cumulative
+`caslink-daily.tar.gz[.enc]` incremental. The optional hourly task is disabled
+by default; enable `backup_hourly_enabled` to maintain the single cumulative
+`caslink-hourly.tar.gz[.enc]` incremental against the newest full backup. Daily
+and hourly incrementals may have different full bases, and retention protects
+both bases while their incrementals remain.
 
 ### Email / Notifications
 
@@ -401,26 +487,46 @@ the strictest-wins baseline described in the security rules.
 server:
   metrics:
     enabled: true
-    endpoint: /metrics
+    root:
+      enabled: true
     include_system: true
     include_runtime: true
-    token: ""            # optional bearer token; leave blank for no auth
+    auth:
+      allow_unauthenticated: false
+    loki:
+      max_entries: 1000
+      max_age: 1h
+    duration_buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
+    size_buckets: [100, 1000, 10000, 100000, 1000000, 10000000]
 ```
 
-The `/metrics` endpoint is internal-only. Never expose it publicly — restrict it at the reverse proxy or firewall level.
+The three service tokens (`server.metrics.auth.tokens.prometheus`, `.grafana`, and `.loki`) are generated into `secrets.yml` with owner-only permissions when missing. The root `/metrics` aliases are enabled by default. Set `auth.allow_unauthenticated` only on a network firewalled from untrusted clients. Metrics endpoints remain internal-only; restrict them at the reverse proxy or firewall level.
 
 ### Tor
+
+The hidden service starts automatically when a Tor executable is available;
+there is no enable/disable switch. A blank `binary` is auto-detected from
+`PATH`. `expose` controls whether the known onion address is published through
+public discovery, the shared footer, and an Onion-Location meta on eligible
+clearnet HTML pages, not whether Tor starts. The meta is omitted from onion/I2P
+and error responses. The service uses
+an app-owned Tor process and dedicated configuration/data directories.
 
 ```yaml
 server:
   tor:
+    expose: false                   # publish the onion address on public surfaces
     binary: ""                      # auto-detected from PATH when blank
-    use_network: false              # allow outbound clearnet via Tor
+    contact_email: ""               # optional address shown on Tor responses only
+    startup_timeout: 60             # seconds to wait for Tor's control-port file
+    use_network: false              # use Tor for eligible outbound requests
     allow_user_preference: true
     max_circuits: 32
-    circuit_timeout: "60s"
-    bootstrap_timeout: "3m"
+    circuit_timeout: 60            # seconds before abandoning circuit construction
+    bootstrap_timeout: 180         # seconds to wait for Tor network bootstrap
     safe_logging: true
+    max_streams_per_circuit: 100
+    close_circuit_on_stream_limit: true
     bandwidth_rate: "1 MB"
     bandwidth_burst: "2 MB"
     max_monthly_bandwidth: "100 GB"
@@ -512,6 +618,9 @@ web:
   ui:
     theme: dark                  # dark | light | auto
   cors: ""                       # comma-separated origins; blank = same-origin only
+  headers:
+    honor_sec_gpc: true             # honor Sec-GPC: 1 as a privacy opt-out
+    honor_dnt: false                # honor DNT: 1 as a privacy opt-out
   llms:
     include_endpoints: true       # list public and authenticated API operations
     include_schemas: false        # include request schemas with listed operations
@@ -522,6 +631,11 @@ web:
 must be 1–80 characters and content is limited to 4096 characters. HTML is
 escaped and links are limited to HTTPS and relative paths. An operator-provided
 `{data_dir}/web/.well-known/llms.txt` replaces the generated document.
+
+When honored, browser privacy signals suppress personalization, analytics, and
+nonessential cookies for the request and are recorded in the compliance audit
+log. `Sec-GPC` is honored by default. `DNT` is ignored unless `honor_dnt` is
+enabled; it does not set the CCPA sale opt-out.
 
 ### Compression
 
@@ -564,7 +678,9 @@ or appends; the default `auto` checks `X-Forwarded-For`, `Forwarded`,
 | `development` | off | Verbose chi logger |
 | `development` | on | Full debug: pprof, `/debug/*` endpoints, verbose logs |
 
-Debug endpoints (`/debug/pprof/*`, `/debug/vars`, `/debug/config`, `/debug/routes`, `/debug/cache`, `/debug/db`, `/debug/scheduler`) are only available when `--debug` is set or `MODE=development`. They return 404 in production without the debug flag.
+Debug diagnostics are enabled only by the explicit `--debug` flag or `DEBUG=true`, regardless of application mode. `MODE=development` alone does not enable them. When enabled, every `/debug/*` route requires `Authorization: Bearer <server.token>`; without the operator token the request is unauthorized. The token enables access but does not bypass any other authentication or security checks.
+
+The authenticated debug routes include `/debug/pprof` and its profiles (`/debug/pprof/heap`, `/goroutine`, `/allocs`, `/block`, `/mutex`, `/threadcreate`, `/cmdline`, `/profile`, `/symbol`, and `/trace`), `/debug/vars`, `/debug/config`, `/debug/routes`, `/debug/cache`, `/debug/db`, `/debug/scheduler`, `/debug/memory`, `/debug/goroutines`, `/debug/error500`, and `/debug/components`. Configuration and process diagnostics redact secret values; command-line diagnostics expose only the executable name. All debug routes return 404 while debug is disabled.
 
 ## I2P eepsite
 

@@ -6,7 +6,8 @@ manual invoice mode.
 
 ## Administrator setup
 
-Open `/server/admin/billing` while signed in as a Server Admin. Create plans,
+Open `/server/{admin_path}/billing` while signed in as a Server Admin. The
+default `{admin_path}` is `administration`. Create plans,
 save provider credentials, test a provider, then enable it and choose its
 priority. External providers start disabled. Credentials are encrypted with
 the installation encryption key and are write-only after saving. Configure
@@ -99,15 +100,16 @@ reconciliation and is not charged again automatically.
 | GET | `{api_base_path}/billing/invoices/{invoice_id}/export?format=pdf\|csv` | Download an account-owned invoice |
 | GET | `{api_base_path}/billing/accounts/{account_id}/export?format=json\|csv` | Download portable billing account data as the actual account owner |
 | GET, POST | `{api_base_path}/billing/accounts/{account_id}/payment-methods` | List or save a provider token reference |
+| POST | `{api_base_path}/billing/accounts/{account_id}/payment-method-setups` | Create a provider payment-method setup session |
 | DELETE | `{api_base_path}/billing/payment-methods/{method_id}` | Delete an account-owned payment method |
 | POST | `{api_base_path}/billing/subscriptions/{subscription_id}/cancel` | Cancel at period end or request confirmed immediate cancellation |
 | POST | `{api_base_path}/billing/subscriptions/{subscription_id}/resume` | Resume a period-end cancellation |
 | POST | `{api_base_path}/billing/webhooks/{provider}` | Accept a verified provider event |
 
-Admin APIs are rooted at `{api_base_path}/server/admin/billing` and require an
+Admin APIs are rooted at `{api_base_path}/server/{admin_path}/billing` and require an
 admin-scoped bearer token. They expose plan and provider operations and the
 append-only billing audit read API. Browser administration is under
-`/server/admin/billing` and uses the normal authenticated admin session and
+`/server/{admin_path}/billing` (default `{admin_path}`: `administration`) and uses the normal authenticated admin session and
 CSRF protection. The admin API can list or issue invoices and record manual
 payments at `/invoices`, `/invoices/{invoice_id}/payments` respectively. Tax
 rules can be listed or added at `/tax-rates`; new rules are versioned by their

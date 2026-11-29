@@ -1,6 +1,6 @@
 # CLI Reference
 
-`caslink-cli` is the companion client for server access from terminals and scripts. Run it without a command in an interactive terminal to open the TUI. With no terminal, it prints help. The client discovers the API version and cluster URLs through `/api/autodiscover` and can fail over to configured cluster members.
+`caslink-cli` is the companion client for server access from terminals and scripts. Run it without a command in an interactive terminal to open the TUI. With no terminal, it prints help. The client discovers the API version and update metadata through `/api/autodiscover`, refreshes cluster URLs from the authenticated versioned health endpoint, and can fail over to configured cluster members.
 
 ## Install
 
@@ -11,6 +11,7 @@ Download the `caslink-cli` release for your operating system and architecture fr
 | Option | Purpose |
 |---|---|
 | `--server URL` | Select a server; overrides the saved config |
+| `--config NAME` | Load a named config profile (for example `dev` uses `dev.yml`) or an explicit config path |
 | `--token TOKEN` | Supply a bearer token |
 | `--token-file FILE` | Read a bearer token from a file |
 | `--output table\|json\|csv` | Select output format |
@@ -21,17 +22,29 @@ Download the `caslink-cli` release for your operating system and architecture fr
 | `--lang CODE` | Select client language |
 | `--shell completions [SHELL]` | Print completions for bash, zsh, fish, sh, dash, ksh, PowerShell (`powershell` or `pwsh`); auto-detects from `$SHELL` when omitted |
 | `--shell init [SHELL]` | Print a shell-specific command that loads the generated completions |
-| `--update check\|yes\|branch CHANNEL` | Check or apply a client update, or select stable/beta/daily channel |
+| `--update check\|yes` | Check for or apply a client update published by the connected server |
 | `-h`, `--help` | Print help |
 | `-v`, `--version` | Print version information |
 
-The default server and display preferences are read from `cli.yml`. Tokens are selected in this order: `--token`, `--token-file`, `CASLINK_TOKEN`, the `token` field in `cli.yml`, then the standalone token file.
+The default server and display preferences are read from `cli.yml`. Tokens are selected in this order: `--token`, `--token-file`, `CASLINK_TOKEN`, `auth.token` in the selected config, then the standalone token file.
+`--config dev` loads the `dev.yml` profile under the client config directory;
+an absolute or home-relative path selects an explicit profile file. Updates and
+setup changes are saved back to the selected profile.
+
+The CLI follows the release channel published by the connected server through
+`/api/autodiscover`; it has no client-side channel override.
+When a server is configured, each invocation checks for an update. Interactive
+runs ask before installing; non-interactive runs install silently only when
+`update.auto` is true. `--update check` reports availability, and
+`--update yes` installs without prompting. Before downloading, the client
+checks the published SHA-256 and refuses requests when it is below the server's
+`cli_min_version`.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `login` | Validate a supplied or prompted API token, save it, and refresh discovery data |
+| `login` | Validate a supplied or prompted API token, save it, and refresh cluster data from the health endpoint |
 | `logout` | Clear the saved token |
 | `list` | List links visible to the token |
 | `create <url> [--code CODE]` | Create a short link, optionally with a custom code |
@@ -64,19 +77,51 @@ The client stores `cli.yml` and the optional standalone `token` file under the u
 - Unix: `$XDG_CONFIG_HOME/webappsgo/caslink/`, or `~/.config/webappsgo/caslink/` when `XDG_CONFIG_HOME` is unset.
 - Windows: `%APPDATA%\webappsgo\caslink\`.
 
+At startup it creates and secures its user-scoped data, cache, and log
+directories. On Unix these are `~/.local/share/webappsgo/caslink/`,
+`~/.cache/webappsgo/caslink/`, and `~/.local/log/webappsgo/caslink/`; on
+Windows they are under `%LOCALAPPDATA%\webappsgo\caslink\`. The CLI audit log
+is `cli.log` in the log directory.
+
 Example `cli.yml`:
 
 ```yaml
-server: https://caslink.casapps.us
-api_version: v1
-token: usr_…
-lang: en
-color: auto
-display:
-  mode: auto
+server:
+  primary: https://caslink.casapps.us
+  cluster: []
+  api_version: v1
+  admin_path: administration
+  timeout: 30s
+  retry: 3
+  retry_delay: 1s
+auth:
+  token: usr_…
+  token_file: ""
+output:
+  format: table
+  color: auto
+  pager: auto
+  quiet: false
+  verbose: false
+tui:
+  enabled: true
+  theme: dark
+  mouse: true
+  unicode: true
 update:
   auto: false
-  channel: stable
+  check_interval: per_invocation
+lang: en
+logging:
+  level: warn
+  file: ""
+  rotate: weekly,50MB
+  keep: none
+cache:
+  enabled: true
+  ttl: 5m
+  max_size: 100MB
+debug: false
 ```
 
 The client refuses to use a config or standalone token file accessible to group or other users (or a Windows ACL that grants access to `Everyone`, `Users`, or `Authenticated Users`). Keep both credential files private; the CLI creates its config directory and file with restrictive permissions.

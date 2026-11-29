@@ -17,27 +17,30 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | Path | Purpose |
 |---|---|
 | `/` | Server status and overview |
-| `/settings` | Core server configuration |
+| `/settings` | Core server configuration and browser privacy-signal handling (`Sec-GPC` is honored by default; `DNT` is optional and disabled by default) |
 | `/branding` | Site identity and visual branding |
+| `/web`, `/web/robots`, `/web/security`, `/web/well-known` | Web settings, crawl rules, security.txt contacts/expiry, and supported well-known entries with generated previews |
 | `/pages` | Public page-content editors for the header, About, Privacy, Terms, and footer |
 | `/pages/{header,about,privacy,terms,footer}` | Edit sanitized operator content; About, Privacy, and Terms extend or override their built-in pages, and reset removes the branding entry |
 | `/pages/contact` | Configure the public report form, its recipient, CAPTCHA provider, and success message; send a test email |
 | `/privacy` | Configure data-sharing disclosures, consent banner text and position, cookie descriptions, retention, and third-party services; open authenticated full-page previews with either the sold or unsold policy state |
+| `/tracking` | Select an analytics provider, configure its site ID and optional self-hosted URL, test a configured endpoint, and preview generated tags; analytics loads only after consent and is suppressed for Tor/I2P requests |
 | `/privacy/preview?state={sold,unsold}` | Render the public privacy page using the selected policy state without changing saved configuration |
 | `/pages/help` | Help and documentation content |
 | `/ssl` | TLS configuration and certificate status |
 | `/scheduler` | Scheduled task status and actions |
 | `/email` | SMTP host, port, credentials, TLS mode, sender address/name, and test email |
+| `/email/templates` | Edit, preview, test, and reset the embedded email templates; custom overrides are stored under `{config_dir}/template/email/` |
 | `/notifications` | Configure notification-center retention (1–3650 days) and server-wide email event defaults |
 | `/logs`, `/logs/audit` | Application and audit logs |
 | `/backup` | Backup and restore actions |
 | `/maintenance` | Maintenance configuration |
-| `/updates` | Update status and actions |
+| `/updates` | Check for releases and configure `server.update` channel, scheduled installation, deferral, and CLI/agent minimum versions; settings are stored in `yaml.d/maintenance.yml` |
 | `/info` | Build and runtime information |
 | `/metrics` | Metrics status and configuration summary |
+| `/billing` | Billing plans, providers, invoices, tax settings, credits, payment attempts, reports, and billing audit |
 | `/security/auth` | Authentication policy and provider configuration |
 
-Email delivery is enabled by a successful SMTP check at startup and after settings are saved. `auto` uses implicit TLS on port 465 and otherwise upgrades with STARTTLS when the relay advertises it; `starttls` requires the upgrade, `tls` always starts with TLS, and `none` sends without encryption. SMTP credentials are never sent unless TLS is active. The settings page stores shared values in `yaml.d/notifications.yml` and the password in `secrets.yml`.
 | `/security/auth/{type}` | OIDC, LDAP, or SAML provider administration |
 | `/security/tokens` | Admin API token management |
 | `/security/ratelimit` | Rate-limit settings |
@@ -65,15 +68,23 @@ Email delivery is enabled by a successful SMTP check at startup and after settin
 | `/orgs/invites`, `/orgs/create` | Organization invitations and creation controls |
 | `/moderation/users` | User moderation queue |
 | `/nodes`, `/nodes/add` | Cluster node status and registration |
+| `/help` | Admin help |
+
+Email delivery is enabled by a successful SMTP check at startup and after settings are saved. `auto` uses implicit TLS on port 465 and otherwise upgrades with STARTTLS when the relay advertises it; `starttls` requires the upgrade, `tls` always starts with TLS, and `none` sends without encryption. SMTP credentials are never sent unless TLS is active. The settings page stores shared values in `yaml.d/notifications.yml` and the password in `secrets.yml`.
 
 Cluster join tokens are single-use and expire after 15 minutes. A joining node receives the remote database/cache connection, shared secrets, connection TLS files, all `yaml.d/` area files (including `app.yml`), and all `assets/` files in the authenticated encrypted bootstrap response. Its local listener, SSL, and path settings remain local. The imported files are written with owner-only permissions before the node restarts into the shared cluster.
-| `/help` | Admin help |
 
 Actions such as suspending users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. Security settings include configurable account lockout thresholds and IP block escalation durations. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
 
+The `/backup` page lists available archives, creates a verified manual backup, and offers a no-JavaScript restore form with an encrypted-backup password field and typed `RESTORE` confirmation. Online restore verifies the archive first, returns `202`, places the server into maintenance mode, stops scheduled writers, restores after the store closes, and requests a supervisor restart. The backup API exposes archive listing, details, deletion, download, verification, retention settings, and restore; see [API](api.md#admin-api) for its routes and request fields.
+
+Web administration is available at `/web`, `/web/robots`, `/web/security`, and `/web/well-known`. Robots and security settings update the public `robots.txt` and `security.txt` responses; well-known previews render the currently served entry. Each setting form works without JavaScript and includes CSRF protection.
+
 ## Admin API
 
-The admin API is rooted at `/api/v1/server/{admin_path}/` (or the configured API base path). First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` bearer token. Implemented endpoints cover user moderation and recovery-key regeneration, server settings and branding, page-content settings (`GET /pages`, `GET`/`PATCH /pages/contact`, plus `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, server information, scheduler tasks, maintenance, Tor and I2P status/configuration, custom-domain moderation, OIDC/LDAP/SAML provider management, locked-account and blocked-IP management, lockout and IP-block policy, OpenPGP security-report keys and reports, and the signed-in admin's profile, TOTP/passkeys, preferences, and notification preferences. A `usr_` or `org_` token cannot access these routes. The OpenAPI page lists exact request and response schemas.
+The admin API exposes `GET` and `PATCH /api/v1/server/{admin_path}/tracking` for the validated `server.tracking` configuration. Settings are written to `yaml.d/privacy.yml`.
+
+The admin API is rooted at `/api/v1/server/{admin_path}/` (or the configured API base path). First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` bearer token. Implemented endpoints cover user moderation and recovery-key regeneration, server settings and branding (including the `honor_sec_gpc` and `honor_dnt` privacy-signal options), page-content settings (`GET /pages`, `GET`/`PATCH /pages/contact`, plus `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, server information, scheduler tasks, maintenance, Tor and I2P status/configuration, custom-domain moderation, OIDC/LDAP/SAML provider management, locked-account and blocked-IP management, lockout and IP-block policy, OpenPGP security-report keys and reports, and the signed-in admin's profile, TOTP/passkeys, preferences, and notification preferences. A `usr_` or `org_` token cannot access these routes. The OpenAPI page lists exact request and response schemas.
 
 Admin self-service pages live below `/server/{admin_path}/{admin_username}/`. The profile page changes the signed-in admin's username and password, and shows the masked API-token list. Password changes require the current password and, when enabled, a current TOTP code or recovery key; other admin sessions are revoked and a security email is attempted. Posting to `/profile/token` rotates the admin's API token, revokes previous tokens, and displays the new plaintext once. TOTP recovery keys can be regenerated after verifying the current password and a TOTP code or recovery key; the old keys stop working and the replacement set is shown once. Admin passkey setup requires the current password; a first passkey stays inactive until the admin confirms saving its one-time recovery keys. The notification center lists recent notifications, supports marking one or all read and clearing the center without JavaScript, and shows the unread count in the admin header. Clearing removes only that admin's notification-center records; security audit events remain in the audit log. Successful browser sign-ins notify other admins who have the `admin_login` WebUI preference enabled. Security notification preferences cannot be disabled. Email notification choices are unavailable until SMTP is configured; saving WebUI choices without SMTP preserves the existing email preferences.
 

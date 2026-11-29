@@ -36,7 +36,7 @@ The built-in scheduler updates the configured GeoIP database and security blockl
 
 ## Metrics
 
-Prometheus metrics are available only when enabled in server configuration. The configured endpoint defaults to `/metrics`; an optional bearer token can protect it. Restrict this endpoint at the network boundary as well. The admin metrics page reports server status but is not the Prometheus scrape endpoint.
+Metrics are enabled by default and expose Prometheus at `/server/metrics` and its aliases `/api/v1/server/metrics`, `/api/metrics`, and `/metrics` (the root alias is enabled by default). The `prometheus`, `grafana`, and `loki` services have separate bearer tokens generated into `secrets.yml`; tokens are never accepted in query parameters. The Grafana endpoint returns an importable dashboard, and the Loki endpoint returns a bounded, sanitized stream of recent logs. Restrict metrics paths at the network boundary even when token authentication is enabled. The admin metrics page reports status and configuration; it is not the scrape endpoint.
 
 ## Tor
 
@@ -44,7 +44,7 @@ Tor support starts automatically when the `tor` executable is available; there i
 
 ## Standards endpoints
 
-Caslink serves `/.well-known/security.txt`, `/.well-known/change-password`, and active ACME HTTP-01 challenge paths. Other `/.well-known/` paths are not served unless an explicitly enabled feature provides them. Unknown paths return `404`.
+Caslink serves `/.well-known/security.txt`, `/.well-known/llms.txt` (also aliased at `/llms.txt`), `/.well-known/change-password`, and active ACME HTTP-01 challenge paths. `/.well-known/pgp-key.asc` is available when public-key publishing is enabled and a keypair exists; `/.well-known/caslink` is available when federation is enabled. Other unsupported `/.well-known/` paths return `404`.
 
 ## Federation
 

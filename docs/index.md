@@ -10,10 +10,11 @@ Caslink is a self-hosted URL shortener written in Go. The server provides link c
 - User accounts, API tokens, TOTP, passkeys, and organizations
 - Custom domain verification and certificate management
 - Server configuration, scheduled maintenance, backup, and moderation tools
+- Optional billing with plans, subscriptions, invoices, and payment-provider integrations
 - REST and GraphQL APIs, OpenAPI documentation, and API autodiscovery
 - English, Spanish, Chinese, French, Arabic, German, Italian, and Japanese translations
 
-Optional integrations such as billing and federation are documented in [Integrations](integrations.md) with their current availability.
+Federation and other protocol integrations are described in [Integrations](integrations.md), including their current availability.
 
 ## Start here
 
@@ -23,5 +24,6 @@ Optional integrations such as billing and federation are documented in [Integrat
 - [Manage the server](admin.md)
 - [Review the security model](security.md)
 - [Configure integrations](integrations.md)
+- [Configure billing](billing.md)
 - [Build and contribute](development.md)
 - [Translate the interface](translating.md)

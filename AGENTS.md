@@ -125,6 +125,6 @@ On EVERY new conversation or after "context compacted" message:
 
 ## Current Project State
 [AI updates this section as work progresses]
-- Last read AI.md: 2026-11-27
+- Last read AI.md: 2026-11-28
 - Current task: align the implementation, server pages, docs, CI/CD, and verification with AI.md; remaining implementation tasks are tracked in TODO.AI.md
 - Relevant PARTs: read the specific AI.md PART for each active TODO.AI.md item

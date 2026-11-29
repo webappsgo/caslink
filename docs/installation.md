@@ -107,7 +107,7 @@ caslink --port 8080,8443
 
 ## System Service
 
-The built-in service installer detects the active service manager and writes its service definition. On Linux, it supports systemd, OpenRC, SysVinit (with `update-rc.d` or `chkconfig`), and runit. Run the installer as root or through `sudo`:
+The built-in service installer detects the active service manager and writes its service definition. On Linux, it supports systemd, OpenRC, SysVinit (with `update-rc.d` or `chkconfig`), runit, and s6. On FreeBSD, it installs an rc.d service. Run the installer as root or through `sudo`:
 
 ```bash
 # Install (requires root or sudo)
@@ -127,6 +127,8 @@ On systemd, the unit is written to `/etc/systemd/system/caslink.service`. It sta
 
 OpenRC writes `/etc/init.d/caslink`; SysVinit writes the same path and registers it with the detected runlevel tool. Runit writes `/etc/sv/caslink/` and enables it through `/var/service/caslink`. Control an installed service with `caslink --service start`, `caslink --service stop`, `caslink --service restart`, or `caslink --service reload`.
 
+s6 writes `/etc/s6/sv/caslink/` and enables it in the running `s6-svscan` directory (usually `/run/service`). FreeBSD writes `/usr/local/etc/rc.d/caslink`; its `daemon(8)` supervisor restarts the foreground server after an update-stage exit.
+
 ## Building from Source
 
 Requires Docker; no local Go toolchain needed.
@@ -145,7 +147,7 @@ On the very first start (before any admin account exists), requests to `/` and `
 
 1. **Primary administrator** — choose the username and email. The default username is `steward`; the wizard generates a secure password that you can copy, or you can replace it with a custom password and confirm it. Passwords are stored as Argon2id hashes.
 2. **API token** — create and copy the administrator's API token. It is displayed once and cannot be recovered later.
-3. **Server configuration** — set the application name, primary domain/FQDN, operating mode, and scheduler timezone.
+3. **Server configuration** — set the application name, public `DOMAIN`, operating mode, and scheduler timezone. `server.fqdn` is reference-only and does not configure public URLs.
 4. **Security** — optionally set a backup-encryption password and enable TOTP for the primary administrator. TOTP enrollment requires a valid six-digit code and acknowledgment that the one-time recovery keys were saved.
 5. **Optional services** — review HTTPS and certificate settings, and choose whether to enable regular-user accounts. Let's Encrypt requires a valid contact email and supported challenge; manual certificates are checked before they are saved. Enabling HTTPS requires a server restart to take effect.
 6. **Complete** — save the configuration, consume the setup token, create the administrator's browser session, and open the admin panel.

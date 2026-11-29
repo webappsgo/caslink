@@ -1,6 +1,6 @@
 # API Reference
 
-Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages. The default REST prefix is `/api/v1`; `server.api.base_path` can change it. The unauthenticated `GET /api/autodiscover` endpoint reports the configured API base path and server capabilities.
+Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages. The API version prefix defaults to `/api/v1` and is configured by `server.api_version`. The unauthenticated `GET /api/autodiscover` endpoint returns the running version, API version, public origins, exposed overlay addresses, verified CLI release versions, and minimum client versions (empty when no minimum is enforced). It does not disclose the admin path or configuration schema.
 
 ## Documentation and response format
 
@@ -19,12 +19,11 @@ Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when creat
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/autodiscover` | API base path and capability discovery |
+| GET | `/api/autodiscover` | API version, public origins, exposed overlay addresses, and verified CLI releases |
 | GET | `/server/healthz` | Health page with HTML, JSON, or text negotiation |
 | GET | `/healthz` | Same handler when `server.healthz.root.enabled` is true |
 | GET | `/api/healthz` | Unversioned JSON health endpoint |
 | GET | `{api_base_path}/server/healthz` | Versioned JSON health endpoint |
-| GET | `/version`, `{api_base_path}/version` | Version, commit, and build date |
 | GET | `/api/swagger`, `{api_base_path}/server/swagger` | OpenAPI JSON |
 | POST | `/api/graphql`, `{api_base_path}/server/graphql` | GraphQL queries |
 | GET | `{api_base_path}/urls/{code}` | Public link information |
@@ -37,12 +36,19 @@ Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when creat
 
 The short-link redirect itself is `GET /{code}`. A link may require a password or may be private, expired, or restricted; the handler applies those link settings before redirecting.
 
+## Internal metrics services
+
+Metrics endpoints are internal operational routes and are intentionally excluded from OpenAPI. `GET /server/metrics` and `GET /server/metrics/prometheus` return Prometheus exposition; `/server/metrics/grafana` returns an importable dashboard; and `/server/metrics/loki` returns bounded, sanitized structured logs. The same handlers are available under `{api_base_path}/server/metrics[/{service}]`, `/api/metrics[/{service}]`, and the enabled root alias `/metrics[/{service}]`. Each service requires its own bearer token from `secrets.yml`; query-string tokens are not accepted. Network firewall or proxy restrictions remain required.
+
 ## Authentication endpoints
 
 | Method | Path | Access |
 |---|---|---|
 | POST | `{api_base_path}/server/auth/login` | Public, rate limited |
 | POST | `{api_base_path}/server/auth/register` | Public when registration is enabled, rate limited |
+| POST | `{api_base_path}/server/auth/logout` | User or admin bearer token; revokes the current token |
+| POST | `{api_base_path}/server/auth/password/forgot` | Public, rate limited; accepts `{ "email": "…" }` |
+| POST | `{api_base_path}/server/auth/password/reset` | Public, rate limited; accepts the emailed `token`, `password`, and `password_confirm` |
 | GET/POST | `/server/auth/password/forgot` | Public, rate limited |
 | GET/POST | `/server/auth/password/reset/{token}` | Single-use reset token |
 | GET/POST | `/server/auth/2fa` | Login challenge |
@@ -65,18 +71,30 @@ The HTML login and registration pages are under `/server/auth/`. Setup is first-
 
 The server validates destinations, custom codes, ownership, expiration, passwords, visibility, and other configured restrictions. Consult the live OpenAPI document for request schemas and response fields.
 
+CLI binary releases are provisioned by the operator under `{data_dir}/cli/` (or
+`cli.binary_download.dir` in `yaml.d/maintenance.yml`). The server publishes a
+platform only after checking its binary against `sha256.txt`; downloads use
+`GET {api_base_path}/cli/binaries/{filename}` and are public unless
+`cli.binary_download.require_auth` is enabled.
+
 ## User API
 
-All API paths below are beneath `{api_base_path}/users` and require a user bearer token. The browser settings form at `/users/settings/notifications` uses the authenticated user session and stores WebUI choices for optional notification events. Events without an email template have no email preference; required security events stay enabled and are not stored.
+API paths below are beneath `{api_base_path}/users`; authenticated operations require a user bearer token. `GET /{username}` is public and returns only fields permitted by the profile's visibility settings. The browser settings form at `/users/settings/notifications` uses the authenticated user session and stores WebUI choices for optional notification events. Events without an email template have no email preference; required security events stay enabled and are not stored.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET/PATCH | `/` | Read or update the current profile |
-| GET/POST/DELETE | `/tokens`, `/tokens/{id}` | Manage API tokens |
-| GET | `/settings` | Read user settings |
+| GET | `/{username}` | Read a public profile; private or non-searchable profiles return 404 |
+| GET/POST | `/tokens` | List token metadata or create a token (the plaintext is returned once) |
+| GET/DELETE | `/tokens/{token_id}` | Read safe metadata for or revoke one of the current user's tokens |
+| GET/PATCH | `/settings` | Read or update profile visibility and privacy settings (`visibility`, `org_visibility`, `show_email`, `show_activity`, `show_orgs`, `searchable`) |
+| GET/POST/PATCH/DELETE | `/avatar` | Read avatar URLs, upload a raster image, select a validated HTTPS URL, or reset to Gravatar |
 | GET | `/security` | Read security status |
+| POST | `/security/2fa/start` | Confirm the current password and begin a 15-minute pending TOTP setup; returns the secret and base64 QR image |
+| POST | `/security/2fa/verify` | Verify a six-digit code and return the ten one-time recovery keys without activating TOTP |
+| POST | `/security/2fa/enable`, `/security/recovery-keys/ack` | Acknowledge that the recovery keys were saved and activate pending TOTP |
 | GET | `/notifications` | List the user's notification center entries and unread count |
-| PATCH | `/notifications/{notification_id}` | Mark one owned notification as read |
+| POST | `/notifications/{notification_id}/read` | Mark one owned notification as read |
 | POST | `/notifications/read-all` | Mark all owned notifications as read |
 | DELETE | `/notifications` | Clear the signed-in user's notification-center records; audit events remain in the audit log |
 | GET | `/urls/export` | Export owned links |
@@ -89,32 +107,83 @@ All API paths below are beneath `{api_base_path}/users` and require a user beare
 
 WebAuthn/passkey ceremonies are session-protected at `/users/passkeys/begin-register`, `/finish-register`, `/begin-login`, and `/finish-login`. Registration begins with `POST /users/passkeys/begin-register` and `{"current_password":"…"}`; the server verifies the current password before issuing WebAuthn options. First passkey enrollment returns one-time recovery keys and remains inactive until `POST /users/passkeys/confirm-recovery` receives `{"recovery_keys_saved":true}`.
 
+The server-rendered `/users/settings` form saves the same privacy controls and, when avatar uploads are enabled, manages the avatar through CSRF-protected forms that work without JavaScript. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
+
+Avatar uploads use `multipart/form-data` with a `file` field, accept PNG, JPEG, GIF, BMP, WEBP, and ICO raster images up to 2 MB, and are normalized to PNG derivatives at 256, 128, 64, and 32 pixels. SVG uploads are rejected. `PATCH /avatar` accepts `{"type":"url","url":"https://…"}` or `{"type":"gravatar"}`. Uploaded variants are served from `/uploads/avatars/` only when the user or organization profile is visible to the requester. On Tor requests, external avatar URLs are replaced with the built-in local avatar.
+
+Browser account-security forms use the authenticated session: TOTP setup and verification post to `/users/security/2fa`, and the one-time recovery-key acknowledgment posts to `/users/security/recovery-keys/ack`. TOTP becomes active only after that acknowledgment. These browser routes are distinct from the bearer-authenticated API routes above.
+
 ## Organization API
 
-All paths are beneath `{api_base_path}/orgs` and require a bearer token with appropriate organization membership and role.
+All paths are beneath `{api_base_path}/orgs`. Mutations require a bearer token with appropriate organization membership and role. Public organizations expose their avatar URL anonymously; private organizations return 404 to non-members.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET/POST | `/` | List or create organizations |
 | GET/PATCH/DELETE | `/{slug}` | Read, update, or delete an organization |
+| GET/PATCH | `/{slug}/settings` | Read or update owner/admin settings |
+| GET/POST/PATCH/DELETE | `/{slug}/avatar` | Read an organization's avatar, upload a raster image, set a validated HTTPS URL, or reset to Gravatar |
 | GET | `/{slug}/members` | List members |
 | GET/POST/DELETE | `/{slug}/invites`, `/{slug}/invites/{inviteID}` | Manage invitations |
-| GET/POST/DELETE | `/{slug}/tokens`, `/{slug}/tokens/{tokenID}` | Manage organization tokens |
+| GET/POST | `/{slug}/tokens` | List or create organization tokens |
+| GET/DELETE | `/{slug}/tokens/{tokenID}` | Read token metadata or revoke a token |
+| GET | `/{slug}/security/sessions` | List active member session metadata (owner/admin) |
 | POST | `/{slug}/transfer` | Transfer ownership |
 | GET/POST | `/{slug}/domains` | List or add organization domains |
 | GET | `/{slug}/domains/{domain}` and `/dns`, `/ssl` | Read domain state |
 | POST | `/{slug}/domains/{domain}/verify`, `/ssl`, `/ssl/renew` | Verify or configure SSL |
 | DELETE | `/{slug}/domains/{domain}` | Remove a domain |
 
+## Billing API
+
+Customer billing routes are beneath `{api_base_path}/billing` and require a
+user bearer token. The account ID is checked against the authenticated user's
+account; supplying another account's ID does not grant access. Provider
+webhooks are posted to `{api_base_path}/billing/webhooks/{provider}` and use
+provider signature validation and event deduplication instead of a user token.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET, POST | `/accounts` | Read or create the current user's billing account |
+| GET, PATCH | `/accounts/{account_id}` | Read or update an owned billing account |
+| GET, POST | `/accounts/{account_id}/subscriptions` | List or create subscriptions |
+| GET | `/accounts/{account_id}/usage` | Read usage aggregates |
+| GET | `/accounts/{account_id}/invoices` | List invoices |
+| GET, POST | `/accounts/{account_id}/payment-methods` | List payment methods or save a provider token reference |
+| POST | `/accounts/{account_id}/payment-method-setups` | Create a payment-method setup session |
+| GET | `/accounts/{account_id}/export` | Export owned account data |
+| GET | `/invoices/{invoice_id}` | Read an owned invoice |
+| GET | `/invoices/{invoice_id}/export` | Export an owned invoice |
+| DELETE | `/payment-methods/{method_id}` | Remove an owned payment method |
+| GET, PATCH, DELETE | `/subscriptions/{subscription_id}` | Read, change, or cancel an owned subscription |
+| POST | `/subscriptions/{subscription_id}/cancel`, `/resume` | Cancel or resume an owned subscription |
+
+Server-admin billing routes are beneath
+`{api_base_path}/server/{admin_path}/billing` and require an `adm_` bearer
+token. They manage plans, providers, invoices and payments, tax rates and
+verification, accounts, credit notes, reports, unknown payment attempts, and
+the billing audit log. See [Billing](billing.md) for provider behavior and
+account ownership rules.
+
 ## Admin API
 
 Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
 
+Web settings are available through `GET`/`PATCH /web`; robots.txt and security.txt settings use `GET`/`PATCH /web/robots` and `/web/security`, with read-only previews at `/web/robots/preview` and `/web/security/preview`. `GET`/`PATCH /web/well-known` lists supported entries and updates the security.txt contact/expiry values; `GET /web/well-known/{name}/preview` renders an implemented entry using the current request URL context. These routes require the same admin bearer token as the other server-admin APIs. The matching server-rendered pages are `/server/{admin_path}/web`, `/web/robots`, `/web/security`, and `/web/well-known`.
+
 Custom-domain administration includes `GET /domains` and `GET /domains/{domain}`, `POST /domains/{domain}/suspend`, `/unsuspend`, and `/ssl/renew`, and `DELETE /domains/{domain}`. The matching server-rendered management page is `/server/{admin_path}/domains`.
+
+Email templates are managed at `/server/{admin_path}/email/templates`. The API supports `GET /email/templates` and `GET /email/templates/{name}` to read defaults or custom overrides, `PUT /email/templates/{name}` to save an override, `POST /email/templates/{name}/preview` to render sample data, and `POST /email/templates/{name}/reset` to remove an override. Custom templates are stored under `{config_dir}/template/email/`; embedded defaults remain available when no override exists. Saving validates variables and account-email requirements. Sending a test requires working SMTP and is audited.
+
+Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The audit log is append-only; truncation returns `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
+
+Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require `password`. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
 
 ## Contact, preferences, and security reporting
 
 Public server information APIs are beneath `{api_base_path}/server/`: `about`, `help`, `privacy`, `terms`, `preferences`, `preferences/sync`, `preferences/sync/import`, `security`, `security/policy`, and `security/thanks`. Privacy returns the dynamic policy in the `summary`, `cookies`, `data`, `tracking`, `retention`, `third_party`, and `content` fields; `ccpa` is included only when data sales are enabled. Terms returns `{title, content, format}` with built-in Markdown defaults. `POST /server/contact` is the browser form; its API counterpart is `{api_base_path}/server/contact`. Security-report submission uses the rotating `security_id` shown by the security contact flow. See [Security](security.md) for the disclosure process and report encryption.
+
+Browser Reporting API payloads are accepted anonymously at `POST {api_base_path}/server/reports/{type}` for `default`, `csp`, `nel`, `deprecation`, `intervention`, `crash`, and `error`. They share the configured report rate limit, sanitize and allow-list payload fields, and never echo report contents. Browser reports are operational logs, not security disclosure submissions; use the security contact flow above for coordinated vulnerability reports. Response headers publish the applicable modern and legacy Reporting API endpoints.
 
 ## Admin security and self-service
 
@@ -130,7 +199,7 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 |---|---|---|
 | GET/PATCH | `/security/settings` or `/security/auth` | Read or update account lockout and automatic IP-block policy |
 | GET | `/security/locked-accounts` | List currently locked user accounts |
-| DELETE | `/security/locked-accounts/{id}` | Unlock a user account |
+| DELETE | `/security/locked-accounts/{kind}/{id}` | Unlock an account by `kind` (`user` or `admin`) and account ID |
 | GET/POST | `/security/blocked-ips` | List IP blocks or add a manual block |
 | GET/DELETE | `/security/blocked-ips/{ip}` | Read or remove an IP block |
 | DELETE | `/security/blocked-ips/expired` | Remove expired blocks |

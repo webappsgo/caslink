@@ -23,6 +23,7 @@ Caslink is a self-hosted URL shortener written in Go. It provides short-link cre
 - Server administration for configuration, scheduling, backups, updates, account lockouts, and IP-block management
 - Encrypted security-report intake with a managed OpenPGP keypair and audit trail
 - Optional I2P eepsite support and an installable web app with offline access to public information pages
+- Optional billing with plans, subscriptions, invoices, and payment-provider integrations
 - REST and GraphQL APIs, OpenAPI documentation, and API autodiscovery
 - Eight embedded locales: English, Spanish, Chinese, French, Arabic, German, Italian, and Japanese
 
@@ -53,6 +54,16 @@ chmod +x caslink-linux-amd64
 
 The binary creates its configuration and data directories on first run and prints the setup URL and one-time token. See [Installation](docs/installation.md) for OS paths and system service commands.
 
+### systemd
+
+On Linux, install the service definition from the downloaded binary with:
+
+```bash
+sudo ./caslink-linux-amd64 --service --install
+```
+
+The installer configures the detected service manager. See [Installation](docs/installation.md#system-service) for service control and removal commands.
+
 ## Client
 
 The companion `caslink-cli` binary supports server login and API operations. Download the matching CLI release and install it alongside the server binary, then connect with:
@@ -69,7 +80,9 @@ The server writes `server.yml` under its config directory on first run. Configur
 
 ## API
 
-The versioned API base path is `/api/v1`; the exact configured base path is available through API autodiscovery. The public health endpoint is `/server/healthz`.
+The versioned API prefix defaults to `/api/v1` and its version segment is
+reported by `/api/autodiscover` as `data.api.current_version`. The public
+health endpoint is `/server/healthz`.
 
 ```bash
 curl -q -LSsf https://caslink.casapps.us/server/healthz
@@ -83,6 +96,7 @@ The API also provides GraphQL and an OpenAPI document. See the [API reference](d
 - [Administrator guide](docs/admin.md)
 - [Security and disclosure policy](docs/security.md)
 - [Integrations](docs/integrations.md)
+- [Billing](docs/billing.md)
 - [Troubleshooting and installation](docs/installation.md)
 - [Translations](docs/translating.md)
 - Documentation is built with MkDocs Material and published on [Read the Docs](https://webappsgo-caslink.readthedocs.io/).

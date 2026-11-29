@@ -14,7 +14,9 @@ This page describes Caslink's authentication boundaries, data protection, and vu
 
 ## Multi-factor authentication
 
-User accounts support TOTP and WebAuthn passkeys. Passkey registration requires the current password; when it creates the account's first recovery-key set, the new passkey stays inactive until the user confirms saving those one-time keys. Recovery keys are stored as hashes and accepted once. A login requiring a second factor does not receive a full user session until that factor is verified.
+User accounts support TOTP and WebAuthn passkeys. Passkey registration requires the current password; when it creates the account's first recovery-key set, the new passkey stays inactive until the user confirms saving those one-time keys. TOTP enrollment also stays inactive after the six-digit code is verified; it activates only after the user acknowledges saving the one-time recovery keys. Recovery keys are stored as SHA-256 hashes and accepted once. A login requiring a second factor does not receive a full user session until that factor is verified.
+
+The browser TOTP setup is available at `/users/security/2fa`. The recovery-key page displays each key once and submits a CSRF-protected acknowledgment to `/users/security/recovery-keys/ack`. Incomplete enrollment expires after 15 minutes.
 
 ## External identity providers
 
@@ -42,6 +44,8 @@ The `/.well-known/` namespace includes `security.txt`, `change-password`, and ac
 ## Privacy and terms pages
 
 `/server/privacy` and `/server/terms` use built-in project text. The privacy page covers data collection, use, security, retention, storage, cookies, rights, and third-party services. It also reports deployment settings from `server.privacy`: whether data is sold or stored on the server, cookie descriptions, retention, sharing conditions, and third-party services. The sold state selects the matching data-use and consent text and exposes opt-out controls only when enabled. The page reports when the current request is not protected by TLS and uses the configured DPO email when present; otherwise it links to the security page. The built-in terms cover acceptance, account responsibilities, acceptable use, submitted content, termination, liability, changes, and governing law.
+
+The built-in terms default to United States law and do not name a legal entity. Operators can replace them through the admin Pages editor; review and customize the jurisdiction and entity details for the deployment.
 
 The JSON endpoints `{api_base_path}/server/privacy` and `{api_base_path}/server/terms` return the corresponding page content in the standard `{ok, data}` envelope. Privacy includes summary, cookie categories, data handling, tracking, retention, third parties, conditional CCPA data, and built-in policy text. Terms returns Markdown content and its format.
 
