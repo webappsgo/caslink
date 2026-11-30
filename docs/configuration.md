@@ -113,25 +113,33 @@ bearer token.
 
 ## Environment Variables
 
-The `CASLINK_` aliases shown in the regular server settings below are checked
-before their unprefixed names. Directory and first-run database variables use
-their exact names as documented in their sections. Environment values take
-precedence only for settings that the loader explicitly supports; similarly
-named variables are not necessarily read. CLI flags override configuration
-where a matching flag exists.
+Environment variables are read only for the settings listed here. Settings
+that support a `CASLINK_` alias check that alias before the unprefixed name;
+startup mode selection checks `MODE` before `CASLINK_MODE`. Directory and
+first-run variables use the exact names shown. CLI flags take precedence where
+the corresponding flag is supported.
 
 ### Server
 
 | Variable | Example | Description |
 |----------|---------|-------------|
-| `CASLINK_MODE` | `production` | Application mode: `production` or `development` |
-| `CASLINK_PORT` | `8080` or `80,443` | Listen on one port or HTTP,HTTPS ports |
-| `CASLINK_LISTEN` | `0.0.0.0` | Listen address; `CASLINK_ADDRESS` is applied afterward if both are set |
-| `CASLINK_ADDRESS` | `[::]` | Listen address |
+| `MODE` | `production` | Application mode: `production`, `development`, or explicit `debug`; aliases include `dev`, `devel`, and `prod` |
+| `APP_ENV`, `ENV`, `ENVIRONMENT` | `development` | Compatibility aliases checked after `MODE` and `CASLINK_MODE` |
+| `DEBUG` | `true` | Enable debug mode when set to a truthy value |
+| `PORT` | `8080` or `8080,8443` | Listen on one port or HTTP,HTTPS ports |
+| `LISTEN` | `0.0.0.0` | Listen address |
+| `DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
+| `FQDN` | `example.com` | Reference-only hostname stored for the operator; it does not select the public hostname |
+| `CASLINK_MODE` | `production` | Application mode alias; `MODE` takes precedence if both are set |
 | `CASLINK_DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
 | `CASLINK_FQDN` | — | Reference-only hostname stored for the operator; it is not used to build public URLs |
 | `CASLINK_APP_NAME` | `Caslink` | Branding title |
 | `CASLINK_APP_DESCRIPTION` | `URL shortener` | Branding description |
+| `I2P_ENABLED` | `true` | Override the configured I2P eepsite state |
+| `CASLINK_I2P_ENABLED` | `true` | I2P state alias checked before `I2P_ENABLED` |
+| `NO_COLOR` | `1` | Disable automatic terminal colors when non-empty |
+| `TERM` | `dumb` | Terminal type; `dumb` disables configured colors and emoji output |
+| `HOSTNAME` | `caslink.example.com` | Hostname fallback used when resolving the public hostname |
 
 ### Admin
 
@@ -139,6 +147,17 @@ where a matching flag exists.
 |----------|---------|-------------|
 | `CASLINK_ADMIN_EMAIL` | `admin@{runtime-hostname}` | Admin contact email |
 | `CASLINK_ADMIN_PATH` | `administration` | Admin panel URL segment (`/server/{path}/`) |
+
+### Paths
+
+| Variable | Example | Description |
+|----------|---------|-------------|
+| `CONFIG_DIR` | `/etc/webappsgo/caslink` | Configuration directory; overridden by `--config` |
+| `DATA_DIR` | `/var/lib/webappsgo/caslink` | Data directory; overridden by `--data` |
+| `CACHE_DIR` | `/var/cache/webappsgo/caslink` | Cache directory |
+| `LOG_DIR` | `/var/log/webappsgo/caslink` | Log directory; overridden by `--log` |
+| `BACKUP_DIR` | `/var/backups/webappsgo/caslink` | Backup directory; overridden by `--backup` |
+| `PID_FILE` | `/run/caslink.pid` | PID file path; overridden by `--pid` |
 
 The YAML keys are `server.contact.admin.email` for the contact address and `server.admin_path` for the admin UI segment. The latter defaults to `administration`; reserved route names and invalid values fall back to that default.
 
@@ -156,13 +175,22 @@ headers from untrusted peers are ignored. Configure the proxy address under
 | Variable | Example | Description |
 |----------|---------|-------------|
 | `DATABASE_DIR` | `/var/lib/webappsgo/caslink/db` | SQLite directory, read on every startup; defaults to `{data_dir}/db`. The container image sets `/data/db/sqlite`. |
-| `DATABASE_DRIVER` | `postgres` | First-run driver selection, saved to configuration; aliases include `sqlite`, `libsql`, `postgres`, `mysql`, and `mssql`. |
+| `DATABASE_DRIVER` | `postgres` | First-run driver selection: `sqlite` (`sqlite2`/`sqlite3`), `libsql` (`turso`), `postgres` (`pgsql`/`postgresql`), `mysql` (`mariadb`), or `mssql`. |
 | `DATABASE_URL` | `postgres://...` | First-run connection URL, saved to `server.yml` or `secrets.yml` when it contains credentials. |
+| `CACHE_URL` | `valkey://...` | First-run cache connection URL, saved to `server.yml` or `secrets.yml` when it contains credentials. |
 
-`DATABASE_DRIVER` and `DATABASE_URL` seed the connection on first run. Once
-saved, edit the owning configuration or use the admin database settings. Use
-`DATABASE_DIR` to change the SQLite file directory at every startup; it does
-not select the database driver.
+`DATABASE_DRIVER`, `DATABASE_URL`, and `CACHE_URL` seed the database and
+cache connections on first run. Connection URLs are ignored after they have
+been saved; edit the owning configuration or use the admin database settings
+to change them. Use `DATABASE_DIR` to change the SQLite file directory at
+every startup; it does not select the database driver.
+
+### First-run branding
+
+| Variable | Example | Description |
+|----------|---------|-------------|
+| `APPLICATION_NAME` | `Caslink` | Seeds the application title on first run |
+| `APPLICATION_TAGLINE` | `Short links, under your control` | Seeds the application description on first run |
 
 ### TLS / Let's Encrypt
 
@@ -196,6 +224,8 @@ not select the database driver.
 | `CASLINK_GEOIP_ENABLED` | `true` | Enable GeoIP lookups |
 | `CASLINK_ANALYTICS_ENABLED` | `true` | Enable click analytics |
 | `CASLINK_ANONYMIZE_IPS` | `true` | Anonymize IPs in analytics |
+| `METRICS_ENABLED` | `true` | Enable metrics endpoints |
+| `CASLINK_METRICS_ENABLED` | `true` | Enable metrics endpoints |
 
 Federation has no environment-variable override. Its default is disabled. When enabled, peers and publications are stored in the users database and the signing identity is stored at `{data_dir}/federation/ed25519.key` with owner-only permissions.
 

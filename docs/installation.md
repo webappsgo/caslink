@@ -136,9 +136,8 @@ Requires Docker; no local Go toolchain needed.
 ```bash
 git clone https://github.com/webappsgo/caslink
 cd caslink
-make build           # all 8 platforms → binaries/
-make dev             # quick local build → $TMPDIR/webappsgo/caslink-*/
-make local           # production test build → binaries/ (current platform)
+make build           # debug binaries for all 8 platforms → ${PROJECT_TMP_DIR}/go/bin/
+make release         # optimized release binaries → ${PROJECT_TMP_DIR}/go/release/
 ```
 
 ## First-Run Setup Wizard

@@ -9,18 +9,22 @@ Thank you for your interest in contributing to Caslink!
 git clone https://github.com/webappsgo/caslink.git
 cd caslink
 
-# Build development binary (uses Docker internally - no Go required on host)
-make dev
+# Build debug binaries for all supported platforms (uses Docker internally)
+make build
 
 # Run unit tests
 make test
 
-# Run integration tests (Incus preferred, Docker fallback)
+# Run the basic Docker validation tier
 ./tests/run_tests.sh
 
-# Build documentation locally
-pip install mkdocs mkdocs-material
-mkdocs serve
+# Run full service-lifecycle checks in Incus
+./tests/incus.sh
+
+# Preview Read the Docs in an isolated Python container
+docker run --rm --name "caslink-docs-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
+  -p 8000:8000 -v "$PWD:/workspace" -w /workspace python:3.12 \
+  sh -c 'pip install --disable-pip-version-check -r docs/requirements.txt && mkdocs serve --dev-addr=0.0.0.0:8000'
 ```
 
 ## Branch and PR Workflow
@@ -28,9 +32,10 @@ mkdocs serve
 1. Fork the repository
 2. Create a feature branch from `main`: `git checkout -b feature/my-feature`
 3. Make your changes
-4. Run tests: `make test && ./tests/run_tests.sh`
-5. Update documentation if applicable
-6. Submit a pull request against `main`
+4. Run tests: `make test`
+5. Run full service-lifecycle checks with `./tests/incus.sh` when available
+6. Update documentation if applicable
+7. Submit a pull request against `main`
 
 ## Code Requirements
 

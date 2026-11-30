@@ -14,7 +14,7 @@ This page describes Caslink's authentication boundaries, data protection, and vu
 
 ## Multi-factor authentication
 
-User accounts support TOTP and WebAuthn passkeys. Passkey registration requires the current password; when it creates the account's first recovery-key set, the new passkey stays inactive until the user confirms saving those one-time keys. TOTP enrollment also stays inactive after the six-digit code is verified; it activates only after the user acknowledges saving the one-time recovery keys. Recovery keys are stored as SHA-256 hashes and accepted once. A login requiring a second factor does not receive a full user session until that factor is verified.
+User accounts support TOTP and WebAuthn passkeys. Passkey registration requires the current password; every new passkey stays inactive until the user acknowledges saving its one-time recovery keys. TOTP enrollment also stays inactive after the six-digit code is verified; it activates only after the user acknowledges saving the one-time recovery keys. Each acknowledgment uses a short-lived, single-use ID bound to the pending credential and recovery-key set. Recovery keys are stored as SHA-256 hashes and accepted once. A login requiring a second factor does not receive a full user session until that factor is verified.
 
 The browser TOTP setup is available at `/users/security/2fa`. The recovery-key page displays each key once and submits a CSRF-protected acknowledgment to `/users/security/recovery-keys/ack`. Incomplete enrollment expires after 15 minutes.
 

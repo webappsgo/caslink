@@ -16,7 +16,7 @@ Built-in adapters support generic JSON, Discord, Slack, Mattermost, Telegram, Pu
 
 ## API discovery and documentation
 
-Clients can request `GET /api/autodiscover` before selecting an API version. It returns server connection information and enabled capabilities. OpenAPI JSON is served at `/api/swagger` and at `{api_base_path}/server/swagger` (default `{api_base_path}`: `/api/v1`). The browser documentation is at `/server/docs/swagger`. The GraphQL console and endpoint are at `/server/docs/graphql`; GraphQL queries are also accepted at `/api/graphql` and `{api_base_path}/server/graphql`.
+Clients can request `GET /api/autodiscover` before selecting an API version. It returns server connection information and enabled capabilities. OpenAPI JSON is served at `/api/swagger` and at `{api_base_path}/server/swagger` (default `{api_base_path}`: `/api/v1`). The browser documentation is at `/server/docs/swagger`. The GraphQL console and endpoint are at `/server/docs/graphql`; GraphQL queries are accepted by POST and query-only GET requests at `/api/graphql` and `{api_base_path}/server/graphql`.
 
 The API base path is configurable. See [API Reference](api.md) for authentication and route families.
 
@@ -36,7 +36,7 @@ The built-in scheduler updates the configured GeoIP database and security blockl
 
 ## Metrics
 
-Metrics are enabled by default and expose Prometheus at `/server/metrics` and its aliases `/api/v1/server/metrics`, `/api/metrics`, and `/metrics` (the root alias is enabled by default). The `prometheus`, `grafana`, and `loki` services have separate bearer tokens generated into `secrets.yml`; tokens are never accepted in query parameters. The Grafana endpoint returns an importable dashboard, and the Loki endpoint returns a bounded, sanitized stream of recent logs. Restrict metrics paths at the network boundary even when token authentication is enabled. The admin metrics page reports status and configuration; it is not the scrape endpoint.
+Metrics are enabled by default and expose Prometheus at `/server/metrics` and the versioned path `{api_base_path}/server/metrics` (default `{api_base_path}`: `/api/v1`). Unversioned aliases are `/api/metrics` and `/metrics`; the root alias is enabled by default. The `prometheus`, `grafana`, and `loki` services have separate bearer tokens generated into `secrets.yml`; tokens are never accepted in query parameters. The Grafana endpoint returns an importable dashboard, and the Loki endpoint returns a bounded, sanitized stream of recent logs. Restrict metrics paths at the network boundary even when token authentication is enabled. The admin metrics page reports status and configuration; it is not the scrape endpoint.
 
 ## Tor
 

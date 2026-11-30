@@ -108,7 +108,7 @@ Development instructions are for contributors. Builds and tests run in Docker; a
 ```bash
 git clone https://github.com/webappsgo/caslink.git
 cd caslink
-make dev
+make build
 make test
 ```
 

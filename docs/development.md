@@ -8,13 +8,13 @@
 ## Building
 
 ```bash
-make dev                    # Quick isolated build in the project temp directory
-make test                   # Unit tests, vet, and the 60% coverage gate
-./tests/run_tests.sh        # Docker-based binary and integration suite
-./tests/incus.sh            # Explicit full service-lifecycle suite
-make local                  # Production binaries for the current platform
-make build                  # Server and CLI for all eight supported platforms
-make docker                 # Host-platform image build, runtime check, and local tags; does not push
+make build                  # Debug binaries for all eight supported platforms
+make release                # Optimized release binaries for all eight platforms
+make test                   # Linters, vulnerability scan, unit tests, coverage, and binary checks
+tests/run_tests.sh          # Docker-based binary and integration suite
+tests/incus.sh              # Explicit full service-lifecycle suite
+tests/e2e.sh                # On-demand browser checks after make build
+make docker                 # Host-platform image build and local tags; does not push
 ```
 
 ## Project Structure
@@ -38,11 +38,11 @@ This project follows a strict specification in `AI.md`. All changes must comply 
 Go builds and tests run in Docker containers. Never run project binaries directly on the host.
 
 ```bash
-make test                 # Unit tests, vet, and the coverage gate
-./tests/run_tests.sh      # Docker-based binary and integration suite
-./tests/incus.sh          # Explicit full service-lifecycle suite
+make test                 # Linters, vulnerability scan, unit tests, coverage, and binary checks
+tests/run_tests.sh        # Docker-based binary and integration suite
+tests/incus.sh            # Explicit full service-lifecycle suite
 make build                # Build the local server binary before browser testing
-./tests/e2e.sh            # On-demand browser checks: SSR, no-JS, and full-JS tiers
+tests/e2e.sh              # On-demand browser checks: SSR, no-JS, and full-JS tiers
 ```
 
 The browser suite is a developer-invoked beta check, not part of `make test` or a

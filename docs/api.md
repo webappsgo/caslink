@@ -7,7 +7,7 @@ Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages.
 - OpenAPI JSON: `/api/swagger` and `{api_base_path}/server/swagger`.
 - Browser API documentation: `/server/docs/swagger`.
 - GraphQL console: `/server/docs/graphql`.
-- GraphQL POST endpoints: `/api/graphql` and `{api_base_path}/server/graphql`.
+- GraphQL query endpoints: `/api/graphql` and `{api_base_path}/server/graphql` accept POST and query-only GET requests.
 
 Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. Requests that mutate browser state require the CSRF token. API requests use bearer tokens. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes.
 
@@ -25,7 +25,7 @@ Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when creat
 | GET | `/api/healthz` | Unversioned JSON health endpoint |
 | GET | `{api_base_path}/server/healthz` | Versioned JSON health endpoint |
 | GET | `/api/swagger`, `{api_base_path}/server/swagger` | OpenAPI JSON |
-| POST | `/api/graphql`, `{api_base_path}/server/graphql` | GraphQL queries |
+| GET, POST | `/api/graphql`, `{api_base_path}/server/graphql` | GraphQL queries (GET accepts queries only) |
 | GET | `{api_base_path}/urls/{code}` | Public link information |
 | GET | `{api_base_path}/urls/{code}/stats` | Public link statistics where enabled |
 | GET | `{api_base_path}/qr/{code}` | QR code in a supported image/document format |
@@ -91,8 +91,13 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | GET/POST/PATCH/DELETE | `/avatar` | Read avatar URLs, upload a raster image, select a validated HTTPS URL, or reset to Gravatar |
 | GET | `/security` | Read security status |
 | POST | `/security/2fa/start` | Confirm the current password and begin a 15-minute pending TOTP setup; returns the secret and base64 QR image |
-| POST | `/security/2fa/verify` | Verify a six-digit code and return the ten one-time recovery keys without activating TOTP |
-| POST | `/security/2fa/enable`, `/security/recovery-keys/ack` | Acknowledge that the recovery keys were saved and activate pending TOTP |
+| POST | `/security/2fa/verify` | Verify a six-digit code and return one-time recovery keys plus an acknowledgement ID without activating TOTP |
+| POST | `/security/recovery-keys/ack` | Accept `{"acknowledgement_id":"…","acknowledged":true}` and activate only the credential bound to that one-use ID |
+| GET | `/security/passkeys` | List the signed-in user's passkeys |
+| POST | `/security/passkeys/registration/start` | Confirm the current password and begin a five-minute WebAuthn registration challenge |
+| POST | `/security/passkeys/registration/complete` | Complete the challenge and return one-time recovery keys plus an acknowledgement ID |
+| DELETE | `/security/passkeys/{passkey_id}` | Remove one of the signed-in user's passkeys |
+| GET/PATCH | `/notifications/preferences` | Read or update per-event notification preferences; required security events cannot be disabled |
 | GET | `/notifications` | List the user's notification center entries and unread count |
 | POST | `/notifications/{notification_id}/read` | Mark one owned notification as read |
 | POST | `/notifications/read-all` | Mark all owned notifications as read |
@@ -105,13 +110,13 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | POST | `/domains/{domain}/ssl`, `/ssl/renew` | Configure or renew domain SSL |
 | DELETE | `/domains/{domain}` | Remove a custom domain |
 
-WebAuthn/passkey ceremonies are session-protected at `/users/passkeys/begin-register`, `/finish-register`, `/begin-login`, and `/finish-login`. Registration begins with `POST /users/passkeys/begin-register` and `{"current_password":"…"}`; the server verifies the current password before issuing WebAuthn options. First passkey enrollment returns one-time recovery keys and remains inactive until `POST /users/passkeys/confirm-recovery` receives `{"recovery_keys_saved":true}`.
+The server-rendered passkey page uses the signed-in session for `POST /users/passkeys/begin-register` (body `{"current_password":"…"}`), `POST /users/passkeys/finish-register` (WebAuthn attestation), `POST /users/passkeys/begin-login`, and `POST /users/passkeys/finish-login`. Registration verifies the current password before issuing options. Every passkey registration returns the one-time recovery keys and an opaque `acknowledgement_id`; the passkey remains inactive until the user submits that ID with `acknowledged=true` to the CSRF-protected `/users/security/recovery-keys/ack` form. The shared acknowledgment endpoint consumes the ID once and activates only its bound TOTP or passkey credential.
 
 The server-rendered `/users/settings` form saves the same privacy controls and, when avatar uploads are enabled, manages the avatar through CSRF-protected forms that work without JavaScript. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
 
 Avatar uploads use `multipart/form-data` with a `file` field, accept PNG, JPEG, GIF, BMP, WEBP, and ICO raster images up to 2 MB, and are normalized to PNG derivatives at 256, 128, 64, and 32 pixels. SVG uploads are rejected. `PATCH /avatar` accepts `{"type":"url","url":"https://…"}` or `{"type":"gravatar"}`. Uploaded variants are served from `/uploads/avatars/` only when the user or organization profile is visible to the requester. On Tor requests, external avatar URLs are replaced with the built-in local avatar.
 
-Browser account-security forms use the authenticated session: TOTP setup and verification post to `/users/security/2fa`, and the one-time recovery-key acknowledgment posts to `/users/security/recovery-keys/ack`. TOTP becomes active only after that acknowledgment. These browser routes are distinct from the bearer-authenticated API routes above.
+Browser account-security forms use the authenticated session: TOTP setup and verification post to `/users/security/2fa`, while TOTP and passkey recovery-key acknowledgments post the one-time ID to `/users/security/recovery-keys/ack`. Both browser and bearer flows activate only the credential bound to that ID. These browser routes are distinct from the bearer-authenticated API routes above.
 
 ## Organization API
 
@@ -167,7 +172,7 @@ account ownership rules.
 
 ## Admin API
 
-Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
+Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; user-invite listing, detail, and revocation (`GET /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`); server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
 
 Web settings are available through `GET`/`PATCH /web`; robots.txt and security.txt settings use `GET`/`PATCH /web/robots` and `/web/security`, with read-only previews at `/web/robots/preview` and `/web/security/preview`. `GET`/`PATCH /web/well-known` lists supported entries and updates the security.txt contact/expiry values; `GET /web/well-known/{name}/preview` renders an implemented entry using the current request URL context. These routes require the same admin bearer token as the other server-admin APIs. The matching server-rendered pages are `/server/{admin_path}/web`, `/web/robots`, `/web/security`, and `/web/well-known`.
 
@@ -205,11 +210,11 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | DELETE | `/security/blocked-ips/expired` | Remove expired blocks |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
 | POST | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; returns the replacement keys once |
-| POST | `/{admin_username}/profile/security/passkey/confirm-recovery` | Activate a first passkey after acknowledging that the one-time recovery keys were saved |
+| POST | `/{admin_username}/profile/security/recovery-keys/ack` | Accept `{"acknowledgement_id":"…","acknowledged":true}` and activate only the bound pending TOTP or passkey credential |
 | POST | `/{admin_username}/profile/password` | Change the signed-in admin's password; requires the current password and enabled MFA |
 | GET/POST | `/{admin_username}/profile/token` | List masked tokens or rotate them; the new token is returned once |
-| POST | `/{admin_username}/profile/security/totp/setup`, `/totp/enable`, `/totp/disable` | Stage, confirm, or disable TOTP |
-| POST/DELETE | `/{admin_username}/profile/security/passkey/setup`, `/passkey/register`, `/passkey/{passkey_id}` | Enroll or remove a passkey; first enrollment remains inactive until recovery-key confirmation |
+| POST | `/{admin_username}/profile/security/totp/setup`, `/totp/verify`, `/totp/disable` | Stage TOTP, verify its code and return one-time recovery keys plus an acknowledgement ID, or disable TOTP |
+| POST/DELETE | `/{admin_username}/profile/security/passkey/setup`, `/passkey/register`, `/passkey/{passkey_id}` | Enroll or remove a passkey; every registration returns one-time recovery keys plus an acknowledgement ID |
 | GET/PATCH | `/{admin_username}/preferences` | Read or update the signed-in admin's display preferences |
 | GET | `/{admin_username}/notifications` | Read the signed-in admin's notifications; `?unread=true` filters to unread entries |
 | POST | `/{admin_username}/notifications/{id}/read`, `/{admin_username}/notifications/read-all` | Mark one or all admin notifications as read |
@@ -220,4 +225,4 @@ The admin route's exact base is intentionally not exposed by autodiscovery. See 
 
 ## I2P administration
 
-Authenticated server-admin clients can read and update I2P settings at `GET` and `PATCH /api/v1/server/{admin_path}/network/i2p`. `POST /api/v1/server/{admin_path}/network/i2p/validate` validates a candidate configuration without saving it. `POST /api/v1/server/{admin_path}/network/i2p/restart` restarts the configured provider. `POST /api/v1/server/{admin_path}/network/i2p/regenerate` requires `{"confirm":true}` and replaces the persisted destination key. The public `/api/healthz` response reports I2P feature status; `/api/autodiscover` includes the address only when I2P is enabled, running, and `server.i2p.expose` is true.
+Authenticated server-admin clients can read and update I2P settings at `GET` and `PATCH {api_base_path}/server/{admin_path}/network/i2p`. `POST {api_base_path}/server/{admin_path}/network/i2p/validate` validates a candidate configuration without saving it. `POST {api_base_path}/server/{admin_path}/network/i2p/restart` restarts the configured provider. `POST {api_base_path}/server/{admin_path}/network/i2p/regenerate` requires `{"confirm":true}` and replaces the persisted destination key. The public `/api/healthz` response reports I2P feature status; `/api/autodiscover` includes the address only when I2P is enabled, running, and `server.i2p.expose` is true.
