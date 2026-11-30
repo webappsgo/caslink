@@ -7,7 +7,7 @@ This page describes Caslink's authentication boundaries, data protection, and vu
 - Account passwords are hashed with Argon2id. API tokens are stored as SHA-256 hashes and displayed only when created or rotated.
 - Server administrators and regular users are separate account types. The primary server administrator cannot be deleted.
 - Browser sessions are opaque, server-side session IDs in `HttpOnly` cookies. Admin and user sessions are stored and validated separately; API tokens are not browser session tokens.
-- Admin sessions normally last 30 days and user sessions 7 days. Cookies use `Secure` on HTTPS and `SameSite` protections.
+- Admin sessions have a fixed 30-day absolute lifetime and user sessions a fixed 7-day absolute lifetime. Both expire after 24 hours of inactivity by default; activity extends the idle timeout without extending the absolute lifetime. The administrator's Session Timeout setting applies to both account types. Refreshing a browser session rotates its ID and invalidates the previous ID immediately; bearer tokens cannot use the refresh endpoint. Cookies use `Secure` on HTTPS, `HttpOnly`, and `SameSite=Strict` by default.
 - API credentials use distinct scopes: `adm_` for server administration, `usr_` for user access, and `org_` for organization access. A user or organization token cannot access server-admin routes.
 - Login, registration, password reset, and other exposed authentication flows are rate-limited. Password reset tokens are single-use and stored as hashes.
 - Browser sign-ins from a previously unseen IP address or browser create a security notice and, when SMTP is available, a login-alert email. The alert follows password, MFA, and OIDC sign-ins after authentication succeeds.
@@ -27,7 +27,9 @@ Administrators can configure identity providers through the admin security setti
 - Server administrators manage Caslink settings and operations; they are not privileged operating-system users.
 - Regular users own their links and account settings.
 - Organization permissions are scoped to membership and role. Organization credentials do not grant server-administration access.
-- Requests that change browser state require CSRF protection. API requests use bearer credentials.
+- Server-rendered frontend forms use CSRF protection for state-changing browser requests. Backend `/api/**` and compatibility routes never require or validate CSRF tokens; an API route may be public or require the credential defined by that route's contract.
+
+CSRF settings are `server.csrf.enabled`, `server.csrf.secure`, and `server.csrf.exempt_paths`. CSRF is enabled by default; disable it only for an installation with no browser forms. `secure: auto` sets the CSRF cookie's `Secure` attribute when the resolved request is HTTPS; `true` always sets it and `false` leaves it unset. Exempt paths apply only to frontend routes. Bearer-authenticated requests, safe methods, WebSocket upgrades, and configured frontend exemptions bypass the token check. The token uses the `csrf_token` cookie and `X-CSRF-Token` header or form field. Cross-site or unknown `Origin`/`Referer` submissions are rejected with `CSRF_FAILED` unless they carry the matching value. The token format and same-origin anonymous-form behavior remain under specification review; see the project implementation backlog.
 
 ## Transport and stored data
 

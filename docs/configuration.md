@@ -370,19 +370,18 @@ server:
 server:
   session:
     admin:
-      cookie_name: caslink_admin_session
-      max_age: 86400            # 24 hours
-      idle_timeout: 3600        # 1 hour
-    user:
-      cookie_name: caslink_session
+      cookie_name: admin_session
       max_age: 2592000          # 30 days
+      idle_timeout: 86400       # 24 hours
+    user:
+      cookie_name: user_session
+      max_age: 604800           # 7 days
       idle_timeout: 86400       # 24 hours
     extend_on_activity: true
     secure: auto               # auto | true | false
     http_only: true
-    same_site: lax             # strict | lax | none
+    same_site: strict          # strict | lax | none
     timeout: "24h"
-    remember_me_timeout: "720h"
 ```
 
 ### Scheduler
@@ -497,7 +496,16 @@ server:
       require_lowercase: false
       require_number: false
       require_special: false
+      max_age_days: 0       # 0 disables expiry; compliance enforces at least 90
+      history_count: 0     # 0 disables reuse checks; compliance enforces at least 12
 ```
+
+When `max_age_days` is greater than zero, the next login after expiry requires
+a password change before other account actions. Password changes reject the
+current password and the configured number of recent Argon2id password hashes.
+Passwords set through an invite are temporary and require a change at first
+login. HIPAA, SOC 2, or PCI-DSS compliance applies the strictest-wins minimums
+for password length, complexity, expiry, and history.
 
 ### Compliance
 

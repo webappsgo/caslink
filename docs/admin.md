@@ -24,6 +24,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/pages/{header,about,privacy,terms,footer}` | Edit sanitized operator content; About, Privacy, and Terms extend or override their built-in pages, and reset removes the branding entry |
 | `/pages/contact` | Configure the public report form, its recipient, CAPTCHA provider, and success message; send a test email |
 | `/privacy` | Configure data-sharing disclosures, consent banner text and position, cookie descriptions, retention, and third-party services; open authenticated full-page previews with either the sold or unsold policy state |
+| `/compliance` | Review enabled standards, assessment findings, data requests, breach records, reports, and upcoming compliance events; change standard settings with CSRF-protected forms |
 | `/tracking` | Select an analytics provider, configure its site ID and optional self-hosted URL, test a configured endpoint, and preview generated tags; analytics loads only after consent and is suppressed for Tor/I2P requests |
 | `/privacy/preview?state={sold,unsold}` | Render the public privacy page using the selected policy state without changing saved configuration |
 | `/pages/help` | Help and documentation content |
@@ -40,7 +41,6 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/metrics` | Metrics status and configuration summary |
 | `/billing` | Billing plans, providers, invoices, tax settings, credits, payment attempts, reports, and billing audit |
 | `/security/auth` | Authentication policy and provider configuration |
-
 | `/security/auth/{type}` | OIDC, LDAP, or SAML provider administration |
 | `/security/tokens` | Admin API token management |
 | `/security/ratelimit` | Rate-limit settings |
@@ -66,7 +66,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/{admin_username}/notifications/preferences` | The signed-in admin's notification preferences |
 | `/users/invites` | User invitations |
 | `/orgs/invites`, `/orgs/create` | Organization invitations and creation controls |
-| `/moderation/users` | User moderation queue |
+| `/moderation/users`, `/moderation/users/{id}` | Search and inspect users; profile email is masked, and detail shows the avatar, profile fields, active sessions, and no-JavaScript disable/enable controls |
 | `/nodes`, `/nodes/add` | Cluster node status and registration |
 | `/help` | Admin help |
 
@@ -88,6 +88,8 @@ User-registration invites can be listed with `GET /users/invites`, created with 
 
 The admin API is rooted at `{api_base_path}/server/{admin_path}/` (default `{api_base_path}`: `/api/v1`). First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` bearer token. Implemented endpoints cover user moderation and recovery-key regeneration, server settings and branding (including the `honor_sec_gpc` and `honor_dnt` privacy-signal options), page-content settings (`GET /pages`, `GET`/`PATCH /pages/contact`, plus `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, server information, scheduler tasks, maintenance, Tor and I2P status/configuration, custom-domain moderation, OIDC/LDAP/SAML provider management, locked-account and blocked-IP management, lockout and IP-block policy, OpenPGP security-report keys and reports, and the signed-in admin's profile, TOTP/passkeys, preferences, and notification preferences. A `usr_` or `org_` token cannot access these routes. The OpenAPI page lists exact request and response schemas.
 
+The user moderation API includes `POST /moderation/users/{id}/disable` and `/enable` with no request body. Disable is idempotent, revokes all active user sessions, and returns `{ "id": "…", "status": "disabled" }`. Enable is idempotent and returns `active` or `pending_verification` when email verification is still pending.
+
 Admin self-service pages live below `/server/{admin_path}/{admin_username}/`. The profile page changes the signed-in admin's username and password, and shows the masked API-token list. Password changes require the current password and, when enabled, a current TOTP code or recovery key; other admin sessions are revoked and a security email is attempted. Posting to `/profile/token` rotates the admin's API token, revokes previous tokens, and displays the new plaintext once. TOTP recovery keys can be regenerated after verifying the current password and a TOTP code or recovery key; the old keys stop working and the replacement set is shown once. Admin TOTP enrollment and every passkey registration return recovery keys once and an opaque acknowledgement ID. Each credential remains pending until the admin submits that ID with `acknowledged=true` to `/profile/security/recovery-keys/ack`; the CSRF-protected form and bearer API share the same one-use activation contract. The notification center lists recent notifications, supports marking one or all read and clearing the center without JavaScript, and shows the unread count in the admin header. Clearing removes only that admin's notification-center records; security audit events remain in the audit log. Successful browser sign-ins notify other admins who have the `admin_login` WebUI preference enabled. Security notification preferences cannot be disabled. Email notification choices are unavailable until SMTP is configured; saving WebUI choices without SMTP preserves the existing email preferences.
 
 ## Operational notes
@@ -108,3 +110,5 @@ A Server Admin creates a user invite by choosing the username and expiry in `/us
 The recipient opens `/server/auth/invite/user/{token}`, supplies a unique email address and password, and cannot change the invited username. The matching API `GET /server/auth/invite/user/{token}` validates the code; `POST` accepts `{ "email": "…", "password": "…" }` and returns the created account with a masked email and `active` or `pending_verification` status. Private mode returns 404 for the public `/server/auth/register` page.
 
 When email verification is required and SMTP is available, the account remains pending until the recipient uses the emailed verification link. Otherwise, the account becomes active after invite completion.
+
+Admin user list and detail responses show masked email addresses; Server Admins do not see users' full email addresses.

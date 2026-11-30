@@ -9,7 +9,7 @@ Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages.
 - GraphQL console: `/server/docs/graphql`.
 - GraphQL query endpoints: `/api/graphql` and `{api_base_path}/server/graphql` accept POST and query-only GET requests.
 
-Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. Requests that mutate browser state require the CSRF token. API requests use bearer tokens. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes.
+Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. JSON responses use two-space indentation and exactly one trailing newline. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. CSRF applies only to state-changing frontend browser forms; API routes do not require or validate CSRF and use route-specific authentication, which may be public or bearer-authenticated. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes.
 
 ## Authentication
 
@@ -47,6 +47,7 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 | POST | `{api_base_path}/server/auth/login` | Public, rate limited |
 | POST | `{api_base_path}/server/auth/register` | Public when registration is enabled, rate limited |
 | POST | `{api_base_path}/server/auth/logout` | User or admin bearer token; revokes the current token |
+| POST | `{api_base_path}/server/auth/refresh` | Web session cookie; atomically rotates its session ID and extends idle expiry, returning `{ "expires_at": "…" }`. Old IDs are immediately invalid; bearer calls return `400` and replayed cookies return `401` |
 | POST | `{api_base_path}/server/auth/password/forgot` | Public, rate limited; accepts `{ "email": "…" }` |
 | POST | `{api_base_path}/server/auth/password/reset` | Public, rate limited; accepts the emailed `token`, `password`, and `password_confirm` |
 | GET/POST | `/server/auth/password/forgot` | Public, rate limited |
@@ -172,17 +173,23 @@ account ownership rules.
 
 ## Admin API
 
-Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; user-invite listing, creation, detail, and revocation (`GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`). Invite creation accepts an admin-selected username and optional RFC3339 expiry, binds the code to that username, and returns a single-use code once. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
+Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; user-invite listing, creation, detail, and revocation (`GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`). Invite creation accepts an admin-selected username and optional RFC3339 expiry, binds the code to that username, and returns a single-use code once. `POST /moderation/users/{id}/disable` and `/enable` take no body; disable revokes all sessions and returns `{ "id": "…", "status": "disabled" }`, while enable reports `active` or `pending_verification`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
 
-Web settings are available through `GET`/`PATCH /web`; robots.txt and security.txt settings use `GET`/`PATCH /web/robots` and `/web/security`, with read-only previews at `/web/robots/preview` and `/web/security/preview`. `GET`/`PATCH /web/well-known` lists supported entries and updates the security.txt contact/expiry values; `GET /web/well-known/{name}/preview` renders an implemented entry using the current request URL context. These routes require the same admin bearer token as the other server-admin APIs. The matching server-rendered pages are `/server/{admin_path}/web`, `/web/robots`, `/web/security`, and `/web/well-known`.
+Cluster administration includes `GET /nodes`, which returns a `nodes` array with `id`, `hostname`, `ip_address`, `version`, `commit_hash`, `status`, `started_at`, `joined_at`, and `last_heartbeat`; timestamps use RFC 3339. `GET /nodes/{node}` adds `uptime_seconds` and the latest `system` telemetry: CPU, memory, disk, database status/latency, and Tor status/onion address. `POST /nodes/token` accepts an optional `label` and returns the generated `id`, one-time `token`, label, creation time, and expiry. `POST /nodes/leave` removes only the current node and restarts it in standalone mode. These routes require an admin bearer token. The matching list and detail pages are `/server/{admin_path}/nodes` and `/nodes/{node}`.
+
+Web settings are available through `GET`/`PATCH /web`; robots.txt and security.txt settings use `GET`/`PATCH /web/robots` and `/web/security`, with read-only previews at `/web/robots/preview` and `/web/security/preview`. `GET`/`PATCH /web/well-known` lists supported entries and updates the security.txt contact/expiry values; `GET /web/well-known/preview/{name}` renders an implemented entry using the current request URL context. These routes require the same admin bearer token as the other server-admin APIs. The matching server-rendered pages are `/server/{admin_path}/web`, `/web/robots`, `/web/security`, and `/web/well-known`.
 
 Custom-domain administration includes `GET /domains` and `GET /domains/{domain}`, `POST /domains/{domain}/suspend`, `/unsuspend`, and `/ssl/renew`, and `DELETE /domains/{domain}`. The matching server-rendered management page is `/server/{admin_path}/domains`.
 
 Email templates are managed at `/server/{admin_path}/email/templates`. The API supports `GET /email/templates` and `GET /email/templates/{name}` to read defaults or custom overrides, `PUT /email/templates/{name}` to save an override, `POST /email/templates/{name}/preview` to render sample data, and `POST /email/templates/{name}/reset` to remove an override. Custom templates are stored under `{config_dir}/template/email/`; embedded defaults remain available when no override exists. Saving validates variables and account-email requirements. Sending a test requires working SMTP and is audited.
 
+`POST /email/test` accepts an empty body and sends a `[TEST]` message to the authenticated administrator's email address. Success returns `200` with `{ "sent": true }`; a missing administrator email returns `422`, and SMTP delivery failures return `502`. Failures do not expose SMTP details in the API response.
+
 Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The audit log is append-only; truncation returns `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
 
 Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require `password`. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
+
+`POST /restart` requests a server restart and returns `202` with `{ "status": "restarting" }`; the restart runs after the response is sent.
 
 ## Contact, preferences, and security reporting
 
@@ -208,6 +215,12 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | GET/POST | `/security/blocked-ips` | List IP blocks or add a manual block |
 | GET/DELETE | `/security/blocked-ips/{ip}` | Read or remove an IP block |
 | DELETE | `/security/blocked-ips/expired` | Remove expired blocks |
+| GET/POST | `/security/allowlist` | List trusted IP/CIDR entries or add one with an optional description; addresses normalize to `/32` or `/128`, broad prefixes are rejected, and duplicate normalized entries return `409` |
+| DELETE | `/security/allowlist/{id}` | Remove an entry by the unpadded base64url ID of its normalized CIDR |
+| GET | `/security/allowlist/check/{ip}` | Check whether an IP is allowlisted |
+| GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
+| PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
+| GET | `/compliance/audit` | Read the paginated compliance-only audit stream; excludes IP addresses and user-agent values |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
 | POST | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; returns the replacement keys once |
 | POST | `/{admin_username}/profile/security/recovery-keys/ack` | Accept `{"acknowledgement_id":"…","acknowledged":true}` and activate only the bound pending TOTP or passkey credential |
@@ -229,6 +242,6 @@ Authenticated server-admin clients can read and update I2P settings at `GET` and
 
 ## User invite acceptance
 
-The public auth API accepts `GET /server/auth/invite/user/{token}` to validate a username-bound invite. Complete it with `POST` and `{ "email": "…", "password": "…" }`. The server atomically creates the account with the invited username and consumes the single-use code. The response includes the account ID, username, masked email, and `active` or `pending_verification` status. Invalid codes and duplicate email addresses return a generic authentication error.
+The public auth API accepts `GET /server/auth/invite/user/{token}` to validate a username-bound invite. A valid code returns `200` with `{ "valid": true, "username": "…", "expires_at": "…" }`; invalid, expired, or consumed codes return the same generic JSON `404` auth error. Complete an invite with `POST` and `{ "email": "…", "password": "…" }`. The server atomically creates the account with the invited username and consumes the single-use code. The response includes the account ID, username, masked email, and `active` or `pending_verification` status. Duplicate email addresses return a generic authentication error.
 
 If email verification is required and SMTP is configured, the account stays pending until the emailed `/server/auth/verify/{token}` link is used. Otherwise the account is active after completion.
