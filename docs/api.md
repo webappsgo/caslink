@@ -49,8 +49,11 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 | POST | `{api_base_path}/server/auth/logout` | User or admin bearer token; revokes the current token |
 | POST | `{api_base_path}/server/auth/refresh` | Web session cookie; atomically rotates its session ID and extends idle expiry, returning `{ "expires_at": "…" }`. Old IDs are immediately invalid; bearer calls return `400` and replayed cookies return `401` |
 | POST | `{api_base_path}/server/auth/password/forgot` | Public, rate limited; accepts `{ "email": "…" }` |
+| POST | `{api_base_path}/server/auth/username/forgot` | Public, rate limited; accepts `{ "email": "…" }`, always returns the same generic `202` response |
+| GET | `{api_base_path}/server/auth/invite/server/{token}` | Public; returns validity and UTC expiry without consuming the invite; invalid, expired, consumed, or revoked tokens share `404 INVALID_INVITE` |
 | POST | `{api_base_path}/server/auth/password/reset` | Public, rate limited; accepts the emailed `token`, `password`, and `password_confirm` |
 | GET/POST | `/server/auth/password/forgot` | Public, rate limited |
+| GET/POST | `/server/auth/username/forgot` | Public, rate limited; sends a username reminder only for a matching verified account |
 | GET/POST | `/server/auth/password/reset/{token}` | Single-use reset token |
 | GET/POST | `/server/auth/2fa` | Login challenge |
 | GET/POST | `/server/auth/2fa/recovery` | Recovery-code challenge |
@@ -227,6 +230,7 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
 | PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
 | GET | `/compliance/audit` | Read the paginated compliance-only audit stream; excludes IP addresses and user-agent values |
+| POST | `/admins/invite` | Create a Server Admin invite; accepts `expires_at` (future RFC3339 UTC or `null`) and `max_uses` (1–100, with explicit `0` for unlimited); returns the invite URL once |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
 | POST | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; returns the replacement keys once |
 | POST | `/{admin_username}/profile/security/recovery-keys/ack` | Accept `{"acknowledgement_id":"…","acknowledged":true}` and activate only the bound pending TOTP or passkey credential |
