@@ -100,3 +100,11 @@ Admin self-service pages live below `/server/{admin_path}/{admin_username}/`. Th
 ## I2P network settings
 
 The **Network → I2P** page reports provider state, provider type, SAM address, destination, and uptime. Authorized admins can enable or disable the eepsite, configure the provider and tunnel parameters, request a restart, or regenerate the destination after explicit confirmation. Regeneration replaces the persisted destination keys and therefore changes the eepsite address. The settings API is available at `{api_base_path}/server/{admin_path}/network/i2p` with GET and PATCH; validation, restart, and confirmed regeneration use the corresponding `/validate`, `/restart`, and `/regenerate` actions.
+
+## Regular-user invitations
+
+A Server Admin creates a user invite by choosing the username and expiry in `/users/invites`, or by sending `POST /users/invites` with `{"username":"…","expires_at":"RFC3339 timestamp or null"}`. The resulting one-time code is bound to that username and is returned only when created.
+
+The recipient opens `/server/auth/invite/user/{token}`, supplies a unique email address and password, and cannot change the invited username. The matching API `GET /server/auth/invite/user/{token}` validates the code; `POST` accepts `{ "email": "…", "password": "…" }` and returns the created account with a masked email and `active` or `pending_verification` status. Private mode returns 404 for the public `/server/auth/register` page.
+
+When email verification is required and SMTP is available, the account remains pending until the recipient uses the emailed verification link. Otherwise, the account becomes active after invite completion.

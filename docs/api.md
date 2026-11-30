@@ -226,3 +226,9 @@ The admin route's exact base is intentionally not exposed by autodiscovery. See 
 ## I2P administration
 
 Authenticated server-admin clients can read and update I2P settings at `GET` and `PATCH {api_base_path}/server/{admin_path}/network/i2p`. `POST {api_base_path}/server/{admin_path}/network/i2p/validate` validates a candidate configuration without saving it. `POST {api_base_path}/server/{admin_path}/network/i2p/restart` restarts the configured provider. `POST {api_base_path}/server/{admin_path}/network/i2p/regenerate` requires `{"confirm":true}` and replaces the persisted destination key. The public `/api/healthz` response reports I2P feature status; `/api/autodiscover` includes the address only when I2P is enabled, running, and `server.i2p.expose` is true.
+
+## User invite acceptance
+
+The public auth API accepts `GET /server/auth/invite/user/{token}` to validate a username-bound invite. Complete it with `POST` and `{ "email": "…", "password": "…" }`. The server atomically creates the account with the invited username and consumes the single-use code. The response includes the account ID, username, masked email, and `active` or `pending_verification` status. Invalid codes and duplicate email addresses return a generic authentication error.
+
+If email verification is required and SMTP is configured, the account stays pending until the emailed `/server/auth/verify/{token}` link is used. Otherwise the account is active after completion.
