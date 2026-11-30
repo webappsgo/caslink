@@ -13,7 +13,7 @@ Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok":
 
 ## Authentication
 
-Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when created and stored as SHA-256 hashes. `adm_` tokens are for server administration, `usr_` tokens for user operations, and `org_` tokens for organization-scoped access. A user token cannot access server-admin routes. Signed-in users can create and revoke tokens in the no-JavaScript page at `/server/preferences/tokens` or `/users/tokens`; bearer clients use `{api_base_path}/users/tokens`.
+Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when created and stored as SHA-256 hashes. `adm_` tokens are for server administration, `usr_` tokens for user operations, and `org_` tokens for organization-scoped access. A user token cannot access server-admin routes. Signed-in users can create and revoke tokens in the no-JavaScript page at `/server/preferences/tokens` or `/users/tokens`; bearer clients use `{api_base_path}/users/tokens`. Organization owners and admins manage organization tokens at `/orgs/{slug}/tokens`; the page supports `global`, `read-write`, and `read` scopes and Never, 7-day, 1-month, 6-month, 1-year, or custom-date expiry. The raw token is displayed once after creation.
 
 ## Public endpoints
 
@@ -113,7 +113,7 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 
 The server-rendered passkey page uses the signed-in session for `POST /users/passkeys/begin-register` (body `{"current_password":"…"}`), `POST /users/passkeys/finish-register` (WebAuthn attestation), `POST /users/passkeys/begin-login`, and `POST /users/passkeys/finish-login`. Registration verifies the current password before issuing options. Every passkey registration returns the one-time recovery keys and an opaque `acknowledgement_id`; the passkey remains inactive until the user submits that ID with `acknowledged=true` to the CSRF-protected `/users/security/recovery-keys/ack` form. The shared acknowledgment endpoint consumes the ID once and activates only its bound TOTP or passkey credential.
 
-The server-rendered `/users/settings` form saves the same privacy controls and, when avatar uploads are enabled, manages the avatar through CSRF-protected forms that work without JavaScript. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
+The server-rendered `/users/settings/privacy` form manages the privacy controls through a CSRF-protected form that works without JavaScript. `/users/settings` manages display preferences and, when avatar uploads are enabled, the avatar through CSRF-protected forms. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
 
 Avatar uploads use `multipart/form-data` with a `file` field, accept PNG, JPEG, GIF, BMP, WEBP, and ICO raster images up to 2 MB, and are normalized to PNG derivatives at 256, 128, 64, and 32 pixels. SVG uploads are rejected. `PATCH /avatar` accepts `{"type":"url","url":"https://…"}` or `{"type":"gravatar"}`. Uploaded variants are served from `/uploads/avatars/` only when the user or organization profile is visible to the requester. On Tor requests, external avatar URLs are replaced with the built-in local avatar.
 
@@ -122,6 +122,10 @@ Browser account-security forms use the authenticated session: TOTP setup and ver
 ## Organization API
 
 All paths are beneath `{api_base_path}/orgs`. Mutations require a bearer token with appropriate organization membership and role. Public organizations expose their avatar URL anonymously; private organizations return 404 to non-members.
+
+The server-rendered `/orgs/{slug}/members` page provides member management and a numeric user ID direct-add form. Its dedicated `/orgs/{slug}/members/invite` page creates a pending email invitation; an existing account becomes a member only after accepting the invitation. Both browser flows use CSRF-protected forms and work without JavaScript; only organization owners and admins can use the controls.
+
+`POST /{slug}/invites` accepts `{"email":"person@example.com","role":"member"}`; `role` defaults to `member` and accepts `member` or `admin`. Only an organization owner may issue an admin invitation. A successful response returns the invitation ID, email, role, expiry timestamp, and the one-time token plus acceptance URL. Creating an invitation does not create membership; the recipient must accept it. Invalid email or role returns `400`, and an admin attempting to grant admin returns `403`.
 
 | Method | Path | Purpose |
 |---|---|---|
