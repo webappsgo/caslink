@@ -249,3 +249,5 @@ Authenticated server-admin clients can read and update I2P settings at `GET` and
 The public auth API accepts `GET /server/auth/invite/user/{token}` to validate a username-bound invite. A valid code returns `200` with `{ "valid": true, "username": "…", "expires_at": "…" }`; invalid, expired, or consumed codes return the same generic JSON `404` auth error. Complete an invite with `POST` and `{ "email": "…", "password": "…" }`. The server atomically creates the account with the invited username and consumes the single-use code. The response includes the account ID, username, masked email, and `active` or `pending_verification` status. Duplicate email addresses return a generic authentication error.
 
 If email verification is required and SMTP is configured, the account stays pending until the emailed `/server/auth/verify/{token}` link is used. Otherwise the account is active after completion.
+
+`POST /api/v1/server/auth/verify` accepts `{"token":"…"}` and returns `{ "verified": true }` after consuming the verification token. Invalid, expired, malformed, or replayed tokens return `400` with the generic `INVALID_VERIFICATION_TOKEN` error.
