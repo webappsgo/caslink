@@ -28,7 +28,7 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 | `--address ADDR` | `[::]` | Listen address |
 | `--port PORT` | auto (64xxx) | Listen on one port or `HTTP,HTTPS` (for example `--port 8090,8443`) |
 | `--baseurl PATH` | `/` | URL path prefix for deployments mounted below a domain root (for example `/myproject`) |
-| `--color MODE` | `auto` | Colour output: `auto`, `yes`, `no` (also reads `NO_COLOR`) |
+| `--color MODE` | `auto` | ANSI output: `auto`, `yes`, `no`; requires a TTY, and only explicit `yes` overrides `NO_COLOR` or `TERM=dumb` |
 | `--lang CODE` | `en` | Default language code (`en`, `es`, `fr`, `de`, `it`, `zh`, `ar`, `ja`) |
 | `--shell CMD` | — | Shell integration: `completions` or `init` for bash, zsh, fish, sh, dash, ksh, or PowerShell |
 | `--status` | — | Query the running server's `/healthz` and print status |
@@ -56,6 +56,26 @@ The archive limit applies to each file. Expanded-size and entry-count limits
 apply to the combined full base and incremental archive before restore writes
 files; path length is checked for every entry. Invalid or non-positive values
 fall back to these defaults with a warning.
+
+## Maintenance and Backup Disk Threshold
+
+The configured disk-usage limit is stored in `yaml.d/maintenance.yml`:
+
+```yaml
+server:
+  maintenance:
+    cleanup:
+      disk_threshold: 90
+      log_retention_days: 7
+```
+
+Backups are skipped when disk usage exceeds `disk_threshold`; the default is
+90 percent. The same setting applies to scheduled, admin-panel, API, and
+offline maintenance backups. Values outside 1–100 are reset to 90 with a
+warning. Rotated non-audit log archives older than `log_retention_days` are
+removed by the daily log-rotation task; the default is 7 days. Audit archives
+remain governed by their separate hash-chain retention policy. Values below
+1 are reset to 7 days with a warning.
 
 ## Update Policy
 
@@ -135,8 +155,8 @@ the corresponding flag is supported.
 | `CASLINK_FQDN` | — | Reference-only hostname stored for the operator; it is not used to build public URLs |
 | `CASLINK_APP_NAME` | `Caslink` | Branding title |
 | `CASLINK_APP_DESCRIPTION` | `URL shortener` | Branding description |
+| `CASLINK_OUTPUT_COLOR` | `auto` | Server console color preference: `auto`, `yes`, or `no`; applies only to development request logs on a TTY |
 | `I2P_ENABLED` | `true` | Override the configured I2P eepsite state |
-| `CASLINK_I2P_ENABLED` | `true` | I2P state alias checked before `I2P_ENABLED` |
 | `NO_COLOR` | `1` | Disable automatic terminal colors when non-empty |
 | `TERM` | `dumb` | Terminal type; `dumb` disables configured colors and emoji output |
 | `HOSTNAME` | `caslink.example.com` | Hostname fallback used when resolving the public hostname |
@@ -231,11 +251,12 @@ Federation has no environment-variable override. Its default is disabled. When e
 
 ### Client / Maintenance
 
-`NO_COLOR` is read by the CLI. The API token and backup password are supplied through the client/command mechanisms, not these server configuration environment variables.
+The client reads `CASLINK_OUTPUT_COLOR` and `NO_COLOR` for terminal output. Server development request logs use the same TTY, `NO_COLOR`, and `TERM=dumb` policy; `--color=yes` is the server's only override for those environment guards. The API token and backup password are supplied through the client/command mechanisms, not these server configuration environment variables.
 
 | Variable | Example | Description |
 |----------|---------|-------------|
 | `NO_COLOR` | `1` | Disable coloured output (any non-empty value) |
+| `CASLINK_OUTPUT_COLOR` | `auto` | Client color preference: `auto`, `yes`, or `no` |
 
 ## `server.yml` Reference
 
@@ -499,6 +520,10 @@ server:
       require_special: false
       max_age_days: 0       # 0 disables expiry; compliance enforces at least 90
       history_count: 0     # 0 disables reuse checks; compliance enforces at least 12
+    tokens:
+      default_expiry: 0
+      max_expiry: 365d
+      rotation_reminder: 90d
 ```
 
 When `max_age_days` is greater than zero, the next login after expiry requires
@@ -507,6 +532,12 @@ current password and the configured number of recent Argon2id password hashes.
 Passwords set through an invite are temporary and require a change at first
 login. HIPAA, SOC 2, or PCI-DSS compliance applies the strictest-wins minimums
 for password length, complexity, expiry, and history.
+
+`default_expiry` applies when a token is created without an explicit expiry;
+`0` means no default expiry. `max_expiry` rejects requested lifetimes beyond
+the configured limit for Server Admin, user, and organization API tokens.
+`rotation_reminder` marks Server Admin tokens in the token list when their age
+reaches the configured duration.
 
 ### Compliance
 
@@ -728,6 +759,7 @@ server:
     audit:
       enabled: true
       format: json
+      group: ""
       rotate: daily
       keep: none
       compress: false
@@ -751,6 +783,14 @@ result, date, actor, IP, and event filters with JSON or CSV downloads.
 Rotation runs through the built-in scheduler, follows UTC daily, weekly,
 monthly, yearly, or size triggers, and accepts combinations such as
 `weekly,50MB`. Retention accepts `none`, a day/week/month count, or `forever`.
+The optional `server.logs.audit.group` setting belongs in
+`{config_dir}/yaml.d/logs.yml` and applies only in system mode. It names an
+existing group; the server never creates groups. With a valid group, the log
+directory is `2750` and `audit.log` is `0640` so group members can read it. If
+the group is unset, invalid, or unknown, the directory remains `0755` and the
+audit file is `0600`; an unknown group logs one warning. User mode ignores a
+nonempty group setting, logs one warning, and keeps the directory `0700` and
+the audit file `0600`.
 
 ## Modes
 
@@ -767,7 +807,7 @@ The authenticated debug routes include `/debug/pprof` and its profiles (`/debug/
 
 ## I2P eepsite
 
-The server can publish the HTTP application through an I2P eepsite. `server.i2p.enabled` defaults on when the application detects a container and off otherwise. An explicit YAML value overrides that computed default. At runtime, `I2P_ENABLED` overrides YAML, and the `--i2p` command-line flag has highest precedence; `--i2p=false` explicitly disables the feature.
+The server can publish the HTTP application through an I2P eepsite. `server.i2p.enabled` defaults on in application containers and off on hosts. System containers running systemd or OpenRC count as hosts, so I2P stays off there unless explicitly enabled. An explicit YAML value overrides that computed default. At runtime, `I2P_ENABLED` overrides YAML, and the `--i2p` command-line flag has highest precedence; `--i2p=false` explicitly disables the feature.
 
 ```yaml
 server:
@@ -785,4 +825,4 @@ server:
     bootstrap_timeout: 300
 ```
 
-The server starts the dedicated loopback backend only after the regular HTTP listener is serving. It prefers an available `i2pd` binary and otherwise connects to the configured external SAM bridge. Destination keys are persisted under the configured data directory. `expose` controls whether the eepsite address appears in public autodiscovery; the authenticated health endpoint and admin page report operational status.
+The server starts the dedicated loopback backend only after the regular HTTP listener is serving. It prefers an available `i2pd` binary and otherwise connects to the configured external SAM bridge. Destination keys are persisted under the configured data directory. `expose` controls whether the eepsite address appears in public autodiscovery and health responses. Health endpoints are public and report normalized status; the hostname is included only when `expose` is true. The admin page reports operational details.

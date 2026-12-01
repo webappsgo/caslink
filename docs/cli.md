@@ -18,7 +18,7 @@ Download the `caslink-cli` release for your operating system and architecture fr
 | `--user NAME` | Select user or organization context (`@NAME` for user, `+NAME` for org) |
 | `--prompt` | Prompt for a fresh API token during login, without reusing cached credentials |
 | `--debug` | Print diagnostic request information |
-| `--color auto\|yes\|no` | Select terminal colors; `NO_COLOR` disables automatic color |
+| `--color auto\|yes\|no` | Control ANSI output. Output must be a TTY; `no` always disables color, while `yes` overrides `NO_COLOR` and `TERM=dumb` for ANSI only |
 | `--lang CODE` | Select client language |
 | `--shell completions [SHELL]` | Print completions for bash, zsh, fish, sh, dash, ksh, PowerShell (`powershell` or `pwsh`); auto-detects from `$SHELL` when omitted |
 | `--shell init [SHELL]` | Print a shell-specific command that loads the generated completions |
@@ -26,7 +26,7 @@ Download the `caslink-cli` release for your operating system and architecture fr
 | `-h`, `--help` | Print help |
 | `-v`, `--version` | Print version information |
 
-The default server and display preferences are read from `cli.yml`. Tokens are selected in this order: `--token`, `--token-file`, `CASLINK_TOKEN`, `auth.token` in the selected config, then the standalone token file.
+The default server and display preferences are read from `cli.yml`. `output.color` accepts `auto`, `yes`, or `no`; `output.emoji` is an optional boolean. Both require a TTY. Explicit client preferences can override `NO_COLOR`, but `TERM=dumb` blocks configured colors and emojis. The `CASLINK_OUTPUT_COLOR` environment variable accepts `auto`, `yes`, or `no`; `--color` takes precedence and is the only way to force ANSI color on a dumb terminal. The flag never enables emojis, TUI control sequences, or colors for piped output. Tokens are selected in this order: `--token`, `--token-file`, `CASLINK_TOKEN`, `auth.token` in the selected config, then the standalone token file.
 `--config dev` loads the `dev.yml` profile under the client config directory;
 an absolute or home-relative path selects an explicit profile file. Updates and
 setup changes are saved back to the selected profile.
@@ -36,9 +36,11 @@ The CLI follows the release channel published by the connected server through
 When a server is configured, each invocation checks for an update. Interactive
 runs ask before installing; non-interactive runs install silently only when
 `update.auto` is true. `--update check` reports availability, and
-`--update yes` installs without prompting. Before downloading, the client
-checks the published SHA-256 and refuses requests when it is below the server's
-`cli_min_version`.
+`--update yes` installs without prompting. The client validates that its
+version, the published release, and `cli_min_version` use the same channel
+format; invalid or cross-channel version metadata is rejected. Before
+downloading, it checks the published SHA-256 and refuses requests when it is
+below the server's `cli_min_version`.
 
 ## Commands
 
@@ -100,6 +102,8 @@ auth:
 output:
   format: table
   color: auto
+  # Optional; explicit true/false overrides NO_COLOR on a non-dumb TTY.
+  emoji: false
   pager: auto
   quiet: false
   verbose: false

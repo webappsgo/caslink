@@ -9,24 +9,25 @@ complete. The current route-contract check still reports required routes that
 are not mounted. In particular, admin role assignment, organization moderation,
 blocklist management, cluster identity settings, SSL and rate-limit settings,
 compliance report and breach workflows and SAML metadata and certificate
-management remain incomplete. User consent GET/PATCH and cookie-snapshot import
-are mounted. AI.md requires the consent import and reauthentication operations
-in prose but omits them from its API route inventory; the project route inventory
-carries both operations while those template issues are recorded in
-TODO.SERVER.md. Personal-data request, status, cancellation, and download APIs
-are mounted, with password/TOTP/recovery-key reauthentication and encrypted
-mode-0600 export-file storage. The export worker can produce a ready snapshot,
-but is not scheduler-wired, and account deletion is not processed. Export
-payload assembly includes the account profile, preferences, consent history,
-uploaded avatar variants, the user's links, and their click records; other
-owned-resource collection and completed deletion remain incomplete. The
-retention service can expire export files and purge terminal metadata when
-invoked, but AI.md defines no scheduler task or cadence for invoking it; this
-spec gap is recorded in TODO.SERVER.md. The
-server-rendered `/users/data/export` page provides CSRF-protected no-JavaScript
-forms for export, deletion, request history, downloads, and queued cancellation.
-Passkey reauthentication is not accepted because AI.md does not define its
-WebAuthn challenge exchange. Check the live OpenAPI
+management remain incomplete. User consent GET/PATCH/import and password,
+TOTP, recovery-key, and passkey reauthentication are mounted. Personal-data
+requests use encrypted mode-0600 export files and scheduler-driven export,
+deletion, and retention workers. Deletion removes user-owned database rows in
+one transaction, rejects organization owners, and preserves only an opaque
+request subject. A new deletion request returns a random status capability
+once; only its SHA-256 digest is stored, and a CSRF-protected no-JavaScript
+status form consumes it once after account deletion. Format-1 exports include
+the account profile, preferences, consent history, uploaded avatar variants,
+owned links and aggregate click statistics, cached QR codes, organization
+memberships, user-owned custom-domain metadata, account notifications, and the
+signed-in user's billing profile, subscriptions, invoices, usage, and history.
+Request history and non-secret session metadata are also included; session
+identifiers and data-request subject mappings are omitted. Credential hashes,
+verification tokens, SSL private material, and other authentication secrets
+are excluded. The server-rendered
+`/users/data/export` page provides CSRF-protected no-JavaScript forms for
+export, deletion, request history, downloads, and queued cancellation. Check
+the live OpenAPI
 document for routes currently registered by this build; do not treat a route
 described below as available unless it appears there.
 
@@ -35,11 +36,13 @@ described below as available unless it appears there.
 - GraphQL console: `/server/docs/graphql`.
 - GraphQL query endpoints: `/api/graphql` and `{api_base_path}/server/graphql` accept POST and query-only GET requests.
 
-Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. JSON responses use two-space indentation and exactly one trailing newline. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. CSRF applies only to state-changing frontend browser forms; API routes do not require or validate CSRF and use route-specific authentication, which may be public or bearer-authenticated. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes.
+Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. JSON responses use two-space indentation and exactly one trailing newline. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. CSRF applies only to state-changing frontend forms; backend API routes never issue or validate CSRF tokens and use route-specific authentication. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes.
 
 ## Authentication
 
 Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when created and stored as SHA-256 hashes. `adm_` tokens are for server administration, `usr_` tokens for user operations, and `org_` tokens for organization-scoped access. A user token cannot access server-admin routes. Signed-in users can create and revoke tokens in the no-JavaScript page at `/server/preferences/tokens` or `/users/tokens`; bearer clients use `{api_base_path}/users/tokens`. Organization owners and admins manage organization tokens at `/orgs/{slug}/tokens`; the page supports `global`, `read-write`, and `read` scopes and Never, 7-day, 1-month, 6-month, 1-year, or custom-date expiry. The raw token is displayed once after creation.
+
+When a password is temporary or past its configured maximum age, password login creates a restricted web session instead of issuing a normal bearer token. The browser shows the forced-change form at `/server/auth/login`; submit `new_password` to `POST /server/auth/password/change-required`. API password login returns `must_change_password: true` and sets the restricted session cookie; submit the same JSON body to the API mirror without a CSRF token. Both flows enforce the configured policy and password history, update the password timestamp, clear the temporary-password state, and rotate the session cookie. Browser session cookies carry an HMAC-SHA256 signature backed by the cluster-shared `cookie_signing_key`; the key rotates every 90 days, and the previous key validates existing cookies for seven days.
 
 ## Public endpoints
 
@@ -71,6 +74,7 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 | Method | Path | Access |
 |---|---|---|
 | POST | `{api_base_path}/server/auth/login` | Public, rate limited |
+| POST | `{api_base_path}/server/auth/password/change-required` | Restricted web session cookie; accepts `new_password` and returns `{ "changed": true }` after rotating the cookie |
 | POST | `{api_base_path}/server/auth/register` | Public when registration is enabled, rate limited |
 | POST | `{api_base_path}/server/auth/logout` | User or admin bearer token; revokes the current token |
 | POST | `{api_base_path}/server/auth/refresh` | Web session cookie; atomically rotates its session ID and extends idle expiry, returning `{ "expires_at": "…" }`. Old IDs are immediately invalid; bearer calls return `400` and replayed cookies return `401` |
@@ -115,18 +119,19 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | Method | Path | Purpose |
 |---|---|---|
 | GET/PATCH | `/` | Read or update the current profile |
-| GET | `/{username}` | Read a public profile; private or non-searchable profiles return 404 |
+| GET | `/{username}` | Read a public profile; private profiles return 404 |
 | GET/POST | `/tokens` | List token metadata or create a token (the plaintext is returned once) |
 | GET/DELETE | `/tokens/{token_id}` | Read safe metadata for or revoke one of the current user's tokens |
-| GET/PATCH | `/settings` | Read or update profile visibility and privacy settings (`visibility`, `org_visibility`, `show_email`, `show_activity`, `show_orgs`, `searchable`) |
+| GET/PATCH | `/settings` | Read or update profile visibility and privacy settings (`visibility`, `org_visibility`, `show_email`, `show_orgs`) |
 | GET | `/consents` | Read latest essential, preferences, and analytics choices plus append-only history |
 | PATCH | `/consents` | Append one or both optional category choices; the server supplies policy version and source |
 | POST | `/consents/import` | Import the percent-encoded browser consent snapshot as the signed-in user's assertion |
-| POST | `/reauthenticate` | Verify the current password and, when enrolled, TOTP or a one-time recovery key; returns a credential-bound proof expiry. Passkey proof is not yet accepted; see TODO.SERVER.md |
+| POST | `/reauthenticate/passkey/challenge` | Issue a five-minute, one-use passkey assertion challenge bound to this account and API credential; returns `challenge_id` and `public_key` options |
+| POST | `/reauthenticate` | Verify the current password and, when enrolled, TOTP, a one-time recovery key, or a passkey assertion with its `challenge_id`; returns a credential-bound proof expiry |
 | POST | `/data/export` | Consume a fresh reauthentication proof and queue or reuse a personal-data export; returns HTTP 202 with request ID and status URL |
-| GET | `/data/export/{export_id}` | Download the signed-in user's ready, unexpired format-1 JSON export |
+| GET | `/data/export/{export_id}` | Download the signed-in user's ready, unexpired format-1 JSON export, including owned resource rows and passkey labels/timestamps; authentication credential material, tokens, other users' data, and audit contents are excluded |
 | GET | `/data/requests/{request_id}` | Read the signed-in user's request state and timestamps |
-| POST | `/data/delete` | Consume a fresh proof and explicit `{"confirm":true}` to queue deletion with a 24-hour cooling period; returns HTTP 202 |
+| POST | `/data/delete` | Consume a fresh proof and explicit `{"confirm":true}` to queue deletion with a 24-hour cooling period; returns HTTP 202 with a one-time status capability for a new request, or HTTP 409 `ORG_OWNERSHIP_TRANSFER_REQUIRED` while the account owns an organization |
 | POST | `/data/delete/{request_id}/cancel` | Consume a fresh proof and cancel the signed-in user's queued deletion; returns HTTP 204 |
 | GET/POST/PATCH/DELETE | `/avatar` | Read avatar URLs, upload a raster image, select a validated HTTPS URL, or reset to Gravatar |
 | GET | `/security` | Read security status |
@@ -152,9 +157,9 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 
 The server-rendered passkey page uses the signed-in session for `POST /users/passkeys/begin-register` (body `{"current_password":"…"}`), `POST /users/passkeys/finish-register` (WebAuthn attestation), `POST /users/passkeys/begin-login`, and `POST /users/passkeys/finish-login`. Registration verifies the current password before issuing options. Every passkey registration returns the one-time recovery keys and an opaque `acknowledgement_id`; the passkey remains inactive until the user submits that ID with `acknowledged=true` to the CSRF-protected `/users/security/recovery-keys/ack` form. The shared acknowledgment endpoint consumes the ID once and activates only its bound TOTP or passkey credential.
 
-The server-rendered `/users/consents` page shows the signed-in account's latest choices and append-only consent history; its CSRF-protected form works without JavaScript. The page-level history records the server-observed time and labels browser imports as user assertions, not verified proof of when consent was given. The `/users/data/export` page shows the signed-in user's request history and provides CSRF-protected forms to request export/deletion and cancel queued deletion; all core actions work without JavaScript. Ready exports are downloadable only by their requesting account. The format-1 JSON includes the profile, preferences, consent history, uploaded avatar variants, links owned by the user, and click records for those links; password hashes and tokens are excluded. Downloads are rejected after seven days, and the file is removed either during download or by the retention cleanup service. Queued exports and scheduler-driven cleanup are not active because the worker is not wired to a scheduler task. The server-rendered `/users/settings/privacy` form manages profile visibility through a CSRF-protected form that works without JavaScript. `/users/settings` manages display preferences and, when avatar uploads are enabled, the avatar through CSRF-protected forms. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
+The server-rendered `/users/consents` page shows the signed-in account's latest choices and append-only consent history; its CSRF-protected form works without JavaScript. The page-level history records the server-observed time and labels browser imports as user assertions, not verified proof of when consent was given. The `/users/data/export` page shows the signed-in user's request history and provides CSRF-protected forms to request export/deletion and cancel queued deletion; all core actions work without JavaScript. A new deletion request displays its status capability once and its request ID; after deletion, `/users/data/requests/{request_id}/status` accepts that capability in a CSRF-protected form and consumes it once. Ready exports are downloadable only by their requesting account. Format-1 JSON includes profile and account settings, consent history, uploaded avatar variants, owned links, daily aggregate click statistics, QR caches, organization memberships, user-owned custom-domain metadata, notifications, data-request history, non-secret session metadata, and the signed-in user’s billing records. Raw click events are omitted because they contain other visitors’ IP hashes, location, user-agent, and referrer data. Billing data includes billing profile/address and tax information, subscriptions and status history, invoices and line items, payment-method display metadata, payment and refund amounts and outcomes, tax records, usage, and billing notifications. Provider payment references, setup-session references, idempotency keys, credential material, and provider webhook payloads are excluded. The export also excludes password and token hashes, verification tokens, session identifiers, request subject mappings, SSL private material, and other authentication secrets. Downloads are rejected after seven days. The global `privacy_request_worker` processes queued exports and deletions every minute and retries transient job failures with persisted exponential backoff capped at 24 hours; the global `privacy_request_cleanup` removes expired export files and terminal metadata daily at 03:45. The server-rendered `/users/settings/privacy` form manages profile visibility through a CSRF-protected form that works without JavaScript. `/users/settings` manages display preferences and, when avatar uploads are enabled, the avatar through CSRF-protected forms. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
 
-Avatar uploads use `multipart/form-data` with a `file` field, accept PNG, JPEG, GIF, BMP, WEBP, and ICO raster images up to 2 MB, and are normalized to PNG derivatives at 256, 128, 64, and 32 pixels. SVG uploads are rejected. `PATCH /avatar` accepts `{"type":"url","url":"https://…"}` or `{"type":"gravatar"}`. Uploaded variants are served from `/uploads/avatars/` only when the user or organization profile is visible to the requester. On Tor requests, external avatar URLs are replaced with the built-in local avatar.
+Avatar uploads use `multipart/form-data` with a `file` field, accept PNG, JPEG, GIF, BMP, WEBP, and ICO raster images up to 2 MB, and are normalized to PNG derivatives at 256, 128, 64, and 32 pixels. SVG uploads are rejected. `PATCH /avatar` accepts `{"type":"url","url":"https://…"}` or `{"type":"gravatar"}`. Uploaded variants are served from `/uploads/avatars/` only when the user or organization profile is visible to the requester; public variants use an ETag and cache for at most five minutes, while private variants use `private, no-store`. On Tor requests, external avatar URLs are replaced with the built-in local avatar.
 
 Browser account-security forms use the authenticated session: TOTP setup and verification post to `/users/security/2fa`, while TOTP and passkey recovery-key acknowledgments post the one-time ID to `/users/security/recovery-keys/ack`. Both browser and bearer flows activate only the credential bound to that ID. These browser routes are distinct from the bearer-authenticated API routes above.
 
@@ -218,9 +223,11 @@ account ownership rules.
 
 Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. `POST /users` creates a passwordless pending account and returns a one-time activation URL only when synchronous SMTP delivery is unavailable; duplicate usernames or emails return `409`. Browser activation uses `GET` and `POST /server/auth/activate/{token}`; bearer API activation uses `GET` and `POST /api/{api_version}/server/auth/activate/{token}`. Both validate without consuming on GET, then atomically set the password and consume the token on POST. Other users are managed under `/moderation/users/{id}` with GET, PATCH, and DELETE; POST `/moderation/users/{id}/disable` and `/enable` control account access. User-invite listing, creation, detail, and revocation use `GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`. Invite creation accepts an admin-selected username and optional future RFC3339 UTC expiry; omitted or `null` expiry uses `server.users.registration.invite_expiration`, binds the code to that username, and returns a single-use code once. The Server Admin invite API uses the same configured default when expiry is omitted or `null`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
 
+Server Admin account lifecycle endpoints are `DELETE /admins/{username}`, `POST /admins/{username}/disable`, and `POST /admins/{username}/enable`. Delete accepts no body and cannot remove the primary admin. Disable and enable require a JSON `reason` between 10 and 500 characters and return `username`, `status`, `changed`, and `active_sessions_revoked`. Disabling revokes all sessions and API tokens; enabling does not restore those credentials. An admin cannot disable their own account, and the last active admin cannot be disabled. Missing accounts return `404`, invalid state changes return `409`, and invalid reasons return `422`.
+
 `GET /status` returns the server version, start time, uptime, overall health, and stable database check status; it excludes raw errors and private configuration. `GET /stats` returns an aggregate sample with request totals/rate, active requests, goroutines, allocated memory, database connections, and capability-gated users, organizations, and resource counts. Both endpoints require an admin bearer token.
 
-Cluster administration includes `GET /nodes`, which returns a `nodes` array with `id`, `hostname`, `ip_address`, `version`, `commit_hash`, `status`, `started_at`, `joined_at`, and `last_heartbeat`; timestamps use RFC 3339. `GET /nodes/{node}` adds `uptime_seconds` and the latest `system` telemetry: CPU, memory, disk, database status/latency, and Tor status/onion address. `POST /nodes/token` accepts an optional `label` and returns the generated `id`, one-time `token`, label, creation time, and expiry. `POST /nodes/leave` removes only the current node and restarts it in standalone mode. These routes require an admin bearer token. The matching list and detail pages are `/server/{admin_path}/nodes` and `/nodes/{node}`.
+Cluster administration includes `GET /nodes`, which returns a `nodes` array with `id`, `hostname`, `ip_address`, `version`, `commit_hash`, `status`, `started_at`, `joined_at`, and `last_heartbeat`; timestamps use RFC 3339. `GET /nodes/{node}` adds `uptime_seconds` and the latest `system` telemetry: CPU, memory, disk, database status/latency, and Tor status/onion address. `POST /nodes/token` accepts an optional `label` and returns the generated `id`, one-time `token`, label, creation time, and expiry. `POST /nodes/leave` removes only the current node and restarts it in standalone mode. These routes require an admin bearer token. The matching list and detail pages are `/server/{admin_path}/nodes` and `/server/{admin_path}/nodes/{node}`.
 
 Web settings are available through `GET`/`PATCH /web`; robots.txt and security.txt settings use `GET`/`PATCH /web/robots` and `/web/security`, with read-only previews at `/web/robots/preview` and `/web/security/preview`. `GET`/`PATCH /web/well-known` lists supported entries and updates the security.txt contact/expiry values; `GET /web/well-known/preview/{name}` renders an implemented entry using the current request URL context. These routes require the same admin bearer token as the other server-admin APIs. The matching server-rendered pages are `/server/{admin_path}/web`, `/web/robots`, `/web/security`, and `/web/well-known`.
 
@@ -232,13 +239,13 @@ Email templates are managed at `/server/{admin_path}/email/templates`. The API s
 
 Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The audit log is append-only; truncation returns `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
 
-Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Deleting a full backup that is the base of a retained incremental returns `409 BACKUP_BASE_IN_USE` and records the dependent incremental names; delete the incremental first. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require `password`. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
+Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Every archive contains all `app_secrets` rows in `app_secrets.json`, including previous-key grace rows. Restore replaces those rows in SQLite; for a remote database it seeds only an empty `app_secrets` table. Deleting a full backup that is the base of a retained incremental returns `409 BACKUP_BASE_IN_USE` and records the dependent incremental names; delete the incremental first. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require `password`. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
 
 `POST /restart` requests a server restart and returns `202` with `{ "status": "restarting" }`; the restart runs after the response is sent.
 
 ## Contact, preferences, and security reporting
 
-Public server information APIs are beneath `{api_base_path}/server/`: `about`, `help`, `privacy`, `terms`, `preferences`, `preferences/sync`, `preferences/sync/import`, `security`, `security/policy`, and `security/thanks`. Privacy returns the dynamic policy in the `summary`, `cookies`, `data`, `tracking`, `retention`, `third_party`, and `content` fields; its built-in policy text uses the active request language, and `ccpa` is included only when data sales are enabled. Terms returns `{title, content, format}` with localized built-in Markdown defaults. `POST /server/contact` is the browser form; its API counterpart is `{api_base_path}/server/contact`. Security-report submission uses the rotating `security_id` shown by the security contact flow. See [Security](security.md) for the disclosure process and report encryption.
+Public server information APIs are beneath `{api_base_path}/server/`: `about`, `help`, `privacy`, `terms`, `preferences`, `preferences/sync`, `preferences/sync/import`, `security`, `security/policy`, and `security/thanks`. Privacy returns the dynamic policy in the `summary`, `cookies`, `data`, `tracking`, `retention`, `third_party`, and `content` fields; its built-in policy text uses the active request language, and `ccpa` is included only when data sales are enabled. Terms returns `{title, content, format}` with localized built-in Markdown defaults. `GET {api_base_path}/server/contact` returns the per-type field definition, CAPTCHA challenge, and form token; `POST` accepts only the fields defined for the selected report type and uses a CAPTCHA-protected submit step followed by a signed review and confirmation step. The browser form is at `/server/contact`. Security-report submission uses the rotating `security_id` shown by the security contact flow. See [Security](security.md) for the disclosure process and report encryption.
 
 Browser Reporting API payloads are accepted anonymously at `POST {api_base_path}/server/reports/{type}` for `default`, `csp`, `nel`, `deprecation`, `intervention`, `crash`, and `error`. They share the configured report rate limit, sanitize and allow-list payload fields, and never echo report contents. Browser reports are operational logs, not security disclosure submissions; use the security contact flow above for coordinated vulnerability reports. Response headers publish the applicable modern and legacy Reporting API endpoints.
 
@@ -272,7 +279,7 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | POST | `/security/tokens/{id}/rotate` | Replace an owned token while preserving name, scope, and expiry; plaintext is returned once |
 | GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
 | PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
-| GET | `/compliance/audit` | Read the paginated compliance-only audit stream; excludes IP addresses and user-agent values |
+| GET | `/compliance/audit` | Read compliance audit events using `cursor`, `limit` (1–100), `event_type`, and RFC 3339 `from`/`to` filters; responses include actor, event, timestamp, source IP, and user-agent while omitting submitted event details |
 | POST | `/admins/invite` | Create a Server Admin invite; accepts `expires_at` (future RFC3339 UTC or `null`, defaulting to configured `server.users.registration.invite_expiration`) and `max_uses` (1–100, with explicit `0` for unlimited); returns the invite URL once |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
 | POST | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; returns the replacement keys once |
