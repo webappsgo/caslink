@@ -4,6 +4,32 @@ Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages.
 
 ## Documentation and response format
 
+This reference describes the intended API surface, but implementation is not
+complete. The current route-contract check still reports required routes that
+are not mounted. In particular, admin role assignment, organization moderation,
+blocklist management, cluster identity settings, SSL and rate-limit settings,
+compliance report and breach workflows and SAML metadata and certificate
+management remain incomplete. User consent GET/PATCH and cookie-snapshot import
+are mounted. AI.md requires the consent import and reauthentication operations
+in prose but omits them from its API route inventory; the project route inventory
+carries both operations while those template issues are recorded in
+TODO.SERVER.md. Personal-data request, status, cancellation, and download APIs
+are mounted, with password/TOTP/recovery-key reauthentication and encrypted
+mode-0600 export-file storage. The export worker can produce a ready snapshot,
+but is not scheduler-wired, and account deletion is not processed. Export
+payload assembly includes the account profile, preferences, consent history,
+uploaded avatar variants, the user's links, and their click records; other
+owned-resource collection and completed deletion remain incomplete. The
+retention service can expire export files and purge terminal metadata when
+invoked, but AI.md defines no scheduler task or cadence for invoking it; this
+spec gap is recorded in TODO.SERVER.md. The
+server-rendered `/users/data/export` page provides CSRF-protected no-JavaScript
+forms for export, deletion, request history, downloads, and queued cancellation.
+Passkey reauthentication is not accepted because AI.md does not define its
+WebAuthn challenge exchange. Check the live OpenAPI
+document for routes currently registered by this build; do not treat a route
+described below as available unless it appears there.
+
 - OpenAPI JSON: `/api/swagger` and `{api_base_path}/server/swagger`.
 - Browser API documentation: `/server/docs/swagger`.
 - GraphQL console: `/server/docs/graphql`.
@@ -51,6 +77,7 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 | POST | `{api_base_path}/server/auth/password/forgot` | Public, rate limited; accepts `{ "email": "…" }` |
 | POST | `{api_base_path}/server/auth/username/forgot` | Public, rate limited; accepts `{ "email": "…" }`, always returns the same generic `202` response |
 | GET | `{api_base_path}/server/auth/invite/server/{token}` | Public; returns validity and UTC expiry without consuming the invite; invalid, expired, consumed, or revoked tokens share `404 INVALID_INVITE` |
+| POST | `{api_base_path}/server/auth/invite/server/{token}` | Public; accepts `username`, `email`, and `password`; atomically consumes one use, creates the admin, and returns a masked email without issuing a token |
 | POST | `{api_base_path}/server/auth/password/reset` | Public, rate limited; accepts the emailed `token`, `password`, and `password_confirm` |
 | GET/POST | `/server/auth/password/forgot` | Public, rate limited |
 | GET/POST | `/server/auth/username/forgot` | Public, rate limited; sends a username reminder only for a matching verified account |
@@ -92,6 +119,15 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | GET/POST | `/tokens` | List token metadata or create a token (the plaintext is returned once) |
 | GET/DELETE | `/tokens/{token_id}` | Read safe metadata for or revoke one of the current user's tokens |
 | GET/PATCH | `/settings` | Read or update profile visibility and privacy settings (`visibility`, `org_visibility`, `show_email`, `show_activity`, `show_orgs`, `searchable`) |
+| GET | `/consents` | Read latest essential, preferences, and analytics choices plus append-only history |
+| PATCH | `/consents` | Append one or both optional category choices; the server supplies policy version and source |
+| POST | `/consents/import` | Import the percent-encoded browser consent snapshot as the signed-in user's assertion |
+| POST | `/reauthenticate` | Verify the current password and, when enrolled, TOTP or a one-time recovery key; returns a credential-bound proof expiry. Passkey proof is not yet accepted; see TODO.SERVER.md |
+| POST | `/data/export` | Consume a fresh reauthentication proof and queue or reuse a personal-data export; returns HTTP 202 with request ID and status URL |
+| GET | `/data/export/{export_id}` | Download the signed-in user's ready, unexpired format-1 JSON export |
+| GET | `/data/requests/{request_id}` | Read the signed-in user's request state and timestamps |
+| POST | `/data/delete` | Consume a fresh proof and explicit `{"confirm":true}` to queue deletion with a 24-hour cooling period; returns HTTP 202 |
+| POST | `/data/delete/{request_id}/cancel` | Consume a fresh proof and cancel the signed-in user's queued deletion; returns HTTP 204 |
 | GET/POST/PATCH/DELETE | `/avatar` | Read avatar URLs, upload a raster image, select a validated HTTPS URL, or reset to Gravatar |
 | GET | `/security` | Read security status |
 | POST | `/security/2fa/start` | Confirm the current password and begin a 15-minute pending TOTP setup; returns the secret and base64 QR image |
@@ -116,7 +152,7 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 
 The server-rendered passkey page uses the signed-in session for `POST /users/passkeys/begin-register` (body `{"current_password":"…"}`), `POST /users/passkeys/finish-register` (WebAuthn attestation), `POST /users/passkeys/begin-login`, and `POST /users/passkeys/finish-login`. Registration verifies the current password before issuing options. Every passkey registration returns the one-time recovery keys and an opaque `acknowledgement_id`; the passkey remains inactive until the user submits that ID with `acknowledged=true` to the CSRF-protected `/users/security/recovery-keys/ack` form. The shared acknowledgment endpoint consumes the ID once and activates only its bound TOTP or passkey credential.
 
-The server-rendered `/users/settings/privacy` form manages the privacy controls through a CSRF-protected form that works without JavaScript. `/users/settings` manages display preferences and, when avatar uploads are enabled, the avatar through CSRF-protected forms. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
+The server-rendered `/users/consents` page shows the signed-in account's latest choices and append-only consent history; its CSRF-protected form works without JavaScript. The page-level history records the server-observed time and labels browser imports as user assertions, not verified proof of when consent was given. The `/users/data/export` page shows the signed-in user's request history and provides CSRF-protected forms to request export/deletion and cancel queued deletion; all core actions work without JavaScript. Ready exports are downloadable only by their requesting account. The format-1 JSON includes the profile, preferences, consent history, uploaded avatar variants, links owned by the user, and click records for those links; password hashes and tokens are excluded. Downloads are rejected after seven days, and the file is removed either during download or by the retention cleanup service. Queued exports and scheduler-driven cleanup are not active because the worker is not wired to a scheduler task. The server-rendered `/users/settings/privacy` form manages profile visibility through a CSRF-protected form that works without JavaScript. `/users/settings` manages display preferences and, when avatar uploads are enabled, the avatar through CSRF-protected forms. Organization owners and administrators can manage organization avatars from `/orgs/{slug}/settings`; their forms also work without JavaScript. A private profile is hidden from public profile views. Organization members see its basic fields only when `org_visibility` is enabled; otherwise they see the username and membership role.
 
 Avatar uploads use `multipart/form-data` with a `file` field, accept PNG, JPEG, GIF, BMP, WEBP, and ICO raster images up to 2 MB, and are normalized to PNG derivatives at 256, 128, 64, and 32 pixels. SVG uploads are rejected. `PATCH /avatar` accepts `{"type":"url","url":"https://…"}` or `{"type":"gravatar"}`. Uploaded variants are served from `/uploads/avatars/` only when the user or organization profile is visible to the requester. On Tor requests, external avatar URLs are replaced with the built-in local avatar.
 
@@ -126,9 +162,9 @@ Browser account-security forms use the authenticated session: TOTP setup and ver
 
 All paths are beneath `{api_base_path}/orgs`. Mutations require a bearer token with appropriate organization membership and role. Public organizations expose their avatar URL anonymously; private organizations return 404 to non-members.
 
-The server-rendered `/orgs/{slug}/members` page provides member management and a numeric user ID direct-add form. Its dedicated `/orgs/{slug}/members/invite` page creates a pending email invitation; an existing account becomes a member only after accepting the invitation. Both browser flows use CSRF-protected forms and work without JavaScript; only organization owners and admins can use the controls.
+The server-rendered `/orgs/{slug}/members` page provides member management and a numeric user ID direct-add form. Its dedicated `/orgs/{slug}/members/invite` page creates a pending email invitation; an existing account becomes a member only after accepting the invitation. Invitation links are delivered by email and never shown in the browser or returned by the API. Both browser flows use CSRF-protected forms and work without JavaScript; only organization owners and admins can use the controls.
 
-`POST /{slug}/invites` accepts `{"email":"person@example.com","role":"member"}`; `role` defaults to `member` and accepts `member` or `admin`. Only an organization owner may issue an admin invitation. A successful response returns the invitation ID, email, role, expiry timestamp, and the one-time token plus acceptance URL. Creating an invitation does not create membership; the recipient must accept it. Invalid email or role returns `400`, and an admin attempting to grant admin returns `403`.
+`POST /{slug}/invites` accepts `{"email":"person@example.com","role":"member","expires_at":null}`; `role` defaults to `member`, and expiry defaults to `server.users.registration.invite_expiration` (`7d`). Explicit expiry must be a future UTC RFC3339 timestamp. The maximum allowed expiry is not currently specified in AI.md; see the parent SERVER inbox. `role` accepts `member` or `admin`. Only an organization owner may issue an admin invitation. A successful response returns the invitation ID, normalized email, role, expiry timestamp, `status: "pending"`, and `delivery: "sent|queued|unavailable"`; it never returns the raw token or acceptance URL. Creating an invitation does not create membership; the recipient must accept it using the emailed link with an authenticated account whose verified email matches the invitation. Acceptance verifies the exact normalized email and atomically consumes the invitation while creating membership. A mismatch returns `403`; invalid, expired, revoked, or consumed links return the same generic `404`. Mail delivery failure does not undo the invitation. Invalid email, role, or expiry returns `400`, duplicate pending invites return `409`, and an admin attempting to grant admin returns `403`.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -180,7 +216,7 @@ account ownership rules.
 
 ## Admin API
 
-Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; user-invite listing, creation, detail, and revocation (`GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`). Invite creation accepts an admin-selected username and optional RFC3339 expiry, binds the code to that username, and returns a single-use code once. `POST /moderation/users/{id}/disable` and `/enable` take no body; disable revokes all sessions and returns `{ "id": "…", "status": "disabled" }`, while enable reports `active` or `pending_verification`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
+Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. The API includes user moderation and recovery-key regeneration; user-invite listing, creation, detail, and revocation (`GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`). Invite creation accepts an admin-selected username and optional future RFC3339 UTC expiry; omitted or `null` expiry uses `server.users.registration.invite_expiration`, binds the code to that username, and returns a single-use code once. The Server Admin invite API uses the same configured default when expiry is omitted or `null`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
 
 `GET /status` returns the server version, start time, uptime, overall health, and stable database check status; it excludes raw errors and private configuration. `GET /stats` returns an aggregate sample with request totals/rate, active requests, goroutines, allocated memory, database connections, and capability-gated users, organizations, and resource counts. Both endpoints require an admin bearer token.
 
@@ -210,6 +246,10 @@ Browser Reporting API payloads are accepted anonymously at `POST {api_base_path}
 
 These routes are beneath `{api_base_path}/server/{admin_path}` and require an admin-scoped `adm_` bearer token. For browser sessions, the matching server-rendered routes use POST forms and CSRF protection.
 
+Regular-user role definitions use `GET` and `POST /roles`, followed by `GET`, `PATCH`, and `DELETE /roles/{id}`. Listing and detail reads accept `read`, `read-write`, or `global` admin token scopes; create, update, and delete require `global`. Create accepts `{ "name": "content-editor", "permissions": ["read", "write"] }`; names normalize to lowercase slugs and permissions are limited to `read`, `write`, `delete`, and `moderate`. Deleting a custom role requires `{ "replacement_role_id": "…" }` and transactionally reassigns its users. Built-in role names cannot change and built-in roles cannot be deleted. Unknown permissions or role IDs return `422`; duplicate names return `409`. YAML role definitions seed `server_roles` once, and database edits persist across restarts. The matching no-JavaScript page is `/server/{admin_path}/roles`.
+
+During first-run setup, `POST /setup/totp/setup`, `/setup/totp/verify`, and `/setup/totp/recovery-keys/ack` use the setup-issued admin Bearer token. The token must belong to the active setup session. Setup-scoped TOTP enrollment does not require the new admin password: verify accepts `{ "code": "…" }` and returns recovery keys plus a one-time acknowledgement ID; acknowledgment accepts `{ "acknowledgement_id": "…", "acknowledged": true }` and activates the pending credential.
+
 ## Federation
 
 Federation is optional and disabled by default. When enabled, `GET /.well-known/caslink` advertises the protocol version, stable node/key ID, Ed25519 public key, and announcement feed URL. The feed is `GET {api_base_path}/federation/announcements?since={RFC3339}&until={RFC3339}&limit={1..100}&cursor={opaque}`. Every peer request must include `X-Caslink-Node-ID`, `X-Caslink-Key-ID`, `X-Caslink-Timestamp`, `X-Caslink-Nonce`, and `X-Caslink-Signature`; the request is signed over the method, request URI, timestamp, nonce, and SHA-256 body digest. Feed responses use the standard `ok/data/pagination` envelope. `data` contains `key_id`, `signature`, and `announcements`; `pagination` contains `limit`, `cursor`, and `has_more`. Imported public announcements can be browsed at `/server/federation`.
@@ -227,10 +267,13 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | GET/POST | `/security/allowlist` | List trusted IP/CIDR entries or add one with an optional description; addresses normalize to `/32` or `/128`, broad prefixes are rejected, and duplicate normalized entries return `409` |
 | DELETE | `/security/allowlist/{id}` | Remove an entry by the unpadded base64url ID of its normalized CIDR |
 | GET | `/security/allowlist/check/{ip}` | Check whether an IP is allowlisted |
+| GET | `/security/tokens` | List only the authenticated administrator's token metadata; plaintext and other admins' records are never returned |
+| DELETE | `/security/tokens/{id}` | Revoke one of the authenticated administrator's tokens; unknown and foreign IDs both return `404` |
+| POST | `/security/tokens/{id}/rotate` | Replace an owned token while preserving name, scope, and expiry; plaintext is returned once |
 | GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
 | PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
 | GET | `/compliance/audit` | Read the paginated compliance-only audit stream; excludes IP addresses and user-agent values |
-| POST | `/admins/invite` | Create a Server Admin invite; accepts `expires_at` (future RFC3339 UTC or `null`) and `max_uses` (1–100, with explicit `0` for unlimited); returns the invite URL once |
+| POST | `/admins/invite` | Create a Server Admin invite; accepts `expires_at` (future RFC3339 UTC or `null`, defaulting to configured `server.users.registration.invite_expiration`) and `max_uses` (1–100, with explicit `0` for unlimited); returns the invite URL once |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
 | POST | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; returns the replacement keys once |
 | POST | `/{admin_username}/profile/security/recovery-keys/ack` | Accept `{"acknowledgement_id":"…","acknowledged":true}` and activate only the bound pending TOTP or passkey credential |
@@ -257,3 +300,7 @@ The public auth API accepts `GET /server/auth/invite/user/{token}` to validate a
 If email verification is required and SMTP is configured, the account stays pending until the emailed `/server/auth/verify/{token}` link is used. Otherwise the account is active after completion.
 
 `POST /api/v1/server/auth/verify` accepts `{"token":"…"}` and returns `{ "verified": true }` after consuming the verification token. Invalid, expired, malformed, or replayed tokens return `400` with the generic `INVALID_VERIFICATION_TOKEN` error.
+
+## Server Admin invite acceptance
+
+Use `GET {api_base_path}/server/auth/invite/server/{token}` to validate a Server Admin invite without consuming a use. Complete it with `POST` and `{ "username": "…", "email": "…", "password": "…" }`. The server validates and normalizes the submitted identity, creates the admin with an Argon2id password hash, and consumes one use atomically. Success returns `201` with the username, masked email, and `active` status. Invalid fields return `400`, invalid invite tokens return `404`, and duplicate identities or exhausted invites return `409`. Invite completion does not create an API token; the new admin can explicitly create one after signing in.

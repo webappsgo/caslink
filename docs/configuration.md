@@ -349,7 +349,8 @@ container image sets `DATABASE_DIR=/data/db/sqlite` explicitly. Two database
 files are created:
 
 - `server.db` — server config, admin sessions, audit log, scheduler state
-- `users.db` — users, API tokens, sessions, custom domains, organizations
+- `users.db` — users, API tokens, sessions, custom domains, organizations, URLs,
+  click records, daily click aggregates, and QR-code cache rows
 
 ### Rate Limiting
 
@@ -576,14 +577,21 @@ server:
 
 ```yaml
 server:
+  users:
+    enabled: true
+    registration:
+      mode: open
+      require_email_verification: false
+      require_approval: false
+      allow_disposable_emails: false
+      invite_expiration: 7d  # 1h, 6h, 24h, 48h, or 7d
+    roles:
+      available: [admin, user]
+      default: user
+      permissions:
+        admin: [read, write, delete, moderate]
+        user: [read]
   features:
-    users:
-      enabled: true
-      registration:
-        enabled: true
-        require_email_verification: false
-        require_approval: false
-        allow_disposable_emails: false
     organizations:
       enabled: true
       allow_creation: true
