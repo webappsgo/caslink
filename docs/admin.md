@@ -58,7 +58,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/network/geoip` | GeoIP configuration and status |
 | `/network/blocklists` | Blocklist configuration and status |
 | `/domains`, `/domains/{domain}` | Custom-domain moderation |
-| `/users`, `/users/{id}` | User list and account details |
+| `/users` | User list |
 | `/{admin_username}/profile` | The signed-in admin's own profile and username settings |
 | `/{admin_username}/profile/security` | The signed-in admin's TOTP and passkey enrollment and recovery keys |
 | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; the new keys are shown once |
@@ -67,6 +67,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/{admin_username}/notifications` | The signed-in admin's notification center |
 | `/{admin_username}/notifications/clear` | Clear this admin's notification-center records after the confirmation dialog |
 | `/{admin_username}/notifications/preferences` | The signed-in admin's notification preferences |
+| `/users` | List users and create a pending account; SMTP sends a one-time activation link, otherwise the page shows the link once for manual sharing |
 | `/users/invites` | User invitations |
 | `/orgs/invites`, `/orgs/create` | Organization invitations and creation controls |
 | `/moderation/users`, `/moderation/users/{id}` | Search and inspect users; profile email is masked, and detail shows the avatar, profile fields, active sessions, and no-JavaScript disable/enable controls |
@@ -77,7 +78,7 @@ Email delivery is enabled by a successful SMTP check at startup and after settin
 
 Cluster join tokens are single-use and expire after 15 minutes. A joining node receives the remote database/cache connection, shared secrets, connection TLS files, all `yaml.d/` area files (including `app.yml`), and all `assets/` files in the authenticated encrypted bootstrap response. Its local listener, SSL, and path settings remain local. The imported files are written with owner-only permissions before the node restarts into the shared cluster.
 
-Actions such as suspending users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. Security settings include configurable account lockout thresholds and IP block escalation durations. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
+Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Security settings include configurable account lockout thresholds and IP block escalation durations. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
 
 The `/backup` page lists available archives, creates a verified manual backup, and offers a no-JavaScript restore form with an encrypted-backup password field and typed `RESTORE` confirmation. Online restore verifies the archive first, returns `202`, places the server into maintenance mode, stops scheduled writers, restores after the store closes, and requests a supervisor restart. The backup API exposes archive listing, details, deletion, download, verification, retention settings, and restore; see [API](api.md#admin-api) for its routes and request fields.
 
