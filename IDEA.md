@@ -49,6 +49,7 @@ custom_domains:   true
 - CustomDomain: domain, owner_type (user/org), owner_id, verification_token, ssl_cert (encrypted), verified_at
 - SecurityReport: tracking_id, encrypted report and contact payloads, severity, state, and disclosure metadata
 - ClusterNode: node_id, hostname, version, health state, and heartbeat timestamp
+- AuditEvent: append-only JSON Lines in `audit.log`; `audit_log` is its queryable mirror in `server.db`
 
 **Business rules:**
 - Short codes are random alphanumeric; minimum length configurable (default 6); custom codes 3–50 chars

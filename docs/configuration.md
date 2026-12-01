@@ -715,6 +715,37 @@ production, pin `client_ip_header` to the header your front proxy overwrites
 or appends; the default `auto` checks `X-Forwarded-For`, `Forwarded`,
 `CF-Connecting-IP`, `True-Client-IP`, `X-Real-IP`, then `X-Client-IP`.
 
+## Audit Log
+
+The append-only `audit.log` uses JSON Lines with a hash chain. Email addresses
+are always masked and credential-like fields are redacted. Audit categories,
+username display, user-agent capture, and logging enablement are controlled by
+`server.logs.audit`:
+
+```yaml
+server:
+  logs:
+    audit:
+      enabled: true
+      format: json
+      events:
+        authentication: true
+        configuration: true
+        security: true
+        tokens: true
+        users: true
+        backup: true
+        server: true
+        cluster: true
+        token_usage: false
+      mask_usernames: false
+      include_user_agent: true
+```
+
+All event categories default to enabled except `token_usage`. The admin audit
+viewer shows the configured retention policy and supports category, severity,
+result, date, actor, IP, and event filters with JSON or CSV downloads.
+
 ## Modes
 
 | Mode | Debug flag | Behaviour |

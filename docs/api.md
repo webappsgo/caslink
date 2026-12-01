@@ -232,7 +232,7 @@ Email templates are managed at `/server/{admin_path}/email/templates`. The API s
 
 Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The audit log is append-only; truncation returns `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
 
-Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require `password`. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
+Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Deleting a full backup that is the base of a retained incremental returns `409 BACKUP_BASE_IN_USE` and records the dependent incremental names; delete the incremental first. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require `password`. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
 
 `POST /restart` requests a server restart and returns `202` with `{ "status": "restarting" }`; the restart runs after the response is sent.
 
