@@ -728,6 +728,9 @@ server:
     audit:
       enabled: true
       format: json
+      rotate: daily
+      keep: none
+      compress: false
       events:
         authentication: true
         configuration: true
@@ -745,6 +748,9 @@ server:
 All event categories default to enabled except `token_usage`. The admin audit
 viewer shows the configured retention policy and supports category, severity,
 result, date, actor, IP, and event filters with JSON or CSV downloads.
+Rotation runs through the built-in scheduler, follows UTC daily, weekly,
+monthly, yearly, or size triggers, and accepts combinations such as
+`weekly,50MB`. Retention accepts `none`, a day/week/month count, or `forever`.
 
 ## Modes
 
