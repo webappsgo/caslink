@@ -171,6 +171,8 @@ The server-rendered `/orgs/{slug}/members` page provides member management and a
 
 `POST /{slug}/invites` accepts `{"email":"person@example.com","role":"member","expires_at":null}`; `role` defaults to `member`, and expiry defaults to `server.users.registration.invite_expiration` (`7d`). Explicit expiry must be a future UTC RFC3339 timestamp no more than 30 days away (the supported explicit durations are 1, 7, 14, or 30 days). Only an organization owner may issue an admin invitation. A successful response returns the invitation ID, normalized email, role, expiry timestamp, `status: "pending"`, and `delivery: "sent"`; it never returns the raw token or acceptance URL. If synchronous email delivery fails, no invitation is persisted and the API returns `503 INVITE_DELIVERY_UNAVAILABLE`. The emailed link opens `GET /orgs/invite/accept/{token}`, which validates the invitation and renders a confirmation page without consuming the token; a CSRF-protected `POST` to the same path atomically consumes it and creates membership. The authenticated account's verified email must match. Mismatch returns generic `403 INVITE_EMAIL_MISMATCH`; invalid, expired, revoked, or consumed tokens return the same generic `404`. Invalid email, role, or expiry returns `400`, duplicate pending invites return `409`, and an admin attempting to grant admin returns `403`.
 
+`POST /invite/accept/{token}` is the bearer-authenticated API acceptance path. It applies the same verified-email check and atomic invite consumption as the browser form, returning `200` with `{"accepted":true,"organization_slug":"…"}`. Organization owners and admins can list active member sessions with `GET /{slug}/security/sessions?page=1&per_page=25`; the response contains `sessions`, `page`, `per_page`, and `total`, and each session includes its opaque ID, user ID, username, creation and last-seen timestamps, IP, and user agent. `DELETE /{slug}/security/sessions/{session_id}` ends one active member session and returns `204`; an organization admin cannot end the owner's session.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET/POST | `/` | List or create organizations |
@@ -182,6 +184,8 @@ The server-rendered `/orgs/{slug}/members` page provides member management and a
 | GET/POST | `/{slug}/tokens` | List or create organization tokens |
 | GET/DELETE | `/{slug}/tokens/{tokenID}` | Read token metadata or revoke a token |
 | GET | `/{slug}/security/sessions` | List active member session metadata (owner/admin) |
+| DELETE | `/{slug}/security/sessions/{session_id}` | End one member session; an admin cannot end the owner's session |
+| POST | `/invite/accept/{token}` | Accept an invitation for the signed-in account with a verified matching email |
 | POST | `/{slug}/transfer` | Transfer ownership |
 | GET/POST | `/{slug}/domains` | List or add organization domains |
 | GET | `/{slug}/domains/{domain}` and `/dns`, `/ssl` | Read domain state |
