@@ -173,6 +173,8 @@ The server-rendered `/orgs/{slug}/members` page provides member management and a
 
 `POST /invite/accept/{token}` is the bearer-authenticated API acceptance path. It applies the same verified-email check and atomic invite consumption as the browser form, returning `200` with `{"accepted":true,"organization_slug":"…"}`. Organization owners and admins can list active member sessions with `GET /{slug}/security/sessions?page=1&per_page=25`; the response contains `sessions`, `page`, `per_page`, and `total`, and each session includes its opaque ID, user ID, username, creation and last-seen timestamps, IP, and user agent. `DELETE /{slug}/security/sessions/{session_id}` ends one active member session and returns `204`; an organization admin cannot end the owner's session.
 
+`/orgs/{slug}/security/sessions` is the no-JavaScript owner/admin page for the same paginated session data. It shows opaque revocation handles rather than session cookie values. The browser page is read-only because AI.md does not define a CSRF-protected revoke action; bearer clients can use the DELETE route.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET/POST | `/` | List or create organizations |
