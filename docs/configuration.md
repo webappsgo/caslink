@@ -455,6 +455,13 @@ by default; enable `backup_hourly_enabled` to maintain the single cumulative
 and hourly incrementals may have different full bases, and retention protects
 both bases while their incrementals remain.
 
+Offline restore uses `CASLINK_BACKUP_PASSWORD` for an encrypted archive and
+`CASLINK_BACKUP_PASSWORD_NEW` for the separately entered scheduled-backup
+password. Without the new-password variable, the server prompts twice and
+requires matching values. After a successful restore, the new scheduled
+password is encrypted in `secrets.yml` under the restored at-rest encryption
+key. Unencrypted restores do not change the scheduled-backup password.
+
 ### Email / Notifications
 
 ```yaml
