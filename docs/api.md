@@ -26,8 +26,11 @@ identifiers and data-request subject mappings are omitted. Credential hashes,
 verification tokens, SSL private material, and other authentication secrets
 are excluded. The server-rendered
 `/users/data/export` page provides CSRF-protected no-JavaScript forms for
-export, deletion, request history, downloads, and queued cancellation. Check
-the live OpenAPI
+export, deletion, request history, downloads, and queued cancellation. The
+authenticated `/users/data/requests/{request_id}` page shows one
+request's state; access is limited to its owning account. The separate
+`/users/data/requests/{request_id}/status` page uses the one-time capability
+after account deletion. Check the live OpenAPI
 document for routes currently registered by this build; do not treat a route
 described below as available unless it appears there.
 
@@ -44,7 +47,7 @@ Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok":
 
 Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when created and stored as SHA-256 hashes. `adm_` tokens are for server administration, `usr_` tokens for user operations, and `org_` tokens for organization-scoped access. A user token cannot access server-admin routes. Signed-in users can create and revoke tokens in the no-JavaScript page at `/server/preferences/tokens` or `/users/tokens`; bearer clients use `{api_base_path}/users/tokens` with `name`, optional `scope` (`global` by default, or `read-write`/`read`), and optional `expires_in_days`. Creation returns the one-time `token` and selected `scope` inside the standard response envelope. The user token pages expose the same three scope choices. Organization owners and admins manage organization tokens at `/orgs/{slug}/tokens`; the page supports `global`, `read-write`, and `read` scopes and Never, 7-day, 1-month, 6-month, 1-year, or custom-date expiry. The raw token is displayed once after creation.
 
-When a password is temporary or past its configured maximum age, password login creates a restricted web session instead of issuing a normal bearer token. The browser shows the forced-change form at `/server/auth/login`; submit `new_password` to `POST /server/auth/password/change-required`. API password login returns `must_change_password: true` and sets the restricted session cookie; submit the same JSON body to the API mirror without a CSRF token. Both flows enforce the configured policy and password history, update the password timestamp, clear the temporary-password state, and rotate the session cookie. Browser session cookies carry an HMAC-SHA256 signature backed by the cluster-shared `cookie_signing_key`; the key rotates every 90 days, and the previous key validates existing cookies for seven days.
+When a password is temporary or past its configured maximum age, password login creates a restricted web session instead of issuing a normal bearer token. The browser shows the forced-change form at `/server/auth/login` and `GET /server/auth/password/change-required`; the GET route requires the restricted session. Submit `new_password` to `POST /server/auth/password/change-required`. API password login returns `must_change_password: true` and sets the restricted session cookie; submit the same JSON body to the API mirror without a CSRF token. Both flows enforce the configured policy and password history, update the password timestamp, clear the temporary-password state, and rotate the session cookie. Browser session cookies carry an HMAC-SHA256 signature backed by the cluster-shared `cookie_signing_key`; the key rotates every 90 days, and the previous key validates existing cookies for seven days.
 
 ## Public endpoints
 
@@ -82,16 +85,28 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 | POST | `{api_base_path}/server/auth/refresh` | Web session cookie; atomically rotates its session ID and extends idle expiry, returning `{ "expires_at": "…" }`. Old IDs are immediately invalid; bearer calls return `400` and replayed cookies return `401` |
 | POST | `{api_base_path}/server/auth/password/forgot` | Public, rate limited; accepts `{ "email": "…" }` |
 | POST | `{api_base_path}/server/auth/username/forgot` | Public, rate limited; accepts `{ "email": "…" }`, always returns the same generic `202` response |
+| GET | `{api_base_path}/server/auth/oidc/{provider}` | Public when the named OIDC provider is enabled; returns `redirect_url` and an opaque, short-lived `request_id` for the native client |
+| POST | `{api_base_path}/server/auth/oidc/{provider}/callback` | Public when the named OIDC provider is enabled; polls or exchanges a completed browser login using `request_id` and optional one-time `code` |
 | GET | `{api_base_path}/server/auth/invite/server/{token}` | Public; returns validity and UTC expiry without consuming the invite; invalid, expired, consumed, or revoked tokens share `404 INVALID_INVITE` |
 | POST | `{api_base_path}/server/auth/invite/server/{token}` | Public; accepts `username`, `email`, and `password`; atomically consumes one use, creates the admin, and returns a masked email without issuing a token |
 | POST | `{api_base_path}/server/auth/password/reset` | Public, rate limited; accepts the emailed `token`, `password`, and `password_confirm` |
+| POST | `{api_base_path}/server/auth/passkey/challenge` | Public, rate limited; accepts `identifier` for primary passkey login or `partial_token` for second-factor login |
+| POST | `{api_base_path}/server/auth/passkey/verify` | Public ceremony completion; requires `X-Partial-Token` and `X-Passkey-Challenge` headers |
 | GET/POST | `/server/auth/password/forgot` | Public, rate limited |
 | GET/POST | `/server/auth/username/forgot` | Public, rate limited; sends a username reminder only for a matching verified account |
 | GET/POST | `/server/auth/password/reset/{token}` | Single-use reset token |
 | GET/POST | `/server/auth/2fa` | Login challenge |
 | GET/POST | `/server/auth/2fa/recovery` | Recovery-code challenge |
 
-The HTML login and registration pages are under `/server/auth/`. Setup is first-run only and is described in [Installation](installation.md).
+The HTML login and registration pages are under `/server/auth/`. `GET /server/auth/passkey` opens the passkey sign-in page. The browser login and this page accept username or email, request a server-held WebAuthn challenge, and finish with the existing shared login completion flow. A passkey can also satisfy the second-factor step after password login. The ordinary password form remains available without JavaScript.
+
+For native passkey login, send `{ "identifier": "username-or-email" }` to the challenge endpoint. Its response contains `options`, `challenge_id`, and a one-use `partial_token`. Complete WebAuthn in the client, then send the assertion to the verify endpoint with those values in `X-Partial-Token` and `X-Passkey-Challenge`. The partial token is short-lived and single-use; the server stores only its SHA-256 digest. Unknown accounts and accounts without active passkeys return the same generic authentication failure.
+
+Setup is first-run only and is described in [Installation](installation.md).
+
+### Native OIDC sign-in
+
+The native client calls the OIDC begin endpoint and opens its `redirect_url` in a system browser. The server keeps OAuth state, nonce, and the PKCE verifier in a short-lived transaction; the browser callback validates the provider response and completes any first-login username confirmation. The client polls the callback endpoint with `request_id`, receiving `202` while the browser flow is pending. On completion it receives the normal Bearer token response, or the standard `202` MFA challenge response. If a deep link supplies the one-time `code`, the client sends it with `request_id`; the code never replaces the request ID. Transactions expire after five minutes, and completed exchanges are one-use.
 
 ## Link API
 
@@ -182,6 +197,8 @@ Organization owners and admins can view `/api/v1/orgs/{slug}/email` and submit a
 
 `/orgs/{slug}/security/sessions` is the no-JavaScript owner/admin page for the same paginated session data. It shows opaque revocation handles rather than session cookie values and provides per-row CSRF-protected POST revoke forms; the action redirects back to the page. The API DELETE route is the bearer-client equivalent.
 
+`/orgs/{slug}/security` is the owner/admin security index linking to the active-session and audit pages. `/orgs/{slug}/security/audit/export` renders the filtered audit export form; it submits to the same path with CSRF protection and downloads the selected JSON, CSV, or PDF export.
+
 | Method | Path | Purpose |
 |---|---|---|
 | GET/POST | `/` | List or create organizations |
@@ -235,6 +252,8 @@ account ownership rules.
 ## Admin API
 
 Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. `POST /users` creates a passwordless pending account and returns a one-time activation URL only when synchronous SMTP delivery is unavailable; duplicate usernames or emails return `409`. Browser activation uses `GET` and `POST /server/auth/activate/{token}`; bearer API activation uses `GET` and `POST /api/{api_version}/server/auth/activate/{token}`. Both validate without consuming on GET, then atomically set the password and consume the token on POST. Other users are managed under `/moderation/users/{id}` with GET, PATCH, and DELETE; POST `/moderation/users/{id}/disable` and `/enable` control account access. User-invite listing, creation, detail, and revocation use `GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`. Invite creation accepts an admin-selected username and optional future RFC3339 UTC expiry; omitted or `null` expiry uses `server.users.registration.invite_expiration`, binds the code to that username, and returns a single-use code once. The Server Admin invite API uses the same configured default when expiry is omitted or `null`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
+
+Organization moderation is available when `server.orgs.enabled` is true. `GET /moderation/orgs` accepts an opaque `cursor`, `limit` from 1 to 100, `status` (`active`, `disabled`, or `deleted`), and case-insensitive prefix `q`; it returns `items` and `next_cursor` without member email or private profile data. `GET /moderation/orgs/{slug}` returns aggregate organization details and member count. `POST /moderation/orgs/{slug}/disable` and `/enable` accept an empty body, are idempotent, and return `{ "slug": "…", "status": "disabled|active" }`. `DELETE /moderation/orgs/{slug}` requires `{ "confirm": true, "reason": "…" }` with a 10–500 character reason; it returns `202` with `{ "slug": "…", "status": "deleted", "purge_after": "RFC3339 UTC" }`. Disabled organizations deny member access; deleted organizations are purged after 30 days, while organization audit rows retain the slug snapshot.
 
 Server Admin account lifecycle endpoints are `DELETE /admins/{username}`, `POST /admins/{username}/disable`, and `POST /admins/{username}/enable`. Delete accepts no body and cannot remove the primary admin. Disable and enable require a JSON `reason` between 10 and 500 characters and return `username`, `status`, `changed`, and `active_sessions_revoked`. Disabling revokes all sessions and API tokens; enabling does not restore those credentials. An admin cannot disable their own account, and the last active admin cannot be disabled. Missing accounts return `404`, invalid state changes return `409`, and invalid reasons return `422`.
 
@@ -295,6 +314,8 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | GET | `/compliance/audit` | Read compliance audit events using `cursor`, `limit` (1–100), `event_type`, and RFC 3339 `from`/`to` filters; responses include actor, event, timestamp, source IP, and user-agent while omitting submitted event details |
 | POST | `/admins/invite` | Create a Server Admin invite; accepts `expires_at` (future RFC3339 UTC or `null`, defaulting to configured `server.users.registration.invite_expiration`) and `max_uses` (1–100, with explicit `0` for unlimited); returns the invite URL once |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
+| GET | `/{admin_username}/profile/security/sessions` | List the signed-in admin's active sessions with creation/last-seen timestamps, IP, user-agent, and a `current` flag |
+| DELETE | `/{admin_username}/profile/security/sessions/{id}` | Revoke one of the admin's own sessions other than the current browser session; writes `admin.session_revoked` |
 | POST | `/{admin_username}/profile/security/totp/recovery-keys` | Regenerate TOTP recovery keys after current-password and second-factor verification; returns the replacement keys once |
 | POST | `/{admin_username}/profile/security/recovery-keys/ack` | Accept `{"acknowledgement_id":"…","acknowledged":true}` and activate only the bound pending TOTP or passkey credential |
 | POST | `/{admin_username}/profile/password` | Change the signed-in admin's password; requires the current password and enabled MFA |
@@ -307,6 +328,8 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | POST | `/{admin_username}/notifications/{id}/read`, `/{admin_username}/notifications/read-all` | Mark one or all admin notifications as read |
 | DELETE | `/{admin_username}/notifications` | Clear the signed-in admin's notification-center records; audit events remain in the audit log |
 | GET/PATCH | `/{admin_username}/notifications/preferences` | Read or update admin notification preferences; security alerts remain enabled |
+
+The session list also appears on the no-JavaScript Admin security page. Its per-session POST form uses CSRF protection, accepts no fields, and redirects back to the security page after revocation.
 
 The browser notification WebSockets require the authenticated session and an
 `Origin` matching the request origin. API WebSockets authenticate with the

@@ -89,6 +89,39 @@ custom_domains:   true
 - IP/domain blocklists downloaded from configured sources and cached at `{data_dir}/security/blocklists/` — see PART 19
 - CVE/security feeds cached at `{data_dir}/security/cve/` — see PART 19
 
+### Page routes
+
+| Path | Method | Description |
+|------|--------|-------------|
+| `/server/federation` | GET | Browse public federation peers and shared announcements |
+| `/server/{admin_path}/federation` | GET | Manage federation peers and imported announcements |
+| `/server/{admin_path}/federation/peers` | POST | Add a federation peer from the admin form |
+| `/server/{admin_path}/federation/enabled` | POST | Update whether federation is enabled |
+| `/server/{admin_path}/federation/peer-action` | POST | Perform an action on a configured federation peer |
+| `/server/{admin_path}/federation/imported/purge` | POST | Purge imported federation announcements |
+| `/server/{admin_path}/billing/plans` | GET | Manage billing plans |
+| `/server/{admin_path}/billing/providers` | GET | Review configured billing providers |
+| `/server/{admin_path}/billing/invoices` | GET | Review and record billing invoices |
+| `/server/{admin_path}/billing/tax-rates` | GET | Manage billing tax rates |
+| `/server/{admin_path}/billing/webhooks` | GET | Review billing webhook deliveries |
+| `/server/{admin_path}/billing/accounts` | GET | Review billing accounts |
+| `/server/{admin_path}/billing/credit-notes` | GET | Review billing credit notes |
+| `/server/{admin_path}/billing/reports` | GET | View billing reports |
+| `/server/{admin_path}/billing/payment-attempts/unknown` | GET | Review unresolved billing payment attempts |
+| `/server/{admin_path}/billing/audit` | GET | Review billing audit history |
+| `/server/{admin_path}/billing/plans` | POST | Create a billing plan |
+| `/server/{admin_path}/billing/plans/{plan_id}` | POST | Update a billing plan |
+| `/server/{admin_path}/billing/plans/{plan_id}/deactivate` | POST | Deactivate a billing plan |
+| `/server/{admin_path}/billing/providers/{provider_id}/credentials` | POST | Update billing provider credentials |
+| `/server/{admin_path}/billing/providers/{provider_id}/test` | POST | Test a billing provider connection |
+| `/server/{admin_path}/billing/providers/{provider_id}/settings` | POST | Update billing provider settings |
+| `/server/{admin_path}/billing/invoices/{invoice_id}/payments` | POST | Record a manual invoice payment |
+| `/server/{admin_path}/billing/credit-notes` | POST | Create a billing credit note |
+| `/server/{admin_path}/billing/payment-attempts/{attempt_id}/resolution` | POST | Resolve an unknown billing payment attempt |
+| `/server/{admin_path}/billing/tax-providers/{provider_id}/credentials` | POST | Update tax provider credentials |
+| `/server/{admin_path}/billing/accounts/{account_id}/tax-id/verification` | POST | Update billing tax ID verification |
+| `/server/{admin_path}/billing/tax-rates` | POST | Create or update a billing tax rate |
+
 ### API routes
 
 - POST /api/{api_version}/server/auth/password/change-required: auth: restricted session cookie and matching `csrf_token` cookie / `X-CSRF-Token` header; purpose: complete a forced password change; request/response: `{ "new_password": "…" }`; applies password policy and history, rotates the web session cookie, and returns `{ "changed": true }`

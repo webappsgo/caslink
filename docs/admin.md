@@ -42,9 +42,9 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/updates` | Check for releases and configure `server.update` channel, scheduled installation, deferral, and CLI/agent minimum versions; settings are stored in `yaml.d/maintenance.yml` |
 | `/info` | Build and runtime information |
 | `/metrics` | Metrics status and configuration summary |
-| `/billing` | Billing plans, providers, invoices, tax settings, credits, payment attempts, reports, and billing audit |
+| `/billing/plans`, `/billing/providers`, `/billing/invoices`, `/billing/tax-rates`, `/billing/webhooks`, `/billing/accounts`, `/billing/credit-notes`, `/billing/reports`, `/billing/payment-attempts/unknown`, `/billing/audit` | Billing plans, providers, invoices, tax settings, payment attempts, reports, and audit |
 | `/security/auth` | Authentication policy and provider configuration |
-| `/security/auth/{type}` | OIDC, LDAP, or SAML provider administration |
+| `/security/auth/{oidc,ldap,saml}`, each with `/new` and `/{provider}` | OIDC, LDAP, or SAML provider administration |
 | `/security/tokens` | Admin API token management |
 | `/security/ratelimit` | Rate-limit settings |
 | `/security/firewall` | Firewall rules |
@@ -53,6 +53,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/security/locked-accounts` | Locked user accounts and admin unlock actions |
 | `/security/keypair` | Security-report OpenPGP key generation, rotation, publication, and retirement |
 | `/security/reports`, `/security/reports/{tracking_id}` | Security report triage and status |
+| `/security/thanks` | Manage public security researcher acknowledgments, including visibility and opted-in name or handle |
 | `/network/tor` | Tor availability and hidden-service status |
 | `/network/i2p` | I2P eepsite status and configuration |
 | `/network/geoip` | GeoIP configuration and status |
@@ -72,8 +73,8 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/orgs/invites`, `/orgs/create` | Organization invitations and creation controls |
 | `/orgs/{slug}/security/audit` | Server-admin view of an organization's audit events; each view is recorded in the server audit log |
 | `/moderation/users`, `/moderation/users/{id}` | Search and inspect users; profile email is masked, and detail shows the avatar, profile fields, active sessions, and no-JavaScript disable/enable controls |
+| `/moderation/orgs`, `/moderation/orgs/{slug}` | Review organization names, slugs, status, visibility, owner IDs, member counts, descriptions, and creation dates without exposing member email addresses |
 | `/nodes`, `/nodes/add`, `/nodes/{node}` | Cluster node status, registration, and per-node telemetry details |
-| `/help` | Admin help |
 
 Email delivery is enabled by a successful SMTP check at startup and after settings are saved. `auto` uses implicit TLS on port 465 and otherwise upgrades with STARTTLS when the relay advertises it; `starttls` requires the upgrade, `tls` always starts with TLS, and `none` sends without encryption. SMTP credentials are never sent unless TLS is active. The settings page stores shared values in `yaml.d/notifications.yml` and the password in `secrets.yml`.
 

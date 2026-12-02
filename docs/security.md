@@ -60,6 +60,8 @@ Use the human-readable [security overview](https://caslink.casapps.us/server/sec
 
 Security reports are encrypted before they are persisted. When the project OpenPGP key exists, report bodies use that key; otherwise the server uses AES-256-GCM. Researcher contact details are encrypted separately. A researcher may provide a public key to receive encrypted status updates, but a key is not required. Acknowledgments contain only the tracking ID and status URL, not report content.
 
+Researchers who opt into public credit appear on `/server/security/thanks`, ordered newest first. Administrators can manage visibility and the displayed name or handle at `/server/{admin_path}/security/thanks`; this does not change the researcher's original credit preference.
+
 ## OpenPGP key management
 
 Administrators manage the project security-report keypair in `/server/{admin_path}/security/keypair`. The private key is encrypted with a key derived from the installation secret and stored with owner-only permissions. The public key is available at `https://caslink.casapps.us/.well-known/pgp-key.asc` when publishing is enabled and a keypair exists; the `/server/security` overview reports its availability and fingerprint. Generation and rotation publish the public key to configured keyservers, with durable retries for temporary failures. Exporting the private key, rotating, or deleting it requires the administrator's password and a reason and is recorded in the audit log. Backups include the keypair and keyserver publication state so encrypted reports remain decryptable after restore.
