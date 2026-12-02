@@ -525,15 +525,22 @@ The admin notification settings page controls these server-wide email defaults a
 ```yaml
 server:
   geoip:
-    enabled: true
-    dir: ""              # defaults to {data_dir}/security/geoip
-    deny_countries: []   # ISO 3166-1 alpha-2 codes to block
-    allow_countries: []  # if set, only these countries can access
-    databases:
-      asn: true
-      country: true
-      city: true
+    deny_countries: []
+    allow_countries: []
+    unknown_behavior: allow
+    tor_behavior: allow
+    content_restrictions: {}
+    presets: {}
 ```
+
+GeoIP is always active; its database directory is fixed at
+`{data_dir}/security/geoip`. Four MMDB files are downloaded from the latest
+`sapics/ip-location-db` GitHub release and refreshed by the built-in weekly
+scheduler. A missing or stale database degrades GeoIP lookup and fails open;
+it does not disable authentication or stop the server. Country lists use
+uppercase ISO 3166-1 alpha-2 codes. If both lists are set,
+`allow_countries` takes precedence. Presets are operator-defined and never
+applied automatically.
 
 ### Security
 

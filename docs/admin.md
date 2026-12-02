@@ -27,13 +27,14 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/pages/{header,about,privacy,terms,footer}` | Edit sanitized operator content; About, Privacy, and Terms extend or override their built-in pages, and reset removes the branding entry |
 | `/pages/contact` | Configure the public report form, its recipient, CAPTCHA provider, and success message; send a test email |
 | `/privacy` | Configure data-sharing disclosures, consent banner text and position, cookie descriptions, retention, and third-party services; preview the selected consent message with `?preview=sold` or `?preview=unsold` |
-| `/compliance` | Review enabled standards, assessment findings, data requests, breach records, reports, and upcoming compliance events; change standard settings with CSRF-protected forms. Creating a breach immediately alerts active Server Admins using the incident's saved standards and notification deadline; the `Notify users` action snapshots eligible accounts once and records per-recipient delivery results, including late notices. Configure SMTP under `/email` |
+| `/compliance` | Review enabled standards, assessment findings, data requests, breach records, reports, and upcoming compliance events; change standard settings with CSRF-protected forms. Creating a breach immediately alerts active Server Admins using the incident's saved standards and notification deadline; the `Notify users` action snapshots eligible accounts once and records per-recipient delivery results, including late notices. Breach details link to an identity-redacted authority-report download at `/compliance/breaches/{breach_id}/report?authority={standard}&format=json|md`. Configure SMTP under `/email` |
 | `/tracking` | Select an analytics provider, configure its site ID and optional self-hosted URL, test a configured endpoint, and preview generated tags; analytics loads only after consent and is suppressed for Tor/I2P requests |
 | `/pages/help` | Help and documentation content |
 | `/ssl` | TLS configuration and certificate status |
 | `/scheduler` | Scheduled task status and actions |
 | `/email` | SMTP host, port, credentials, TLS mode, sender address/name, and test email |
-| `/email/templates` | Edit, preview, test, and reset the embedded email templates; custom overrides are stored under `{config_dir}/template/email/` |
+| `/email/templates` | List embedded email templates and their override state; custom overrides are stored under `{config_dir}/template/email/` |
+| `/email/templates/{name}` | Edit a template, preview unsaved content, or reset a custom override with typed confirmation |
 | `/notifications` | Configure notification-center retention (1–3650 days) and server-wide email event defaults; the matching Bearer API is `GET`/`PATCH /api/{api_version}/server/{admin_path}/notifications` |
 | `/logs`, `/logs/audit` | Application and audit logs |
 | `/backup` | Backup and restore actions |
@@ -99,7 +100,7 @@ The admin API exposes `GET` and `PATCH {api_base_path}/server/{admin_path}/track
 
 User-registration invites can be listed with `GET /users/invites`, created with `POST /users/invites`, inspected with `GET /users/invites/{id}`, and revoked with `DELETE /users/invites/{id}` beneath the admin API base. These endpoints require an admin-scoped bearer token. Creation accepts `{ "username": "…", "expires_at": "RFC3339 timestamp or null" }`, binds the one-use invite to that username, and returns the code once. The server-rendered `/users/invites` page provides the same username-bound, single-use invite flow.
 
-The admin API is rooted at `{api_base_path}/server/{admin_path}/` (default `{api_base_path}`: `/api/v1`). First-run `/setup/*` endpoints use the one-time setup token and setup session; the setup TOTP routes use the admin Bearer token issued during that active setup session. After setup, administrative endpoints require an `adm_` bearer token. Implemented endpoints cover user moderation and recovery-key regeneration, server settings and branding (including the `honor_sec_gpc` and `honor_dnt` privacy-signal options), page-content settings (`GET /pages`, `GET`/`PATCH /pages/contact`, plus `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, server information, scheduler tasks, maintenance, Tor and I2P status/configuration, custom-domain moderation, OIDC/LDAP/SAML provider management, locked-account and blocked-IP management, lockout and IP-block policy, OpenPGP security-report keys and reports, and the signed-in admin's profile, TOTP/passkeys, preferences, and notification preferences. A `usr_` or `org_` token cannot access these routes. The OpenAPI page lists exact request and response schemas.
+The admin API is rooted at `{api_base_path}/server/{admin_path}/` (default `{api_base_path}`: `/api/v1`). First-run `/setup/*` API endpoints require the one-time setup token as a Bearer credential on every request and do not create a setup session. No-JavaScript forms carry the token in a hidden field, including setup-scoped TOTP actions. After setup, administrative endpoints require an `adm_` bearer token. Implemented endpoints cover user moderation and recovery-key regeneration, server settings and branding (including the `honor_sec_gpc` and `honor_dnt` privacy-signal options), page-content settings (`GET /pages`, `GET`/`PATCH /pages/contact`, plus `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, server information, scheduler tasks, maintenance, Tor and I2P status/configuration, custom-domain moderation, OIDC/LDAP/SAML provider management, locked-account and blocked-IP management, lockout and IP-block policy, OpenPGP security-report keys and reports, and the signed-in admin's profile, TOTP/passkeys, preferences, and notification preferences. A `usr_` or `org_` token cannot access these routes. The OpenAPI page lists exact request and response schemas.
 
 Server Admin account lifecycle endpoints are `DELETE /admins/{username}`, `POST /admins/{username}/disable`, and `POST /admins/{username}/enable`. Delete accepts no body and cannot remove the primary admin. Disable and enable require a JSON `reason` between 10 and 500 characters and return `username`, `status`, `changed`, and `active_sessions_revoked`. Disabling revokes all sessions and API tokens; enabling does not restore those credentials. An admin cannot disable their own account, and the last active admin cannot be disabled. Missing accounts return `404`, invalid state changes return `409`, and invalid reasons return `422`.
 
@@ -117,6 +118,14 @@ Admin self-service pages live below `/server/{admin_path}/{admin_username}/`. Th
 ## Network settings
 
 The **Network** page shows listener addresses and ports, TLS state, trusted proxies, and Tor/I2P status. Admins can change the listener address and port or edit additional trusted proxy IPs, CIDRs, and hostnames. Listener changes require a server restart; trusted proxy changes apply immediately. The browser form works without JavaScript and accepts one trusted proxy per line. Bearer-authenticated clients can read and update the same settings at `{api_base_path}/server/{admin_path}/network` using GET and PATCH.
+
+## SSL and certificate renewal
+
+The SSL page edits the TLS listener and Let's Encrypt settings with a CSRF-protected form. It shows the active certificate source and expiry and provides a no-JavaScript renewal action. The page never displays private keys or DNS credentials. App-managed certificates can be renewed from the page or through `POST {api_base_path}/server/{admin_path}/ssl/renew`; system-managed and local certificates are not renewable by the app. Changing the TLS listener requires a restart.
+
+## Updates
+
+The Updates page selects the release channel, automatic-install policy, defer period, and minimum CLI/agent versions. It supports a manual check, typed `UPDATE` confirmation before applying a staged release, and per-admin dismissal of an available version. The corresponding bearer API is documented in [API](api.md#admin-api).
 
 ## I2P network settings
 

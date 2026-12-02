@@ -32,7 +32,14 @@ Server admins manage all custom domains at `/server/{admin_path}/domains` and `/
 
 ## GeoIP and blocklists
 
-The built-in scheduler updates the configured GeoIP database and security blocklists. GeoIP enriches click analytics and may inform security decisions; it must not be used as the sole access-control decision. The default GeoIP source is the project-configured `sapics/ip-location-db` dataset and does not require a MaxMind account.
+The built-in scheduler refreshes the four `sapics/ip-location-db` MMDB files
+from its latest GitHub release. GeoIP is always active and stores the databases
+under `{data_dir}/security/geoip`; it requires no MaxMind account. Country and
+content policies are configured on the GeoIP administration page. GeoIP may
+deny requests as one security layer, but never grants access or replaces
+authentication and authorization. Missing, stale, or failed lookups fail open
+for GeoIP while the rest of the security pipeline remains active. The city
+database uses DB-IP data and requires the attribution on the About page.
 
 ## Metrics
 
