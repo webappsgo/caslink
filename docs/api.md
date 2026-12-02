@@ -32,7 +32,9 @@ document for routes currently registered by this build; do not treat a route
 described below as available unless it appears there.
 
 - OpenAPI JSON: `/api/swagger` and `{api_base_path}/server/swagger`.
+- The OpenAPI `servers[0].url` is resolved for each request with the same validated public origin and base-path rules used by the application; an unresolved public origin omits the `servers` entry.
 - Browser API documentation: `/server/docs/swagger`.
+- OpenAPI descriptions and the Swagger page shell follow the active request language. Use `?lang=<supported-code>` for a response, or rely on the language cookie and `Accept-Language` fallback.
 - GraphQL console: `/server/docs/graphql`.
 - GraphQL query endpoints: `/api/graphql` and `{api_base_path}/server/graphql` accept public-data queries by POST or GET. GraphQL has no mutations and does not expose owner-, operator-, or token-gated data; use the authenticated REST routes for those reads and all writes.
 
@@ -40,7 +42,7 @@ Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok":
 
 ## Authentication
 
-Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when created and stored as SHA-256 hashes. `adm_` tokens are for server administration, `usr_` tokens for user operations, and `org_` tokens for organization-scoped access. A user token cannot access server-admin routes. Signed-in users can create and revoke tokens in the no-JavaScript page at `/server/preferences/tokens` or `/users/tokens`; bearer clients use `{api_base_path}/users/tokens`. Organization owners and admins manage organization tokens at `/orgs/{slug}/tokens`; the page supports `global`, `read-write`, and `read` scopes and Never, 7-day, 1-month, 6-month, 1-year, or custom-date expiry. The raw token is displayed once after creation.
+Send tokens in `Authorization: Bearer <token>`. Tokens are shown once when created and stored as SHA-256 hashes. `adm_` tokens are for server administration, `usr_` tokens for user operations, and `org_` tokens for organization-scoped access. A user token cannot access server-admin routes. Signed-in users can create and revoke tokens in the no-JavaScript page at `/server/preferences/tokens` or `/users/tokens`; bearer clients use `{api_base_path}/users/tokens` with `name`, optional `scope` (`global` by default, or `read-write`/`read`), and optional `expires_in_days`. Creation returns the one-time `token` and selected `scope` inside the standard response envelope. The user token pages expose the same three scope choices. Organization owners and admins manage organization tokens at `/orgs/{slug}/tokens`; the page supports `global`, `read-write`, and `read` scopes and Never, 7-day, 1-month, 6-month, 1-year, or custom-date expiry. The raw token is displayed once after creation.
 
 When a password is temporary or past its configured maximum age, password login creates a restricted web session instead of issuing a normal bearer token. The browser shows the forced-change form at `/server/auth/login`; submit `new_password` to `POST /server/auth/password/change-required`. API password login returns `must_change_password: true` and sets the restricted session cookie; submit the same JSON body to the API mirror without a CSRF token. Both flows enforce the configured policy and password history, update the password timestamp, clear the temporary-password state, and rotate the session cookie. Browser session cookies carry an HMAC-SHA256 signature backed by the cluster-shared `cookie_signing_key`; the key rotates every 90 days, and the previous key validates existing cookies for seven days.
 
@@ -144,6 +146,7 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | DELETE | `/security/passkeys/{passkey_id}` | Remove one of the signed-in user's passkeys |
 | GET/PATCH | `/notifications/preferences` | Read or update per-event notification preferences; required security events cannot be disabled |
 | GET | `/notifications` | List the user's notification center entries and unread count |
+| GET | `/notifications/ws` | Open an owner-scoped live notification WebSocket using the `usr_` bearer token |
 | POST | `/notifications/{notification_id}/read` | Mark one owned notification as read |
 | POST | `/notifications/read-all` | Mark all owned notifications as read |
 | DELETE | `/notifications` | Clear the signed-in user's notification-center records; audit events remain in the audit log |
@@ -171,7 +174,7 @@ The server-rendered `/orgs/{slug}/members` page provides member management and a
 
 `POST /{slug}/invites` accepts `{"email":"person@example.com","role":"member","expires_at":null}`; `role` defaults to `member`, and expiry defaults to `server.orgs.invites.expiration_days` (`7`). Explicit expiry must be a future UTC RFC3339 timestamp no more than 30 days away (the supported explicit durations are 1, 7, 14, or 30 days). Only an organization owner may issue an admin invitation. A successful response returns the invitation ID, normalized email, role, expiry timestamp, `status: "pending"`, and `delivery: "sent"`; it never returns the raw token or acceptance URL. If synchronous email delivery fails, no invitation is persisted and the API returns `503 INVITE_DELIVERY_UNAVAILABLE`. The emailed link opens `GET /orgs/invite/accept/{token}`, which validates the invitation and renders a confirmation page without consuming the token; a CSRF-protected `POST` to the same path atomically consumes it and creates membership. The authenticated account's verified email must match. Mismatch returns generic `403 INVITE_EMAIL_MISMATCH`; invalid, expired, revoked, or consumed tokens return the same generic `404`. Invalid email, role, or expiry returns `400`, duplicate pending invites return `409`, and an admin attempting to grant admin returns `403`.
 
-Organization owners and admins can view `/api/v1/orgs/{slug}/email` and submit a new address with `PUT` and `{"email":"…"}`. The read response is `200` with `{ "email", "verified", "pending_verification" }`; a successful change request sends a 48-hour one-time verification link and returns `202 { "status": "pending_verification" }`. The existing address remains active until verification. The no-JavaScript `/orgs/{slug}/email` form uses CSRF protection, and the verification link uses a non-consuming `GET` confirmation followed by a CSRF-protected `POST`. Invalid or expired links return a generic `404`. SMTP delivery failures return `503` and the API does not claim the change was accepted. The `org.email_changed` audit event is written after successful verification.
+Organization owners and admins can view `/api/v1/orgs/{slug}/email` and submit a new address with `PUT` and `{"email":"…"}`. The read response includes `email`, `verified`, and `pending_email`; a successful change request sends a 48-hour one-time verification link and returns `202 { "status": "pending_verification" }`. The existing address remains active until verification. The no-JavaScript `/orgs/{slug}/email` form uses CSRF protection, and the verification link uses a non-consuming `GET` confirmation followed by a CSRF-protected `POST`. Invalid or expired links return a generic `404`. SMTP delivery failures return `503` and the API does not claim the change was accepted. The `org.email_changed` audit event is written after successful verification. Organization notification preferences are available to owners and admins at `/api/v1/orgs/{slug}/email/preferences`; `GET` returns the saved preferences, while `PUT` requires all seven boolean fields and rejects unknown fields, including `security_alerts`. The server-rendered email page uses a CSRF-protected save form, treats omitted checkboxes as false, and keeps security alerts locked on.
 
 `GET /api/v1/orgs/{slug}/settings` returns `general`, `members`, and `your_permissions`. `members` includes the persisted `default_role`, `require_2fa`, `allow_invites`, and current `member_count`. `PATCH /api/v1/orgs/{slug}/settings` accepts the profile fields plus optional `default_role` (`member` or `admin`) and `require_2fa` (boolean). Server defaults initialize preferences for new organizations; existing organizations initialize preferences on first read.
 
@@ -300,9 +303,18 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | POST/DELETE | `/{admin_username}/profile/security/passkey/setup`, `/passkey/register`, `/passkey/{passkey_id}` | Enroll or remove a passkey; every registration returns one-time recovery keys plus an acknowledgement ID |
 | GET/PATCH | `/{admin_username}/preferences` | Read or update the signed-in admin's display preferences |
 | GET | `/{admin_username}/notifications` | Read the signed-in admin's notifications; `?unread=true` filters to unread entries |
+| GET | `/{admin_username}/notifications/ws` | Open an owner-scoped live notification WebSocket using the admin bearer token |
 | POST | `/{admin_username}/notifications/{id}/read`, `/{admin_username}/notifications/read-all` | Mark one or all admin notifications as read |
 | DELETE | `/{admin_username}/notifications` | Clear the signed-in admin's notification-center records; audit events remain in the audit log |
 | GET/PATCH | `/{admin_username}/notifications/preferences` | Read or update admin notification preferences; security alerts remain enabled |
+
+The browser notification WebSockets require the authenticated session and an
+`Origin` matching the request origin. API WebSockets authenticate with the
+corresponding bearer token. Connections send JSON text frames for notifications,
+unread counts, and 25-second pings; clients send `read`, `read_all`, and `pong`
+frames. Frames are limited to 64 KiB, each account may hold five connections,
+and a connection without a pong for 60 seconds is closed. Browser notification
+pages remain available as the polling fallback.
 
 The admin route's exact base is intentionally not exposed by autodiscovery. See [Admin Panel](admin.md) for the corresponding browser pages and [Security](security.md) for the authentication and reporting model.
 

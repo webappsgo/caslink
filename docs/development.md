@@ -41,12 +41,12 @@ Go builds and tests run in Docker containers. Never run project binaries directl
 make test                 # Linters, vulnerability scan, unit tests, coverage, and binary checks
 tests/run_tests.sh        # Docker-based binary and integration suite
 tests/incus.sh            # Explicit full service-lifecycle suite
-make build                # Build the local server binary before browser testing
-tests/e2e.sh              # On-demand browser checks: SSR, no-JS, and full-JS tiers
+make test-e2e             # On-demand browser checks: SSR, no-JS, and full-JS tiers
 ```
 
-The browser suite is a developer-invoked beta check, not part of `make test` or a
-required CI check. It starts an isolated test network with the app and a
+The separate `make test-e2e` target builds the local binaries and runs the
+browser suite. It is an on-demand developer beta check, not part of `make test`
+or a required CI check. It starts an isolated test network with the app and a
 headless Chromium sidecar, checks user flows and page conformance, and removes
 the containers on exit. On failure, redacted server logs and browser artifacts
 are retained in the project-scoped system temporary directory printed by the
