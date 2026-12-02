@@ -4,12 +4,12 @@ Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages.
 
 ## Documentation and response format
 
-This reference describes the intended API surface, but implementation is not
-complete. The current route-contract check still reports required routes that
-are not mounted. In particular, admin role assignment, organization moderation,
-blocklist management, cluster identity settings, SSL and rate-limit settings,
-compliance report and breach workflows and SAML metadata and certificate
-management remain incomplete. User consent GET/PATCH/import and password,
+This reference describes the API surface; implementation is not yet complete.
+The current route-contract check reports required routes that are not mounted,
+including moderated-user deletion, blocklist source deletion, compliance report
+and breach workflows, SAML metadata, SSL settings, and rate-limit settings.
+Cluster identity settings also remain incomplete. Do not treat a route described
+below as available unless it is registered by the running build. User consent GET/PATCH/import and password,
 TOTP, recovery-key, and passkey reauthentication are mounted. Personal-data
 requests use encrypted mode-0600 export files and scheduler-driven export,
 deletion, and retention workers. Deletion removes user-owned database rows in
@@ -251,7 +251,7 @@ account ownership rules.
 
 ## Admin API
 
-Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. `POST /users` creates a passwordless pending account and returns a one-time activation URL only when synchronous SMTP delivery is unavailable; duplicate usernames or emails return `409`. Browser activation uses `GET` and `POST /server/auth/activate/{token}`; bearer API activation uses `GET` and `POST /api/{api_version}/server/auth/activate/{token}`. Both validate without consuming on GET, then atomically set the password and consume the token on POST. Other users are managed under `/moderation/users/{id}` with GET, PATCH, and DELETE; POST `/moderation/users/{id}/disable` and `/enable` control account access. User-invite listing, creation, detail, and revocation use `GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`. Invite creation accepts an admin-selected username and optional future RFC3339 UTC expiry; omitted or `null` expiry uses `server.users.registration.invite_expiration`, binds the code to that username, and returns a single-use code once. The Server Admin invite API uses the same configured default when expiry is omitted or `null`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
+Administrative paths are beneath `{api_base_path}/server/{admin_path}`. First-run `/setup/*` endpoints use the one-time setup token and setup session; after setup, administrative endpoints require an `adm_` token. `{admin_path}` is configured locally and is deliberately not disclosed by autodiscovery. `POST /users` creates a passwordless pending account and returns a one-time activation URL only when synchronous SMTP delivery is unavailable; duplicate usernames or emails return `409`. Browser activation uses `GET` and `POST /server/auth/activate/{token}`; bearer API activation uses `GET` and `POST /api/{api_version}/server/auth/activate/{token}`. Both validate without consuming on GET, then atomically set the password and consume the token on POST. Other users are moderated under `/moderation/users/{id}`. `GET` reads masked details; `PATCH` is not supported. `POST /moderation/users/{id}/disable` and `/enable` control access. Bodyless `POST /moderation/users/{id}/sessions/revoke` ends all active sessions and returns the count in the standard success envelope. `PUT /moderation/users/{id}/role` assigns an existing role using `{ "role": "name" }`; both actions append audit events. Deletion awaits resolution of conflicting confirmation and retention rules in AI.md. User-invite listing, creation, detail, and revocation use `GET`/`POST /users/invites`, `GET /users/invites/{id}`, and `DELETE /users/invites/{id}`. Invite creation accepts an admin-selected username and optional future RFC3339 UTC expiry; omitted or `null` expiry uses `server.users.registration.invite_expiration`, binds the code to that username, and returns a single-use code once. The Server Admin invite API uses the same configured default when expiry is omitted or `null`. The API also includes server settings, branding, public page content (`GET /pages`, `GET`/`PATCH /pages/contact`, and `GET`/`PATCH /pages/{header,about,privacy,terms,footer}`), help content, info, and maintenance; scheduler tasks and history; custom-domain moderation; and OIDC, LDAP, and SAML provider management. The OpenAPI document lists the exact method, schema, and permissions for each endpoint.
 
 Organization moderation is available when `server.orgs.enabled` is true. `GET /moderation/orgs` accepts an opaque `cursor`, `limit` from 1 to 100, `status` (`active`, `disabled`, or `deleted`), and case-insensitive prefix `q`; it returns `items` and `next_cursor` without member email or private profile data. `GET /moderation/orgs/{slug}` returns aggregate organization details and member count. `POST /moderation/orgs/{slug}/disable` and `/enable` accept an empty body, are idempotent, and return `{ "slug": "…", "status": "disabled|active" }`. `DELETE /moderation/orgs/{slug}` requires `{ "confirm": true, "reason": "…" }` with a 10–500 character reason; it returns `202` with `{ "slug": "…", "status": "deleted", "purge_after": "RFC3339 UTC" }`. Disabled organizations deny member access; deleted organizations are purged after 30 days, while organization audit rows retain the slug snapshot.
 
@@ -267,7 +267,9 @@ Custom-domain administration includes `GET /domains` and `GET /domains/{domain}`
 
 Email templates are managed at `/server/{admin_path}/email/templates`. The API supports `GET /email/templates` and `GET /email/templates/{name}` to read defaults or custom overrides, `PUT /email/templates/{name}` to save an override, `POST /email/templates/{name}/preview` to render sample data, and `POST /email/templates/{name}/reset` to remove an override. Custom templates are stored under `{config_dir}/template/email/`; embedded defaults remain available when no override exists. Saving validates variables and account-email requirements. Sending a test requires working SMTP and is audited.
 
-`POST /email/test` accepts an empty body and sends a `[TEST]` message to the authenticated administrator's email address. Success returns `200` with `{ "sent": true }`; a missing administrator email returns `422`, and SMTP delivery failures return `502`. Failures do not expose SMTP details in the API response.
+`GET /email` returns nested `smtp` and `from` settings plus computed `available` and `password_configured` flags; it never returns the SMTP password. `PATCH /email` accepts partial `smtp` (`host`, `port`, `username`, `tls`, `password`) and `from` (`name`, `email`) objects. Empty or omitted passwords preserve the stored secret, a non-empty password replaces it, and `null` clears it. Unknown fields and invalid values return `422` without applying settings; malformed JSON returns `400`. Errors use `{ "ok": false, "error": "CODE", "message": "…", "details": null }`. SMTP credentials are stored only in `secrets.yml`.
+
+`POST /email/test` accepts an optional `{ "recipient": "…" }`; without one it uses the authenticated administrator's notification email, then primary email. If neither exists it returns `422 RECIPIENT_REQUIRED`. Success returns `202` with `{ "queued": true, "recipient": "masked" }`; delivery failures return `502 EMAIL_DELIVERY_FAILED` with a sanitized message. Responses never expose server credentials or SMTP response text.
 
 Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The audit log is append-only; truncation returns `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
 
@@ -302,13 +304,21 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | DELETE | `/security/locked-accounts/{kind}/{id}` | Unlock an account by `kind` (`user` or `admin`) and account ID |
 | GET/POST | `/security/blocked-ips` | List IP blocks or add a manual block |
 | GET/DELETE | `/security/blocked-ips/{ip}` | Read or remove an IP block |
-| DELETE | `/security/blocked-ips/expired` | Remove expired blocks |
+| DELETE | `/security/blocked-ips/expired` | Purge only expired, unreleased temporary blocks |
 | GET/POST | `/security/allowlist` | List trusted IP/CIDR entries or add one with an optional description; addresses normalize to `/32` or `/128`, broad prefixes are rejected, and duplicate normalized entries return `409` |
 | DELETE | `/security/allowlist/{id}` | Remove an entry by the unpadded base64url ID of its normalized CIDR |
 | GET | `/security/allowlist/check/{ip}` | Check whether an IP is allowlisted |
 | GET | `/security/tokens` | List only the authenticated administrator's token metadata; plaintext and other admins' records are never returned |
 | DELETE | `/security/tokens/{id}` | Revoke one of the authenticated administrator's tokens; unknown and foreign IDs both return `404` |
 | POST | `/security/tokens/{id}/rotate` | Replace an owned token while preserving name, scope, and expiry; plaintext is returned once |
+
+IP-block deletion marks a block as released and retains its history. The
+`GET /security/blocked-ips` response includes `released_at` when a block has
+been manually released or has expired. The `security_cleanup` scheduler task
+removes released or expired non-permanent history after
+`server.security.ip_blocks.history_retention_days` (default 90 days, range
+1–3650); active and permanent blocks are retained. The explicit expired-block
+purge removes only unreleased temporary blocks whose expiry has passed.
 | GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
 | PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
 | GET | `/compliance/audit` | Read compliance audit events using `cursor`, `limit` (1–100), `event_type`, and RFC 3339 `from`/`to` filters; responses include actor, event, timestamp, source IP, and user-agent while omitting submitted event details |

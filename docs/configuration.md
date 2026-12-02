@@ -378,13 +378,29 @@ files are created:
 ```yaml
 server:
   rate_limit:
-    enabled: true
-    requests: 120              # requests per window
-    window: 60                 # window size in seconds
-    burst: 10                  # burst allowance above the base rate
-    login_max_attempts: 5      # max login failures per 15 minutes
-    password_reset_max_attempts: 3
+    read: { requests: 120, window: 60 }
+    write: { requests: 10, window: 60 }
+    health: { requests: 120, window: 60 }
+    strict: { requests: 10, window: 900 }
+    auth_failures:
+      requests: 5
+      window: 900
+      prefix_requests: 20
+      global_requests: 1000
+    file_upload: { requests: 10, window: 3600 }
+    global_burst: 240
+    auth:
+      login: { requests: 5, window: 900 }
+      password_reset: { requests: 3, window: 3600 }
+      registration: { requests: 5, window: 3600 }
 ```
+
+The always-on nested policy above is the AI.md target schema. The current
+implementation is incomplete: it still uses selected legacy IP/path buckets
+and does not yet apply these class budgets, per-token identity, or durable
+counter flushing. Existing limiter denials use HTTP 429 with a canonical
+`RATE_LIMITED` error and the wait in the `Retry-After` header. See the project
+implementation backlog for the remaining work.
 
 ### Session
 
@@ -545,6 +561,18 @@ for password length, complexity, expiry, and history.
 the configured limit for Server Admin, user, and organization API tokens.
 `rotation_reminder` marks Server Admin tokens in the token list when their age
 reaches the configured duration.
+
+IP-block history retention belongs in `yaml.d/security.yml`. The setting
+defaults to 90 days and accepts values from 1 through 3650; active blocks and
+permanent blocks are retained.
+
+```yaml
+# yaml.d/security.yml
+server:
+  security:
+    ip_blocks:
+      history_retention_days: 90
+```
 
 ### Compliance
 
