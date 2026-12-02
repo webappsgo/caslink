@@ -38,6 +38,24 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 | `--maintenance CMD` | — | Offline maintenance: `backup [file]`, `restore <file>`, `update [cmd]`, `mode <mode>`, `setup` |
 | `--update CMD` | — | Update operations: `check`, `yes`, `branch stable\|beta\|devel` |
 
+## Terminal output
+
+The server stores terminal preferences at the top level of `server.yml`:
+
+```yaml
+output:
+  color: auto
+  # Optional; explicit true/false overrides NO_COLOR on a non-dumb TTY.
+  emoji: false
+```
+
+The CLI stores the same preferences in the `output` section of `cli.yml`.
+`CASLINK_OUTPUT_COLOR` accepts `auto`, `yes`, or `no`; `CASLINK_OUTPUT_EMOJI`
+accepts a boolean. These environment variables apply to the server and CLI.
+Color and emoji output require a TTY. `TERM=dumb` disables configured color
+and all emoji; on a TTY, `--color=yes` can override that restriction for ANSI
+color only.
+
 ## Disaster-Recovery Restore Limits
 
 Restore limits belong in `yaml.d/maintenance.yml` under `server.restore`:
@@ -134,28 +152,21 @@ bearer token.
 ## Environment Variables
 
 Environment variables are read only for the settings listed here. Settings
-that support a `CASLINK_` alias check that alias before the unprefixed name;
-startup mode selection checks `MODE` before `CASLINK_MODE`. Directory and
-first-run variables use the exact names shown. CLI flags take precedence where
-the corresponding flag is supported.
+and precedence follow the individual entries below. Directory and first-run
+variables use the exact names shown. CLI flags take precedence where the
+corresponding flag is supported.
 
 ### Server
 
 | Variable | Example | Description |
 |----------|---------|-------------|
 | `MODE` | `production` | Application mode: `production`, `development`, or explicit `debug`; aliases include `dev`, `devel`, and `prod` |
-| `APP_ENV`, `ENV`, `ENVIRONMENT` | `development` | Compatibility aliases checked after `MODE` and `CASLINK_MODE` |
 | `DEBUG` | `true` | Enable debug mode when set to a truthy value |
 | `PORT` | `8080` or `8080,8443` | Listen on one port or HTTP,HTTPS ports |
 | `LISTEN` | `0.0.0.0` | Listen address |
 | `DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
-| `FQDN` | `example.com` | Reference-only hostname stored for the operator; it does not select the public hostname |
-| `CASLINK_MODE` | `production` | Application mode alias; `MODE` takes precedence if both are set |
-| `CASLINK_DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
-| `CASLINK_FQDN` | — | Reference-only hostname stored for the operator; it is not used to build public URLs |
-| `CASLINK_APP_NAME` | `Caslink` | Branding title |
-| `CASLINK_APP_DESCRIPTION` | `URL shortener` | Branding description |
-| `CASLINK_OUTPUT_COLOR` | `auto` | Server console color preference: `auto`, `yes`, or `no`; applies only to development request logs on a TTY |
+| `CASLINK_OUTPUT_COLOR` | `auto` | Server and CLI color preference: `auto`, `yes`, or `no`; applies only on a TTY |
+| `CASLINK_OUTPUT_EMOJI` | `false` | Server and CLI emoji preference; accepts a boolean and applies only on a non-dumb TTY |
 | `I2P_ENABLED` | `true` | Override the configured I2P eepsite state |
 | `NO_COLOR` | `1` | Disable automatic terminal colors when non-empty |
 | `TERM` | `dumb` | Terminal type; `dumb` disables configured colors and emoji output |
@@ -163,10 +174,9 @@ the corresponding flag is supported.
 
 ### Admin
 
-| Variable | Example | Description |
-|----------|---------|-------------|
-| `CASLINK_ADMIN_EMAIL` | `admin@{runtime-hostname}` | Admin contact email |
-| `CASLINK_ADMIN_PATH` | `administration` | Admin panel URL segment (`/server/{path}/`) |
+Set the admin contact address with `server.contact.admin.email` and the admin
+UI segment with `server.admin_path` in the configuration files. These settings
+are not environment-variable overrides.
 
 ### Paths
 
@@ -179,7 +189,8 @@ the corresponding flag is supported.
 | `BACKUP_DIR` | `/var/backups/webappsgo/caslink` | Backup directory; overridden by `--backup` |
 | `PID_FILE` | `/run/caslink.pid` | PID file path; overridden by `--pid` |
 
-The YAML keys are `server.contact.admin.email` for the contact address and `server.admin_path` for the admin UI segment. The latter defaults to `administration`; reserved route names and invalid values fall back to that default.
+The `server.admin_path` setting defaults to `administration`; reserved route
+names and invalid values fall back to that default.
 
 ### URL path prefix
 
@@ -214,19 +225,14 @@ every startup; it does not select the database driver.
 
 ### TLS / Let's Encrypt
 
-| Variable | Example | Description |
-|----------|---------|-------------|
-| `CASLINK_SSL_ENABLED` | `true` | Enable TLS |
-| `CASLINK_LE_ENABLED` | `true` | Enable Let's Encrypt |
-| `CASLINK_LE_EMAIL` | Empty | ACME account email |
-| `CASLINK_LE_CHALLENGE` | `http-01` | ACME challenge mode |
-| `CASLINK_LE_STAGING` | `false` | Use LE staging CA (for testing) |
+Configure TLS and Let's Encrypt under `server.ssl` in the configuration files.
+No environment-variable overrides are defined for these settings.
 
 ### Email / SMTP
 
 | Variable | Example | Description |
 |----------|---------|-------------|
-| `SMTP_HOST` | Empty | SMTP server host (also `CASLINK_SMTP_HOST`) |
+| `SMTP_HOST` | Empty | SMTP server host |
 | `SMTP_PORT` | `587` | SMTP server port |
 | `SMTP_USERNAME` | `user` | SMTP auth username |
 | `SMTP_PASSWORD` | `pass` | SMTP auth password |
@@ -236,16 +242,10 @@ every startup; it does not select the database driver.
 
 ### Features & Limits
 
-| Variable | Example | Description |
-|----------|---------|-------------|
-| `CASLINK_MIN_RANDOM_LENGTH` | `6` | Minimum random short-code length |
-| `CASLINK_RATE_LIMIT_ENABLED` | `true` | Enable rate limiting |
-| `CASLINK_RATE_LIMIT_REQUESTS` | `120` | Request count used by the configured rate-limit window |
-| `CASLINK_GEOIP_ENABLED` | `true` | Enable GeoIP lookups |
-| `CASLINK_ANALYTICS_ENABLED` | `true` | Enable click analytics |
-| `CASLINK_ANONYMIZE_IPS` | `true` | Anonymize IPs in analytics |
-| `METRICS_ENABLED` | `true` | Enable metrics endpoints |
-| `CASLINK_METRICS_ENABLED` | `true` | Enable metrics endpoints |
+Configure feature and limit settings in their owning configuration sections,
+such as `server.rate_limit`, `server.geoip`, `server.metrics`, and
+`caslink.url`. No environment-variable overrides are defined for these
+settings.
 
 Federation has no environment-variable override. Its default is disabled. When enabled, peers and publications are stored in the users database and the signing identity is stored at `{data_dir}/federation/ed25519.key` with owner-only permissions.
 
@@ -629,12 +629,24 @@ server:
       permissions:
         admin: [read, write, delete, moderate]
         user: [read]
+  orgs:
+    enabled: true
+    creation:
+      mode: open
+    max_per_user: 5
+    roles: [owner, admin, member]
+    invites:
+      expiration_days: 7
+    tokens:
+      expiration_days: 90
+      max_expiry_days: 365
+    profile:
+      default_visibility: public
+    members:
+      default_role: member
+      require_2fa: false
+      allow_invites: true
   features:
-    organizations:
-      enabled: true
-      allow_creation: true
-      max_per_user: 5
-      roles: [owner, admin, member]
     custom_domains:
       enabled: true
       max_domains_per_user: 5

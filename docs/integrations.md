@@ -16,7 +16,7 @@ Built-in adapters support generic JSON, Discord, Slack, Mattermost, Telegram, Pu
 
 ## API discovery and documentation
 
-Clients can request `GET /api/autodiscover` before selecting an API version. It returns server connection information and enabled capabilities. OpenAPI JSON is served at `/api/swagger` and at `{api_base_path}/server/swagger` (default `{api_base_path}`: `/api/v1`). The browser documentation is at `/server/docs/swagger`. The GraphQL console and endpoint are at `/server/docs/graphql`; GraphQL queries are accepted by POST and query-only GET requests at `/api/graphql` and `{api_base_path}/server/graphql`.
+Clients can request `GET /api/autodiscover` before selecting an API version. It returns server connection information and enabled capabilities. OpenAPI JSON is served at `/api/swagger` and at `{api_base_path}/server/swagger` (default `{api_base_path}`: `/api/v1`). The browser documentation is at `/server/docs/swagger`. The GraphQL console and endpoint are at `/server/docs/graphql`; `/api/graphql` and `{api_base_path}/server/graphql` accept public-data queries over POST and GET. GraphQL has no mutations or token-gated reads; use REST for authenticated reads and writes.
 
 The API base path is configurable. See [API Reference](api.md) for authentication and route families.
 
