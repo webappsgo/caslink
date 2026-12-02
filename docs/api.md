@@ -6,10 +6,10 @@ Caslink provides a JSON REST API, a GraphQL endpoint, and server-rendered pages.
 
 This reference describes the API surface; implementation is not yet complete.
 The current route-contract check reports required routes that are not mounted,
-including moderated-user deletion, blocklist source deletion, compliance report
-and breach workflows, SAML metadata, SSL settings, and rate-limit settings.
-Cluster identity settings also remain incomplete. Do not treat a route described
-below as available unless it is registered by the running build. User consent GET/PATCH/import and password,
+including moderated-user deletion, SAML metadata, SSL settings, and rate-limit
+settings. Cluster identity
+settings also remain incomplete. Do not treat a route described below as
+available unless it is registered by the running build. User consent GET/PATCH/import and password,
 TOTP, recovery-key, and passkey reauthentication are mounted. Personal-data
 requests use encrypted mode-0600 export files and scheduler-driven export,
 deletion, and retention workers. Deletion removes user-owned database rows in
@@ -41,7 +41,7 @@ described below as available unless it appears there.
 - GraphQL console: `/server/docs/graphql`.
 - GraphQL query endpoints: `/api/graphql` and `{api_base_path}/server/graphql` accept public-data queries by POST or GET. GraphQL has no mutations and does not expose owner-, operator-, or token-gated data; use the authenticated REST routes for those reads and all writes.
 
-Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. JSON responses use two-space indentation and exactly one trailing newline. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. CSRF applies only to state-changing frontend forms; backend API routes never issue or validate CSRF tokens and use route-specific authentication. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes.
+Successful JSON responses use `{ "ok": true, "data": ... }`. Errors use `{ "ok": false, "error": "CODE", "message": "..." }`. JSON responses use two-space indentation and exactly one trailing newline. Frontend routes negotiate HTML or plain text; API routes negotiate JSON or plain text. CSRF applies only to state-changing frontend forms; backend API routes never issue or validate CSRF tokens and use route-specific authentication. Health fields such as `status`, `features`, and `checks` are inside `data` on API routes. Health `checks` also contains one `blocklist_{id}` key per configured source; stale or unavailable blocklist data changes overall status to `degraded` while the service remains available.
 
 ## Authentication
 
@@ -263,7 +263,7 @@ Cluster administration includes `GET /nodes`, which returns a `nodes` array with
 
 Web settings are available through `GET`/`PATCH /web`; robots.txt and security.txt settings use `GET`/`PATCH /web/robots` and `/web/security`, with read-only previews at `/web/robots/preview` and `/web/security/preview`. `GET`/`PATCH /web/well-known` lists supported entries and updates the security.txt contact/expiry values; `GET /web/well-known/preview/{name}` renders an implemented entry using the current request URL context. These routes require the same admin bearer token as the other server-admin APIs. The matching server-rendered pages are `/server/{admin_path}/web`, `/web/robots`, `/web/security`, and `/web/well-known`.
 
-Custom-domain administration includes `GET /domains` and `GET /domains/{domain}`, `POST /domains/{domain}/suspend`, `/unsuspend`, and `/ssl/renew`, and `DELETE /domains/{domain}`. The matching server-rendered management page is `/server/{admin_path}/domains`.
+Custom-domain administration includes `GET /domains` and `GET /domains/{domain}`, `POST /domains/{domain}/suspend`, `/unsuspend`, and `/ssl/renew`, and `DELETE /domains/{domain}`. The server-rendered list and detail pages are `/server/{admin_path}/domains` and `/server/{admin_path}/domains/{domain}`. Suspend, unsuspend, and force-delete are CSRF-protected POST forms; force-delete requires `confirm` to exactly match the domain name.
 
 Email templates are managed at `/server/{admin_path}/email/templates`. The API supports `GET /email/templates` and `GET /email/templates/{name}` to read defaults or custom overrides, `PUT /email/templates/{name}` to save an override, `POST /email/templates/{name}/preview` to render sample data, and `POST /email/templates/{name}/reset` to remove an override. Custom templates are stored under `{config_dir}/template/email/`; embedded defaults remain available when no override exists. Saving validates variables and account-email requirements. Sending a test requires working SMTP and is audited.
 
@@ -271,11 +271,33 @@ Email templates are managed at `/server/{admin_path}/email/templates`. The API s
 
 `POST /email/test` accepts an optional `{ "recipient": "…" }`; without one it uses the authenticated administrator's notification email, then primary email. If neither exists it returns `422 RECIPIENT_REQUIRED`. Success returns `202` with `{ "queued": true, "recipient": "masked" }`; delivery failures return `502 EMAIL_DELIVERY_FAILED` with a sanitized message. Responses never expose server credentials or SMTP response text.
 
-Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The audit log is append-only; truncation returns `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
+Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries; `page` and `limit`, capped at 100), `GET /logs/{type}/download`, and `DELETE /logs/{type}` (truncate). The server-rendered log page clears a log with `POST /server/{admin_path}/logs/{type}/clear` and `confirm=CLEAR`. The audit log is append-only; both browser and API clear attempts return `403 FORBIDDEN`. The audit viewer at `/server/{admin_path}/logs/audit` supports filters and JSON/CSV export from the authoritative `audit.log` file.
 
 Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Every archive contains all `app_secrets` rows in `app_secrets.json`, including previous-key grace rows. Restore rejects archives missing the installation, cookie-signing, or CSRF secret; it replaces rows in SQLite and seeds only an empty remote `app_secrets` table. Deleting a full backup that is the base of a retained incremental returns `409 BACKUP_BASE_IN_USE` and records the dependent incremental names; delete the incremental first. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require the archive `password` and a separate `scheduled_backup_password`, which becomes the encrypted-at-rest password for future scheduled backups. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
 
 `POST /restart` requests a server restart and returns `202` with `{ "status": "restarting" }`; the restart runs after the response is sent.
+
+### Blocklist management
+
+Blocklist administration is available at
+`{api_base_path}/server/{admin_path}/network/blocklists` and requires a
+Server Admin. `GET` returns settings, aggregate rule counts, the current
+UTC-day blocked-request count, and source status. `PATCH` accepts partial
+settings fields: `enabled`, `auto_update`, `action` (`reject` or `drop`),
+`reject_message` (up to 512 UTF-8 bytes), and `log_blocked`.
+
+Sources can be added with `POST /network/blocklists/sources` using
+`{ "name", "type", "url", "format", "enabled" }`; `format` defaults to
+`auto` and `enabled` defaults to `true`. `PATCH` and `DELETE`
+`/network/blocklists/sources/{name}` update or remove an extra source. The
+reserved built-in source cannot be modified or removed. Feed URLs must use
+HTTPS and resolve only to public IP addresses. `POST /network/blocklists/update`
+updates all enabled sources, while `POST /network/blocklists/update/{name}`
+updates one source; both accept an optional `{ "force": true }`. The check and
+statistics endpoints are `GET /network/blocklists/check/{ip}` and
+`GET /network/blocklists/stats`. Write requests reject unknown JSON fields and
+oversized bodies; update fetch failures are reported per source with a stable
+`error_code` and a sanitized `message`.
 
 ## Contact, preferences, and security reporting
 
@@ -300,7 +322,7 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | Method | Path | Purpose |
 |---|---|---|
 | GET/PATCH | `/security/settings` or `/security/auth` | Read or update account lockout and automatic IP-block policy |
-| GET | `/security/locked-accounts` | List currently locked user accounts |
+| GET | `/security/locked-accounts` | List locked user and Server Admin accounts with `kind`, account `id`, and `locked_until` |
 | DELETE | `/security/locked-accounts/{kind}/{id}` | Unlock an account by `kind` (`user` or `admin`) and account ID |
 | GET/POST | `/security/blocked-ips` | List IP blocks or add a manual block |
 | GET/DELETE | `/security/blocked-ips/{ip}` | Read or remove an IP block |
@@ -321,6 +343,12 @@ removes released or expired non-permanent history after
 purge removes only unreleased temporary blocks whose expiry has passed.
 | GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
 | PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
+| GET/POST | `/compliance/breaches` | List breach records or create a breach with RFC 3339 UTC timestamps, severity, type, summary, description, affected-data categories/count, detection method, and optional containment; creation returns `201` with an opaque ID and `detected` status |
+| GET/PATCH | `/compliance/breaches/{breach_id}` | Read a breach and its timeline, or update its status/containment; status can move forward only, and unknown IDs return `404` |
+| POST | `/compliance/breaches/{breach_id}/{action}` | Run `investigate`, `contain`, `notify`, or `resolve`; `notify` snapshots eligible users once per breach, sends the embedded compliance-aware notice, stores queued/sent/failed delivery state, and returns no recipient identities |
+| GET | `/compliance/breaches/{breach_id}/affected` | Return affected-count/category estimates and queued/sent/failed notification totals without user identities |
+| GET | `/compliance/breaches/{breach_id}/timeline` | Return the breach event timeline |
+| GET | `/compliance/breaches/{breach_id}/report` | Return a breach report snapshot with affected aggregates |
 | GET | `/compliance/audit` | Read compliance audit events using `cursor`, `limit` (1–100), `event_type`, and RFC 3339 `from`/`to` filters; responses include actor, event, timestamp, source IP, and user-agent while omitting submitted event details |
 | POST | `/admins/invite` | Create a Server Admin invite; accepts `expires_at` (future RFC3339 UTC or `null`, defaulting to configured `server.users.registration.invite_expiration`) and `max_uses` (1–100, with explicit `0` for unlimited); returns the invite URL once |
 | GET | `/{admin_username}/profile/security` | Read the signed-in admin's TOTP, passkey, and recovery-key state |
@@ -331,7 +359,9 @@ purge removes only unreleased temporary blocks whose expiry has passed.
 | POST | `/{admin_username}/profile/password` | Change the signed-in admin's password; requires the current password and enabled MFA |
 | GET/POST | `/{admin_username}/profile/token` | List masked tokens or rotate them; the new token is returned once |
 | POST | `/{admin_username}/profile/security/totp/setup`, `/totp/verify`, `/totp/disable` | Stage TOTP, verify its code and return one-time recovery keys plus an acknowledgement ID, or disable TOTP |
-| POST/DELETE | `/{admin_username}/profile/security/passkey/setup`, `/passkey/register`, `/passkey/{passkey_id}` | Enroll or remove a passkey; every registration returns one-time recovery keys plus an acknowledgement ID |
+| POST | `/{admin_username}/profile/security/passkey/setup`, `/passkey/register` | Enroll a passkey; registration returns one-time recovery keys plus an acknowledgement ID |
+| PATCH | `/{admin_username}/profile/security/passkey/{passkey_id}` | Rename one of the signed-in admin's passkeys with `{"name":"…"}`; names must contain 1–80 characters |
+| DELETE | `/{admin_username}/profile/security/passkey/{passkey_id}` | Remove one of the signed-in admin's passkeys |
 | GET/PATCH | `/{admin_username}/preferences` | Read or update the signed-in admin's display preferences |
 | GET | `/{admin_username}/notifications` | Read the signed-in admin's notifications; `?unread=true` filters to unread entries |
 | GET | `/{admin_username}/notifications/ws` | Open an owner-scoped live notification WebSocket using the admin bearer token |

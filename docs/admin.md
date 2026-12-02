@@ -27,7 +27,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/pages/{header,about,privacy,terms,footer}` | Edit sanitized operator content; About, Privacy, and Terms extend or override their built-in pages, and reset removes the branding entry |
 | `/pages/contact` | Configure the public report form, its recipient, CAPTCHA provider, and success message; send a test email |
 | `/privacy` | Configure data-sharing disclosures, consent banner text and position, cookie descriptions, retention, and third-party services; open authenticated full-page previews with either the sold or unsold policy state |
-| `/compliance` | Review enabled standards, assessment findings, data requests, breach records, reports, and upcoming compliance events; change standard settings with CSRF-protected forms |
+| `/compliance` | Review enabled standards, assessment findings, data requests, breach records, reports, and upcoming compliance events; change standard settings with CSRF-protected forms. Creating a breach immediately alerts active Server Admins using the incident's saved standards and notification deadline; the `Notify users` action snapshots eligible accounts once and records per-recipient delivery results, including late notices. Configure SMTP under `/email` |
 | `/tracking` | Select an analytics provider, configure its site ID and optional self-hosted URL, test a configured endpoint, and preview generated tags; analytics loads only after consent and is suppressed for Tor/I2P requests |
 | `/privacy/preview?state={sold,unsold}` | Render the public privacy page using the selected policy state without changing saved configuration |
 | `/pages/help` | Help and documentation content |
@@ -50,7 +50,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/security/firewall` | Firewall rules |
 | `/security/blocked-ips` | Active IP blocks, manual blocks, expiration cleanup, and repeat-offender escalation |
 | `/security/allowlist` | Allowlist settings |
-| `/security/locked-accounts` | Locked user accounts and admin unlock actions |
+| `/security/locked-accounts` | Locked user accounts; CSRF-protected unlock forms post to `/security/locked-accounts/{kind}/{id}/unlock` |
 | `/security/keypair` | Security-report OpenPGP key generation, rotation, publication, and retirement |
 | `/security/reports`, `/security/reports/{tracking_id}` | Security report triage and status |
 | `/security/thanks` | Manage public security researcher acknowledgments, including visibility and opted-in name or handle |
@@ -75,6 +75,12 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/moderation/users`, `/moderation/users/{id}` | Search and inspect users; profile email is masked, and detail shows the avatar, profile fields, active sessions, and no-JavaScript disable/enable controls |
 | `/moderation/orgs`, `/moderation/orgs/{slug}` | Review organization names, slugs, status, visibility, owner IDs, member counts, descriptions, and creation dates without exposing member email addresses |
 | `/nodes`, `/nodes/add`, `/nodes/{node}` | Cluster node status, registration, and per-node telemetry details |
+
+The blocklist page reads `server.security.blocklists` and provides no-JavaScript
+forms to save enforcement settings, add or remove extra sources, enable or
+disable sources, trigger source or all-source updates, and check an IP. The
+built-in `firehol_level1` source is always active and read-only. Changes are
+stored atomically in `yaml.d/security.yml` and applied without a restart.
 
 Email delivery is enabled by a successful SMTP check at startup and after settings are saved. `auto` uses implicit TLS on port 465 and otherwise upgrades with STARTTLS when the relay advertises it; `starttls` requires the upgrade, `tls` always starts with TLS, and `none` sends without encryption. SMTP credentials are never sent unless TLS is active. The settings page stores shared values in `yaml.d/notifications.yml` and the password in `secrets.yml`.
 

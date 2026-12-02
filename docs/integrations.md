@@ -28,7 +28,7 @@ The versioned API is rooted at `{api_base_path}` (default `/api/v1`). User domai
 
 The server supports automatic certificate issuance through the configured ACME challenge/provider. DNS verification and issuance require the domain to resolve correctly and the server to have the required network access. The server serves ACME HTTP-01 challenges at `/.well-known/acme-challenge/{token}` while a challenge is active.
 
-Server admins manage all custom domains at `/server/{admin_path}/domains`, including suspend, unsuspend, force-delete, and force SSL renewal actions. The versioned admin API exposes SSL renewal for any domain.
+Server admins manage all custom domains at `/server/{admin_path}/domains` and `/server/{admin_path}/domains/{domain}`. The detail page provides CSRF-protected POST forms for suspend, unsuspend, force-delete, and SSL renewal; force-delete requires typing the exact domain name. The versioned admin API exposes SSL renewal for any domain.
 
 ## GeoIP and blocklists
 
