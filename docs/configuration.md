@@ -395,12 +395,17 @@ server:
       registration: { requests: 5, window: 3600 }
 ```
 
-The always-on nested policy above is the AI.md target schema. The current
-implementation is incomplete: it still uses selected legacy IP/path buckets
-and does not yet apply these class budgets, per-token identity, or durable
-counter flushing. Existing limiter denials use HTTP 429 with a canonical
-`RATE_LIMITED` error and the wait in the `Retry-After` header. See the project
-implementation backlog for the remaining work.
+The always-on nested policy is stored in `yaml.d/security.yml`. Anonymous
+requests use per-IP counters; valid Bearer tokens use per-token counters.
+Counters use a weighted sliding window and are flushed to `server.db` every
+30 seconds and at shutdown. When Redis or Valkey is configured, its shared
+counters enforce the same limits across instances; an unavailable cache uses
+local counters and appears as a degraded health check until it recovers.
+Limits can also be changed from the Server Admin Rate Limiting page or its
+`GET`/`PATCH /api/v1/server/{admin_path}/security/ratelimit` API. Counts are
+bounded from 1 to 1,000,000 and windows from 1 to 86,400 seconds. A denied
+request returns HTTP 429 with `RATE_LIMITED` and its retry delay in the
+`Retry-After` header.
 
 ### Session
 

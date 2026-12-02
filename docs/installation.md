@@ -142,7 +142,7 @@ make release         # optimized release binaries → ${PROJECT_TMP_DIR}/go/rele
 
 ## First-Run Setup Wizard
 
-On the very first start (before any admin account exists), requests to `/` and `/server/{admin_path}/` redirect to `/server/{admin_path}/setup`. Startup prints the one-time setup token once. Enter it in the wizard to begin the ordered setup session. The six steps are:
+On the very first start (before any admin account exists), requests to `/` and `/server/{admin_path}/` redirect to `/server/{admin_path}/setup`. Startup prints the one-time setup token once. Enter it in the wizard to verify access. The no-JavaScript wizard submits each step to its matching `/server/{admin_path}/setup/...` action and renders the next step in the same response. Later forms carry the setup token in a hidden field and include CSRF protection; the initial token-entry form is the documented exception. The six steps are:
 
 1. **Primary administrator** — choose the username and email. The default username is `steward`; the wizard generates a secure password that you can copy, or you can replace it with a custom password and confirm it. Passwords are stored as Argon2id hashes.
 2. **API token** — create and copy the administrator's API token. It is displayed once and cannot be recovered later.
@@ -151,7 +151,7 @@ On the very first start (before any admin account exists), requests to `/` and `
 5. **Optional services** — review HTTPS and certificate settings, and choose whether to enable regular-user accounts. Let's Encrypt requires a valid contact email and supported challenge; manual certificates are checked before they are saved. Enabling HTTPS requires a server restart to take effect.
 6. **Complete** — save the configuration, consume the setup token, create the administrator's browser session, and open the admin panel.
 
-Every step is a server-rendered form protected by CSRF and works without JavaScript. Browser JavaScript enhances the same ordered setup API flow. Text browsers receive a no-JavaScript page automatically; other browsers can use the **No JavaScript setup** link. Setup remains unavailable after completion unless the server has no administrator accounts and a new setup token is generated through the documented maintenance flow.
+Every step is a server-rendered form and works without JavaScript. Browser JavaScript enhances the same ordered setup API flow. Text browsers receive a no-JavaScript page automatically; other browsers can use the **No JavaScript setup** link. Setup remains unavailable after completion unless the server has no administrator accounts and a new setup token is generated through the documented maintenance flow.
 
 ## Installable web app
 

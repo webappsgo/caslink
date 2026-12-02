@@ -4,11 +4,11 @@ The server-admin panel manages the Caslink instance. Server admins are separate 
 
 ## Sign in
 
-The login page is `/server/auth/login`; submit credentials there. Successful server-admin authentication redirects to `/server/{admin_path}`. The `server.admin_path` setting defaults to `administration` and is configurable. When the application uses a URL path prefix, public and admin page links, forms, and assets include that prefix; trusted reverse-proxy prefix headers take precedence over the configured `server.baseurl`. Authenticated admin pages require an admin session; first-run setup uses its one-time setup token and limited setup session. State-changing browser forms require CSRF protection. The admin path is not disclosed by API autodiscovery.
+The login page is `/server/auth/login`; submit credentials there. Successful server-admin authentication redirects to `/server/{admin_path}`. The `server.admin_path` setting defaults to `administration` and is configurable. When the application uses a URL path prefix, public and admin page links, forms, and assets include that prefix; trusted reverse-proxy prefix headers take precedence over the configured `server.baseurl`. Authenticated admin pages require an admin session. First-run setup uses the one-time setup token; subsequent setup forms include it as a hidden field and use CSRF protection. The initial token-entry form is the exception. The admin path is not disclosed by API autodiscovery.
 
 ## First-run setup
 
-On a new installation, follow the one-time setup instructions shown by the server. Setup creates the primary admin account. Protect the setup token and credentials, and complete setup before exposing the service to the public internet. The setup API provides status, verify, account, token, config, security, services, and complete actions under `{api_base_path}/server/{admin_path}/setup/` (default `{api_base_path}`: `/api/v1`). The status response includes `is_complete` and `current_step`; the latter reports the active session's next step. See [Installation](installation.md) for the setup sequence.
+On a new installation, follow the one-time setup instructions shown by the server. Setup creates the primary admin account. Protect the setup token and credentials, and complete setup before exposing the service to the public internet. The no-JavaScript wizard posts each step to its matching `/server/{admin_path}/setup/...` action and renders the next step without a redirect. The setup API provides status, verify, account, token, config, security, TOTP enrollment, services, and complete actions under `{api_base_path}/server/{admin_path}/setup/` (default `{api_base_path}`: `/api/v1`). The status response includes `is_complete` and `current_step`. See [Installation](installation.md) for the setup sequence.
 
 ## Pages
 
@@ -26,16 +26,15 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/pages` | Public page-content editors for the header, About, Privacy, Terms, and footer |
 | `/pages/{header,about,privacy,terms,footer}` | Edit sanitized operator content; About, Privacy, and Terms extend or override their built-in pages, and reset removes the branding entry |
 | `/pages/contact` | Configure the public report form, its recipient, CAPTCHA provider, and success message; send a test email |
-| `/privacy` | Configure data-sharing disclosures, consent banner text and position, cookie descriptions, retention, and third-party services; open authenticated full-page previews with either the sold or unsold policy state |
+| `/privacy` | Configure data-sharing disclosures, consent banner text and position, cookie descriptions, retention, and third-party services; preview the selected consent message with `?preview=sold` or `?preview=unsold` |
 | `/compliance` | Review enabled standards, assessment findings, data requests, breach records, reports, and upcoming compliance events; change standard settings with CSRF-protected forms. Creating a breach immediately alerts active Server Admins using the incident's saved standards and notification deadline; the `Notify users` action snapshots eligible accounts once and records per-recipient delivery results, including late notices. Configure SMTP under `/email` |
 | `/tracking` | Select an analytics provider, configure its site ID and optional self-hosted URL, test a configured endpoint, and preview generated tags; analytics loads only after consent and is suppressed for Tor/I2P requests |
-| `/privacy/preview?state={sold,unsold}` | Render the public privacy page using the selected policy state without changing saved configuration |
 | `/pages/help` | Help and documentation content |
 | `/ssl` | TLS configuration and certificate status |
 | `/scheduler` | Scheduled task status and actions |
 | `/email` | SMTP host, port, credentials, TLS mode, sender address/name, and test email |
 | `/email/templates` | Edit, preview, test, and reset the embedded email templates; custom overrides are stored under `{config_dir}/template/email/` |
-| `/notifications` | Configure notification-center retention (1–3650 days) and server-wide email event defaults |
+| `/notifications` | Configure notification-center retention (1–3650 days) and server-wide email event defaults; the matching Bearer API is `GET`/`PATCH /api/{api_version}/server/{admin_path}/notifications` |
 | `/logs`, `/logs/audit` | Application and audit logs |
 | `/backup` | Backup and restore actions |
 | `/maintenance` | Maintenance configuration |
@@ -90,7 +89,7 @@ Server admins can review a specific organization's audit stream at `/server/{adm
 
 Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Security settings include configurable account lockout thresholds and IP block escalation durations. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
 
-The `/backup` page lists available archives, creates a verified manual backup, and offers a no-JavaScript restore with typed `RESTORE` confirmation. For an encrypted archive, enter both its archive password and a new scheduled-backup password; the new password is stored encrypted at rest and used by future scheduled backups. Every archive includes `app_secrets.json` with all current and previous `app_secrets` rows, including key grace-period rows; archives missing the required installation, cookie-signing, or CSRF secret are rejected during restore. Restore replaces those rows in SQLite and seeds a remote database only when its `app_secrets` table is empty. Online restore verifies the archive first, returns `202`, places the server into maintenance mode, stops scheduled writers, restores after the store closes, and requests a supervisor restart. The backup API exposes archive listing, details, deletion, download, verification, retention settings, and restore; see [API](api.md#admin-api) for its routes and request fields.
+The `/backup` page lists available archives, creates a verified manual backup, and offers a no-JavaScript restore through `POST /server/{admin_path}/backup/restore` with typed `RESTORE` confirmation. For an encrypted archive, enter both its archive password and a new scheduled-backup password; the new password is stored encrypted at rest and used by future scheduled backups. Every archive includes `app_secrets.json` with all current and previous `app_secrets` rows, including key grace-period rows; archives missing the required installation, cookie-signing, or CSRF secret are rejected during restore. Restore replaces those rows in SQLite and seeds a remote database only when its `app_secrets` table is empty. Online restore verifies the archive first, returns `202`, places the server into maintenance mode, stops scheduled writers, restores after the store closes, and requests a supervisor restart. The backup API exposes archive listing, details, deletion, download, verification, retention settings, and restore; see [API](api.md#admin-api) for its routes and request fields.
 
 Web administration is available at `/web`, `/web/robots`, `/web/security`, and `/web/well-known`. Robots and security settings update the public `robots.txt` and `security.txt` responses; well-known previews render the currently served entry. Each setting form works without JavaScript and includes CSRF protection.
 
@@ -114,6 +113,10 @@ Admin self-service pages live below `/server/{admin_path}/{admin_username}/`. Th
 - Restrict metrics and admin access at the network boundary.
 - Keep provider credentials and generated recovery material private.
 - Review the audit log for security-relevant administrative actions.
+
+## Network settings
+
+The **Network** page shows listener addresses and ports, TLS state, trusted proxies, and Tor/I2P status. Admins can change the listener address and port or edit additional trusted proxy IPs, CIDRs, and hostnames. Listener changes require a server restart; trusted proxy changes apply immediately. The browser form works without JavaScript and accepts one trusted proxy per line. Bearer-authenticated clients can read and update the same settings at `{api_base_path}/server/{admin_path}/network` using GET and PATCH.
 
 ## I2P network settings
 
