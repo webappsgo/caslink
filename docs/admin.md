@@ -128,7 +128,7 @@ The **Network** page shows listener addresses and ports, TLS state, trusted prox
 
 ## SSL and certificate renewal
 
-The SSL page edits the TLS listener and Let's Encrypt settings with a CSRF-protected form. It shows the active certificate source and expiry and provides a no-JavaScript renewal action. The page never displays private keys or DNS credentials. App-managed certificates can be renewed from the page or through `POST {api_base_path}/server/{admin_path}/ssl/renew`; system-managed and local certificates are not renewable by the app. Changing the TLS listener requires a restart.
+The SSL page edits the TLS listener and Let's Encrypt settings with a CSRF-protected form. It shows the active certificate source and expiry and provides a no-JavaScript renewal action. For DNS-01, the page lists configured variable names and common-provider fields, links to lego's provider documentation, and accepts write-only credentials after current-password reauthentication. It never displays credential values. App-managed certificates can be renewed from the page or through `POST {api_base_path}/server/{admin_path}/ssl/renew`; system-managed and local certificates are not renewable by the app. Changing the TLS listener requires a restart.
 
 ## Updates
 
