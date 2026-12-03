@@ -251,10 +251,12 @@ Federation has no environment-variable override. Its default is disabled. When e
 
 ### Client / Maintenance
 
-The client reads `CASLINK_OUTPUT_COLOR` and `NO_COLOR` for terminal output. Server development request logs use the same TTY, `NO_COLOR`, and `TERM=dumb` policy; `--color=yes` is the server's only override for those environment guards. The API token and backup password are supplied through the client/command mechanisms, not these server configuration environment variables.
+The client reads `CASLINK_SERVER_PRIMARY`, `CASLINK_TOKEN`, `CASLINK_OUTPUT_COLOR`, and `NO_COLOR`. Server development request logs use the same TTY, `NO_COLOR`, and `TERM=dumb` policy; `--color=yes` is the server's only override for those environment guards. Offline backup passwords are supplied through the maintenance command mechanisms.
 
 | Variable | Example | Description |
 |----------|---------|-------------|
+| `CASLINK_SERVER_PRIMARY` | `https://caslink.example.com` | Client's primary server URL; overridden by `--server` |
+| `CASLINK_TOKEN` | `token-value` | Client bearer token; used after `--token` and `--token-file`, before saved config and standalone token file |
 | `NO_COLOR` | `1` | Disable coloured output (any non-empty value) |
 | `CASLINK_OUTPUT_COLOR` | `auto` | Client color preference: `auto`, `yes`, or `no` |
 
@@ -429,49 +431,32 @@ server:
 
 ### Scheduler
 
-All tasks run via the built-in cron scheduler. Override the schedule or disable individual tasks:
+All tasks run via the built-in cron scheduler. Override schedules or disable
+skippable tasks under `server.scheduler.tasks`:
 
 ```yaml
 server:
   scheduler:
-    enabled: true
-    session_cleanup_cron: "@every 15m"
-    session_cleanup_enabled: true
-    token_cleanup_cron: "@every 15m"
-    token_cleanup_enabled: true
-    expire_urls_cron: "30 2 * * *"
-    expire_urls_enabled: true
-    log_rotation_cron: "0 0 * * *"
-    log_rotation_enabled: true
-    backup_cron: "0 2 * * *"
-    backup_enabled: true
-    backup_hourly_cron: "@hourly"
-    backup_hourly_enabled: false
-    ssl_renewal_cron: "0 3 * * *"
-    ssl_renewal_enabled: true
-    geoip_update_cron: "0 3 * * 0"
-    geoip_update_enabled: true
-    blocklist_update_cron: "0 4 * * *"
-    blocklist_update_enabled: true
-    cve_update_cron: "0 5 * * *"
-    cve_update_enabled: true
-    update_check_cron: "0 6 * * *"
-    update_check_enabled: true
-    healthcheck_cron: "@every 5m"
-    healthcheck_enabled: true
-    tor_health_cron: "@every 10m"
-    tor_health_enabled: true
-    cluster_heartbeat_cron: "@every 30s"
-    cluster_heartbeat_enabled: true
-    domain_verification_cron: "@every 30m"
-    domain_verification_enabled: true
-    custom_domain_ssl_renewal_cron: "0 4 * * *"
-    custom_domain_ssl_renewal_enabled: true
+    timezone: America/New_York
+    catch_up_window: 1h
+    tasks:
+      geoip_update:
+        schedule: "0 3 * * 0"
+        enabled: true
+      backup_daily:
+        schedule: "0 2 * * *"
+        enabled: true
+      backup_hourly:
+        schedule: "@hourly"
+        enabled: false
 ```
+
+Schedules and enabled states can also be changed on the Scheduler page. Tasks
+marked non-skippable in AI.md cannot be disabled.
 
 The daily task writes a dated full archive and the cumulative
 `caslink-daily.tar.gz[.enc]` incremental. The optional hourly task is disabled
-by default; enable `backup_hourly_enabled` to maintain the single cumulative
+by default; enable `server.scheduler.tasks.backup_hourly.enabled` to maintain the single cumulative
 `caslink-hourly.tar.gz[.enc]` incremental against the newest full backup. Daily
 and hourly incrementals may have different full bases, and retention protects
 both bases while their incrementals remain.

@@ -40,7 +40,7 @@ docker run --detach \
   ghcr.io/webappsgo/caslink:latest
 ```
 
-Open `http://172.17.0.1:64580`. On first start, use the one-time token printed in the server console to complete setup. See the [installation guide](docs/installation.md) for Compose, paths, service installation, and other deployment details.
+Open `http://172.17.0.1:64580`. On an interactive first start, the server displays the one-time setup token directly on the terminal. If no interactive terminal was available, root can rotate a pending token with `caslink --maintenance setup-token` from an interactive terminal. See the [installation guide](docs/installation.md) for setup and deployment details.
 
 ### Binary
 
@@ -52,7 +52,7 @@ chmod +x caslink-linux-amd64
 ./caslink-linux-amd64
 ```
 
-The binary creates its configuration and data directories on first run and prints the setup URL and one-time token. See [Installation](docs/installation.md) for OS paths and system service commands.
+The binary creates its configuration and data directories on first run. It shows the setup URL and one-time setup token only on an interactive terminal; if startup had no terminal, root can rotate the pending token with `caslink --maintenance setup-token` from an interactive terminal. See [Installation](docs/installation.md) for OS paths and system service commands.
 
 ### systemd
 

@@ -118,11 +118,14 @@ custom_domains:   true
 | `/server/{admin_path}/billing/invoices/{invoice_id}/payments` | POST | Record a manual invoice payment |
 | `/server/{admin_path}/billing/credit-notes` | POST | Create a billing credit note |
 | `/server/{admin_path}/billing/payment-attempts/{attempt_id}/resolution` | POST | Resolve an unknown billing payment attempt |
-| `/server/{admin_path}/orgs/create` | GET | Create an organization and assign its initial owner when server creation mode is admin-only |
-| `/server/{admin_path}/orgs/create` | POST | Create an organization and assign its initial owner |
-| `/server/{admin_path}/orgs/invites` | GET | Manage organization creation invitations in invite mode |
-| `/server/{admin_path}/orgs/invites` | POST | Issue an organization creation invitation |
-| `/server/{admin_path}/orgs/invites/{id}/revoke` | POST | Revoke an organization creation invitation |
+| `/server/{admin_path}/moderation/orgs` | POST | Create an organization and assign its initial owner, except when organization creation is disabled |
+| `/server/{admin_path}/moderation/orgs/{slug}/disable` | POST | Disable an organization |
+| `/server/{admin_path}/moderation/orgs/{slug}/enable` | POST | Enable an organization |
+| `/server/{admin_path}/moderation/orgs/{slug}/delete` | POST | Soft-delete an organization after typed confirmation and reason |
+| `/server/{admin_path}/moderation/orgs/invites` | GET | Manage organization creation codes in invite mode |
+| `/server/{admin_path}/moderation/orgs/invites` | POST | Issue a one-use organization creation code |
+| `/server/{admin_path}/moderation/orgs/invites/{invite_id}/revoke` | POST | Revoke an organization creation code |
+| `/server/{admin_path}/moderation/orgs/new` | GET | Enter organization details and select the initial owner |
 | `/server/{admin_path}/orgs/{slug}/security/audit` | GET | Review organization audit events as a Server Admin |
 | `/server/terms` | GET | Read the current terms of service |
 | `/server/preferences/tokens` | GET | Review and manage browser preference synchronization tokens |

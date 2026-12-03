@@ -13,7 +13,7 @@ make release                # Optimized release binaries for all eight platforms
 make test                   # Linters, vulnerability scan, unit tests, coverage, and binary checks
 tests/run_tests.sh          # Docker-based binary and integration suite
 tests/incus.sh              # Explicit full service-lifecycle suite
-tests/e2e.sh                # On-demand browser checks after make build
+tests/e2e.sh                # On-demand browser checks; builds in Docker
 make docker                 # Host-platform image build and local tags; does not push
 ```
 
@@ -41,16 +41,15 @@ Go builds and tests run in Docker containers. Never run project binaries directl
 make test                 # Linters, vulnerability scan, unit tests, coverage, and binary checks
 tests/run_tests.sh        # Docker-based binary and integration suite
 tests/incus.sh            # Explicit full service-lifecycle suite
-make test-e2e             # On-demand browser checks: SSR, no-JS, and full-JS tiers
+tests/e2e.sh              # On-demand browser checks: SSR, no-JS, and full-JS tiers
 ```
 
-The separate `make test-e2e` target builds the local binaries and runs the
-browser suite. It is an on-demand developer beta check, not part of `make test`
-or a required CI check. It starts an isolated test network with the app and a
-headless Chromium sidecar, checks user flows and page conformance, and removes
-the containers on exit. On failure, redacted server logs and browser artifacts
-are retained in the project-scoped system temporary directory printed by the
-script.
+The browser suite is an on-demand developer beta check, not part of `make test`
+or a required CI check. Run `tests/e2e.sh`; it builds and runs the suite inside
+Docker, starts an isolated app and headless Chromium sidecar, checks user flows
+and page conformance, and removes the containers on exit. On failure, redacted
+server logs and browser artifacts are retained in the project-scoped system
+temporary directory printed by the script.
 
 The test scripts place runtime data in the project-scoped system temporary
 directory and clean up the containers and successful-run artifacts they create.

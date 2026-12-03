@@ -73,10 +73,10 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/{admin_username}/notifications/preferences` | The signed-in admin's notification preferences |
 | `/users` | List users and create a pending account; SMTP sends a one-time activation link, otherwise the page shows the link once for manual sharing |
 | `/users/invites` | User invitations |
-| `/orgs/invites`, `/orgs/create` | Organization invitations and creation controls |
 | `/orgs/{slug}/security/audit` | Server-admin view of an organization's audit events; each view is recorded in the server audit log |
 | `/moderation/users`, `/moderation/users/{id}` | Search and inspect users; profile email is masked, and detail shows the avatar, profile fields, active sessions, and no-JavaScript disable/enable/delete controls |
-| `/moderation/orgs`, `/moderation/orgs/{slug}` | Review organization names, slugs, status, visibility, owner IDs, member counts, descriptions, and creation dates without exposing member email addresses |
+| `/moderation/orgs`, `/moderation/orgs/{slug}`, `/moderation/orgs/new` | Review organization aggregates without member email addresses, create an organization with an active user as its initial owner, and use typed confirmation for delete, disable, and enable actions |
+| `/moderation/orgs/invites` | In invite mode, issue, display once, list, and revoke hash-stored organization creation codes |
 | `/nodes`, `/nodes/add`, `/nodes/settings`, `/nodes/{node}` | Cluster node status, registration, node identity settings, and per-node telemetry details |
 
 The blocklist page reads `server.security.blocklists` and provides no-JavaScript
