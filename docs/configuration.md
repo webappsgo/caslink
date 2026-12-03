@@ -31,12 +31,19 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 | `--color MODE` | `auto` | ANSI output: `auto`, `yes`, `no`; requires a TTY, and only explicit `yes` overrides `NO_COLOR` or `TERM=dumb` |
 | `--lang CODE` | `en` | Default language code (`en`, `es`, `fr`, `de`, `it`, `zh`, `ar`, `ja`) |
 | `--shell CMD` | — | Shell integration: `completions` or `init` for bash, zsh, fish, sh, dash, ksh, or PowerShell |
-| `--status` | — | Query the running server's `/healthz` and print status |
+| `--status` | — | Query the running server's `/healthz`, print health, and display the persisted update result without checking for releases |
 | `--service CMD` | — | Service management: `start`, `stop`, `restart`, `reload`, `--install`, `--uninstall`, `--disable`, `--help` |
 | `--daemon` | — | Detach from the terminal (daemonize) |
 | `--debug` | — | Enable debug mode (verbose logging, pprof endpoints) |
 | `--maintenance CMD` | — | Offline maintenance: `backup [file]`, `restore <file>`, `update [cmd]`, `mode <mode>`, `setup` |
 | `--update CMD` | — | Update operations: `check`, `yes`, `branch stable\|beta\|devel` |
+
+`--update check` persists a successful release check for `--status`. Status shows
+`available` or `current` only when the saved result is at most 48 hours old and
+matches the running version; otherwise it shows `unknown` and the last successful
+check time. Failed checks leave the last successful result unchanged. A failed
+latest scheduled check is reported alongside that result and does not affect
+health status or the command's health exit code.
 
 ## Terminal output
 
