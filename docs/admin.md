@@ -34,7 +34,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/scheduler` | Scheduled task status and actions |
 | `/email` | SMTP host, port, credentials, TLS mode, sender address/name, and test email |
 | `/email/templates` | List embedded email templates and their override state; custom overrides are stored under `{config_dir}/template/email/` |
-| `/email/templates/{name}` | Edit a template, preview unsaved content, or reset a custom override with typed confirmation |
+| `/email/templates/{name}` | Edit a template, preview unsaved content, send a `[TEST]` message to an optional recipient (defaults to the admin email), or reset a custom override with typed confirmation |
 | `/notifications` | Configure notification-center retention (1–3650 days) and server-wide email event defaults; the matching Bearer API is `GET`/`PATCH /api/{api_version}/server/{admin_path}/notifications` |
 | `/logs`, `/logs/audit` | Application and audit logs |
 | `/backup` | Backup and restore actions |
