@@ -234,6 +234,10 @@ every startup; it does not select the database driver.
 
 Configure TLS and Let's Encrypt under `server.ssl` in the configuration files.
 No environment-variable overrides are defined for these settings.
+For DNS-01, set `server.ssl.letsencrypt.dns_provider` to a lego provider name
+and enter its credentials on the Server Admin SSL page. Credential values are
+encrypted in `secrets.yml`, never returned by the API, and never shown again
+after saving.
 
 ### Email / SMTP
 
@@ -352,7 +356,8 @@ server:
     letsencrypt:
       enabled: false
       email: ""          # defaults to admin email
-      challenge: http-01 # http-01 | dns-01
+      challenge: http-01 # http-01 | tls-alpn-01 | dns-01
+      dns_provider: ""  # lego provider name when challenge is dns-01
       staging: false     # true = use LE staging CA (for testing)
       domains: []
 ```
