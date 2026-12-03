@@ -46,6 +46,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/security/auth` | Authentication policy and provider configuration |
 | `/security/auth/{oidc,ldap,saml}`, each with `/new` and `/{provider}` | OIDC, LDAP, or SAML provider administration |
 | `/security/tokens` | Admin API token management |
+| `/security/settings` | Account lockout and automatic IP-block policy |
 | `/security/ratelimit` | Rate-limit settings |
 | `/security/firewall` | Firewall rules |
 | `/security/blocked-ips` | Active IP blocks, manual blocks, expiration cleanup, and repeat-offender escalation |
@@ -88,7 +89,7 @@ Cluster join tokens are single-use and expire after 15 minutes. A joining node r
 
 Server admins can review a specific organization's audit stream at `/server/{admin_path}/orgs/{slug}/security/audit`. The page supports date, event type, actor, target, and text-search filters. Every view is recorded as `admin.org_audit_viewed`; organization members use the separate `/orgs/{slug}/security/audit` page.
 
-Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Security settings include configurable account lockout thresholds and IP block escalation durations. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
+Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Server Admins can manage account lockout thresholds and IP block escalation durations at `/server/{admin_path}/security/settings` with or without JavaScript. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
 
 The `/backup` page lists available archives, creates a verified manual backup, and offers a no-JavaScript restore through `POST /server/{admin_path}/backup/restore` with typed `RESTORE` confirmation. For an encrypted archive, enter both its archive password and a new scheduled-backup password; the new password is stored encrypted at rest and used by future scheduled backups. Every archive includes `app_secrets.json` with all current and previous `app_secrets` rows, including key grace-period rows; archives missing the required installation, cookie-signing, or CSRF secret are rejected during restore. Restore replaces those rows in SQLite and seeds a remote database only when its `app_secrets` table is empty. Online restore verifies the archive first, returns `202`, places the server into maintenance mode, stops scheduled writers, restores after the store closes, and requests a supervisor restart. The backup API exposes archive listing, details, deletion, download, verification, retention settings, and restore; see [API](api.md#admin-api) for its routes and request fields.
 
@@ -127,9 +128,13 @@ The SSL page edits the TLS listener and Let's Encrypt settings with a CSRF-prote
 
 The Updates page selects the release channel, automatic-install policy, defer period, and minimum CLI/agent versions. It supports a manual check, typed `UPDATE` confirmation before applying a staged release, and per-admin dismissal of an available version. The corresponding bearer API is documented in [API](api.md#admin-api).
 
+## Tor network settings
+
+The **Network → Tor** page supports a no-JavaScript validation action that checks submitted settings without saving them, a separate save action, an explicit restart action, and confirmed address regeneration. The API is available at `{api_base_path}/server/{admin_path}/network/tor`; `/validate` and `/restart` are POST actions.
+
 ## I2P network settings
 
-The **Network → I2P** page reports provider state, provider type, SAM address, destination, and uptime. Authorized admins can enable or disable the eepsite, configure the provider and tunnel parameters, request a restart, or regenerate the destination after explicit confirmation. Regeneration replaces the persisted destination keys and therefore changes the eepsite address. The settings API is available at `{api_base_path}/server/{admin_path}/network/i2p` with GET and PATCH; validation, restart, and confirmed regeneration use the corresponding `/validate`, `/restart`, and `/regenerate` actions.
+The **Network → I2P** page reports provider state, provider type, SAM address, destination, and uptime. Authorized admins can enable or disable the eepsite, configure the provider and tunnel parameters, validate settings without saving, request a restart, or regenerate the destination after explicit confirmation. Regeneration replaces the persisted destination keys and therefore changes the eepsite address. The settings API is available at `{api_base_path}/server/{admin_path}/network/i2p` with GET and PATCH; validation, restart, and confirmed regeneration use the corresponding `/validate`, `/restart`, and `/regenerate` actions.
 
 ## Regular-user invitations
 
