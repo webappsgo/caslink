@@ -118,6 +118,26 @@ custom_domains:   true
 | `/server/{admin_path}/billing/invoices/{invoice_id}/payments` | POST | Record a manual invoice payment |
 | `/server/{admin_path}/billing/credit-notes` | POST | Create a billing credit note |
 | `/server/{admin_path}/billing/payment-attempts/{attempt_id}/resolution` | POST | Resolve an unknown billing payment attempt |
+| `/server/{admin_path}/orgs/create` | GET | Create an organization and assign its initial owner when server creation mode is admin-only |
+| `/server/{admin_path}/orgs/create` | POST | Create an organization and assign its initial owner |
+| `/server/{admin_path}/orgs/invites` | GET | Manage organization creation invitations in invite mode |
+| `/server/{admin_path}/orgs/invites` | POST | Issue an organization creation invitation |
+| `/server/{admin_path}/orgs/invites/{id}/revoke` | POST | Revoke an organization creation invitation |
+| `/server/{admin_path}/orgs/{slug}/security/audit` | GET | Review organization audit events as a Server Admin |
+| `/server/terms` | GET | Read the current terms of service |
+| `/server/preferences/tokens` | GET | Review and manage browser preference synchronization tokens |
+| `/server/preferences/tokens` | POST | Create, rotate, or revoke a preference synchronization token |
+| `/users/dashboard` | GET | View the signed-in user's dashboard |
+| `/users/profile` | GET | View and update the signed-in user's profile |
+| `/users/settings/privacy` | GET | Review privacy and consent settings |
+| `/users/settings/privacy` | POST | Save privacy and consent settings |
+| `/users/urls/bulk` | GET | Review bulk link import and export tools |
+| `/users/urls/{code}` | GET | View and manage an owned short link |
+| `/users/urls/{code}` | POST | Update or delete an owned short link |
+| `/users/domains/{domain}/verify` | GET | Review domain verification status |
+| `/orgs/invite/accept/{token}` | GET | Review an organization membership invitation before accepting it |
+| `/orgs/invite/accept/{token}` | POST | Accept an organization membership invitation |
+| `/orgs/{slug}/domains/{domain}/verify` | GET | Review organization domain verification status |
 | `/server/{admin_path}/billing/tax-providers/{provider_id}/credentials` | POST | Update tax provider credentials |
 | `/server/{admin_path}/billing/accounts/{account_id}/tax-id/verification` | POST | Update billing tax ID verification |
 | `/server/{admin_path}/billing/tax-rates` | POST | Create or update a billing tax rate |
