@@ -63,8 +63,9 @@ output:
 ```
 
 The CLI stores the same preferences in the `output` section of `cli.yml`.
-`CASLINK_OUTPUT_COLOR` accepts `auto`, `yes`, or `no`; `CASLINK_OUTPUT_EMOJI`
-accepts a boolean. These environment variables apply to the server and CLI.
+`CASLINK_OUTPUT_COLOR` accepts `auto`, `yes`, or `no` and applies to the server
+and CLI. `CASLINK_OUTPUT_EMOJI` accepts a boolean and applies to the server;
+the CLI reads its emoji preference from `cli.yml` only.
 Color and emoji output require a TTY. `TERM=dumb` disables configured color
 and all emoji; on a TTY, `--color=yes` can override that restriction for ANSI
 color only.
@@ -180,11 +181,25 @@ corresponding flag is supported.
 | `LISTEN` | `0.0.0.0` | Listen address |
 | `DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
 | `CASLINK_OUTPUT_COLOR` | `auto` | Server and CLI color preference: `auto`, `yes`, or `no`; applies only on a TTY |
-| `CASLINK_OUTPUT_EMOJI` | `false` | Server and CLI emoji preference; accepts a boolean and applies only on a non-dumb TTY |
+| `CASLINK_OUTPUT_EMOJI` | `false` | Server emoji preference; accepts a boolean and applies only on a non-dumb TTY |
 | `I2P_ENABLED` | `true` | Override the configured I2P eepsite state |
 | `NO_COLOR` | `1` | Disable automatic terminal colors when non-empty |
 | `TERM` | `dumb` | Terminal type; `dumb` disables configured colors and emoji output |
 | `HOSTNAME` | `caslink.example.com` | Hostname fallback used when resolving the public hostname |
+
+### Client
+
+The CLI reads only the variables listed here. Flags override environment
+values, which override `cli.yml` settings.
+
+| Variable | Config key | Description |
+|----------|------------|-------------|
+| `CASLINK_SERVER_PRIMARY` | `server.primary` | Primary server URL; overridden by `--server` |
+| `CASLINK_SERVER_TIMEOUT` | `server.timeout` | Positive Go duration for API requests |
+| `CASLINK_TOKEN` | `auth.token` | Bearer token; used for this invocation and never saved |
+| `CASLINK_OUTPUT_FORMAT` | `output.format` | `table`, `json`, or `csv`; overridden by `--output` |
+| `CASLINK_OUTPUT_COLOR` | `output.color` | `auto`, `yes`, or `no`; overridden by `--color` |
+| `CASLINK_DEBUG` | `debug` | Boolean debug-output setting; `--debug` enables debug output |
 
 ### Admin
 
