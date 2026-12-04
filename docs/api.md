@@ -301,7 +301,7 @@ Log APIs are `GET /logs` (available files), `GET /logs/{type}` (bounded entries;
 
 Backup APIs support `GET` and `POST /backup`, `GET` and `DELETE /backup/{id}`, `GET /backup/{id}/download`, `POST /backup/test`, `GET` and `PATCH /backup/settings`, and `POST /backup/restore`. Every archive contains all `app_secrets` rows in `app_secrets.json`, including previous-key grace rows. Restore rejects archives missing the installation, cookie-signing, or CSRF secret; it replaces rows in SQLite and seeds only an empty remote `app_secrets` table. Deleting a full backup that is the base of a retained incremental returns `409 BACKUP_BASE_IN_USE` and records the dependent incremental names; delete the incremental first. Restore requires `backup_file` and exact `confirm: "RESTORE"`; encrypted archives also require the archive `password` and a separate `scheduled_backup_password`, which becomes the encrypted-at-rest password for future scheduled backups. It verifies the archive before entering maintenance mode, drains requests, stops scheduled writers, restores after the store closes, then requests a supervisor restart and returns `202`.
 
-`POST /restart` requests a server restart and returns `202` with `{ "status": "restarting" }`; the restart runs after the response is sent.
+`POST /restart` requires `{ "confirm": "RESTART" }`, returns `202` with the standard success envelope `{ "ok": true, "data": { "restarting": true } }`, and requests a graceful restart after the response. A missing supervisor returns `409 NO_SUPERVISOR`; an invalid confirmation returns `422`.
 
 ### Blocklist management
 
