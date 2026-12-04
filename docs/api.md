@@ -135,11 +135,14 @@ platform only after checking its binary against `sha256.txt`; downloads use
 
 ## User API
 
-API paths below are beneath `{api_base_path}/users`; authenticated operations require a user bearer token. `GET /{username}` is public and returns only fields permitted by the profile's visibility settings. The browser settings forms use the authenticated user session and work without JavaScript. User timezone is an IANA name stored on the account; blank means use the server timezone. Appearance choices are stored in `user_preferences` and include theme, font size, reduced motion, date format, and time format. `GET /settings` returns `account`, `privacy`, `notifications`, and `appearance` objects; `PATCH /settings` accepts partial updates in those objects. Notification choices apply only to supported optional events; required security events stay enabled and are not stored.
+API paths below are beneath `{api_base_path}/users`; authenticated operations require a user bearer token. `GET /{username}` is public and returns only fields permitted by the profile's visibility settings. The browser settings forms use the authenticated user session and work without JavaScript. Each settings resource returns one flat object; partial updates reject unknown fields with 400 and invalid values with 422. Appearance choices are stored in `user_preferences`. Notification choices apply only to supported optional events; required security events stay enabled and are not stored.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET/PATCH | `/` | Read or update the current profile |
+| GET/PATCH | `/settings` | Read or partially update account settings |
+| GET/PATCH | `/settings/privacy` | Read or partially update profile visibility and privacy settings |
+| GET/PATCH | `/settings/appearance` | Read or partially update theme, font size, motion, date, and time settings |
 | GET | `/{username}` | Read a public profile; private profiles return 404 |
 | GET/POST | `/tokens` | List token metadata or create a token (the plaintext is returned once) |
 | GET/DELETE | `/tokens/{token_id}` | Read safe metadata for or revoke one of the current user's tokens |
