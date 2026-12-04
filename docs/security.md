@@ -13,8 +13,8 @@ This page describes Caslink's authentication boundaries, data protection, and vu
 - API credentials use distinct scopes: `adm_` for server administration, `usr_` for user access, and `org_` for organization access. A user or organization token cannot access server-admin routes.
 - Login, registration, password reset, and other exposed authentication flows are rate-limited. Password reset tokens are single-use and stored as hashes.
 - Username reminders accept an email address but return the same response for every address; the username is emailed only when a verified account matches.
-- Regular users manage account and optional notification addresses at `/users/settings/email`. Account changes require the current password and TOTP when enabled; notification changes require the current password. While verification and SMTP are available, the old address remains active until the emailed link is confirmed by a CSRF-protected POST. Otherwise, the new address is applied and marked verified immediately. Security notices use the account address. Any general notification email producer resolves the saved notification-email preference; regular-user general-email producers remain on the PART 17 backlog.
-- Browser sign-ins from a previously unseen IP address or browser create a security notice and, when SMTP is available, a login-alert email. The alert follows password, MFA, and OIDC sign-ins after authentication succeeds.
+- Regular users manage account and optional notification addresses at `/users/settings/email`. Account changes require the current password and TOTP when enabled; notification changes require the current password. While verification and SMTP are available, the old address remains active until the emailed link is confirmed by a CSRF-protected POST. Otherwise, the new address is applied and marked verified immediately. Security notices use the account address. General notification email producers use the saved notification-email preference where implemented. The remaining event-to-address policy is tracked under PART 34; security notices continue to use the account address.
+- Browser sign-ins from a previously unseen IP address or browser create a security notice and, when SMTP is available, a login-alert email. The alert follows password, MFA, OIDC, and LDAP sign-ins after authentication succeeds.
 
 ## Multi-factor authentication
 
@@ -24,7 +24,7 @@ The browser TOTP setup posts to `/users/security/2fa/start` and `/users/security
 
 ## External identity providers
 
-Administrators can configure identity providers through the admin security settings. Supported provider types are OIDC, LDAP, and SAML. Provider credentials are sensitive configuration and should be kept private. Provider sign-in is available only when the provider is enabled and its server-side configuration is complete.
+Administrators can configure identity providers through the admin security settings. OIDC and LDAP sign-in are supported. SAML provider settings, service-provider metadata, and certificate management are available, but SAML sign-in and single logout are not yet available. Provider credentials are sensitive configuration and should be kept private.
 
 ## Authorization
 
