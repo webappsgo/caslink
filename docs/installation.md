@@ -131,6 +131,8 @@ OpenRC writes `/etc/init.d/caslink`; SysVinit writes the same path and registers
 
 s6 writes `/etc/s6/sv/caslink/` and enables it in the running `s6-svscan` directory (usually `/run/service`). FreeBSD writes `/usr/local/etc/rc.d/caslink`; its `daemon(8)` supervisor restarts the foreground server after an update-stage exit.
 
+On Windows, a system install registers an auto-start service under the `NT SERVICE\caslink` virtual service account. The service does not replace its binary automatically; run `caslink --update yes` from an elevated prompt to install an update and let the command verify readiness or roll back through the Service Control Manager. The elevated updater records rollback audit events and leaves a one-time marker for the restored service to deliver the failure notification. A non-root install uses a per-user Task Scheduler task instead.
+
 ## Building from Source
 
 Requires Docker; no local Go toolchain needed.

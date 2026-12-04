@@ -24,7 +24,7 @@ The browser TOTP setup posts to `/users/security/2fa/start` and `/users/security
 
 ## External identity providers
 
-Administrators can configure identity providers through the admin security settings. OIDC and LDAP sign-in are supported. SAML provider settings, service-provider metadata, and certificate management are available, but SAML sign-in and single logout are not yet available. Provider credentials are sensitive configuration and should be kept private.
+Administrators can configure identity providers through the admin security settings. OIDC, LDAP, and SAML sign-in are supported. SAML uses signed SP-initiated AuthnRequests by default, browser-bound RelayState, signed assertion validation against the IdP metadata certificate, audience and ACS checks, time-window validation, and replay protection. IdP-initiated sign-in is rejected unless explicitly enabled for that provider. SAML first-login username confirmation follows the same browser flow as OIDC and LDAP. SAML single logout requires signed logout messages and is available only when enabled for the provider. Provider credentials and signing keys are sensitive configuration and should be kept private.
 
 ## Authorization
 
