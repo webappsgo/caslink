@@ -10,6 +10,12 @@ Persistent settings are split by ownership:
 
 Compiled defaults are loaded first, then the main file, ordered area files, and secrets. Supported environment variables and CLI flags may override their corresponding settings. Admin changes persist to the owning area file; they are not runtime overrides stored in `server.db`.
 
+Invalid configuration values do not stop startup: the server logs a warning and
+uses the key's default. An unparseable file is ignored; its last known-good
+copy remains active, or built-in defaults are used when no valid copy exists.
+The server exits with a configuration error only when it cannot access or
+create the configuration directory it needs to run.
+
 ## CLI Flags
 
 Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
@@ -146,7 +152,8 @@ The CLI download directory and optional authentication requirement belong in
 ```yaml
 cli:
   binary_download:
-    dir: "" # empty uses {data_dir}/cli
+    # Empty uses {data_dir}/cli.
+    dir: ""
     require_auth: false
 ```
 
@@ -287,13 +294,20 @@ Optional analytics are configured under `server.tracking` (`type`, `id`, and `ur
 
 ```yaml
 server:
-  port: 64580          # Omit to select and persist an available port in 64000-64999
-  address: "[::]"      # listen address; use "0.0.0.0" for IPv4-only
-  mode: production     # production | development
-  fqdn: ""             # detected hostname for operator reference only; set DOMAIN to choose the public hostname
-  baseurl: /           # URL path prefix; trusted reverse-proxy prefix headers take precedence
-  api_version: v1      # version segment for API routes
-  admin_path: administration # admin UI URL segment
+  # Omit to select and persist an available port in 64000-64999.
+  port: 64580
+  # Listen address; use "0.0.0.0" for IPv4-only.
+  address: "[::]"
+  # production | development
+  mode: production
+  # Detected hostname for operator reference only; set DOMAIN to choose the public hostname.
+  fqdn: ""
+  # URL path prefix; trusted reverse-proxy prefix headers take precedence.
+  baseurl: /
+  # Version segment for API routes.
+  api_version: v1
+  # Admin UI URL segment.
+  admin_path: administration
   daemonize: false
   pidfile: true
 ```
@@ -308,8 +322,10 @@ server:
     title: Caslink
     tagline: ""
     description: ""
-    logo: ""       # HTTPS URL, data URI, or a file in {config_dir}/assets/
-    favicon: ""    # HTTPS URL, data URI, or a file in {config_dir}/assets/
+    # HTTPS URL, data URI, or a file in {config_dir}/assets/.
+    logo: ""
+    # HTTPS URL, data URI, or a file in {config_dir}/assets/.
+    favicon: ""
     content:
       about:
         format: md
@@ -320,8 +336,10 @@ server:
         body: '<p>Operator-authored footer branding.</p>'
 web:
   ui:
-    theme: dark    # dark | light | auto
-    accent: ""     # optional #RRGGBB accent; contrast is adjusted per theme
+    # dark | light | auto
+    theme: dark
+    # Optional #RRGGBB accent; contrast is adjusted per theme.
+    accent: ""
 ```
 
 The Pages editors store About, Privacy, Terms, header, and footer content in `yaml.d/branding.yml`. Page content is sanitized before rendering. About and Privacy extend built-in content; Terms replaces it; header and footer accept HTML fragments only. The editor's reset action removes the entry so the built-in content applies again. Legacy `server.branding.logo_url`, `favicon_url`, `default_theme`, and `primary_color` keys are migration inputs only; use `logo`, `favicon`, `web.ui.theme`, and `web.ui.accent` in new configuration.
@@ -331,7 +349,8 @@ The Pages editors store About, Privacy, Terms, header, and footer content in `ya
 ```yaml
 server:
   seo:
-    keywords: []         # meta keyword list injected into public page <head>
+    # Meta keyword list injected into public page <head>.
+    keywords: []
 ```
 
 ### Admin Panel
@@ -350,15 +369,21 @@ server:
 server:
   ssl:
     enabled: false
-    cert: ""             # path to PEM certificate file
-    key: ""              # path to PEM private key file
+    # Path to PEM certificate file.
+    cert: ""
+    # Path to PEM private key file.
+    key: ""
     min_version: TLS1.2
     letsencrypt:
       enabled: false
-      email: ""          # defaults to admin email
-      challenge: http-01 # http-01 | tls-alpn-01 | dns-01
-      dns_provider: ""  # lego provider name when challenge is dns-01
-      staging: false     # true = use LE staging CA (for testing)
+      # Defaults to admin email.
+      email: ""
+      # http-01 | tls-alpn-01 | dns-01
+      challenge: http-01
+      # Lego provider name when challenge is dns-01.
+      dns_provider: ""
+      # true = use LE staging CA (for testing).
+      staging: false
       domains: []
 ```
 
@@ -367,7 +392,8 @@ server:
 ```yaml
 server:
   database:
-    driver: sqlite       # sqlite | libsql | postgres | mysql | mssql
+    # sqlite | libsql | postgres | mysql | mssql
+    driver: sqlite
     # For network databases:
     url: ""
     host: ""
@@ -428,16 +454,22 @@ server:
   session:
     admin:
       cookie_name: admin_session
-      max_age: 2592000          # 30 days
-      idle_timeout: 86400       # 24 hours
+      # 30 days.
+      max_age: 2592000
+      # 24 hours.
+      idle_timeout: 86400
     user:
       cookie_name: user_session
-      max_age: 604800           # 7 days
-      idle_timeout: 86400       # 24 hours
+      # 7 days.
+      max_age: 604800
+      # 24 hours.
+      idle_timeout: 86400
     extend_on_activity: true
-    secure: auto               # auto | true | false
+    # auto | true | false
+    secure: auto
     http_only: true
-    same_site: strict          # strict | lax | none
+    # strict | lax | none
+    same_site: strict
     timeout: "24h"
 ```
 
@@ -487,8 +519,10 @@ server:
   notifications:
     email:
       from:
-        name: ""             # defaults to the app title
-        email: ""           # defaults to no-reply@{fqdn}
+        # Defaults to the app title.
+        name: ""
+        # Defaults to no-reply@{fqdn}.
+        email: ""
       events:
         startup: false
         shutdown: false
@@ -510,7 +544,8 @@ server:
         host: ""
         port: 587
         username: ""
-        tls: auto            # auto | starttls | tls | none
+        # auto | starttls | tls | none
+        tls: auto
 ```
 
 The SMTP password is stored in `secrets.yml` under `server.notifications.email.smtp.password`. Email availability is determined by the startup/reload SMTP connection check. Email is disabled when SMTP is unavailable or the public FQDN cannot be resolved.
@@ -550,8 +585,10 @@ server:
       require_lowercase: false
       require_number: false
       require_special: false
-      max_age_days: 0       # 0 disables expiry; compliance enforces at least 90
-      history_count: 0     # 0 disables reuse checks; compliance enforces at least 12
+      # 0 disables expiry; compliance enforces at least 90.
+      max_age_days: 0
+      # 0 disables reuse checks; compliance enforces at least 12.
+      history_count: 0
     tokens:
       default_expiry: 0
       max_expiry: 365d
@@ -588,8 +625,9 @@ server:
 ```yaml
 server:
   compliance:
-    enabled: false       # when true, enforces stricter password policy and
-                         # requires a backup encryption password (AI.md PART 22)
+    # When true, enforces stricter password policy and requires a backup
+    # encryption password (AI.md PART 22).
+    enabled: false
 ```
 
 All compliance standards are disabled by default; enabling compliance applies
@@ -629,15 +667,22 @@ an app-owned Tor process and dedicated configuration/data directories.
 ```yaml
 server:
   tor:
-    expose: false                   # publish the onion address on public surfaces
-    binary: ""                      # auto-detected from PATH when blank
-    contact_email: ""               # optional address shown on Tor responses only
-    startup_timeout: 60             # seconds to wait for Tor's control-port file
-    use_network: false              # use Tor for eligible outbound requests
+    # Publish the onion address on public surfaces.
+    expose: false
+    # Auto-detected from PATH when blank.
+    binary: ""
+    # Optional address shown on Tor responses only.
+    contact_email: ""
+    # Seconds to wait for Tor's control-port file.
+    startup_timeout: 60
+    # Use Tor for eligible outbound requests.
+    use_network: false
     allow_user_preference: true
     max_circuits: 32
-    circuit_timeout: 60            # seconds before abandoning circuit construction
-    bootstrap_timeout: 180         # seconds to wait for Tor network bootstrap
+    # Seconds before abandoning circuit construction.
+    circuit_timeout: 60
+    # Seconds to wait for Tor network bootstrap.
+    bootstrap_timeout: 180
     safe_logging: true
     max_streams_per_circuit: 100
     close_circuit_on_stream_limit: true
@@ -659,7 +704,8 @@ server:
       require_email_verification: false
       require_approval: false
       allow_disposable_emails: false
-      invite_expiration: 7d  # 1h, 6h, 24h, 48h, or 7d
+      # 1h, 6h, 24h, 48h, or 7d.
+      invite_expiration: 7d
     roles:
       available: [admin, user]
       default: user
@@ -705,9 +751,11 @@ caslink:
   url:
     min_random_length: 6
     max_custom_length: 50
-    default_expiration: never    # never | 1h | 24h | 7d | 30d
+    # never | 1h | 24h | 7d | 30d
+    default_expiration: never
     allow_custom_codes: true
-    per_user_limit: 0            # 0 = unlimited
+    # 0 = unlimited.
+    per_user_limit: 0
     per_org_limit: 0
     reserved_words:
       - admin
@@ -740,8 +788,10 @@ caslink:
   qr:
     default_size: 256
     max_size: 2048
-    default_format: png          # png | svg | pdf
-    error_correction: medium     # low | medium | quartile | high
+    # png | svg | pdf
+    default_format: png
+    # low | medium | quartile | high
+    error_correction: medium
 ```
 
 ### Web / CORS
@@ -749,15 +799,22 @@ caslink:
 ```yaml
 web:
   ui:
-    theme: dark                  # dark | light | auto
-  cors: ""                       # comma-separated origins; blank = same-origin only
+    # dark | light | auto
+    theme: dark
+  # Comma-separated origins; blank = same-origin only.
+  cors: ""
   headers:
-    honor_sec_gpc: true             # honor Sec-GPC: 1 as a privacy opt-out
-    honor_dnt: false                # honor DNT: 1 as a privacy opt-out
+    # Honor Sec-GPC: 1 as a privacy opt-out.
+    honor_sec_gpc: true
+    # Honor DNT: 1 as a privacy opt-out.
+    honor_dnt: false
   llms:
-    include_endpoints: true       # list public and authenticated API operations
-    include_schemas: false        # include request schemas with listed operations
-    custom_sections: []           # up to 10 {title, content} Markdown sections
+    # List public and authenticated API operations.
+    include_endpoints: true
+    # Include request schemas with listed operations.
+    include_schemas: false
+    # Up to 10 {title, content} Markdown sections.
+    custom_sections: []
 ```
 
 `/.well-known/llms.txt` and `/llms.txt` are always enabled. Custom section titles
@@ -776,8 +833,10 @@ enabled; it does not set the CCPA sale opt-out.
 server:
   compression:
     enabled: true
-    level: 6             # gzip level 1–9
-    types:               # MIME types eligible for compression
+    # gzip level 1–9.
+    level: 6
+    # MIME types eligible for compression.
+    types:
       - text/html
       - text/css
       - text/javascript
@@ -791,10 +850,11 @@ server:
 ```yaml
 server:
   trusted_proxies:
-    additional: []       # extra public proxy IPs / CIDRs to trust for
-                         # X-Forwarded-* headers (private + link-local ranges
-                         # are always trusted); hostnames refresh every 5 min
-    client_ip_header: auto # auto or one supported client-IP header name
+    # Extra public proxy IPs / CIDRs to trust for X-Forwarded-* headers
+    # (private + link-local ranges are always trusted); hostnames refresh every 5 min.
+    additional: []
+    # auto or one supported client-IP header name.
+    client_ip_header: auto
 ```
 
 Client IP chains are walked from the nearest proxy toward the client. For

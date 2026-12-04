@@ -105,12 +105,12 @@ caslink --port 8080,8443
 #   port: "8080,8443"
 ```
 
-## System Service
+## Service Installation
 
-The built-in service installer detects the active service manager and writes its service definition. On Linux, it supports systemd, OpenRC, SysVinit (with `update-rc.d` or `chkconfig`), runit, and s6. On FreeBSD, it installs an rc.d service. Run the installer as root or through `sudo`:
+The built-in service installer detects the active service manager. Run it as root or through `sudo` to install a system service. A non-root install creates a per-user service where the platform supports one; otherwise it explains how to run the server manually and exits successfully:
 
 ```bash
-# Install (requires root or sudo)
+# Install a system service
 sudo caslink --service --install
 
 # Control the service
@@ -119,9 +119,11 @@ caslink --service stop
 caslink --service restart
 caslink --service reload
 
-# Remove the service
+# Remove the system service
 sudo caslink --service --uninstall
 ```
+
+Linux system services use the detected system manager. A non-root install on systemd creates a `systemd --user` unit under `~/.config/systemd/user/`. On macOS it creates a launchd LaunchAgent under `~/Library/LaunchAgents/`; on Windows it creates a Task Scheduler task for the user's logon. Linux systems using OpenRC, runit, s6, or SysVinit, and BSD systems, do not have a supported per-user service manager, so a non-root install reports that no user service is available. User services run with the user's paths and can bind only to ports 1024 and higher.
 
 On systemd, the unit is written to `/etc/systemd/system/caslink.service`. It starts with the privileges needed to prepare system paths, bind listeners, and initialize the service, then the server drops to the dedicated `caslink` system user. The service account's home is `/var/lib/webappsgo/caslink`; it cannot log in interactively. The unit limits writable paths to Caslink's configuration, data, cache, logs, runtime state, backups, and installed binary.
 

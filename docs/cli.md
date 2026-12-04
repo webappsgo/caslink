@@ -65,11 +65,10 @@ Commands that manage a user's links require an appropriate bearer token. The ser
 | 0 | Success |
 | 1 | General error |
 | 2 | Invalid command usage or unknown subcommand |
-| 4 | A cached token was revoked or expired; login again |
 | 65 | Server rejected input as invalid |
 | 66 | Resource not found |
 | 69 | Server connection failed |
-| 77 | Authentication or permission denied |
+| 77 | Authentication or permission denied, including a revoked or expired token; log in again |
 | 78 | Invalid or missing client configuration |
 
 ## Configuration and credentials
