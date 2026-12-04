@@ -1,20 +1,108 @@
 # Configuration
 
-## Config Hierarchy
+## Files
 
-Persistent settings are split by ownership:
+The default configuration directory is `/etc/webappsgo/caslink` on Linux and
+BSD, `/Library/Application Support/webappsgo/caslink` on macOS, and
+`%PROGRAMDATA%\webappsgo\caslink` on Windows. The application container uses
+`/config/caslink`. Set `CONFIG_DIR` or pass `--config` to select another
+directory.
 
-- **`server.yml`** — node-local listener, database, cache, and TLS settings.
-- **`yaml.d/*.yml`** — shared settings grouped by area, such as branding, contact, pages, privacy, security, and notifications.
-- **`secrets.yml`** — credentials and generated secrets.
+| File or directory | Purpose |
+|-------------------|---------|
+| `{config_dir}/server.yml` | Base configuration, created on first run. Any setting may be stored here. |
+| `{config_dir}/server.d/*.yml` | Optional overrides in byte-wise filename order; `.yml` and `.yaml` files count. Hidden files, backups, other extensions, and subdirectories are ignored. |
+| `{config_dir}/server.d/cluster.yml` | Generated cluster settings, applied after all hand-written drop-ins in Cluster Mode. |
+| `{config_dir}/secrets.yml` | The single credentials file, merged after configuration files. |
 
-Compiled defaults are loaded first, then the main file, ordered area files, and secrets. Supported environment variables and CLI flags may override their corresponding settings. Admin changes persist to the owning area file; they are not runtime overrides stored in `server.db`.
+## Precedence
 
-Invalid configuration values do not stop startup: the server logs a warning and
-uses the key's default. An unparseable file is ignored; its last known-good
-copy remains active, or built-in defaults are used when no valid copy exists.
-The server exits with a configuration error only when it cannot access or
-create the configuration directory it needs to run.
+Settings are merged from lowest to highest priority:
+
+`built-in defaults` → `server.yml` → `server.d/` drop-ins in byte-wise name order → `server.d/cluster.yml` (Cluster Mode only) → `secrets.yml` → every-start environment variables → command-line flags.
+
+For example, if `server.port` is `8080` in `server.yml`, `8443` in
+`server.d/20-listener.yml`, and `9000` in `server.d/cluster.yml`, Cluster Mode
+uses `9000`. Outside Cluster Mode it uses `8443`.
+
+## Missing, empty, and invalid values
+
+Missing or `null` values do not set a key. Empty values (`""`, `[]`, `{}`)
+also fall through to the next lower layer, except where a setting defines an
+empty value as meaningful: `web.cors: ""` disables CORS, and an empty
+`web.security.keyservers` list disables public-key publication. Invalid values
+are ignored with one warning naming the file, line, and key; the next lower
+layer applies. A malformed file is skipped at startup; while running, its last
+good copy remains active. Invalid configuration values normally do not stop
+startup. A rejected database URL instead starts the server in maintenance mode
+without substituting another database.
+
+## Where changes are saved
+
+The admin panel, CLI, setup flow, and API save each setting to the file that
+currently supplies it. When only a built-in default supplies a setting, it is
+saved to `server.yml`. Credentials are always saved to `secrets.yml`. Shared
+settings in Cluster Mode are saved to the database and distributed through
+`server.d/cluster.yml`. Writes preserve the rest of the file, key order, and
+comments and replace it atomically. A read-only source file causes the change
+to fail with an error naming that file; settings are never silently moved to a
+different file. Environment and flag values are read-only and identify their
+source.
+
+## Environment Variables
+
+Every-start variables are never written to configuration files. Flags take
+precedence when available.
+
+| Variable | Effect |
+|----------|--------|
+| `NO_COLOR`, `TERM` | Control terminal color and emoji output. |
+| `DOMAIN` | Supplies the public hostname or hostname list. |
+| `HOSTNAME` | Fallback hostname when resolving the public address. |
+| `PORT`, `LISTEN` | Override listener port and address. |
+| `MODE`, `DEBUG` | Select the run mode and debug flag. |
+| `PID_FILE` | Selects the PID file path. |
+| `TZ` | Sets the process timezone. |
+| `CONFIG_DIR`, `DATA_DIR`, `LOG_DIR`, `CACHE_DIR`, `BACKUP_DIR`, `DATABASE_DIR` | Select application directories. |
+| `CASLINK_OUTPUT_COLOR`, `CASLINK_OUTPUT_EMOJI` | Set terminal display preferences. |
+
+Init-only variables seed configuration on first run and are ignored on later
+starts. `DB_TYPE` takes precedence over the deprecated `DATABASE_DRIVER`
+alias. A connection URL takes precedence over all corresponding separate
+settings and emits one warning naming ignored variables. `CLUSTER_API_KEY` and
+`CLUSTER_API_SERVER` are read on each start only until the node joins a cluster.
+
+| Variables | Seeds |
+|-----------|-------|
+| `APPLICATION_NAME`, `APPLICATION_TAGLINE` | Application title and tagline. |
+| `DATABASE_URL` or `DB_TYPE`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_TOKEN` | Database connection; credentials are stored in `secrets.yml`. |
+| `CACHE_URL` or `CACHE_TYPE`, `CACHE_HOST`, `CACHE_PORT`, `CACHE_DB`, `CACHE_USER`, `CACHE_PASSWORD` | Cache connection; credentials are stored in `secrets.yml`. Without `CACHE_TYPE`, a host selects Valkey. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TLS`, `SMTP_FROM_NAME`, `SMTP_FROM_EMAIL` | Email delivery settings; the password is stored in `secrets.yml`. |
+| `I2P_ENABLED` | Initial I2P setting; `--i2p` remains an every-start flag. |
+| `CLUSTER_API_KEY`, `CLUSTER_API_SERVER` | Automated cluster join until the node joins. |
+
+## Cluster Mode
+
+Listener, hostname, mode, API version, base URL, database, cache, SSL, and
+trusted-proxy settings are node-local. Other settings are shared through the
+database and each node's generated `server.d/cluster.yml`. Hand-written
+`server.yml` and drop-ins are not synchronized. A local value for a shared key
+is shadowed by the generated cluster file and has no effect. Credentials sync
+separately through the encrypted secrets synchronization.
+
+## Upgrading
+
+When `server.d/` does not exist and the legacy `yaml.d/` directory does, the
+server renames `yaml.d/` to `server.d/` once without changing its files. If
+both directories exist, `server.d/` is used and `yaml.d/` is ignored with one
+warning per start. Legacy setting names are renamed in place and a byte-for-
+byte `.bak` copy is kept beside the changed file.
+
+## Configuration Reference
+
+The sections below describe configuration keys, environment variables, and
+the files that own them. Changes take effect immediately where supported;
+database, cache, and other restart-required settings need a service restart.
 
 ## CLI Flags
 
@@ -72,7 +160,7 @@ color only.
 
 ## Disaster-Recovery Restore Limits
 
-Restore limits belong in `yaml.d/maintenance.yml` under `server.restore`:
+Restore limits belong in `server.d/maintenance.yml` under `server.restore`:
 
 ```yaml
 server:
@@ -91,7 +179,7 @@ fall back to these defaults with a warning.
 
 ## Maintenance and Backup Disk Threshold
 
-The configured disk-usage limit is stored in `yaml.d/maintenance.yml`:
+The configured disk-usage limit is stored in `server.d/maintenance.yml`:
 
 ```yaml
 server:
@@ -112,7 +200,7 @@ remain governed by their separate hash-chain retention policy. Values below
 ## Update Policy
 
 Update settings are stored under `server.update` in the owning configuration
-area file (`yaml.d/maintenance.yml`). The release channel is `stable`, `beta`,
+drop-in (`server.d/maintenance.yml`). The release channel is `stable`, `beta`,
 or `devel`; `daily`, `rolling`, `dev`, and `development` are accepted aliases
 and are normalized to `devel`. Channels are cumulative: beta includes stable
 releases, and devel includes beta and stable releases.
@@ -148,7 +236,7 @@ The companion CLI has no channel setting. It follows the release channel
 published by the server it contacts through `/api/autodiscover`.
 
 The CLI download directory and optional authentication requirement belong in
-`yaml.d/maintenance.yml`:
+`server.d/maintenance.yml`:
 
 ```yaml
 cli:
@@ -164,7 +252,7 @@ the checksum manifest before publishing its version or serving it. When
 `require_auth` is true, the versioned CLI binary download route requires a
 bearer token.
 
-## Environment Variables
+## Environment Variable Details
 
 Environment variables are read only for the settings listed here. Settings
 and precedence follow the individual entries below. Directory and first-run
@@ -247,8 +335,8 @@ headers from untrusted peers are ignored. Configure the proxy address under
 | `DB_TOKEN` | `xxxxx` | First-run libSQL auth token, stored in `secrets.yml`. |
 | `DATABASE_URL` | `postgres://...` | First-run database URL; overrides all `DB_*` values and is saved to `server.yml` or `secrets.yml` when it contains credentials. |
 | `CACHE_TYPE` | `valkey` | First-run cache type: `valkey`, `redis`, `memory`, or `none`. |
-| `CACHE_HOST` | `cache.example.com` | First-run cache host or Unix socket such as `unix:///run/valkey/valkey.sock`. |
-| `CACHE_PORT` | `6379` | First-run cache port. |
+| `CACHE_HOST` | `cache.example.com` | First-run cache host or Unix socket such as `unix:///run/valkey/valkey.sock`; sockets are saved as `host` so the separate user, password, and database settings apply. |
+| `CACHE_PORT` | `6379` | First-run cache port; unused for a Unix socket. |
 | `CACHE_DB` | `0` | First-run cache database index. |
 | `CACHE_USER` | `default` | First-run cache ACL user name. |
 | `CACHE_PASSWORD` | `xxxxx` | First-run cache password, stored in `secrets.yml`. |
@@ -259,6 +347,24 @@ URL variables take precedence over their separate settings. Saved values are
 not overridden on later starts. Edit the owning configuration or use the admin
 database settings to change them. `DATABASE_DIR` changes the SQLite file
 directory on every startup; it does not select the database driver.
+
+Database URLs select the driver by scheme. SQLite accepts an absolute file
+path or a `file:` URL; PostgreSQL accepts `postgres://` and `postgresql://`;
+MySQL and MariaDB accept `mysql://` and `mariadb://`; SQL Server accepts
+`sqlserver://` and `mssql://`. PostgreSQL libpq key-value strings and SQL
+Server ADO.NET `Key=Value` strings are also accepted. For example:
+
+```text
+host=db.example port=5432 dbname=caslink user=caslink password='your password' sslmode=require
+Server=db.example,1433;Database=caslink;User Id=caslink;Password={your;password};Encrypt=True
+```
+
+Do not use `jdbc:` URLs or a native key-value format for another driver.
+Credentials in URLs or native strings are stored encrypted in `secrets.yml`;
+logs and configuration output redact them. Use separate password fields when
+the password contains ambiguous URL-encoding sequences. `DB_TYPE` selects the
+driver for separate settings; a recognized connection string selects its own
+driver and takes precedence over a conflicting type setting.
 
 ### First-run branding
 
@@ -311,13 +417,13 @@ The client reads its documented `CASLINK_*` variables and `NO_COLOR`. Server dev
 
 ## `server.yml` Reference
 
-The file is created automatically at `{config_dir}/server.yml` on first run. Edit it then restart the server for changes to take effect. It holds node-local settings; shared application settings belong in `{config_dir}/yaml.d/`, and credentials belong in `{config_dir}/secrets.yml`.
+The file is created automatically at `{config_dir}/server.yml` on first run. It may hold any setting; drop-ins override it, and credentials belong in `{config_dir}/secrets.yml`. Restart when changing a setting documented as restart-required.
 
-SMTP settings are owned by `yaml.d/notifications.yml` under `server.notifications.email`. The TLS mode defaults to `auto`: port 465 uses implicit TLS; other ports issue EHLO first and use STARTTLS when offered. `starttls` requires a successful upgrade, `tls` uses implicit TLS, and `none` uses plaintext. SMTP credentials are sent only after TLS is active. The SMTP password is stored in `secrets.yml`.
+SMTP settings may be stored in `server.yml` or any `server.d/` drop-in under `server.notifications.email`. The TLS mode defaults to `auto`: port 465 uses implicit TLS; other ports issue EHLO first and use STARTTLS when offered. `starttls` requires a successful upgrade, `tls` uses implicit TLS, and `none` uses plaintext. SMTP credentials are sent only after TLS is active. The SMTP password is stored in `secrets.yml`.
 
-### Area files
+### Drop-ins
 
-The application loads YAML files from `{config_dir}/yaml.d/`. Common ownership includes `branding.yml` (`server.branding`, `server.seo`, and `web.ui`), `pages.yml` (`server.pages`), `contact.yml` (`server.contact`), `privacy.yml` (`server.privacy`, `server.compliance`, and `server.tracking`), and `notifications.yml` (`server.notifications`). Notification retention is configured by `server.notifications.retention_days` (1–3650 days, default 30) and can be changed in the admin panel. The admin panel writes settings to their owning area file.
+Optional drop-ins live in `{config_dir}/server.d/`; operators may choose any filename ending in `.yml` or `.yaml`. Examples include `branding.yml` (`server.branding`, `server.seo`, and `web.ui`), `pages.yml` (`server.pages`), `contact.yml` (`server.contact`), `privacy.yml` (`server.privacy`, `server.compliance`, and `server.tracking`), and `notifications.yml` (`server.notifications`). Notification retention is configured by `server.notifications.retention_days` (1–3650 days, default 30) and can be changed in the admin panel. A setting is written to the file that supplies it.
 
 Optional analytics are configured under `server.tracking` (`type`, `id`, and `url`) and managed at `/server/{admin_path}/tracking`. Supported types are `google`, `matomo`, `piwik`, `owa`, `fathom`, `plausible`, `umami`, `simple`, and `cloudflare`. Tracking scripts load only after analytics consent; the same-origin script endpoint returns 404 without current consent, and provider scripts are suppressed on Tor and I2P requests. Self-hosted provider URLs must use absolute HTTP or HTTPS URLs without credentials, query strings, or fragments.
 
@@ -345,7 +451,7 @@ server:
 
 ### Branding
 
-Branding and theme settings belong in `{config_dir}/yaml.d/branding.yml`; they are not generated in `server.yml`.
+Branding and theme settings may be stored in `{config_dir}/server.yml` or a `server.d/` drop-in; they are not generated in a separate branding file.
 
 ```yaml
 server:
@@ -373,7 +479,7 @@ web:
     accent: ""
 ```
 
-The Pages editors store About, Privacy, Terms, header, and footer content in `yaml.d/branding.yml`. Page content is sanitized before rendering. About and Privacy extend built-in content; Terms replaces it; header and footer accept HTML fragments only. The editor's reset action removes the entry so the built-in content applies again. Legacy `server.branding.logo_url`, `favicon_url`, `default_theme`, and `primary_color` keys are migration inputs only; use `logo`, `favicon`, `web.ui.theme`, and `web.ui.accent` in new configuration.
+The Pages editors store About, Privacy, Terms, header, and footer content in the file that supplies `server.branding.content`. Page content is sanitized before rendering. About and Privacy extend built-in content; Terms replaces it; header and footer accept HTML fragments only. The editor's reset action removes the entry so the built-in content applies again. Legacy `server.branding.logo_url`, `favicon_url`, `default_theme`, and `primary_color` keys are migration inputs only; use `logo`, `favicon`, `web.ui.theme`, and `web.ui.accent` in new configuration.
 
 ### SEO
 
@@ -466,7 +572,7 @@ server:
       registration: { requests: 5, window: 3600 }
 ```
 
-The always-on nested policy is stored in `yaml.d/security.yml`. Anonymous
+The always-on nested policy may be stored in `server.yml` or a `server.d/` drop-in. Anonymous
 requests use per-IP counters; valid Bearer tokens use per-token counters.
 Counters use a weighted sliding window and are flushed to `server.db` every
 30 seconds and at shutdown. When Redis or Valkey is configured, its shared
@@ -639,12 +745,12 @@ the configured limit for Server Admin, user, and organization API tokens.
 `rotation_reminder` marks Server Admin tokens in the token list when their age
 reaches the configured duration.
 
-IP-block history retention belongs in `yaml.d/security.yml`. The setting
+IP-block history retention belongs in `server.yml` or a `server.d/` drop-in. The setting
 defaults to 90 days and accepts values from 1 through 3650; active blocks and
 permanent blocks are retained.
 
 ```yaml
-# yaml.d/security.yml
+# server.d/security.yml
 server:
   security:
     ip_blocks:
@@ -931,7 +1037,7 @@ Rotation runs through the built-in scheduler, follows UTC daily, weekly,
 monthly, yearly, or size triggers, and accepts combinations such as
 `weekly,50MB`. Retention accepts `none`, a day/week/month count, or `forever`.
 The optional `server.logs.audit.group` setting belongs in
-`{config_dir}/yaml.d/logs.yml` and applies only in system mode. It names an
+`{config_dir}/server.d/logs.yml` and applies only in system mode. It names an
 existing group; the server never creates groups. With a valid group, the log
 directory is `2750` and `audit.log` is `0640` so group members can read it. If
 the group is unset, invalid, or unknown, the directory remains `0755` and the
