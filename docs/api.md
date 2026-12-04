@@ -135,7 +135,7 @@ platform only after checking its binary against `sha256.txt`; downloads use
 
 ## User API
 
-API paths below are beneath `{api_base_path}/users`; authenticated operations require a user bearer token. `GET /{username}` is public and returns only fields permitted by the profile's visibility settings. The browser settings forms use the authenticated user session and work without JavaScript. Each settings resource returns one flat object; partial updates reject unknown fields with 400 and invalid values with 422. Appearance choices are stored in `user_preferences`. Notification choices apply only to supported optional events; required security events stay enabled and are not stored.
+API paths below are beneath `{api_base_path}/users`; authenticated operations require a user bearer token. `GET /{username}` is public and returns only fields permitted by the profile's visibility settings. The browser settings forms use the authenticated user session and work without JavaScript. Each settings resource returns one flat object; partial updates reject unknown fields with 400 and invalid values with 422. Account settings contain exactly `display_name`, `bio`, `location`, `website`, and `timezone`; an empty timezone is returned as `null`, and websites must use HTTPS. Appearance choices are stored in `user_preferences`. Notification choices apply only to supported optional events; required security events stay enabled and are not stored.
 
 | Method | Path | Purpose |
 |---|---|---|
