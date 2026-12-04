@@ -238,15 +238,27 @@ headers from untrusted peers are ignored. Configure the proxy address under
 | Variable | Example | Description |
 |----------|---------|-------------|
 | `DATABASE_DIR` | `/var/lib/webappsgo/caslink/db` | SQLite directory, read on every startup; defaults to `{data_dir}/db`. The container image sets `/data/db/sqlite`. |
-| `DATABASE_DRIVER` | `postgres` | First-run driver selection: `sqlite` (`sqlite2`/`sqlite3`), `libsql` (`turso`), `postgres` (`pgsql`/`postgresql`), `mysql` (`mariadb`), or `mssql`. |
-| `DATABASE_URL` | `postgres://...` | First-run connection URL, saved to `server.yml` or `secrets.yml` when it contains credentials. |
-| `CACHE_URL` | `valkey://...` | First-run cache connection URL, saved to `server.yml` or `secrets.yml` when it contains credentials. |
+| `DB_TYPE` | `postgres` | First-run database driver: `sqlite` (`sqlite3`), `postgres` (`pgsql`, `postgresql`), `mysql` (`mariadb`), `mssql`, or `libsql` (`turso`). `DATABASE_DRIVER` is a deprecated alias. |
+| `DB_HOST` | `db.example.com` | First-run database host, IP, Unix socket, or SQLite file path. A host name requires `DB_TYPE`. |
+| `DB_PORT` | `5432` | First-run database port; defaults to the selected driver's standard port. |
+| `DB_NAME` | `caslink` | First-run database name. |
+| `DB_USER` | `caslink` | First-run database user name. |
+| `DB_PASSWORD` | `xxxxx` | First-run database password, stored in `secrets.yml`. |
+| `DB_TOKEN` | `xxxxx` | First-run libSQL auth token, stored in `secrets.yml`. |
+| `DATABASE_URL` | `postgres://...` | First-run database URL; overrides all `DB_*` values and is saved to `server.yml` or `secrets.yml` when it contains credentials. |
+| `CACHE_TYPE` | `valkey` | First-run cache type: `valkey`, `redis`, `memory`, or `none`. |
+| `CACHE_HOST` | `cache.example.com` | First-run cache host or Unix socket such as `unix:///run/valkey/valkey.sock`. |
+| `CACHE_PORT` | `6379` | First-run cache port. |
+| `CACHE_DB` | `0` | First-run cache database index. |
+| `CACHE_USER` | `default` | First-run cache ACL user name. |
+| `CACHE_PASSWORD` | `xxxxx` | First-run cache password, stored in `secrets.yml`. |
+| `CACHE_URL` | `valkey://...` | First-run cache URL; overrides all `CACHE_*` values and is saved to `server.yml` or `secrets.yml` when it contains credentials. |
 
-`DATABASE_DRIVER`, `DATABASE_URL`, and `CACHE_URL` seed the database and
-cache connections on first run. Connection URLs are ignored after they have
-been saved; edit the owning configuration or use the admin database settings
-to change them. Use `DATABASE_DIR` to change the SQLite file directory at
-every startup; it does not select the database driver.
+Database and cache variables seed their respective connections on first run;
+URL variables take precedence over their separate settings. Saved values are
+not overridden on later starts. Edit the owning configuration or use the admin
+database settings to change them. `DATABASE_DIR` changes the SQLite file
+directory on every startup; it does not select the database driver.
 
 ### First-run branding
 
