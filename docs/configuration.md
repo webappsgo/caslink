@@ -64,8 +64,8 @@ output:
 
 The CLI stores the same preferences in the `output` section of `cli.yml`.
 `CASLINK_OUTPUT_COLOR` accepts `auto`, `yes`, or `no` and applies to the server
-and CLI. `CASLINK_OUTPUT_EMOJI` accepts a boolean and applies to the server;
-the CLI reads its emoji preference from `cli.yml` only.
+and CLI. `CASLINK_OUTPUT_EMOJI` accepts a boolean and applies to the server
+and CLI.
 Color and emoji output require a TTY. `TERM=dumb` disables configured color
 and all emoji; on a TTY, `--color=yes` can override that restriction for ANSI
 color only.
@@ -181,11 +181,13 @@ corresponding flag is supported.
 | `LISTEN` | `0.0.0.0` | Listen address |
 | `DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
 | `CASLINK_OUTPUT_COLOR` | `auto` | Server and CLI color preference: `auto`, `yes`, or `no`; applies only on a TTY |
-| `CASLINK_OUTPUT_EMOJI` | `false` | Server emoji preference; accepts a boolean and applies only on a non-dumb TTY |
+| `CASLINK_OUTPUT_EMOJI` | unset | Server and CLI emoji preference; accepts a boolean and applies only on a non-dumb TTY |
 | `I2P_ENABLED` | `true` | Override the configured I2P eepsite state |
 | `NO_COLOR` | `1` | Disable automatic terminal colors when non-empty |
 | `TERM` | `dumb` | Terminal type; `dumb` disables configured colors and emoji output |
 | `HOSTNAME` | `caslink.example.com` | Hostname fallback used when resolving the public hostname |
+| `CLUSTER_API_KEY` | unset | Optional 64–512 character printable-ASCII global cluster key for automation; only its SHA-256 hash is stored, and it grants global Server Admin authority |
+| `CLUSTER_API_SERVER` | unset | Optional primary base URL for automated join; read until this node joins, and ignored by the primary itself |
 
 ### Client
 
@@ -199,6 +201,7 @@ values, which override `cli.yml` settings.
 | `CASLINK_TOKEN` | `auth.token` | Bearer token; used for this invocation and never saved |
 | `CASLINK_OUTPUT_FORMAT` | `output.format` | `table`, `json`, or `csv`; overridden by `--output` |
 | `CASLINK_OUTPUT_COLOR` | `output.color` | `auto`, `yes`, or `no`; overridden by `--color` |
+| `CASLINK_OUTPUT_EMOJI` | `output.emoji` | Boolean emoji preference |
 | `CASLINK_DEBUG` | `debug` | Boolean debug-output setting; `--debug` enables debug output |
 
 ### Admin
@@ -284,7 +287,7 @@ Federation has no environment-variable override. Its default is disabled. When e
 
 ### Client / Maintenance
 
-The client reads `CASLINK_SERVER_PRIMARY`, `CASLINK_TOKEN`, `CASLINK_OUTPUT_COLOR`, and `NO_COLOR`. Server development request logs use the same TTY, `NO_COLOR`, and `TERM=dumb` policy; `--color=yes` is the server's only override for those environment guards. Offline backup passwords are supplied through the maintenance command mechanisms.
+The client reads its documented `CASLINK_*` variables and `NO_COLOR`. Server development request logs use the same TTY, `NO_COLOR`, and `TERM=dumb` policy; `--color=yes` is the server's only override for those environment guards. Offline backup passwords are supplied through the maintenance command mechanisms.
 
 | Variable | Example | Description |
 |----------|---------|-------------|
@@ -292,6 +295,7 @@ The client reads `CASLINK_SERVER_PRIMARY`, `CASLINK_TOKEN`, `CASLINK_OUTPUT_COLO
 | `CASLINK_TOKEN` | `token-value` | Client bearer token; used after `--token` and `--token-file`, before saved config and standalone token file |
 | `NO_COLOR` | `1` | Disable coloured output (any non-empty value) |
 | `CASLINK_OUTPUT_COLOR` | `auto` | Client color preference: `auto`, `yes`, or `no` |
+| `CASLINK_OUTPUT_EMOJI` | `true` | Client emoji preference: boolean |
 
 ## `server.yml` Reference
 
