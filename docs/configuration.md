@@ -881,6 +881,25 @@ server:
     sslmode: ""
 ```
 
+Every `server.database.*` setting requires a restart. Credential fields are
+stored in `secrets.yml`; the other fields may be stored in `server.yml` or a
+drop-in.
+
+| Key | Type | Default | Restart | Meaning |
+|-----|------|---------|---------|---------|
+| `server.database.driver` | Enum | `sqlite` | Yes | Select SQLite, libSQL, PostgreSQL, MySQL, or SQL Server. |
+| `server.database.url` | Connection URL | Empty | Yes | Configure the complete database connection; credentials in the URL are moved to `secrets.yml`. |
+| `server.database.host` | Host, IP, socket, or SQLite path | Empty | Yes | Set the connection host or supported Unix socket; SQLite also accepts an absolute file path. |
+| `server.database.port` | Integer | `0` (driver default) | Yes | Set the database listener port. |
+| `server.database.name` | String | `caslink` | Yes | Select the database name. |
+| `server.database.username` | String | `caslink` | Yes | Set the database user name. |
+| `server.database.password` | Secret string | Empty | Yes | Set the database password in `secrets.yml`. |
+| `server.database.token` | Secret string | Empty | Yes | Set the libSQL authentication token in `secrets.yml`. |
+| `server.database.sslmode` | TLS mode | Empty (driver default) | Yes | Select database TLS and certificate verification behavior. |
+| `server.database.ssl_ca` | File name | Empty | Yes | Select a private CA file under `{config_dir}/ssl/`. |
+| `server.database.ssl_cert` | File name | Empty | Yes | Select the client certificate under `{config_dir}/ssl/`. |
+| `server.database.ssl_key` | File name | Empty | Yes | Select the client private key under `{config_dir}/ssl/`. |
+
 SQLite is the default. Its files are `server.db` and `users.db` under
 `DATABASE_DIR`, or under `{data_dir}/db` when the variable is unset. The
 container image sets `DATABASE_DIR=/data/db/sqlite` explicitly. Two database
@@ -889,6 +908,33 @@ files are created:
 - `server.db` — server config, admin sessions, audit log, scheduler state
 - `users.db` — users, API tokens, sessions, custom domains, organizations, URLs,
   click records, daily click aggregates, and QR-code cache rows
+
+### Cache
+
+Cache settings reload without a server restart. Credentials are stored in
+`secrets.yml`; TLS file names resolve inside `{config_dir}/ssl/`.
+
+| Key | Type | Default | Restart | Meaning |
+|-----|------|---------|---------|---------|
+| `server.cache.type` | Enum | `memory` | No | Select `none`, `memory`, `valkey`, or `redis`. |
+| `server.cache.url` | Connection URL | Empty | No | Configure the complete cache connection; URL credentials are moved to `secrets.yml`. |
+| `server.cache.host` | Host or Unix socket | `localhost` | No | Set the cache host or socket path when no URL is used. |
+| `server.cache.port` | Integer | `6379` | No | Set the cache listener port. |
+| `server.cache.username` | String | Empty | No | Set the optional cache ACL user name. |
+| `server.cache.password` | Secret string | Empty | No | Set the cache password in `secrets.yml`. |
+| `server.cache.db` | Integer | `0` | No | Select the Redis-compatible logical database. |
+| `server.cache.tls` | Boolean | `false` | No | Enable TLS for the cache connection. |
+| `server.cache.tls_skip_verify` | Boolean | `true` | No | Skip certificate verification when TLS is enabled. |
+| `server.cache.tls_ca` | File name | Empty | No | Select a private CA file under `{config_dir}/ssl/`. |
+| `server.cache.tls_cert` | File name | Empty | No | Select the client certificate under `{config_dir}/ssl/`. |
+| `server.cache.tls_key` | File name | Empty | No | Select the client private key under `{config_dir}/ssl/`. |
+| `server.cache.pool_size` | Integer | `10` | No | Set the maximum cache connection pool size. |
+| `server.cache.min_idle` | Integer | `2` | No | Set the minimum idle cache connections. |
+| `server.cache.timeout` | Duration | `5s` | No | Set the cache operation timeout. |
+| `server.cache.prefix` | String | `caslink:` | No | Prefix application cache keys. |
+| `server.cache.ttl` | Duration | `1h` | No | Set the default cache entry lifetime. |
+| `server.cache.cluster` | Boolean | `false` | No | Enable Valkey/Redis Cluster mode. |
+| `server.cache.cluster_nodes` | String list | Empty | No | List the nodes used by Valkey/Redis Cluster. |
 
 ### Rate Limiting
 
