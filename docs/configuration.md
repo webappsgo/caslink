@@ -65,7 +65,7 @@ precedence when available.
 |----------|--------|
 | `NO_COLOR`, `TERM` | Control terminal color and emoji output. |
 | `DOMAIN` | Supplies the public hostname or hostname list. |
-| `HOSTNAME` | Fallback hostname when resolving the public address. |
+| `HOSTNAME` | Operating-system or container-provided hostname fallback after `os.Hostname()`; never set by or stored for this app. |
 | `PORT`, `LISTEN` | Override listener port and address. |
 | `MODE`, `DEBUG` | Select the run mode and debug flag. |
 | `PID_FILE` | Selects the PID file path. |
@@ -429,7 +429,7 @@ panel. Provider lists are keyed by `name`. The family switch and a provider's
 | `server.auth.saml.providers[].clock_skew` | Duration | `2m` | No | Allowed clock skew when validating assertion times. |
 | `server.auth.saml.providers[].cert_expiry_days` | Integer | `3650` | No | Validity in days for an auto-generated SP certificate. |
 | `server.auth.saml.providers[].auto_generate_cert` | Boolean | `true` | No | Create and rotate a self-signed SP certificate automatically. |
-| `server.auth.saml.providers[].sp_cert_path`, `server.auth.saml.providers[].sp_key_path` | Paths | Empty | No | Optional operator-supplied SP certificate and key paths. |
+| `server.auth.saml.providers[].sp_cert_path`, `server.auth.saml.providers[].sp_key_path` | Paths | Empty | No | Optional operator-supplied SP certificate and key paths. Relative paths resolve under `{config_dir}/ssl/`; absolute paths are used as supplied. |
 | `server.auth.saml.providers[].sp_private_key` | Secret string | Empty | No | Inline SP private key, encrypted in `secrets.yml`. |
 | `server.auth.saml.providers[].slo_enabled` | Boolean | `true` | No | Enable SP-initiated and IdP-initiated single logout. |
 | `server.auth.saml.providers[].idp_slo_url` | URL | Empty | No | IdP single-logout endpoint. |
@@ -439,6 +439,12 @@ The example configuration uses explicit group names and distinguished names;
 they are not built-in mappings. Providers have no well-known settings; the
 `/server/{admin_path}/web/well-known` page edits only the documented
 `web.security.*` and contact inputs.
+
+Operator-supplied SAML files must be regular, non-symlink files. At startup,
+Caslink repairs the private-key file to mode `0600` and the service-user owner;
+the certificate may use mode `0644`. A missing, unreadable, or mismatched file
+disables only that provider, records an admin notice, and leaves the server and
+other sign-in methods available.
 
 ## CLI Flags
 
@@ -609,7 +615,7 @@ corresponding flag is supported.
 | `DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
 | `CASLINK_OUTPUT_COLOR` | `auto` | Server and CLI color preference: `auto`, `yes`, or `no`; applies only on a TTY |
 | `CASLINK_OUTPUT_EMOJI` | unset | Server and CLI emoji preference; accepts a boolean and applies only on a non-dumb TTY |
-| `I2P_ENABLED` | `true` | Override the configured I2P eepsite state |
+| `I2P_ENABLED` | `true` | Seed the I2P eepsite state on first run only; `--i2p` applies at every start |
 | `NO_COLOR` | `1` | Disable automatic terminal colors when non-empty |
 | `TERM` | `dumb` | Terminal type; `dumb` disables configured colors and emoji output |
 | `HOSTNAME` | `caslink.example.com` | Hostname fallback used when resolving the public hostname |
