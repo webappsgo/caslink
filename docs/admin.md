@@ -41,7 +41,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/logs`, `/logs/audit` | Application and audit logs |
 | `/backup` | Backup and restore actions |
 | `/maintenance` | Maintenance configuration |
-| `/updates` | Check for releases and configure `server.update` channel, scheduled installation, deferral, and CLI/agent minimum versions; settings are stored in `server.d/maintenance.yml` |
+| `/updates` | Check for releases and configure `server.update` channel, scheduled installation, deferral, and CLI/agent minimum versions; each setting is saved to the file that currently supplies it, or `server.yml` when only its default applies |
 | `/info` | Build and runtime information |
 | `/metrics` | Metrics status and configuration summary |
 | `/billing/plans`, `/billing/providers`, `/billing/invoices`, `/billing/tax-rates`, `/billing/webhooks`, `/billing/accounts`, `/billing/credit-notes`, `/billing/reports`, `/billing/payment-attempts/unknown`, `/billing/audit` | Billing plans, providers, invoices, tax settings, payment attempts, reports, and audit |
@@ -83,9 +83,11 @@ The blocklist page reads `server.security.blocklists` and provides no-JavaScript
 forms to save enforcement settings, add or remove extra sources, enable or
 disable sources, trigger source or all-source updates, and check an IP. The
 built-in `firehol_level1` source is always active and read-only. Changes are
-stored atomically in `server.d/security.yml` and applied without a restart.
+stored atomically in the file that currently supplies each setting (or
+`server.yml` for defaults) and applied without a restart. In Cluster Mode,
+shared settings are stored in the cluster database.
 
-Email delivery is enabled by a successful SMTP check at startup and after settings are saved. `auto` uses implicit TLS on port 465 and otherwise upgrades with STARTTLS when the relay advertises it; `starttls` requires the upgrade, `tls` always starts with TLS, and `none` sends without encryption. SMTP credentials are never sent unless TLS is active. The settings page stores shared values in `server.d/notifications.yml` and the password in `secrets.yml`.
+Email delivery is enabled by a successful SMTP check at startup and after settings are saved. `auto` uses implicit TLS on port 465 and otherwise upgrades with STARTTLS when the relay advertises it; `starttls` requires the upgrade, `tls` always starts with TLS, and `none` sends without encryption. SMTP credentials are never sent unless TLS is active. The settings page stores each non-secret value in the file that currently supplies it (or `server.yml` for defaults), and stores the password in `secrets.yml`. In Cluster Mode, shared settings use the cluster database.
 
 Cluster join tokens are bound to the joining node's RFC 1123 hostname, are single-use, expire after 15 minutes, and cannot be reused for 90 days after acceptance. The admin page redirects after creation and reveals the token once through a short-lived, one-use HTTP-only cookie; it never places the token in the URL. The join request sends only the token, hostname, and application version and uses the authentication rate limit. The existing node consumes the token but leaves `used_by` empty; before redeeming the token, the joining node validates its saved node ID, display name, and Public URL, then connects to the shared database and atomically records its own node identity and `used_by`. It requests a restart only after that registration succeeds. The bootstrap encrypts each field using AES-256-GCM with a fresh nonce, a version byte, and associated data bound to the cluster ID, canonical hostname, and JSON field path. The payload includes the database/cache connection, shared secrets, connection TLS files, and the consumed token row ID; it does not carry local files or node identity suggestions. Cluster configuration synchronization from the database into area files and assets is not implemented yet, so joining does not currently import those files. Its local listener, SSL, and path settings remain local.
 
@@ -101,7 +103,7 @@ Web administration is available at `/web`, `/web/robots`, `/web/security`, and `
 
 ## Admin API
 
-The admin API exposes `GET` and `PATCH {api_base_path}/server/{admin_path}/tracking` for the validated `server.tracking` configuration. Settings are written to `server.d/privacy.yml`.
+The admin API exposes `GET` and `PATCH {api_base_path}/server/{admin_path}/tracking` for the validated `server.tracking` configuration. Settings are written to the file that currently supplies them, or `server.yml` when only defaults apply; Cluster Mode stores shared settings in the database.
 
 User-registration invites can be listed with `GET /users/invites`, created with `POST /users/invites`, inspected with `GET /users/invites/{id}`, and revoked with `DELETE /users/invites/{id}` beneath the admin API base. These endpoints require an admin-scoped bearer token. Creation accepts `{ "username": "…", "expires_at": "RFC3339 timestamp or null" }`, binds the one-use invite to that username, and returns the code once. The server-rendered `/users/invites` page provides the same username-bound, single-use invite flow.
 
