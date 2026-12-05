@@ -128,7 +128,7 @@ The native client calls the OIDC begin endpoint and opens its `redirect_url` in 
 The server validates destinations, custom codes, ownership, expiration, passwords, visibility, and other configured restrictions. Consult the live OpenAPI document for request schemas and response fields.
 
 CLI binary releases are provisioned by the operator under `{data_dir}/cli/` (or
-`cli.binary_download.dir` in `yaml.d/maintenance.yml`). The server publishes a
+`cli.binary_download.dir` in `server.d/maintenance.yml`). The server publishes a
 platform only after checking its binary against `sha256.txt`; downloads use
 `GET {api_base_path}/cli/binaries/{filename}` and are public unless
 `cli.binary_download.require_auth` is enabled.
@@ -389,7 +389,7 @@ removes released or expired non-permanent history after
 1–3650); active and permanent blocks are retained. The explicit expired-block
 purge removes only unreleased temporary blocks whose expiry has passed.
 | GET | `/compliance/standards` | List every supported compliance standard and its enabled state |
-| PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `yaml.d/privacy.yml` and emits a change event only when the state changes |
+| PATCH | `/compliance/standards` | Set one standard with `{"standard":"gdpr","enabled":true}`; the update is persisted in `server.d/privacy.yml` and emits a change event only when the state changes |
 | GET/POST | `/compliance/breaches` | List breach records or create a breach with RFC 3339 UTC timestamps, severity, type, summary, description, affected-data categories/count, detection method, and optional containment; creation returns `201` with an opaque ID and `detected` status |
 | GET/PATCH | `/compliance/breaches/{breach_id}` | Read a breach and its timeline, or update its status/containment; status can move forward only, and unknown IDs return `404` |
 | POST | `/compliance/breaches/{breach_id}/{action}` | Run `investigate`, `contain`, `notify`, or `resolve`; `notify` snapshots eligible users once per breach, sends the embedded compliance-aware notice, stores queued/sent/failed delivery state, and returns no recipient identities |
