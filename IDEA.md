@@ -144,6 +144,15 @@ custom_domains:   true
 | `/server/{admin_path}/billing/tax-providers/{provider_id}/credentials` | POST | Update tax provider credentials |
 | `/server/{admin_path}/billing/accounts/{account_id}/tax-id/verification` | POST | Update billing tax ID verification |
 | `/server/{admin_path}/billing/tax-rates` | POST | Create or update a billing tax rate |
+| `/users/billing` | GET | View the current user's billing account and subscription; only when `server.features.billing.enabled` is true |
+| `/users/billing/account` | POST | Create or update the current user's billing account; only when `server.features.billing.enabled` is true |
+| `/users/billing/subscriptions` | POST | Start a subscription; only when `server.features.billing.enabled` is true |
+| `/users/billing/subscriptions/{subscription_id}` | POST | Change a subscription plan; only when `server.features.billing.enabled` is true |
+| `/users/billing/subscriptions/{subscription_id}/cancel` | POST | Cancel a subscription; only when `server.features.billing.enabled` is true |
+| `/users/billing/payment-methods/{method_id}/delete` | POST | Remove an owned payment method; only when `server.features.billing.enabled` is true |
+| `/users/billing/payment-methods/setup` | POST | Set up a payment method; only when `server.features.billing.enabled` is true |
+| `/users/billing/invoices/{invoice_id}` | GET | View an owned invoice; only when `server.features.billing.enabled` is true |
+| `/users/billing/invoices/{invoice_id}/export` | GET | Download an owned invoice export; only when `server.features.billing.enabled` is true (attachment, not a page) |
 
 ### API routes
 
