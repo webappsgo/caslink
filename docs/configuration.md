@@ -11,7 +11,7 @@ directory.
 | File or directory | Purpose |
 |-------------------|---------|
 | `{config_dir}/server.yml` | Base configuration, created on first run. Any setting may be stored here. |
-| `{config_dir}/server.d/*.yml` | Optional overrides in byte-wise filename order; `.yml` and `.yaml` files count. Hidden files, backups, other extensions, and subdirectories are ignored. |
+| `{config_dir}/server.d/*.yml` | Optional overrides in byte-wise filename order; `.yml` and `.yaml` files count. Hidden files, backups, other extensions, and subdirectories are ignored. A drop-in may be a symlink; it is read through the link and never written through it. `server.d/` itself may also be a symlink. |
 | `{config_dir}/server.d/cluster.yml` | Generated cluster settings, applied after all hand-written drop-ins in Cluster Mode. |
 | `{config_dir}/secrets.yml` | The single credentials file, merged after configuration files. |
 
@@ -25,6 +25,13 @@ For example, if `server.port` is `8080` in `server.yml`, `8443` in
 `server.d/20-listener.yml`, and `9000` in the generated
 `server.d/cluster.yml`, Cluster Mode uses `9000`. Outside Cluster Mode it uses
 `8443`.
+
+Maps merge recursively by key. A higher-layer scalar or list replaces the
+lower-layer value as a whole; lists are not appended. The exception is the
+named provider lists `server.auth.oidc.providers`,
+`server.auth.ldap.providers`, and `server.auth.saml.providers`: entries merge
+by `name`, allowing `secrets.yml` to add provider credentials without
+repeating the provider definition.
 
 ## Missing, empty, and invalid values
 
@@ -43,6 +50,16 @@ the next lower layer applies. A malformed file is skipped at startup;
 while running, its last good copy remains active. Invalid configuration values
 normally do not stop startup. A rejected database URL instead starts the server
 in maintenance mode without substituting another database.
+
+An invalid non-empty `server.token` is preserved and disables operator-token
+authentication; health reports `server_token_invalid` and startup logs the key
+name without the token value. Remove only `server.token` from `secrets.yml` and
+restart to generate a replacement. If `secrets.yml` cannot be parsed, Caslink
+does not replace it or generate credentials from it. The server starts with
+those secrets unavailable, refuses operator-token authentication, reports
+`secrets_unreadable` in every health format, and logs the file and parser line
+without secret values. Repair the file and restart (or let the running server's
+configuration watcher load the corrected file).
 
 ## Where changes are saved
 
@@ -97,6 +114,15 @@ database and each node's generated `server.d/cluster.yml`. Hand-written
 is shadowed by the generated cluster file and has no effect. Credentials sync
 separately through the encrypted secrets synchronization.
 
+Every key in `secrets.yml` is shared through the encrypted `srv_secrets` table,
+except `server.security.encryption_key`, which is delivered to joining nodes
+only in the encrypted join payload and follows the separate key-rotation flow.
+Each node checks the shared configuration version every five seconds and
+atomically rewrites its own `secrets.yml` with mode `0600`, preserving comments.
+Admin, CLI, and API changes are written to the shared table; a hand edit is
+detected and uploaded by that node. Each change is audited by key and node,
+never by value. A joining node reads the non-key secrets from `srv_secrets`.
+
 ## Upgrading
 
 When `server.d/` does not exist and the legacy `yaml.d/` directory does, the
@@ -108,6 +134,11 @@ Legacy setting names are renamed in place and a byte-for-byte `.bak` copy is
 kept beside the changed file. An unwritable legacy file remains usable for
 that start under the canonical key name, with one warning; it is never
 rewritten through a different file.
+
+The server never moves a setting between configuration files. The exception
+is a credential found in `server.yml` or a drop-in: it is moved to
+`secrets.yml` at startup. Legacy key renames happen in place in the file
+where the key was found.
 
 ## Configuration Reference
 
@@ -243,6 +274,8 @@ hot-reloadable.
 | `server.security.password.min_length` | Integer | `8` | No | Set the minimum password length. |
 | `server.security.password.{require_uppercase,require_lowercase,require_number,require_special}` | Boolean fields | `false` | No | Require the selected password character classes. |
 | `server.security.password.max_age_days`, `server.security.password.history_count` | Integer | `0` | No | Set password expiry and reuse limits; zero disables each policy. |
+| `server.security.encryption_key` | Secret string | Generated 32-byte key | No | Encrypt sensitive server data at rest; stored only in `secrets.yml`. |
+| `server.security.encryption_key_version` | Integer | `1` | No | Track the at-rest encryption key version; incremented when the key is rotated. |
 | `server.security.account_lockout.{soft_lock_attempts,soft_lock_window,soft_lock_duration,hard_lock_attempts,hard_lock_window,hard_lock_duration,permanent_lock_attempts,permanent_lock_window}` | Integer or duration fields | `5`, `15m`, `15m`, `10`, `1h`, `1h`, `15`, `24h` | No | Configure escalating account lockout thresholds and windows. |
 | `server.security.tokens.default_expiry` | Duration | `0` (none) | No | Apply a default lifetime when a token has no explicit expiry. |
 | `server.security.tokens.max_expiry` | Duration | `365d` | No | Reject tokens that request a longer lifetime. |
@@ -314,7 +347,10 @@ hot-reloadable.
 | `server.privacy.third_party.services` | Service list | Empty | No | List third-party services, purpose, data sent, and policy URL. |
 | `server.privacy.consent.{message,message_if_sold,policy.{text,url,version},buttons.{decline,accept},position,show_preferences,preferences_text,show_until_acknowledged}` | String or Boolean fields | Built-in consent copy; policy `Privacy Policy`, `/server/privacy`, version `1`; buttons `Decline` and `I Agree`; `bottom`; enabled | No | Configure consent-banner text, privacy-policy link and version, button labels, position, preferences link, and display behavior. |
 | `server.pages.contact.{enabled,captcha,captcha_site_key,success_message}` | Boolean or string fields | `true`, `simple`, empty, built-in success text | No | Configure the public contact form and its CAPTCHA presentation. |
-| `server.pages.contact.antispam` | Antispam policy object | Honeypot on; 3-second minimum; 12-hour maximum age; per-IP 5, per-email 3, global 60 per hour; max 10 links; markup rejected; 3 strikes, 24-hour ban; 2–900 second review; 24-hour duplicate window | No | Set contact-form abuse checks and submission limits. |
+| `server.pages.contact.captcha_secret_key` | Secret string | Empty | No | Store the reCAPTCHA or hCaptcha secret in `secrets.yml`; ignored for the built-in simple challenge. |
+| `server.pages.contact.antispam.{honeypot,min_fill_seconds,max_age_seconds,per_ip,per_email,global,window}` | Boolean, integer, or duration fields | `true`, `3`, `43200`, `5`, `3`, `60`, `1h` | No | Configure the hidden-field check, form-token lifetime, and per-IP, per-email, and global submission limits. |
+| `server.pages.contact.antispam.{max_links,reject_markup,blocked_words,blocked_email_domains}` | Integer, Boolean, or string-list fields | `10`, `true`, empty, empty | No | Limit links and reject markup, selected message terms, or sender email domains. |
+| `server.pages.contact.antispam.{strikes,ban_hours,review_min_seconds,review_max_seconds,duplicate_window_hours}` | Integer fields | `3`, `24`, `2`, `900`, `24` | No | Configure strike bans, review-token timing, and duplicate-submission detection. |
 | `server.pages.help.content`, `server.pages.help.mcp` | Markdown strings | Empty | No | Supply the localized help-page content and project MCP description. |
 | `server.cluster.identity.{id,display_name,public_url}` | String fields | Empty | No | Identify this node in the cluster. |
 | `web.ui.theme` | Enum | `dark` | No | Set the default UI theme (`dark`, `light`, or `auto`). |
@@ -331,7 +367,7 @@ hot-reloadable.
 | `web.llms.include_endpoints` | Boolean | `true` | No | Include endpoint inventory in generated `llms.txt`. |
 | `web.llms.include_schemas` | Boolean | `false` | No | Include API schemas in generated `llms.txt`. |
 | `web.llms.custom_sections` | Section list | Empty | No | Add operator-authored Markdown sections to `llms.txt`. |
-| `caslink.url.{min_random_length,max_custom_length,default_expiration,allow_custom_codes,per_user_limit,per_org_limit,reserved_words}` | Integer, duration, Boolean, or string-list fields | `6`, `50`, `never`, `true`, `0`, `0`, built-in reserved routes | No | Configure short-code length, expiration, custom codes, quotas, and reserved paths. |
+| `caslink.url.{min_random_length,max_custom_length,default_expiration,allow_anonymous_creation,allow_custom_codes,per_user_limit,per_org_limit,reserved_words}` | Integer, duration, Boolean, or string-list fields | `6`, `50`, `never`, `true`, `true`, `0`, `0`, built-in reserved routes | No | Configure guest link creation, short-code length, expiration, custom codes, quotas, and reserved paths. Guest creation is enabled on a fresh installation. |
 | `caslink.analytics.{enabled,enable_geolocation,anonymize_ips,retention_days}` | Boolean or integer fields | `true`, `true`, `true`, `365` | No | Configure link analytics, geolocation, IP anonymization, and retention. |
 | `caslink.qr.{default_size,max_size,default_format,error_correction}` | Integer or enum fields | `256`, `2048`, `png`, `medium` | No | Set QR output size, format, and error-correction level. |
 
@@ -430,7 +466,7 @@ panel. Provider lists are keyed by `name`. The family switch and a provider's
 | `server.auth.saml.providers[].cert_expiry_days` | Integer | `3650` | No | Validity in days for an auto-generated SP certificate. |
 | `server.auth.saml.providers[].auto_generate_cert` | Boolean | `true` | No | Create and rotate a self-signed SP certificate automatically. |
 | `server.auth.saml.providers[].sp_cert_path`, `server.auth.saml.providers[].sp_key_path` | Paths | Empty | No | Optional operator-supplied SP certificate and key paths. Relative paths resolve under `{config_dir}/ssl/`; absolute paths are used as supplied. |
-| `server.auth.saml.providers[].sp_private_key` | Secret string | Empty | No | Inline SP private key, encrypted in `secrets.yml`. |
+| `server.auth.saml.providers[].sp_private_key_pem` | Secret string | Generated when `auto_generate_cert` is enabled | No | Store the generated SP private key encrypted in `secrets.yml` as `enc:v1:`; with automatic certificate generation disabled, the operator-supplied key remains at `sp_key_path`. |
 | `server.auth.saml.providers[].slo_enabled` | Boolean | `true` | No | Enable SP-initiated and IdP-initiated single logout. |
 | `server.auth.saml.providers[].idp_slo_url` | URL | Empty | No | IdP single-logout endpoint. |
 | `server.auth.saml.providers[].allow_idp_initiated` | Boolean | `false` | No | Accept unsolicited IdP-initiated login assertions. |
@@ -1278,11 +1314,16 @@ server:
 
 ### URL Shortening
 
+`allow_anonymous_creation` controls the server-rendered `POST /urls` form.
+Guest creation is enabled on a fresh install; set it to `false` to require a
+user session. API link creation remains Bearer-authenticated.
+
 ```yaml
 caslink:
   url:
     min_random_length: 6
     max_custom_length: 50
+    allow_anonymous_creation: true
     # never | 1h | 24h | 7d | 30d
     default_expiration: never
     allow_custom_codes: true

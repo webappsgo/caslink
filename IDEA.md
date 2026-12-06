@@ -51,7 +51,7 @@ custom_domains:   true
 - ClusterNode: node_id, hostname, version, health state, and heartbeat timestamp
 - AuditEvent: append-only JSON Lines in `audit.log`; `audit_log` is its queryable mirror in `server.db`
 
-**Database table storage ownership:** `server.db` owns `uploads`, `audit_log`, `srv_cluster_join_tokens`, `cluster_nodes`, `nodes`, `learned_origins`, `cluster_metadata`, `config`, `config_meta`, `admin_sessions`, `form_submit_results`, `rate_limits`, `scheduler_tasks`, `scheduler_history`, `backups`, `app_secrets`, `app_secret_revocations`, `security_reports`, `security_thanks`, `security_pgp_key`, `security_pgp_export_limits`, `captcha_challenges`, and `webhook_deliveries`. `users.db` owns `admins`, `admin_security_pubkeys`, `server_roles`, `users`, `urls`, `clicks`, `click_daily_stats`, `qr_codes`, `schema_migrations`, `user_preferences`, `user_consents`, `user_data_requests`, `user_reauthentication_proofs`, `sessions`, `tokens`, `revoked_tokens`, `api_tokens`, `server_config`, `org_audit_log`, `organizations`, `org_members`, `custom_domains`, `custom_domain_audit`, `password_resets`, `invites`, `email_verifications`, `user_activations`, `totp_secrets`, `totp_pending_acknowledgements`, `passkey_credentials`, `admin_passkey_credentials`, `webauthn_sessions`, `passkey_pending_acknowledgements`, `recovery_keys`, `user_sessions`, `passkeys`, `user_notifications`, `admin_notifications`, `org_tokens`, `password_history`, `trusted_devices`, `partial_sessions`, `account_auth_failures`, `account_auth_lockouts`, `security_ip_auth_failures`, `security_ip_blocks`, `admin_email_changes`, `admin_notification_emails`, `admin_preferences`, `org_audit_exports`, `org_audit_retention`, all `billing_*` tables, and all `federation_*` tables. These are logical database roles; PART 10 controls whether a deployment stores them in separate SQLite files or a shared remote database. Runtime additions must use the owning role above. Test-only tables and temporary migration tables are not application storage.
+**Database table storage ownership:** `server.db` owns `uploads`, `audit_log`, `srv_cluster_join_tokens`, `cluster_nodes`, `nodes`, `learned_origins`, `cluster_metadata`, `config`, `config_meta`, `admin_sessions`, `rate_limits`, `scheduler_tasks`, `scheduler_history`, `backups`, `app_secrets`, `app_secret_revocations`, `security_reports`, `security_thanks`, `security_pgp_key`, `security_pgp_export_limits`, `captcha_challenges`, and `webhook_deliveries`. `users.db` owns `admins`, `admin_security_pubkeys`, `server_roles`, `users`, `urls`, `clicks`, `click_daily_stats`, `qr_codes`, `schema_migrations`, `user_preferences`, `user_consents`, `user_data_requests`, `user_reauthentication_proofs`, `sessions`, `tokens`, `revoked_tokens`, `api_tokens`, `server_config`, `org_audit_log`, `organizations`, `org_members`, `custom_domains`, `custom_domain_audit`, `password_resets`, `invites`, `email_verifications`, `user_activations`, `totp_secrets`, `totp_pending_acknowledgements`, `passkey_credentials`, `admin_passkey_credentials`, `webauthn_sessions`, `passkey_pending_acknowledgements`, `recovery_keys`, `user_sessions`, `passkeys`, `user_notifications`, `admin_notifications`, `org_tokens`, `password_history`, `trusted_devices`, `partial_sessions`, `account_auth_failures`, `account_auth_lockouts`, `security_ip_auth_failures`, `security_ip_blocks`, `admin_email_changes`, `admin_notification_emails`, `admin_preferences`, `org_audit_exports`, `org_audit_retention`, all `billing_*` tables, and all `federation_*` tables. These are logical database roles; PART 10 controls whether a deployment stores them in separate SQLite files or a shared remote database. Runtime additions must use the owning role above. Test-only tables and temporary migration tables are not application storage.
 
 **Business rules:**
 - Short codes are random alphanumeric; minimum length configurable (default 6); custom codes 3–50 chars
@@ -88,6 +88,20 @@ custom_domains:   true
 - GeoIP database (sapics/ip-location-db, no API key required) stored at `{data_dir}/security/geoip/` and updated on schedule — see PART 20
 - IP/domain blocklists downloaded from configured sources and cached at `{data_dir}/security/blocklists/` — see PART 19
 - CVE/security feeds cached at `{data_dir}/security/cve/` — see PART 19
+
+### Homepage
+
+- `title`: `app_name`
+- `description`: the branding tagline (`about.tagline`)
+- `lead_component`: `url-shortener-form`
+- Anonymous link creation is enabled by default so a first run works without account setup; operators can disable it with `caslink.url.allow_anonymous_creation`.
+- The homepage is the shortening tool. Its successful result is shown directly below the form; it has no separate feature or command sections.
+
+### UI components
+
+| Name | Block and elements | Variants | States |
+|------|--------------------|----------|--------|
+| `url-shortener-form` | `.url-shortener-form` form with a labeled destination URL, optional custom code, CSRF token, and `.url-shortener-submit` button; successful creation renders the short link directly below the form | `lead` | `default`, `hover`, `active`, `focus-visible`, `disabled`, `loading`, `invalid`, `created` |
 
 ### Page routes
 

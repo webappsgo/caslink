@@ -16,6 +16,14 @@ Caslink is a self-hosted URL shortener written in Go. The server provides link c
 
 Federation and other protocol integrations are described in [Integrations](integrations.md), including their current availability.
 
+## Create a short link
+
+The homepage is the link-shortening form. Guest creation is enabled on a fresh
+installation; operators can require sign-in with
+[`caslink.url.allow_anonymous_creation`](configuration.md#url-shortening).
+Signed-in users can manage links from their dashboard. API link creation
+requires a Bearer token.
+
 ## Start here
 
 - [Install Caslink](installation.md)
