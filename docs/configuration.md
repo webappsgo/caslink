@@ -358,6 +358,7 @@ hot-reloadable.
 | `web.cors` | Origin configuration | Empty (same-origin) | No | Configure cross-origin access; empty disables CORS. |
 | `web.security.keyservers` | URL list | Empty | No | Publish to the listed public keyservers; empty publishes nowhere. |
 | `web.security.publish_pgp_key` | Boolean | `true` | No | Publish the public PGP key through supported well-known endpoints. |
+| `web.security.policy` | Markdown string, at most 65,536 bytes | Empty (built-in disclosure policy) | No | Replace the full public disclosure policy. Empty or whitespace resets to the localized built-in policy. Edit at `/server/{admin_path}/security/policy`; the setting is shared, database-backed, replicated across the cluster, and written to `server.yml`. `{app_name}` and `{fqdn}` placeholders are expanded on public page and API responses. |
 | `web.headers.honor_sec_gpc` | Boolean | `true` | No | Honor the Global Privacy Control signal. |
 | `web.headers.honor_dnt` | Boolean | `false` | No | Honor the Do Not Track signal. |
 | `web.csp.reports_sample_rate` | Number | `1` | No | Sample CSP reports from 0 (none) through 1 (all). |
