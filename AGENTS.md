@@ -125,6 +125,6 @@ On EVERY new conversation or after "context compacted" message:
 
 ## Current Project State
 [AI updates this section as work progresses]
-- Last read AI.md: 2026-12-01
-- Current task: align the implementation, server pages, docs, CI/CD, and verification with AI.md. The latest wrapped `make test` passes all packages except `src/server`'s route-inventory contract, which expects mounted admin routes omitted from AI.md/IDEA.md and is logged in `/root/Projects/github/webappsgo/TODO.SERVER.md`. Earlier full tagged E2E, golangci-lint, strict MkDocs, `make build`, `make release`, and release checksum checks passed before the latest edits; rerun applicable gates before completion. GitLab YAML syntax parses; Jenkins pipeline syntax and provider parity remain unverified. Remaining implementation and per-feature E2E coverage work is tracked in TODO.AI.md.
+- Last read AI.md: 2026-12-07
+- Current task: align the implementation, server pages, docs, CI/CD, and verification with AI.md. The complete AI.md implementation backlog remains in TODO.AI.md; AI.md-only contradictions remain in `/root/Projects/github/webappsgo/TODO.SERVER.md`. This turn passed the all-platform `make build`, wrapped focused Go tests and golangci-lint, the PART 11 IP-block lifecycle E2E, and focused TOTP, service-worker, and GraphiQL browser tests. The expanded page matrix ran 3,797 registered-page/error-page theme and viewport cases; its GraphiQL overlaps are fixed and have focused regression coverage. The complete E2E suite, full test gate, remaining CI/provider checks, and commit are still pending.
 - Relevant PARTs: read the specific AI.md PART for each active TODO.AI.md item

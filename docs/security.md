@@ -65,12 +65,12 @@ Researchers who opt into public credit appear on `/server/security/thanks`, orde
 
 ## OpenPGP key management
 
-Administrators manage the project security-report keypair in `/server/{admin_path}/security/keypair`. The private key is encrypted with a key derived from the installation secret and stored with owner-only permissions. The public key is available at `https://caslink.casapps.us/.well-known/pgp-key.asc` when publishing is enabled and a keypair exists; the `/server/security` overview reports its availability and fingerprint. Generation and rotation publish the public key to configured keyservers, with durable retries for temporary failures. Exporting the private key, rotating, or deleting it requires the administrator's password and a reason and is recorded in the audit log. Backups include the keypair and keyserver publication state so encrypted reports remain decryptable after restore.
+Administrators manage the project security-report keypair in `/server/{admin_path}/security/keypair`. The private key is encrypted with a key derived from the installation secret and stored with owner-only permissions. The public key is available at `https://caslink.casapps.us/.well-known/pgp-key.asc` exactly while a keypair exists; the `/server/security` overview reports its availability and fingerprint. Generation and rotation publish the public key to configured keyservers, with durable retries for temporary failures. Exporting the private key, rotating, or deleting it requires the administrator's password and a reason and is recorded in the audit log. Backups include the keypair and keyserver publication state so encrypted reports remain decryptable after restore.
 
 ## Public security endpoints
 
-- `https://caslink.casapps.us/.well-known/security.txt` — active security contacts, policy and optional encryption key.
-- `https://caslink.casapps.us/.well-known/pgp-key.asc` — public key when publishing is enabled and a keypair exists; otherwise this returns `404`.
+- `https://caslink.casapps.us/.well-known/security.txt` — active security contacts, policy, and the encryption key when a keypair exists.
+- `https://caslink.casapps.us/.well-known/pgp-key.asc` — public key when a keypair exists; otherwise this returns `404`.
 - `https://caslink.casapps.us/.well-known/change-password` — browser password-change discovery route.
 - `https://caslink.casapps.us/.well-known/acme-challenge/{token}` — active HTTP-01 certificate validation only.
 - `https://caslink.casapps.us/server/security` — current reporting channels and PGP status.

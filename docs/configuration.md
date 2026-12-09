@@ -81,7 +81,7 @@ precedence when available.
 | Variable | Effect |
 |----------|--------|
 | `NO_COLOR`, `TERM` | Control terminal color and emoji output. |
-| `DOMAIN` | Supplies the public hostname or hostname list. |
+| `DOMAIN` | Supplies the public hostname list. Each entry drops an `http://` or `https://` prefix, path, query, fragment, port, and trailing dot, then lowercases; invalid schemes and user information are rejected, and duplicates collapse. |
 | `HOSTNAME` | Operating-system or container-provided hostname fallback after `os.Hostname()`; never set by or stored for this app. |
 | `PORT`, `LISTEN` | Override listener port and address. |
 | `MODE`, `DEBUG` | Select the run mode and debug flag. |
@@ -107,9 +107,11 @@ settings and emits one warning naming ignored variables. `CLUSTER_API_KEY` and
 
 ## Cluster Mode
 
-Listener, hostname, mode, API version, base URL, database, cache, SSL, and
-trusted-proxy settings are node-local. Other settings are shared through the
-database and each node's generated `server.d/cluster.yml`. Hand-written
+Listener, hostname, mode, API version, base URL, daemonization, PID file,
+debug settings, database, cache, SSL, trusted-proxy, and cluster settings are
+node-local, except `server.cluster.prune_after`, which is shared. Other
+settings are shared through the database and each node's generated
+`server.d/cluster.yml`. Hand-written
 `server.yml` and drop-ins are not synchronized. A local value for a shared key
 is shadowed by the generated cluster file and has no effect. Credentials sync
 separately through the encrypted secrets synchronization.
@@ -144,7 +146,7 @@ where the key was found.
 
 The sections below describe configuration keys, environment variables, and
 the files that own them. Changes take effect immediately where supported;
-database, cache, and other restart-required settings need a service restart.
+database and other restart-required settings need a service restart.
 Empty values have meaning only where specified: an empty TLS domains list
 uses the resolved hostnames; empty branding image URLs use embedded defaults;
 empty general contact addresses fall back to the administrator address; and
@@ -176,8 +178,8 @@ hot-reloadable.
 |-----|------|-----------------|---------|---------|
 | `server.port` | Integer or `HTTP,HTTPS` string | Application container: `80`; elsewhere: auto-selected and persisted from `64000`–`64999` | Yes | HTTP listener port, optionally followed by its HTTPS port. |
 | `server.address` | String | `[::]` | Yes | Listener bind address. |
-| `server.mode` | Enum | `production` | No | Select production or development behavior. |
-| `server.fqdn` | Hostname | Detected hostname | No | Hostname used when resolving the public site address. |
+| `server.mode` | Enum | `production` | No | Select production, development, or explicitly opted-in debug behavior. |
+| `server.fqdn` | Hostname | Detected hostname | No | Hostname recorded for operator reference; it is not a public URL source. Set `DOMAIN` to configure the public host. |
 | `server.baseurl` | URL path | `/` | No | Mount the application below a domain root. |
 | `server.api_version` | String | `v1` | No | Version segment used by versioned API routes. |
 | `server.admin_path` | String | `administration` | No | URL segment for Server Admin pages. |
@@ -188,6 +190,7 @@ hot-reloadable.
 | `server.url_detection.sample_window` | Duration | `5m` | No | Time window for origin-learning samples. |
 | `server.url_detection.log_changes` | Boolean | `true` | No | Log changes to the detected public origin. |
 | `server.url_detection.live_reload` | Boolean | `true` | No | Apply learned-origin changes without restart. |
+| `server.public_origin` | Origin | (empty) | No | Fixed origin for activation links; empty uses the first valid `DOMAIN` host and the PART 8 scheme order. A trusted proxy's last reported scheme is stored in `learned_origins` and survives restarts; with no HTTPS listener, public origin, or HTTPS proxy observation, links use HTTP and the URL settings page shows a notice. |
 | `server.logs.audit.enabled` | Boolean | `true` | No | Enable the audit log. |
 | `server.logs.audit.filename` | Filename | `audit.log` | No | Audit log filename under the log directory. |
 | `server.logs.audit.format` | Enum | `json` | No | Audit record format. |
@@ -222,7 +225,7 @@ hot-reloadable.
 | `server.seo.keywords` | String list | Empty | No | Supply public-page meta keywords. |
 | `server.contact.{admin,security,general}.email` | Email address | Role-specific address derived from the detected hostname | No | Set the recipient for administrative, security, or general contact. |
 | `server.contact.abuse.email`, `server.contact.dpo.{name,email}` | String | Empty | No | Set abuse and data-protection contact details. |
-| `server.ssl.enabled` | Boolean | `false` | Yes | Enable the HTTPS listener. |
+| `server.ssl.enabled` | Boolean | `false` | Yes | Enable the HTTPS listener; startup requires a valid matching certificate unless Let's Encrypt issuance is enabled. |
 | `server.ssl.cert` | File path | Empty | Yes | TLS certificate path. |
 | `server.ssl.min_version` | Enum | `TLS1.2` | Yes | Minimum TLS protocol version. |
 | `server.ssl.letsencrypt.enabled` | Boolean | `false` | No | Enable automatic certificate issuance and renewal. |
@@ -237,7 +240,7 @@ hot-reloadable.
 | `server.rate_limit.strict.{requests,window}` | Integer pair | `10`, `900` seconds | No | Sliding-window budget for strict request classes. |
 | `server.rate_limit.auth_failures.{requests,window,prefix_requests,global_requests}` | Integer fields | `5`, `900`, `20`, `1000` | No | Bound failed-authentication attempts by account prefix and globally. |
 | `server.rate_limit.file_upload.{requests,window}` | Integer pair | `10`, `3600` seconds | No | Sliding-window budget for file uploads. |
-| `server.rate_limit.global_burst` | Integer | `240` | No | Maximum aggregate request burst. |
+| `server.rate_limit.global_burst` | Integer | `240` | No | Absolute request ceiling across endpoint types for one client identity: per IP when anonymous, per token when authenticated. |
 | `server.rate_limit.auth.{login,password_reset,registration}.{requests,window}` | Integer pairs | `5/900`, `3/3600`, `5/3600` seconds | No | Set request budgets for login, reset, and registration. |
 | `server.limits.max_body_size` | Size | `10MB` | No | Maximum accepted HTTP request body. |
 | `server.limits.{read_timeout,write_timeout,idle_timeout}` | Integer seconds | `30`, `30`, `120` | No | Set HTTP server read, write, and idle timeouts. |
@@ -262,11 +265,11 @@ hot-reloadable.
 | `server.tracking.{type,id,url}` | String fields | Empty | No | Configure an analytics provider; tracking is opt-in and inactive until `type` is set. |
 | `server.scheduler.timezone` | IANA timezone | `America/New_York` | No | Evaluate scheduled tasks in this timezone. |
 | `server.scheduler.catch_up_window` | Duration | `1h` | No | Run a missed task at startup only when its scheduled time is within this window. |
-| `server.scheduler.tasks.{id}.schedule` | Cron expression | Per-task schedule in the built-in task list | No | Set the schedule for a built-in scheduled task. |
+| `server.scheduler.tasks.{id}.schedule` | Cron or `@every` interval | Per-task schedule in the built-in task list | No | Set the schedule for a built-in scheduled task. |
 | `server.scheduler.tasks.{id}.enabled` | Boolean | `true` for skippable tasks | No | Enable a skippable task; required tasks cannot be disabled. |
 | `server.scheduler.tasks.{id}.retry_on_fail` | Boolean | Task-specific | No | Enable bounded retry after a task failure. |
-| `server.scheduler.tasks.{id}.retry_delay` | Duration | Task-specific | No | Set the initial delay between retries. |
-| `server.scheduler.tasks.{id}.timeout` | Duration | `1h` | No | Set the task timeout and its lock lease basis. |
+| `server.scheduler.tasks.{id}.retry_delay` | Duration | `5m` | No | Set the initial delay between retries when `retry_on_fail` is enabled; retries use exponential backoff. |
+| `server.scheduler.tasks.{id}.timeout` | Duration | `1h` | No | Bound one task run; the cluster lock lease is twice this timeout, with a 10-minute minimum. |
 | `server.update.branch` | Enum | `stable` | No | Select `stable`, `beta`, or `devel` updates. |
 | `server.update.auto_install` | Boolean | `false` | No | Install eligible scheduled updates automatically where supported. |
 | `server.update.defer_days` | Integer days | `0` | No | Delay scheduled stable and beta updates. |
@@ -283,10 +286,14 @@ hot-reloadable.
 | `server.security.blocklists.{enabled,auto_update,log_blocked}` | Boolean fields | `true` | No | Enable blocklist enforcement, scheduled updates, and rejection logging. |
 | `server.security.blocklists.extra_sources` | Source list | Empty | No | Add operator-managed IP or domain feeds. |
 | `server.security.blocklists.action` | Enum | `reject` | No | Select the action for a blocklist match. |
+| `server.security.blocklists.reject_message` | Text | Empty (translated forbidden message) | No | Override the translated rejection message shown for a blocklist match. |
 | `server.security.ip_blocks.history_retention_days` | Integer days | `90` | No | Retain released or expired IP-block history. |
 | `server.security.reports.retention_days` | Integer days | `365` | No | Retain closed coordinated-disclosure reports. |
-| `server.security.cve.sources` | Source list | Empty | No | Add CVE feed sources. |
-| `server.security.cve.dir` | Directory path | Default security data directory | No | Override the CVE database directory. |
+| `data.cve.source` | URL | `https://services.nvd.nist.gov/rest/json/cves/2.0` | No | Select the NVD API used by the daily CVE update task. |
+| `data.cve.filter_by_cpe` | Boolean | `false` | No | Keep the complete NVD feed; dependency-to-CPE filtering is not enabled. |
+| `data.cve.api_key` | Secret string | Empty | No | Store the NVD API key only in `secrets.yml` to raise the CVE update request limit. If found in `server.yml` or a `server.d/` drop-in, it is moved to `secrets.yml` at startup. |
+| `data.trivy.enabled` | Boolean | `false` | No | Enable the optional Trivy vulnerability database update. |
+| `data.trivy.source` | OCI image reference | `ghcr.io/aquasecurity/trivy-db:2` | No | Select the Trivy database OCI artifact. |
 | `server.users.enabled` | Boolean | `true` | No | Enable regular-user accounts. |
 | `server.users.registration.{enabled,require_email_verification,require_approval,allow_disposable_emails}` | Boolean fields | `true`, `false`, `false`, `false` | No | Control public registration, verification, approval, and disposable addresses. |
 | `server.users.registration.mode` | Enum | `open` | No | Set registration policy: `open`, `invite`, `admin_only`, or `disabled`. |
@@ -352,12 +359,16 @@ hot-reloadable.
 | `server.pages.contact.antispam.{max_links,reject_markup,blocked_words,blocked_email_domains}` | Integer, Boolean, or string-list fields | `10`, `true`, empty, empty | No | Limit links and reject markup, selected message terms, or sender email domains. |
 | `server.pages.contact.antispam.{strikes,ban_hours,review_min_seconds,review_max_seconds,duplicate_window_hours}` | Integer fields | `3`, `24`, `2`, `900`, `24` | No | Configure strike bans, review-token timing, and duplicate-submission detection. |
 | `server.pages.help.content`, `server.pages.help.mcp` | Markdown strings | Empty | No | Supply the localized help-page content and project MCP description. |
-| `server.cluster.identity.{id,display_name,public_url}` | String fields | Empty | No | Identify this node in the cluster. |
+| `server.cluster.{node_id,display_name,public_url}` | String fields | Generated identity values | No | Identify this node in the cluster. |
+| `server.cluster.prune_after` | Duration (`m`, `h`, or `d`) or `0` | `1h` | No | Shared cluster setting; remove nodes that stop heartbeating after this duration. Values below `1m` or invalid values use `1h`; `0` disables automatic pruning. |
 | `web.ui.theme` | Enum | `dark` | No | Set the default UI theme (`dark`, `light`, or `auto`). |
 | `web.ui.accent` | Color | Empty | No | Set the optional accent color. |
 | `web.cors` | Origin configuration | Empty (same-origin) | No | Configure cross-origin access; empty disables CORS. |
 | `web.security.keyservers` | URL list | Empty | No | Publish to the listed public keyservers; empty publishes nowhere. |
-| `web.security.publish_pgp_key` | Boolean | `true` | No | Publish the public PGP key through supported well-known endpoints. |
+
+The privacy page's collection, usage, and security text is built into caslink
+and is not configurable under `server.privacy`. Operators can add project
+specific text through `server.branding.content.privacy`.
 | `web.security.policy` | Markdown string, at most 65,536 bytes | Empty (built-in disclosure policy) | No | Replace the full public disclosure policy. Empty or whitespace resets to the localized built-in policy. Edit at `/server/{admin_path}/security/policy`; the setting is shared, database-backed, replicated across the cluster, and written to `server.yml`. `{app_name}` and `{fqdn}` placeholders are expanded on public page and API responses. |
 | `web.headers.honor_sec_gpc` | Boolean | `true` | No | Honor the Global Privacy Control signal. |
 | `web.headers.honor_dnt` | Boolean | `false` | No | Honor the Do Not Track signal. |
@@ -424,6 +435,7 @@ panel. Provider lists are keyed by `name`. The family switch and a provider's
 | `server.auth.ldap.providers[].user_filter` | LDAP filter | Required | No | Search filter containing the `{username}` substitution. |
 | `server.auth.ldap.providers[].auto_register` | Boolean | `false` | No | Create a regular-user account on first login when multi-user is enabled. |
 | `server.auth.ldap.providers[].attributes.{username,email,name,groups}` | String | `uid`, `mail`, `cn`, `memberOf` | No | Map directory attributes to account fields and groups. |
+| `server.auth.ldap.providers[].attributes.unique_id` | String | `entryUUID` | No | Immutable LDAP entry attribute stored as `external_id`; use the directory's stable identifier (for example, `objectGUID` for Active Directory). Binary `objectGUID` values are normalized to lowercase UUIDs, and missing values fail authentication as a provider configuration error. |
 | `server.auth.ldap.providers[].username_resolution.mode` | Enum | `prompt_on_first_login` | No | Resolve new-account username conflicts by prompting or rejecting. |
 | `server.auth.ldap.providers[].username_resolution.allow_custom_on_first_login` | Boolean | `true` | No | Allow a new account to select a username during first login. |
 | `server.auth.ldap.providers[].admin_groups` | String list | Empty | No | Directory group DNs that grant Server Admin access; none are mapped by default. |
@@ -468,6 +480,10 @@ panel. Provider lists are keyed by `name`. The family switch and a provider's
 | `server.auth.saml.providers[].auto_generate_cert` | Boolean | `true` | No | Create and rotate a self-signed SP certificate automatically. |
 | `server.auth.saml.providers[].sp_cert_path`, `server.auth.saml.providers[].sp_key_path` | Paths | Empty | No | Optional operator-supplied SP certificate and key paths. Relative paths resolve under `{config_dir}/ssl/`; absolute paths are used as supplied. |
 | `server.auth.saml.providers[].sp_private_key_pem` | Secret string | Generated when `auto_generate_cert` is enabled | No | Store the generated SP private key encrypted in `secrets.yml` as `enc:v1:`; with automatic certificate generation disabled, the operator-supplied key remains at `sp_key_path`. |
+| `server.auth.saml.providers[].sp_private_key_pem_next` | Secret string | Empty | No | Staged SP private key, encrypted in `secrets.yml` as `enc:v1:` during the seven-day certificate overlap; shared through `srv_secrets` in Cluster Mode. |
+| `server.auth.saml.providers[].sp_certificate_pem` | PEM string | Generated when `auto_generate_cert` is enabled | No | Current public SP certificate; shared configuration and never a secret. |
+| `server.auth.saml.providers[].sp_certificate_pem_next` | PEM string | Empty | No | Staged public SP certificate published alongside the current certificate during rotation; shared configuration and never a secret. |
+| `server.auth.saml.providers[].sp_promote_at` | RFC 3339 UTC timestamp | Empty | No | Time when the staged SAML keypair can be promoted, seven days after staging; shared configuration. |
 | `server.auth.saml.providers[].slo_enabled` | Boolean | `true` | No | Enable SP-initiated and IdP-initiated single logout. |
 | `server.auth.saml.providers[].idp_slo_url` | URL | Empty | No | IdP single-logout endpoint. |
 | `server.auth.saml.providers[].allow_idp_initiated` | Boolean | `false` | No | Accept unsolicited IdP-initiated login assertions. |
@@ -491,7 +507,7 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 |------|---------|-------------|
 | `-h`, `--help` | — | Show help and exit |
 | `-v`, `--version` | — | Show version, commit, and build date |
-| `--mode MODE` | `production` | Application mode: `production` or `development` |
+| `--mode MODE` | `production` | Application mode: `production`, `development`, or explicit `debug` |
 | `--config DIR` | auto-detected | Configuration directory (contains `server.yml`) |
 | `--data DIR` | auto-detected | Data directory (databases, GeoIP, uploads) |
 | `--cache DIR` | auto-detected | Cache directory |
@@ -507,7 +523,7 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 | `--status` | — | Query the running server's `/server/healthz`, print health, and display the persisted update result without checking for releases |
 | `--service CMD` | — | Service management: `start`, `stop`, `restart`, `reload`, `--install`, `--uninstall`, `--disable`, `--help` |
 | `--daemon` | — | Detach from the terminal (daemonize) |
-| `--debug` | — | Enable debug mode (verbose logging, pprof endpoints) |
+| `--debug` | — | Enable debug endpoints independently of application mode |
 | `--maintenance CMD` | — | Offline maintenance: `backup [file]`, `restore <file>`, `update [cmd]`, `mode <mode>`, `setup` |
 | `--update CMD` | — | Update operations: `check`, `yes`, `branch stable\|beta\|devel` |
 
@@ -646,7 +662,7 @@ corresponding flag is supported.
 | Variable | Example | Description |
 |----------|---------|-------------|
 | `MODE` | `production` | Application mode: `production`, `development`, or explicit `debug`; aliases include `dev`, `devel`, and `prod` |
-| `DEBUG` | `true` | Enable debug mode when set to a truthy value |
+| `DEBUG` | `true` | Explicitly enable debug endpoints for truthy values; any non-empty value overrides the `debug` mode default (`false` disables endpoints) |
 | `PORT` | `8080` or `8080,8443` | Listen on one port or HTTP,HTTPS ports |
 | `LISTEN` | `0.0.0.0` | Listen address |
 | `DOMAIN` | `example.com` | Public hostname allowlist; the first valid entry is the primary URL hostname |
@@ -922,6 +938,11 @@ server:
     username: caslink
     password: ""
     sslmode: ""
+    # Always-on SQLite mirror when the primary database is remote.
+    cache:
+      path: "{data_dir}/db/cache.db"
+      sync_interval: 30s
+      max_age: 1h
 ```
 
 Every `server.database.*` setting requires a restart. Credential fields are
@@ -942,6 +963,13 @@ drop-in.
 | `server.database.ssl_ca` | File name | Empty | Yes | Select a private CA file under `{config_dir}/ssl/`. |
 | `server.database.ssl_cert` | File name | Empty | Yes | Select the client certificate under `{config_dir}/ssl/`. |
 | `server.database.ssl_key` | File name | Empty | Yes | Select the client private key under `{config_dir}/ssl/`. |
+| `server.database.cache.path` | File path | `{data_dir}/db/cache.db` | Yes | Set the local SQLite mirror file used with a remote primary. |
+| `server.database.cache.sync_interval` | Duration | `30s` | Yes | Set how often background synchronization refreshes the mirror. |
+| `server.database.cache.max_age` | Duration | `1h` | Yes | Read from the remote while it is reachable when a mirror table is older than this age. |
+
+The SQLite mirror is always on when the primary driver is remote; there is no
+`enabled` or `offline_mode` setting. A local SQLite primary does not create a
+second mirror. The mirror is not served until its first complete sync succeeds.
 
 SQLite is the default. Its files are `server.db` and `users.db` under
 `DATABASE_DIR`, or under `{data_dir}/db` when the variable is unset. The
@@ -1063,6 +1091,10 @@ server:
 
 Schedules and enabled states can also be changed on the Scheduler page. Tasks
 marked non-skippable in AI.md cannot be disabled.
+Each task accepts only `enabled`, `schedule`, `retry_on_fail`, `retry_delay`,
+and `timeout`; an unknown task setting is ignored with one warning. The
+default task timeout is one hour, and its cluster lock lease is twice the
+timeout with a ten-minute minimum.
 
 The daily task writes a dated full archive and the cumulative
 `caslink-daily.tar.gz[.enc]` incremental. The optional hourly task is disabled
@@ -1490,8 +1522,10 @@ the audit file `0600`.
 | `production` | on | Same as production plus pprof and verbose logs |
 | `development` | off | Verbose chi logger |
 | `development` | on | Full debug: pprof, `/debug/*` endpoints, verbose logs |
+| `debug` | off | Debug-mode diagnostics with `/debug/*` endpoints disabled |
+| `debug` | on | Debug-mode diagnostics and authenticated `/debug/*` endpoints |
 
-Debug diagnostics are enabled only by the explicit `--debug` flag or `DEBUG=true`, regardless of application mode. `MODE=development` alone does not enable them. When enabled, every `/debug/*` route requires `Authorization: Bearer <server.token>`; without the operator token the request is unauthorized. The token enables access but does not bypass any other authentication or security checks.
+`--mode debug` or `MODE=debug` selects the distinct `debug` application mode and defaults the debug flag on. Explicit `--debug` or any non-empty `DEBUG` value overrides that default; for example, `MODE=debug DEBUG=false` keeps mode `debug` while disabling debug endpoints. `MODE=development` alone does not enable them. When enabled, every `/debug/*` route requires `Authorization: Bearer <server.token>`; without the operator token the request is unauthorized. The token enables access but does not bypass any other authentication or security checks.
 
 The authenticated debug routes include `/debug/pprof` and its profiles (`/debug/pprof/heap`, `/goroutine`, `/allocs`, `/block`, `/mutex`, `/threadcreate`, `/cmdline`, `/profile`, `/symbol`, and `/trace`), `/debug/vars`, `/debug/config`, `/debug/routes`, `/debug/cache`, `/debug/db`, `/debug/scheduler`, `/debug/memory`, `/debug/goroutines`, `/debug/error500`, and `/debug/components`. Configuration and process diagnostics redact secret values; command-line diagnostics expose only the executable name. All debug routes return 404 while debug is disabled.
 
