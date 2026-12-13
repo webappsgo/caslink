@@ -11,7 +11,7 @@ directory.
 | File or directory | Purpose |
 |-------------------|---------|
 | `{config_dir}/server.yml` | Base configuration, created on first run. Any setting may be stored here. |
-| `{config_dir}/server.d/*.yml` | Optional overrides in byte-wise filename order; `.yml` and `.yaml` files count. Hidden files, backups, other extensions, and subdirectories are ignored. A drop-in may be a symlink; it is read through the link and never written through it. `server.d/` itself may also be a symlink. |
+| `{config_dir}/server.d/*.yml` | Optional overrides in byte-wise filename order; `.yml` and `.yaml` files count. Hidden files, backups, other extensions, and subdirectories are ignored. A drop-in may be a symlink to any target; it is read through the link, but the target is never written, chmodded, or chowned. A group- or world-writable target is ignored because its permissions cannot be repaired through the link. Settings supplied by a symlinked drop-in cannot be changed through the WebUI, API, or CLI. `server.d/` itself may also be a symlink. |
 | `{config_dir}/server.d/cluster.yml` | Generated cluster settings, applied after all hand-written drop-ins in Cluster Mode. |
 | `{config_dir}/secrets.yml` | The single credentials file, merged after configuration files. |
 
