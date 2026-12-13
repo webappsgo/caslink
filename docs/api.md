@@ -83,7 +83,10 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 |---|---|---|
 | POST | `{api_base_path}/server/auth/login` | Public, rate limited |
 | POST | `{api_base_path}/server/auth/password/change-required` | Restricted web session cookie; accepts `new_password` and returns `{ "changed": true }` after rotating the cookie |
-| POST | `{api_base_path}/server/auth/register` | Public when registration is enabled, rate limited |
+| POST | `{api_base_path}/server/auth/register` | Multi-user only; public when registration is enabled, rate limited |
+| POST | `{api_base_path}/server/auth/verify` | Multi-user only; consumes an email-verification token |
+| GET/POST | `{api_base_path}/server/auth/invite/user/{token}` | Multi-user only; validate and accept a username-bound user invite |
+| GET/POST | `{api_base_path}/server/auth/activate/{token}` | Multi-user only; validate and activate a direct-user invitation |
 | POST | `{api_base_path}/server/auth/logout` | User or admin bearer token; revokes the current token |
 | POST | `{api_base_path}/server/auth/refresh` | Web session cookie; atomically rotates its session ID and extends idle expiry, returning `{ "expires_at": "…" }`. Old IDs are immediately invalid; bearer calls return `400` and replayed cookies return `401` |
 | POST | `{api_base_path}/server/auth/password/forgot` | Public, rate limited; accepts `{ "email": "…" }` |
@@ -102,9 +105,12 @@ Metrics endpoints are internal operational routes and are intentionally excluded
 | GET/POST | `/server/auth/username/forgot` | Public, rate limited; sends a username reminder only for a matching verified account |
 | GET/POST | `/server/auth/password/reset/{token}` | Single-use reset token |
 | GET/POST | `/server/auth/2fa` | Login challenge |
-| GET/POST | `/server/auth/2fa/recovery` | Recovery-code challenge |
+| POST | `/server/auth/recovery/use` | Recovery-key challenge on the 2FA page; GET answers 405 |
+| GET/POST | `/server/auth/verify/{token}` | Multi-user only; GET shows confirmation, CSRF-protected POST consumes the token |
+| GET/POST | `/server/auth/invite/user/{token}` | Multi-user only; accept a username-bound user invite |
+| GET/POST | `/server/auth/activate/{token}` | Multi-user only; set the password and consume the direct-user activation token |
 
-The HTML login and registration pages are under `/server/auth/`. `GET /server/auth/passkey` opens the passkey sign-in page. The browser login and this page accept username or email, request a server-held WebAuthn challenge, and finish with the existing shared login completion flow. A passkey can also satisfy the second-factor step after password login. The ordinary password form remains available without JavaScript.
+The HTML login and passkey pages are under `/server/auth/`; registration, verification, user-invite, and activation pages are available only when multi-user mode is enabled. `GET /server/auth/passkey` opens the passkey sign-in page. The browser login and this page accept username or email, request a server-held WebAuthn challenge, and finish with the existing shared login completion flow. A passkey can also satisfy the second-factor step after password login. The ordinary password form remains available without JavaScript.
 
 For native LDAP first login, open the returned `redirect_url` in the system browser. The server binds the five-minute transaction to an encrypted pre-auth browser cookie and redirects to the same username-confirmation page without the query string. No local account is created until the user confirms the username, and the LDAP password is never stored. LDAP accounts are keyed by the provider's configured immutable unique ID attribute, not by DN, username, or email; a missing value is a provider configuration error. The native client polls `POST {api_base_path}/server/auth/ldap/{provider}/exchange` with the `request_id`; an optional `code` is additional proof when available. A replayed, expired, mismatched, or wrong-provider transaction returns `400 INVALID_REQUEST` and ends the transaction. Existing mappings continue to complete directly through the credential POST.
 
@@ -455,7 +461,7 @@ Authenticated server-admin clients can read and update I2P settings at `GET` and
 
 ## User invite acceptance
 
-The public auth API accepts `GET /server/auth/invite/user/{token}` to validate a username-bound invite. A valid code returns `200` with `{ "valid": true, "username": "…", "expires_at": "…" }`; invalid, expired, or consumed codes return the same generic JSON `404` auth error. Complete an invite with `POST` and `{ "email": "…", "password": "…" }`. The server atomically creates the account with the invited username and consumes the single-use code. The response includes the account ID, username, masked email, and `active` or `pending_verification` status. Duplicate email addresses return a generic authentication error.
+This flow is available only when multi-user mode is enabled. The public auth API accepts `GET {api_base_path}/server/auth/invite/user/{token}` to validate a username-bound invite. A valid code returns `200` with `{ "valid": true, "username": "…", "expires_at": "…" }`; invalid, expired, or consumed codes return the same generic JSON `404` auth error. Complete an invite with `POST` and `{ "email": "…", "password": "…" }`. The server atomically creates the account with the invited username and consumes the single-use code. The response includes the account ID, username, masked email, and `active` or `pending_verification` status. Duplicate email addresses return a generic authentication error.
 
 If email verification is required and SMTP is configured, the account stays pending until the emailed `/server/auth/verify/{token}` link is used. Otherwise the account is active after completion.
 
