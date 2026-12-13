@@ -16885,14 +16885,15 @@ if err != nil && !isColumnExistsError(err) {
 
 ### Single Instance (Auto-detected)
 
-- No external cache/database configured
+- The primary database is the local `sqlite`, or a remote libSQL/Turso database used by this one instance
+- An external cache (Valkey/Redis) may be configured; a cache never makes a cluster
 - Uses local file/SQLite for state
 - Fully functional, just not clustered
 
 ### Cluster Mode (Auto-detected)
 
-- Auto-enabled when external cache or shared database detected
-- Requires: a remote PostgreSQL, MySQL/MariaDB or MSSQL database + Valkey/Redis (libSQL is never a cluster database: it has no advisory lock for the initialization and election locks, so a libSQL server is always a Single Instance)
+- Auto-enabled when the primary database is a REMOTE PostgreSQL, MySQL/MariaDB or MSSQL database that several nodes use: the database alone selects the topology ("Topology selection"), and an external cache alone never enables it
+- Requires ("Cluster minimum requirements"): a remote PostgreSQL, MySQL/MariaDB or MSSQL database + Valkey/Redis (libSQL is never a cluster database: it has no advisory lock for the initialization and election locks, so a libSQL server is always a Single Instance)
 - All nodes share same database and cache
 - Config changes propagate automatically
 
