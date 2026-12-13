@@ -41,6 +41,16 @@ authentication and authorization. Missing, stale, or failed lookups fail open
 for GeoIP while the rest of the security pipeline remains active. The city
 database uses DB-IP data and requires the attribution on the About page.
 
+The blocklist manager always loads the built-in FireHOL Level 1 IP feed and
+supports operator-managed IP and domain feeds. It refreshes feeds daily, keeps
+the last valid copy when an update fails, and fails open when no usable copy is
+available. Feeds must use HTTPS and resolve only to public IP addresses. A
+fetch is limited to 64 MiB transferred (including compressed bytes) and 256
+MiB after decompression; oversized or invalid feeds never replace the cached
+copy. Administrators can manage sources and inspect their status at
+`/server/{admin_path}/network/blocklists`. See [API Reference](api.md#blocklist-management)
+for API operations.
+
 ## Metrics
 
 Metrics are enabled by default and expose Prometheus at `/server/metrics` and the versioned path `{api_base_path}/server/metrics` (default `{api_base_path}`: `/api/v1`). Unversioned aliases are `/api/metrics` and `/metrics`; the root alias is enabled by default. The `prometheus`, `grafana`, and `loki` services have separate bearer tokens generated into `secrets.yml`; tokens are never accepted in query parameters. The Grafana endpoint returns an importable dashboard, and the Loki endpoint returns a bounded, sanitized stream of recent logs. Restrict metrics paths at the network boundary even when token authentication is enabled. The admin metrics page reports status and configuration; it is not the scrape endpoint.
