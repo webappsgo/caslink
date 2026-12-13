@@ -279,3 +279,9 @@ custom_domains:   true
 - GET /api/{api_version}/server/{admin_path}/{admin_username}/profile/email: auth: server-admin bearer token owned by the named admin; purpose: read the signed-in admin's email settings; request/response: admin username; response contains the current address and verification state
 - PATCH /api/{api_version}/server/{admin_path}/{admin_username}/profile/email: auth: server-admin bearer token owned by the named admin; purpose: update the signed-in admin's email address; request/response: admin username and new address; response confirms the saved address and verification state
 - PATCH /api/{api_version}/server/{admin_path}/{admin_username}/profile/security: auth: server-admin bearer token owned by the named admin; purpose: update the signed-in admin's security preferences; request/response: admin username and supported security fields; response is the saved security state
+
+### JavaScript features
+
+| Feature | User action | Why HTML and CSS cannot do it |
+|---------|-------------|--------------------------------|
+| Recovery key TXT download | Select Download as TXT while one-time TOTP or passkey recovery keys are visible | The browser must assemble visible one-time values into a local file without sending them back to the server or embedding them in an attribute or URL |
