@@ -263,13 +263,13 @@ hot-reloadable.
 | `server.i18n.default_language` | Language code | `en` | No | Set the fallback interface language. |
 | `server.i18n.supported` | Language-code list | `en` | No | Select languages enabled for the interface. |
 | `server.tracking.{type,id,url}` | String fields | Empty | No | Configure an analytics provider; tracking is opt-in and inactive until `type` is set. |
-| `server.scheduler.timezone` | IANA timezone | `America/New_York` | No | Evaluate scheduled tasks in this timezone. |
-| `server.scheduler.catch_up_window` | Duration | `1h` | No | Run a missed task at startup only when its scheduled time is within this window. |
-| `server.scheduler.tasks.{id}.schedule` | Cron or `@every` interval | Per-task schedule in the built-in task list | No | Set the schedule for a built-in scheduled task. |
-| `server.scheduler.tasks.{id}.enabled` | Boolean | `true` for skippable tasks | No | Enable a skippable task; required tasks cannot be disabled. |
-| `server.scheduler.tasks.{id}.retry_on_fail` | Boolean | Task-specific | No | Enable bounded retry after a task failure. |
-| `server.scheduler.tasks.{id}.retry_delay` | Duration | `5m` | No | Set the initial delay between retries when `retry_on_fail` is enabled; retries use exponential backoff. |
-| `server.scheduler.tasks.{id}.timeout` | Duration | `1h` | No | Bound one task run; the cluster lock lease is twice this timeout, with a 10-minute minimum. |
+| `scheduler.timezone` | IANA timezone | `America/New_York` | No | Evaluate scheduled tasks in this timezone. |
+| `scheduler.catch_up_window` | Duration | `1h` | No | Run a missed task at startup only when its scheduled time is within this window. |
+| `scheduler.{id}.schedule` | Cron or `@every` interval | Per-task schedule in the built-in task list | No | Set the schedule for a built-in scheduled task. |
+| `scheduler.{id}.enabled` | Boolean | `true` for skippable tasks | No | Enable a skippable task; required tasks cannot be disabled. |
+| `scheduler.{id}.retry_on_fail` | Boolean | Task-specific | No | Enable bounded retry after a task failure. |
+| `scheduler.{id}.retry_delay` | Duration | `5m` | No | Set the initial delay between retries when `retry_on_fail` is enabled; retries use exponential backoff. |
+| `scheduler.{id}.timeout` | Duration | `1h` | No | Bound one task run; the cluster lock lease is twice this timeout, with a 10-minute minimum. |
 | `server.update.branch` | Enum | `stable` | No | Select `stable`, `beta`, or `devel` updates. |
 | `server.update.auto_install` | Boolean | `false` | No | Install eligible scheduled updates automatically where supported. |
 | `server.update.defer_days` | Integer days | `0` | No | Delay scheduled stable and beta updates. |
@@ -1070,23 +1070,21 @@ server:
 ### Scheduler
 
 All tasks run via the built-in cron scheduler. Override schedules or disable
-skippable tasks under `server.scheduler.tasks`:
+skippable tasks under the root `scheduler` mapping:
 
 ```yaml
-server:
-  scheduler:
-    timezone: America/New_York
-    catch_up_window: 1h
-    tasks:
-      geoip_update:
-        schedule: "0 3 * * 0"
-        enabled: true
-      backup_daily:
-        schedule: "0 2 * * *"
-        enabled: true
-      backup_hourly:
-        schedule: "@hourly"
-        enabled: false
+scheduler:
+  timezone: America/New_York
+  catch_up_window: 1h
+  geoip_update:
+    schedule: "0 3 * * 0"
+    enabled: true
+  backup_daily:
+    schedule: "0 2 * * *"
+    enabled: true
+  backup_hourly:
+    schedule: "@hourly"
+    enabled: false
 ```
 
 Schedules and enabled states can also be changed on the Scheduler page. Tasks
@@ -1098,7 +1096,7 @@ timeout with a ten-minute minimum.
 
 The daily task writes a dated full archive and the cumulative
 `caslink-daily.tar.gz[.enc]` incremental. The optional hourly task is disabled
-by default; enable `server.scheduler.tasks.backup_hourly.enabled` to maintain the single cumulative
+by default; enable `scheduler.backup_hourly.enabled` to maintain the single cumulative
 `caslink-hourly.tar.gz[.enc]` incremental against the newest full backup. Daily
 and hourly incrementals may have different full bases, and retention protects
 both bases while their incrementals remain.
