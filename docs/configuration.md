@@ -172,8 +172,8 @@ Settings take effect on reload unless the Restart column says **Yes**. The
 restart-required set is `server.port`, `server.address`, the TLS listener
 keys under `server.ssl` (`enabled`, `cert`, `key`, `min_version`),
 `config.dir`, `data.dir`, `cache.dir`, `log.dir`, `backup.dir`,
-`server.daemonize`, and `server.pid`; `server.ssl.letsencrypt.*` remains
-hot-reloadable.
+`server.daemonize`, `server.pid`, `log.audit.group`, and `log.audit.file`;
+`server.ssl.letsencrypt.*` remains hot-reloadable.
 
 ### Runtime directories
 
@@ -207,27 +207,27 @@ only by `--config` or `CONFIG_DIR`.
 | `server.url_detection.log_changes` | Boolean | `true` | No | Log changes to the detected public origin. |
 | `server.url_detection.live_reload` | Boolean | `true` | No | Apply learned-origin changes without restart. |
 | `server.public_origin` | Origin | (empty) | No | Fixed origin for activation links; empty uses the first valid `DOMAIN` host and the PART 8 scheme order. A trusted proxy's last reported scheme is stored in `learned_origins` and survives restarts; with no HTTPS listener, public origin, or HTTPS proxy observation, links use HTTP and the URL settings page shows a notice. |
-| `server.logs.audit.enabled` | Boolean | `true` | No | Enable the audit log. |
-| `server.logs.audit.filename` | Filename | `audit.log` | No | Audit log filename under the log directory. |
-| `server.logs.audit.format` | Enum | `json` | No | Audit record format. |
-| `server.logs.audit.rotate` | Enum | `daily` | No | Audit log rotation interval. |
-| `server.logs.audit.keep` | String | `none` | No | Audit archive retention policy. |
-| `server.logs.audit.compress` | Boolean | `false` | No | Compress rotated audit archives. |
-| `server.logs.audit.group` | Group name | Empty | No | Optional group for system-mode audit log access; ignored in user mode. |
-| `server.logs.audit.events.{authentication,configuration,security,tokens,users,backup,server,cluster}` | Boolean map | `true` | No | Select audit event families to record. |
-| `server.logs.audit.events.token_usage` | Boolean | `false` | No | Record token usage events. |
-| `server.logs.audit.mask_usernames` | Boolean | `false` | No | Mask usernames in audit records. |
-| `server.logs.audit.include_user_agent` | Boolean | `true` | No | Include the request user agent in audit records. |
-| `server.logs.level` | Enum | Empty (production `info`; development/debug `debug`) | No | Set the global log level; an explicit value overrides the mode. |
-| `server.logs.defaults.{custom,rotate,keep}` | String fields | Empty, `weekly,50MB`, `none` | No | Set shared log defaults inherited by each log kind. |
-| `server.logs.{access,server,error,audit,security,debug}.filename` | Filename | `access.log`, `server.log`, `error.log`, `audit.log`, `security.log`, `debug.log` | No | Select each local log file name under the log directory. |
-| `server.logs.access.format` | Enum | `apache` | No | Format access records as `apache`, `nginx`, `json`, or `custom`. |
-| `server.logs.{server,error}.format` | Enum | `text` | No | Format application or error records as `text` or `json`. |
-| `server.logs.security.format` | Enum | `fail2ban` | No | Format security events as `fail2ban`, `syslog`, `cef`, `json`, or `text`. |
-| `server.logs.debug.{enabled,format}` | Boolean and enum | `false`, `text` | No | Enable the troubleshooting log and select `text` or `json` format. |
-| `server.logs.access.rotate` | Rotation policy | `monthly` | No | Rotate the access log monthly. |
-| `server.logs.{server,error,security,debug}.rotate` | Rotation policy | `weekly,50MB` (inherited) | No | Rotate the selected log weekly or at the configured size limit. |
-| `server.logs.{access,server,error,audit,security,debug}.keep` | Retention policy | `none` (inherited) | No | Set retention for rotated log archives; `none` deletes archives on rotation. |
+| `log.audit.enabled` | Boolean | `true` | No | Enable the audit log. |
+| `log.audit.file` | Filename | `audit.log` | Yes | Audit log filename under the log directory; changing it requires restart. |
+| `log.audit.type` | Enum | `json` | No | Audit record format. |
+| `log.audit.rotate` | Enum | `daily` | No | Audit log rotation interval. |
+| `log.audit.keep` | String | `none` | No | Audit archive retention policy. |
+| `log.audit.compress` | Boolean | `false` | No | Compress rotated audit archives. |
+| `log.audit.group` | Group name | Empty | Yes | Optional group for system-mode audit log access; ignored in user mode. |
+| `log.audit.events.{authentication,configuration,security,tokens,users,backup,server,cluster}` | Boolean map | `true` | No | Select audit event families to record. |
+| `log.audit.events.token_usage` | Boolean | `false` | No | Record token usage events. |
+| `log.audit.mask_usernames` | Boolean | `false` | No | Mask usernames in audit records. |
+| `log.audit.include_user_agent` | Boolean | `true` | No | Include the request user agent in audit records. |
+| `log.level` | Enum | Empty (production `info`; development/debug `debug`) | No | Set the global log level; an explicit value overrides the mode. |
+| `log.defaults.{custom,rotate,keep}` | String fields | Empty, `weekly,50MB`, `none` | No | Set shared log defaults inherited by each log kind. |
+| `log.{access,server,error,security,debug}.file` | Filename | `access.log`, `server.log`, `error.log`, `security.log`, `debug.log` | No | Select each local log file name under the log directory. |
+| `log.access.type` | Enum | `apache` | No | Format access records as `apache`, `nginx`, `json`, or `custom`. |
+| `log.{server,error}.type` | Enum | `text` | No | Format application or error records as `text` or `json`. |
+| `log.security.type` | Enum | `fail2ban` | No | Format security events as `fail2ban`, `syslog`, `cef`, `json`, or `text`. |
+| `log.debug.{enabled,type}` | Boolean and enum | `false`, `text` | No | Enable the troubleshooting log and select `text` or `json` format. |
+| `log.access.rotate` | Rotation policy | `monthly` | No | Rotate the access log monthly. |
+| `log.{server,error,security,debug}.rotate` | Rotation policy | `weekly,50MB` (inherited) | No | Rotate the selected log weekly or at the configured size limit. |
+| `log.{access,server,error,audit,security,debug}.keep` | Retention policy | `none` (inherited) | No | Set retention for rotated log archives; `none` deletes archives on rotation. |
 | `server.maintenance.self_healing.retry_interval` | Duration | `30s` | No | Delay between automatic recovery attempts. |
 | `server.maintenance.self_healing.max_attempts` | Integer | `0` (unlimited) | No | Maximum automatic recovery attempts. |
 | `server.maintenance.cleanup.disk_threshold` | Percentage | `90` | No | Skip backup work when disk usage exceeds this percentage. |
@@ -1487,30 +1487,30 @@ or appends; the default `auto` checks `X-Forwarded-For`, `Forwarded`,
 The append-only `audit.log` uses JSON Lines with a hash chain. Email addresses
 are always masked and credential-like fields are redacted. Audit categories,
 username display, user-agent capture, and logging enablement are controlled by
-`server.logs.audit`:
+`log.audit`:
 
 ```yaml
-server:
-  logs:
-    audit:
-      enabled: true
-      format: json
-      group: ""
-      rotate: daily
-      keep: none
-      compress: false
-      events:
-        authentication: true
-        configuration: true
-        security: true
-        tokens: true
-        users: true
-        backup: true
-        server: true
-        cluster: true
-        token_usage: false
-      mask_usernames: false
-      include_user_agent: true
+log:
+  audit:
+    enabled: true
+    file: audit.log
+    type: json
+    group: ""
+    rotate: daily
+    keep: none
+    compress: false
+    events:
+      authentication: true
+      configuration: true
+      security: true
+      tokens: true
+      users: true
+      backup: true
+      server: true
+      cluster: true
+      token_usage: false
+    mask_usernames: false
+    include_user_agent: true
 ```
 
 All event categories default to enabled except `token_usage`. The admin audit
@@ -1519,7 +1519,7 @@ result, date, actor, IP, and event filters with JSON or CSV downloads.
 Rotation runs through the built-in scheduler, follows UTC daily, weekly,
 monthly, yearly, or size triggers, and accepts combinations such as
 `weekly,50MB`. Retention accepts `none`, a day/week/month count, or `forever`.
-The optional `server.logs.audit.group` setting belongs in
+The optional `log.audit.group` setting belongs in
 `{config_dir}/server.d/logs.yml` and applies only in system mode. It names an
 existing group; the server never creates groups. With a valid group, the log
 directory is `2750` and `audit.log` is `0640` so group members can read it. If
