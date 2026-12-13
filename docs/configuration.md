@@ -171,8 +171,24 @@ credential, and provider settings are documented in their own sections.
 Settings take effect on reload unless the Restart column says **Yes**. The
 restart-required set is `server.port`, `server.address`, the TLS listener
 keys under `server.ssl` (`enabled`, `cert`, `key`, `min_version`),
+`config.dir`, `data.dir`, `cache.dir`, `log.dir`, `backup.dir`,
 `server.daemonize`, and `server.pid`; `server.ssl.letsencrypt.*` remains
 hot-reloadable.
+
+### Runtime directories
+
+These paths are resolved and prepared at startup. A changed path takes effect
+after the next service restart. Flags and their matching environment variables
+take precedence; `config.dir` locates the configuration files and is supplied
+only by `--config` or `CONFIG_DIR`.
+
+| Key | Type | Built-in default | Restart | Meaning |
+|-----|------|-----------------|---------|---------|
+| `config.dir` | Directory path | `{config_dir}` | Yes | Configuration directory; its value is informational in configuration files because the directory must be resolved before those files can be read. |
+| `data.dir` | Directory path | `{data_dir}` | Yes | Application data directory. |
+| `cache.dir` | Directory path | `{cache_dir}` | Yes | Application cache directory. |
+| `log.dir` | Directory path | `{log_dir}` | Yes | Application log directory. |
+| `backup.dir` | Directory path | `{backup_dir}` | Yes | Backup archive directory. |
 
 | Key | Type | Built-in default | Restart | Meaning |
 |-----|------|-----------------|---------|---------|
