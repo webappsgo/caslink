@@ -171,7 +171,7 @@ credential, and provider settings are documented in their own sections.
 Settings take effect on reload unless the Restart column says **Yes**. The
 restart-required set is `server.port`, `server.address`, the TLS listener
 keys under `server.ssl` (`enabled`, `cert`, `key`, `min_version`),
-`server.daemonize`, and `server.pidfile`; `server.ssl.letsencrypt.*` remains
+`server.daemonize`, and `server.pid`; `server.ssl.letsencrypt.*` remains
 hot-reloadable.
 
 | Key | Type | Built-in default | Restart | Meaning |
@@ -184,7 +184,7 @@ hot-reloadable.
 | `server.api_version` | String | `v1` | No | Version segment used by versioned API routes. |
 | `server.admin_path` | String | `administration` | No | URL segment for Server Admin pages. |
 | `server.daemonize` | Boolean | `false` | Yes | Detach the server from its controlling terminal. |
-| `server.pidfile` | Boolean | `true` | Yes | Create and check the service PID file. |
+| `server.pid` | Boolean | `true` | Yes | Create and check the service PID file. |
 | `server.url_detection.learning` | Boolean | `true` | No | Learn public URL origins from trusted requests. |
 | `server.url_detection.min_samples` | Integer | `3` | No | Samples required before accepting a learned origin. |
 | `server.url_detection.sample_window` | Duration | `5m` | No | Time window for origin-learning samples. |
@@ -845,7 +845,7 @@ server:
   # Admin UI URL segment.
   admin_path: administration
   daemonize: false
-  pidfile: true
+  pid: true
 ```
 
 ### Branding
