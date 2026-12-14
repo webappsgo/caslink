@@ -206,7 +206,7 @@ only by `--config` or `CONFIG_DIR`.
 | `server.url_detection.sample_window` | Duration | `5m` | No | Time window for origin-learning samples. |
 | `server.url_detection.log_changes` | Boolean | `true` | No | Log changes to the detected public origin. |
 | `server.url_detection.live_reload` | Boolean | `true` | No | Apply learned-origin changes without restart. |
-| `server.public_origin` | Origin | (empty) | No | Fixed origin for activation links; empty uses the first valid `DOMAIN` host and the PART 8 scheme order. A trusted proxy's last reported scheme is stored in `learned_origins` and survives restarts; with no HTTPS listener, public origin, or HTTPS proxy observation, links use HTTP and the URL settings page shows a notice. |
+| `server.public_origin` | Origin | (empty) | No | Fixed origin for activation links and an own-origin trust entry; it must be an absolute origin without credentials, query, fragment, or path. Empty uses the first valid `DOMAIN` host and the PART 8 scheme order. A trusted proxy's last reported scheme is stored in `learned_origins` and survives restarts; with no HTTPS listener, public origin, or HTTPS proxy observation, links use HTTP and the URL settings page shows a notice. |
 | `log.audit.enabled` | Boolean | `true` | No | Enable the audit log. |
 | `log.audit.file` | Filename | `audit.log` | Yes | Audit log filename under the log directory; changing it requires restart. |
 | `log.audit.type` | Enum | `json` | No | Audit record format. |

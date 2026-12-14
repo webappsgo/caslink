@@ -39,6 +39,8 @@ CSRF settings are `server.csrf.enabled`, `server.csrf.secure`, and `server.csrf.
 
 Serve public traffic over HTTPS. Caslink can manage certificates for configured hostnames, and renewals run through the built-in scheduler. Sensitive values and security reports are encrypted at rest where specified by server configuration; credentials and raw tokens must not be included in logs.
 
+Request URLs use only trusted origins. A request `Host` is accepted only when it belongs to the configured or inferred host set; otherwise the resolver falls back to configured values. MCP and browser WebSocket origin checks do not trust a matching `Origin` and `Host` by themselves, which prevents DNS-rebinding requests from treating an attacker-controlled hostname as this server. Own origins come from `server.public_origin`, configured `DOMAIN` hosts and their inferred wildcard, exposed Tor or I2P addresses, trusted-proxy observations, and (only when no public origin or `DOMAIN` is set) the node's own hostnames and interface addresses.
+
 Tor hidden-service support starts automatically when a Tor executable is available; there is no enable/disable setting. Overlay startup is best-effort and does not prevent the HTTP listener from starting.
 
 ## Public endpoints
