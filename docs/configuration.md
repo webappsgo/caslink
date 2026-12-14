@@ -1011,8 +1011,8 @@ Cache settings reload without a server restart. Credentials are stored in
 | `server.cache.password` | Secret string | Empty | No | Set the cache password in `secrets.yml`. |
 | `server.cache.db` | Integer | `0` | No | Select the Redis-compatible logical database. |
 | `server.cache.tls` | Boolean | `false` | No | Enable TLS for the cache connection. |
-| `server.cache.tls_skip_verify` | Boolean | `true` | No | Skip certificate verification when TLS is enabled. |
-| `server.cache.tls_ca` | File name | Empty | No | Select a private CA file under `{config_dir}/ssl/`. |
+| `server.cache.tls_skip_verify` | Boolean | `true` | No | Skip certificate verification when TLS is enabled and no custom CA is configured. |
+| `server.cache.tls_ca` | File name | Empty | No | Select a private CA file under `{config_dir}/ssl/`; configuring it enables certificate verification against that CA. |
 | `server.cache.tls_cert` | File name | Empty | No | Select the client certificate under `{config_dir}/ssl/`. |
 | `server.cache.tls_key` | File name | Empty | No | Select the client private key under `{config_dir}/ssl/`. |
 | `server.cache.pool_size` | Integer | `10` | No | Set the maximum cache connection pool size. |
