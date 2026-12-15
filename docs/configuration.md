@@ -746,6 +746,8 @@ The following entries complete the key-level catalog for settings not grouped in
 | `scheduler.disk_check.schedule` | Cron expression or interval | `"@every 5m"` | No | Cron expression or `@every {duration}` |
 | `scheduler.security_cleanup.enabled` | Boolean | `true` | No | Run the security cleanup task |
 | `scheduler.security_cleanup.schedule` | Cron expression or interval | `"30 3 * * *"` | No | Cron expression or `@every {duration}` |
+| `scheduler.cookie_key_rotation.enabled` | Boolean | `true` | No | Run the cluster-wide cookie signing key rotation task |
+| `scheduler.cookie_key_rotation.schedule` | Cron expression or interval | `"20 3 * * *"` | No | Cron expression or `@every {duration}` |
 | `scheduler.ip_block_cleanup.enabled` | Boolean | `true` | No | Run the ip block cleanup task |
 | `scheduler.ip_block_cleanup.schedule` | Cron expression or interval | `"@every 1m"` | No | Cron expression or `@every {duration}` |
 | `scheduler.health_probe.enabled` | Boolean | `true` | No | Run the health probe task |
