@@ -252,7 +252,8 @@ only by `--config` or `CONFIG_DIR`.
 | `maintenance.self_healing.max_attempts` | Integer | `0` (unlimited) | No | Maximum automatic recovery attempts. |
 | `maintenance.cleanup.disk_threshold` | Percentage | `90` | No | Skip backup work when disk usage exceeds this percentage. |
 | `maintenance.cleanup.log_retention_days` | Integer | `7` | No | Retain rotated non-audit log archives for this many days. |
-| `maintenance.notify.{on_enter,on_exit}` | Boolean map | `true` | No | Send configured notices when maintenance mode starts or ends. |
+| `maintenance.notify.on_enter` | Boolean | `true` | No | Email `contact.admin.email` with the `maintenance_entered` template when maintenance starts, if email is available. |
+| `maintenance.notify.on_exit` | Boolean | `true` | No | Email `contact.admin.email` with `maintenance_recovered` when the server leaves maintenance mode, if email is available. |
 | `branding.title` | String | `Caslink` | No | Site and application title. |
 | `branding.tagline`, `branding.description` | String | Empty | No | Short and long descriptions of the application. |
 | `branding.logo`, `branding.favicon` | URL, data URI, or asset path | Empty (embedded image) | No | Branding images used by server-rendered pages. |
