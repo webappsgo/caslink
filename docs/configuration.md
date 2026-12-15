@@ -447,7 +447,7 @@ panel. Provider lists are keyed by `name`. The family switch and a provider's
 | `auth.oidc.providers[].discovery_cache_ttl` | Duration | `1h` | No | Cache issuer discovery metadata. |
 | `auth.oidc.providers[].clock_skew` | Duration | `2m` | No | Allowed clock skew when validating ID-token times. |
 | `auth.oidc.providers[].token_refresh_interval` | Duration | `15m` | No | Refresh cadence for long-lived sessions; `0` disables refresh. |
-| `auth.oidc.providers[].rp_initiated_logout` | Boolean | `true` | No | End the IdP session on local logout when supported. |
+| `auth.oidc.providers[].rp_initiated_logout` | Boolean | `true` | No | When enabled and discovery advertises a safe `end_session_endpoint`, local logout redirects to the IdP with `id_token_hint` and the fixed `{base_url}/server/auth/login` return URI; register that URI with the IdP. When disabled or the endpoint is absent, only the local session ends. |
 | `auth.oidc.providers[].backchannel_logout` | Boolean | `false` | No | Enable the OIDC back-channel logout receiver. |
 | `auth.oidc.providers[].revoke_sessions_on_delete` | Boolean | `true` | No | Revoke this provider's active sessions when it is removed. |
 

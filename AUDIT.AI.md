@@ -6,12 +6,15 @@ requirements and remaining verification are recorded in TODO.AI.md.
 ## Verification completed through 2026-12-15
 
 - Current-task verification (2026-12-15): the on-disk AI.md fingerprint is
-  `0bcb526161809e27d46671e5d0642794735c5f0672bd2fd6c1866514b2278474`.
+  `12f4a38cf9384998526e9125d6eee5b16042616f36c62767afb2c52ab00ecee7`.
   Strict MkDocs passed after the `docs/api.md` correction. The wrapped full
   test attempt was stopped before tests began after concurrent project `make`
-  runs were detected, so it produced no test result. The latest completed
-  full test and E2E runs remain the dated historical runs recorded below and
-  in TODO.AI.md; they do not verify the later account-deletion service change.
+  runs were detected, so that attempt produced no test result. TODO.AI.md's
+  PART 11 personal-data export/deletion entry records a later wrapped full
+  test pass at 62.6% after the account-deletion cleanup and rollback tests
+  were added; that task record is the available evidence for the later pass.
+  The latest full E2E run recorded in TODO.AI.md predates that service change
+  and does not verify it.
 
 - On 2026-12-15, the wrapped full test gate passed all packages, vet, Staticcheck, govulncheck, ShellCheck/shfmt, Docker binary/HTTP checks, and 62.6% coverage. Direct wrapped golangci-lint passed with 0 issues; the all-platform build passed for server/client on linux, darwin, windows, and freebsd (amd64/arm64). A full browser E2E run passed in 2,836.650 seconds after the forced ACME renewal change. TODO.AI.md records a later full E2E run in 2,790.732 seconds after the legacy organization-token migration. Forced and scheduled HTTP-01/TLS-ALPN-01 renewal now use persistent lego account state and challenge handlers on the existing server listeners; focused tests cover challenge presentation, cleanup, and private app-certificate persistence. The staging flag now selects the staging directory for autocert and lego, with a focused selector test. Strict MkDocs passed in the Python 3.14 container. Live staging issuance and failure-notification behavior remain open.
 
@@ -134,7 +137,9 @@ requirements and remaining verification are recorded in TODO.AI.md.
   confirmation and rotation guidance, and all-locale key/placeholder parity.
 - The browser E2E suite passed on 2026-12-06 across the registered-page matrix
   and tested interactive flows. Broader retry, accessibility, and action-flow
-  coverage remains open (TODO.AI.md items 8 and 13). The standalone script was
+  coverage remains open (see the TODO.AI.md entries “Complete PART 29 browser
+  E2E coverage for every IDEA” and “Complete PART 29 temporary artifact, cache,
+  and CI validation”). The standalone script was
   run through the recognized test gate together with a focused Go test.
 - GitHub workflow lint passed with actionlint 1.7.12 after ignoring only its
   stale `runner-label` diagnostic for `ubuntu-26.04`; GitHub's runner-images
