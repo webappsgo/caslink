@@ -105,6 +105,18 @@ AI assistants keep every locale synchronized with English key additions,
 changes, and removals in the same change, using best-effort translations when
 fluent. No marker is needed. A locale is retired only when its maintainer asks.
 
-Reviewers also verify that the README's language count matches the locale
-files and that translator credits in this page match the locale metadata.
-Translator credits are not currently recorded in the locale metadata.
+The README language count and this credit table must each match the number of
+locale files. Contributors may opt into credit by adding their name or handle
+to the locale's `meta.translators` field; no translator names are currently
+recorded.
+
+| Locale | Translator credit |
+|--------|-------------------|
+| Arabic (`ar`) | No name supplied |
+| German (`de`) | No name supplied |
+| English (`en`) | No name supplied |
+| Spanish (`es`) | No name supplied |
+| French (`fr`) | No name supplied |
+| Italian (`it`) | No name supplied |
+| Japanese (`ja`) | No name supplied |
+| Chinese (`zh`) | No name supplied |

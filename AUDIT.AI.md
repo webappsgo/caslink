@@ -3,7 +3,55 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
-## Verification completed through 2026-12-07
+## Verification completed through 2026-12-15
+
+- On 2026-12-15, the wrapped full test gate passed all packages, vet, Staticcheck, govulncheck, ShellCheck/shfmt, Docker binary/HTTP checks, and 62.6% coverage. Direct wrapped golangci-lint passed with 0 issues; the all-platform build passed for server/client on linux, darwin, windows, and freebsd (amd64/arm64). The final full browser E2E run passed in 2,836.650 seconds after the forced ACME renewal change. Forced and scheduled HTTP-01/TLS-ALPN-01 renewal now use persistent lego account state and challenge handlers on the existing server listeners; focused tests cover challenge presentation, cleanup, and private app-certificate persistence. The staging flag now selects the staging directory for autocert and lego, with a focused selector test. Strict MkDocs passed in the Python 3.14 container. Live staging issuance and failure-notification behavior remain open.
+
+- The final wrapped `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` passed on 2026-12-14: vet, Staticcheck, govulncheck, ShellCheck/shfmt, all Go packages, Docker binary/HTTP checks, and 62.7% coverage. Direct wrapped golangci-lint passed with 0 issues; `make build` completed both binaries for linux, darwin, windows, and freebsd on amd64 and arm64. The full `./tests/e2e.sh` suite passed in 2,626.358 seconds after the ACME certificate persistence change, including the 3,797-case page/error-page theme/viewport matrix and all SSR, no-JavaScript, interactive, and security flows. The E2E script removed its containers and project-scoped run directory.
+
+- After the 2026-12-15 ACME and moderator-deletion changes, focused wrapped tests passed for `src/ssl`, `src/server`, `src/server/service`, and `src/server/handler` (256.922s for the handler package); targeted concurrency and ownership-transfer regressions passed again. The app-managed certificate pair read/write lock prevents readers from observing a partially replaced pair, and the shared server lock serializes server/DNS renewal paths. Moderator deletion of organization owners now returns the specified `409` with slugs and no state changes; after ownership transfer, deletion and retention purge succeed while preserving the organization. `docs/admin.md` and `docs/api.md` now describe the rejection contract.
+
+- The config reference was compared with the current AI.md fingerprint
+  `ec85e5621fbd445a7ea5c26ad4f303f8b8a8643ab9d6c9d5b48d66f19e76d6e8`.
+  All 545 concrete PART 5 paths are represented (the two `{name}` content
+  patterns resolve to project content entries); the 226 supplemental defaults
+  match AI.md exactly, grouped paths have no duplicates, and the restart
+  classifications match PART 12 apart from the already logged
+  `cli.binary_download.dir` contradiction. Strict MkDocs passed after the
+  documentation corrections. The current PART 5 webhook URL rows now state that both each URL and its generated signing secret are stored in `secrets.yml`; the strict documentation build passed after this edit. A further row review removed non-configurable Tor fields from the key table and documented the fixed values; the AI.md conflict with PART 32.1’s editable UI/torrc sketch is recorded in TODO.SERVER.md. Strict MkDocs passed after this correction.
+- The 2026-12-14 workflow verification parsed all 19 GitHub/Gitea/Forgejo/GitLab workflow YAML files with yq; all six GitHub workflows passed act schema/job-graph validation, and the GitHub workflow-policy job passed through act. GitLab and Jenkins policy scripts passed POSIX shell syntax checks, wrapped ShellCheck, and execution in the Go toolchain container. act rejects Gitea/Forgejo-specific contexts, so those provider workflows received YAML and shared action-pin checks only; real provider CI remains pending.
+- The wrapped Docker `src/server/routecontract` package passed. Focused wrapped
+  handler tests passed for French I2P validation errors, French Tor vanity
+  status with its machine state preserved, and French health-page values. The
+  Go convention agent's proposed `dev` and `local` targets were rejected after
+  checking PART 26, which requires exactly six Makefile targets and forbids
+  those two targets.
+- The current full page matrix reached all 3,797 registered-page, error-page,
+  theme, and viewport cases. It found a swapped-format-argument defect on the
+  admin API-token page: localized revoke confirmation text was emitted as the
+  CSRF hidden-field value, producing a browser `Uncaught` error. The handler now
+  places the confirmation only in `data-confirm`; a handler regression checks
+  localization and rejects the confirmation string as a CSRF value. The
+  wrapped focused handler test and focused browser rerun of the failing
+  1440x900 light-theme page passed. The complete wrapped E2E suite then passed
+  in 4,076.746 seconds after the fix, including the full page matrix, error
+  pages, no-JavaScript flows, and interactive/security tests. The focused
+  wrapped locale E2E pass now covers every registered public, registry,
+  user, organization, and admin page plus both error pages in all eight
+  supported locales, checking page/form shell conformance and exact
+  document language. Broader action-flow and provider CI audits remain
+  open.
+- The wrapped full `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` gate passed
+  after the handler change: vet, Staticcheck, govulncheck, ShellCheck/shfmt,
+  all Go packages at 62.3% coverage, and Docker binary/HTTP smoke tests passed.
+- `golangci-lint run` passed with 0 issues; the all-platform Docker build
+  passed for server and CLI across Linux, Darwin, Windows, and FreeBSD on
+  amd64 and arm64. Strict MkDocs passed in Python 3.14, and relaxed YAML
+  lint passed for all five CI providers and Read the Docs. GitHub actionlint
+  passed with only the stale runner-label diagnostic ignored, as allowed by
+  the current `ubuntu-26.04` AI.md runner contract.
+
+## Earlier verification completed through 2026-12-07
 
 - The wrapped full `make test DOCKER_MEM=8g DOCKER_CPUS=4 DOCKER_TIMEOUT=3600`
   gate passed after the logging, health-route, and rate-limit updates: vet,

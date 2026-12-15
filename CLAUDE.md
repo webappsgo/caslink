@@ -125,6 +125,6 @@ On EVERY new conversation or after "context compacted" message:
 
 ## Current Project State
 [AI updates this section as work progresses]
-- Last read AI.md: 2026-11-30
-- Current task: align the implementation, server pages, docs, CI/CD, and verification with AI.md; the latest full Docker-backed Go suite passes every package except `src/server`'s AI.md/router/OpenAPI route-contract check, and `src/server/handler` passes including the compliance API audit test. Remaining work is tracked in TODO.AI.md.
+- Last read AI.md: 2026-12-15 (SHA-256 `ec85e5621fbd445a7ea5c26ad4f303f8b8a8643ab9d6c9d5b48d66f19e76d6e8`)
+- Current task: align the complete implementation, server-rendered pages, docs, CI/CD, and verification with AI.md while keeping the remaining implementation backlog in TODO.AI.md and AI.md-only defects in `/root/Projects/github/webappsgo/TODO.SERVER.md`. This turn explicitly deletes `user_preferences` and `user_consents` within the account-deletion transaction and adds deletion, rollback, and cross-account preservation coverage. The wrapped full `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` passed on 2026-12-15 at 62.6%. The latest full E2E passed before this service-only change. The PART 11 canonical `privacy_requests` schema, ownership registry, and idempotent file/external-store outbox remain unfinished. Final build/lint/E2E verification, provider check commands, commits, push, and CI review remain pending.
 - Relevant PARTs: read the specific AI.md PART for each active TODO.AI.md item
