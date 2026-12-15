@@ -5,13 +5,21 @@ requirements and remaining verification are recorded in TODO.AI.md.
 
 ## Verification completed through 2026-12-15
 
-- On 2026-12-15, the wrapped full test gate passed all packages, vet, Staticcheck, govulncheck, ShellCheck/shfmt, Docker binary/HTTP checks, and 62.6% coverage. Direct wrapped golangci-lint passed with 0 issues; the all-platform build passed for server/client on linux, darwin, windows, and freebsd (amd64/arm64). The final full browser E2E run passed in 2,836.650 seconds after the forced ACME renewal change. Forced and scheduled HTTP-01/TLS-ALPN-01 renewal now use persistent lego account state and challenge handlers on the existing server listeners; focused tests cover challenge presentation, cleanup, and private app-certificate persistence. The staging flag now selects the staging directory for autocert and lego, with a focused selector test. Strict MkDocs passed in the Python 3.14 container. Live staging issuance and failure-notification behavior remain open.
+- Current-task verification (2026-12-15): the on-disk AI.md fingerprint is
+  `0bcb526161809e27d46671e5d0642794735c5f0672bd2fd6c1866514b2278474`.
+  Strict MkDocs passed after the `docs/api.md` correction. The wrapped full
+  test attempt was stopped before tests began after concurrent project `make`
+  runs were detected, so it produced no test result. The latest completed
+  full test and E2E runs remain the dated historical runs recorded below and
+  in TODO.AI.md; they do not verify the later account-deletion service change.
+
+- On 2026-12-15, the wrapped full test gate passed all packages, vet, Staticcheck, govulncheck, ShellCheck/shfmt, Docker binary/HTTP checks, and 62.6% coverage. Direct wrapped golangci-lint passed with 0 issues; the all-platform build passed for server/client on linux, darwin, windows, and freebsd (amd64/arm64). A full browser E2E run passed in 2,836.650 seconds after the forced ACME renewal change. TODO.AI.md records a later full E2E run in 2,790.732 seconds after the legacy organization-token migration. Forced and scheduled HTTP-01/TLS-ALPN-01 renewal now use persistent lego account state and challenge handlers on the existing server listeners; focused tests cover challenge presentation, cleanup, and private app-certificate persistence. The staging flag now selects the staging directory for autocert and lego, with a focused selector test. Strict MkDocs passed in the Python 3.14 container. Live staging issuance and failure-notification behavior remain open.
 
 - The final wrapped `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` passed on 2026-12-14: vet, Staticcheck, govulncheck, ShellCheck/shfmt, all Go packages, Docker binary/HTTP checks, and 62.7% coverage. Direct wrapped golangci-lint passed with 0 issues; `make build` completed both binaries for linux, darwin, windows, and freebsd on amd64 and arm64. The full `./tests/e2e.sh` suite passed in 2,626.358 seconds after the ACME certificate persistence change, including the 3,797-case page/error-page theme/viewport matrix and all SSR, no-JavaScript, interactive, and security flows. The E2E script removed its containers and project-scoped run directory.
 
 - After the 2026-12-15 ACME and moderator-deletion changes, focused wrapped tests passed for `src/ssl`, `src/server`, `src/server/service`, and `src/server/handler` (256.922s for the handler package); targeted concurrency and ownership-transfer regressions passed again. The app-managed certificate pair read/write lock prevents readers from observing a partially replaced pair, and the shared server lock serializes server/DNS renewal paths. Moderator deletion of organization owners now returns the specified `409` with slugs and no state changes; after ownership transfer, deletion and retention purge succeed while preserving the organization. `docs/admin.md` and `docs/api.md` now describe the rejection contract.
 
-- The config reference was compared with the current AI.md fingerprint
+- At the time of the config-reference review, AI.md had fingerprint
   `ec85e5621fbd445a7ea5c26ad4f303f8b8a8643ab9d6c9d5b48d66f19e76d6e8`.
   All 545 concrete PART 5 paths are represented (the two `{name}` content
   patterns resolve to project content entries); the 226 supplemental defaults
@@ -158,13 +166,16 @@ the referenced TODO.AI.md entries are complete.
    pass. Broader action/form and accessibility coverage remains open. Actionlint
    and YAML syntax checks pass; the latest full E2E run passed and cleaned its
    project-scoped artifacts while using the canonical Go caches.
-   Provider workflow jobs remain unverified. See TODO.AI.md items 8, 13, and 55.
+   Provider workflow jobs remain unverified. See the TODO.AI.md entries for
+   PART 29 browser E2E coverage and temporary-artifact/cache/CI validation.
 2. **Updater lifecycle** — Windows elevated/manual installation, readiness and
    rollback are incomplete; supported-platform restart behavior needs runtime
-  verification. See TODO.AI.md items 14 and 15.
+  verification. See the TODO.AI.md entries for PART 23 update lifecycle and
+  PART 33 client distribution/update behavior.
 3. **MFA and identity providers** — successful WebAuthn flows and complete
    OIDC/LDAP/SAML onboarding, mapping, browser, and logout behavior need further
-  implementation or end-to-end verification. See TODO.AI.md items 16 and 17.
+  implementation or end-to-end verification. See the TODO.AI.md entries for
+  PART 34 MFA and external identity-provider flows.
 4. **Cluster lifecycle** — shared database-backed configuration sync, lagging
    node secret reload, conversion, restart/rejoin, and cross-node ownership
    behavior remain incomplete. Node identity now uses the direct AI.md keys.
@@ -174,44 +185,56 @@ the referenced TODO.AI.md entries are complete.
    persisted state, and admin updates. The no-JavaScript removal confirmation
    now shows the compromise warning and required rotation steps in all eight
    locales. Focused wrapped config, service, scheduler, handler, and locale
-   tests pass; broader cluster lifecycle work remains open. See TODO.AI.md
-  item 18.
+  tests pass; broader cluster lifecycle work remains open. See the TODO.AI.md
+  entries for PART 10/PART 34 cluster verification and PART 5/PART 12/PART 34
+  configuration management.
 5. **Database mirror, SAML rotation, Tor, I2P, billing, and federation** — the
    `database_check` task now defaults to a one-minute schedule and probes each
    distinct database read/write handle with bounded `SELECT 1` queries. Health
    probes use the same database probe through a scheduler-owned refresh;
-   public requests only read its cached snapshot. Its skippability remains
-   unspecified in AI.md and is logged in TODO.SERVER.md.
+   public requests only read its cached snapshot. Current AI.md PART 19 marks
+   `database_check` non-skippable (`No` in the task table); an earlier note
+   treating its skippability as unspecified is stale.
    Failure-threshold notifications and SQLite mirror fallback/journal replay
    remain absent. The SAML certificate rotation
    state machine exists, but startup recovery, shared writes, and cross-node
    apply remain incomplete. Live/runtime and full
    contract verification also remains open for Tor, I2P, billing, and
-  federation. See TODO.AI.md items 6 and 18–22.
+   federation. See the open TODO.AI.md entries for PART 5 database/mirror
+   contracts, PART 34 cluster verification, SAML rotation, Tor, I2P, billing,
+   and federation.
 6. **Account and notification behavior** — several regular-user preference,
    notification delivery, contact reporting, public privacy, and account
-  lifecycle flows require further implementation or verification. See
-  TODO.AI.md items 9–10, 23–28, 42–43, and 49–53.
+  lifecycle flows require further implementation or verification. See the
+  TODO.AI.md entries for regular-user account settings and email, notification
+  behavior, contact reporting, account privacy/export/deletion, invitations,
+  and organization member management.
 7. **Configuration, localization, and UI conformance** — full locale parity,
    browser privacy signals, page/component coverage, tracking, CSRF, and shared
    formatting adoption remain open. The admin renderer now converts legacy
    dynamic `.card` fragments into labelled section cards, with focused tests.
   Route-specific loose content and heading checks remain. Backup and audit-log
   pages now have localized copy; broader page and locale audits remain open.
-  See TODO.AI.md items 5–8, 28–29, 33–34, 56–57, and 68–70.
+  See the TODO.AI.md entries for PART 16 template/page/component conformance,
+  PART 5 configuration and localization, privacy signals, tracking, CSRF,
+  formatting, and submit behavior.
 8. **Startup, storage, services, and platform support** — startup degradation,
    SQL portability, service-manager behavior, SSL contracts, and supported
    database-mode migration checks remain open. Manual CLI update-result
-  persistence and cached `--status` reporting now pass focused tests. See
-  TODO.AI.md items 14–15, 32, 35, 37–38, 55, 65, and 71.
+  persistence and cached `--status` reporting now pass focused tests. See the
+  TODO.AI.md entries for startup degradation, configuration/storage, SQL
+  portability, setup/SSL/update persistence, service-manager support, and
+  degraded-secret startup behavior.
 9. **Routes, backups, and compliance** — individual server-rendered actions,
    restore behavior, compliance controls, audit details, breach workflows, and
-  GeoIP public-request behavior still need completion or verification. See
-  TODO.AI.md items 39, 43, 45, 47, 52–54, and 61–64.
+  GeoIP public-request behavior still need completion or verification. See the
+  TODO.AI.md entries for route contracts, backup/restore, compliance controls,
+  invitations, personal-data export/deletion, breach reporting, and GeoIP.
 10. **Maintenance recovery delivery** — entry/self-healing emails, live status,
     SMTP retry retention, and durable restart state are implemented and tested;
-  operator-restart recovery still needs end-to-end verification. See
-  TODO.AI.md items 35 and 59.
+  operator-restart recovery still needs end-to-end verification. See the
+  TODO.AI.md entry for PART 18 recovery-key and maintenance-recovery email
+  delivery.
 
 AI.md-only contradictions and underspecified template behavior belong in the
 user-designated `/root/Projects/github/webappsgo/TODO.SERVER.md` inbox, not in

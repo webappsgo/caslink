@@ -35,6 +35,32 @@ Administrators can configure identity providers through the admin security setti
 
 CSRF settings are `server.csrf.enabled`, `server.csrf.secure`, and `server.csrf.exempt_paths`. CSRF is enabled by default; disable it only for an installation with no browser forms. `secure: auto` sets the CSRF cookie's `Secure` attribute when the resolved request is HTTPS; `true` always sets it and `false` leaves it unset. Exempt paths apply only to frontend routes. Backend `/api/**` and compatibility routes never issue or check application CSRF tokens. Frontend state-changing requests authenticated with a Bearer token, safe methods, WebSocket upgrades, and configured frontend exemptions bypass the token check. Other cookie-authenticated requests validate it when they come from a cross-site or unknown origin; public frontend forms validate it on every state-changing submission, including same-origin posts. The token uses the `csrf_token` cookie and `X-CSRF-Token` header or form field. It contains a 32-byte random base64url nonce and an HMAC-SHA256 signature. Frontend GET requests issue or refresh invalid tokens; tokens rotate on login, logout, account switch, and privilege change. Cross-site and unknown-origin protection also checks `Origin` or, when absent, `Referer`.
 
+## Operator token and key rotation
+
+The operator token (`server.token`) is the built-in global `adm_` credential for
+operator-only APIs, debug endpoints, and maintenance actions. It is generated
+and saved in `secrets.yml` on first start, then shown once in the startup
+banner. The admin security page at `/server/{admin_path}/security` shows only a
+masked value. Regeneration requires fresh authentication using the current
+session's method: `current_password` for a password session or the current
+`server_token` for an operator-token session, plus a second factor when the
+admin account has one. The replacement is shown once; the previous token
+immediately stops working and sessions authenticated with it are revoked.
+Password-authenticated admin sessions remain valid.
+
+The admin security pages also expose manual rotation for
+`security.encryption_key` and `installation_secret`. Rotations require the
+admin's current password, the typed confirmation `ROTATE`, and a reason of 10
+to 500 characters. Each rotation writes an audit event and retains the prior
+key for its grace period: 30 days for the encryption key and 7 days for the
+installation secret. Installation-secret rotation re-encrypts the PGP private
+key and preserves validation of in-flight security-report IDs during the
+grace period. Encryption-key rotation re-encrypts dependent data and, in
+Cluster Mode, distributes the new key and version to the other nodes. Both
+rotations are refused while a previous value remains or the database or
+cluster is degraded. The CLI `--maintenance secret rotate {name}` uses the
+same rotation service and supports only these two keys.
+
 ## Transport and stored data
 
 Serve public traffic over HTTPS. Caslink can manage certificates for configured hostnames, and renewals run through the built-in scheduler. Sensitive values and security reports are encrypted at rest where specified by server configuration; credentials and raw tokens must not be included in logs.

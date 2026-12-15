@@ -157,7 +157,7 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | GET | `/{username}` | Read a public profile; private profiles return 404 |
 | GET/POST | `/tokens` | List token metadata or create a token (the plaintext is returned once) |
 | GET/DELETE | `/tokens/{token_id}` | Read safe metadata for or revoke one of the current user's tokens |
-| GET/PATCH | `/settings` | Read or partially update account timezone, supported privacy settings, notifications, and appearance choices |
+| GET/PATCH | `/notifications/preferences` | Read or partially update supported optional notification preferences; required security events cannot be disabled |
 | GET | `/consents` | Read latest essential, preferences, and analytics choices plus append-only history |
 | PATCH | `/consents` | Append one or both optional category choices; the server supplies policy version and source |
 | POST | `/consents/import` | Import the percent-encoded browser consent snapshot as the signed-in user's assertion |

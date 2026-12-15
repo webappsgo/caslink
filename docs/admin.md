@@ -48,13 +48,15 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/security/auth` | Authentication policy and provider configuration |
 | `/security/auth/{oidc,ldap,saml}`, each with `/new` and `/{provider}` | OIDC, LDAP, or SAML provider administration |
 | `/security/tokens` | Admin API token list; CSRF-protected rotate and revoke forms post to `/security/tokens/{id}/rotate` and `/security/tokens/{id}/revoke` |
+| `/security` | Server security overview, including the masked operator token and its regeneration form |
+| `/security/encryption` | Current at-rest encryption-key version, last rotation, and the sensitive key-rotation form |
 | `/security/settings` | Account lockout and automatic IP-block policy |
 | `/security/ratelimit` | Rate-limit settings |
 | `/security/firewall` | Firewall rules |
 | `/security/blocked-ips` | Active IP blocks, manual blocks, expiration cleanup, and repeat-offender escalation |
 | `/security/allowlist` | Allowlist settings |
 | `/security/locked-accounts` | Locked user accounts; CSRF-protected unlock forms post to `/security/locked-accounts/{kind}/{id}/unlock` |
-| `/security/keypair` | Security-report OpenPGP key generation, rotation, publication, and retirement |
+| `/security/keypair` | Security-report OpenPGP key generation, rotation, publication, retirement, and installation-secret rotation |
 | `/security/reports`, `/security/reports/{tracking_id}` | Security report triage and status |
 | `/security/thanks` | Manage public security researcher acknowledgments, including visibility and opted-in name or handle |
 | `/network/tor` | Tor availability and hidden-service status |
@@ -96,6 +98,17 @@ Node identity settings are available at `/nodes/settings` without JavaScript. Se
 Server admins can review a specific organization's audit stream at `/server/{admin_path}/orgs/{slug}/security/audit`. The page supports date, event type, actor, target, and text-search filters. Every view is recorded as `admin.org_audit_viewed`; organization members use the separate `/orgs/{slug}/security/audit` page.
 
 Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Server Admins can manage account lockout thresholds and IP block escalation durations at `/server/{admin_path}/security/settings` with or without JavaScript. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
+
+On `/security`, the operator token is displayed only in masked form. Its
+regeneration action posts to
+`POST /server/{admin_path}/security/token/regenerate`, requires fresh
+authentication with the current session method and a second factor when
+enabled, and displays the replacement once. Sessions authenticated with the
+old operator token are revoked immediately. On `/security/encryption`,
+`POST /server/{admin_path}/security/secrets/{name}/rotate` rotates
+`installation_secret` or `encryption_key`; the form requires the admin's
+current password, the typed word `ROTATE`, and a 10–500 character reason.
+Installation-secret rotation is also available from `/security/keypair`.
 
 The `/backup` page lists available archives, creates and verifies manual backups, updates retention and hourly-incremental settings, and tests the restore set: the newest dated full archive plus each available daily and hourly incremental, including each incremental's referenced base. It also offers no-JavaScript restore with typed `RESTORE` confirmation. A manual backup may use an optional one-time archive password. Setting or changing the archive password requires the current admin password and a matching confirmation; it is encrypted at rest and never displayed. Deleting an archive requires typing its exact filename, and a full backup is protected while a retained incremental depends on it. For an encrypted restore, enter both the archive password and a new scheduled-backup password. Every archive includes `app_secrets.json` with all current and previous `app_secrets` rows, including key grace-period rows; archives missing the required installation, cookie-signing, or CSRF secret are rejected during restore. Restore replaces those rows in SQLite and seeds a remote database only when its `app_secrets` table is empty. Online restore verifies the archive first, returns `202`, places the server into maintenance mode, stops scheduled writers, restores after the store closes, and requests a supervisor restart. The backup API exposes archive listing, details, deletion, download, verification, retention settings, and restore; see [API](api.md#admin-api) for its routes and request fields.
 
