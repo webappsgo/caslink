@@ -2367,6 +2367,9 @@
     },
     "security_reports": {
       "page_title": "Informes de seguridad",
+      "empty_title": "No se encontraron informes de seguridad",
+      "empty_message": "Cambia o borra el filtro de estado para ver los informes disponibles.",
+      "clear_filter": "Borrar filtro",
       "detail_title": "Informe de seguridad",
       "status_filter": "Estado",
       "all_statuses": "Todos",

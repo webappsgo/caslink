@@ -2367,6 +2367,9 @@
     },
     "security_reports": {
       "page_title": "Security reports",
+      "empty_title": "No security reports found",
+      "empty_message": "Change or clear the status filter to see available reports.",
+      "clear_filter": "Clear filter",
       "detail_title": "Security report",
       "status_filter": "Status",
       "all_statuses": "All",

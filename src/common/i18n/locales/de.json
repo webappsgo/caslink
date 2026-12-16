@@ -2367,6 +2367,9 @@
     },
     "security_reports": {
       "page_title": "Sicherheitsberichte",
+      "empty_title": "Keine Sicherheitsberichte gefunden",
+      "empty_message": "Ändern oder löschen Sie den Statusfilter, um verfügbare Berichte anzuzeigen.",
+      "clear_filter": "Filter löschen",
       "detail_title": "Sicherheitsbericht",
       "status_filter": "Status",
       "all_statuses": "Alle",

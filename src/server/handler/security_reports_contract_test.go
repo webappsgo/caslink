@@ -56,6 +56,34 @@ func securityReportRouteRequest(method, path, id string, cookie *http.Cookie) *h
 	return r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, ctx))
 }
 
+func TestSecurityReportAdminListRendersEmptyState(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	response := httptest.NewRecorder()
+	request := securityReportRouteRequest(http.MethodGet, "/server/admin/security/reports?status=received", "", cookie)
+	h.AdminSecurityReports(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("empty security report list status = %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("en", "admin.security_reports.empty_title"),
+		i18n.T("en", "admin.security_reports.empty_message"),
+		`href="/server/admin/security/reports"`,
+		i18n.T("en", "admin.security_reports.clear_filter"),
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("empty security report list missing %q: %s", expected, body)
+		}
+	}
+	if strings.Contains(body, `class="data-table"`) {
+		t.Fatal("empty security report list rendered a blank table")
+	}
+}
+
 func TestSecurityReportAdminPagesRequireSession(t *testing.T) {
 	h, _, st := newAdminTestHandler(t)
 	securityReportRecord(t, st, h, "sec_0123456789abcdef", "aes-256-gcm", []byte(`{"summary":"Private vulnerability"}`))

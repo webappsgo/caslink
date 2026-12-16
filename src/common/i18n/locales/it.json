@@ -2382,6 +2382,9 @@
     },
     "security_reports": {
       "page_title": "Segnalazioni di sicurezza",
+      "empty_title": "Nessuna segnalazione di sicurezza trovata",
+      "empty_message": "Modifica o cancella il filtro di stato per visualizzare le segnalazioni disponibili.",
+      "clear_filter": "Cancella filtro",
       "detail_title": "Segnalazione di sicurezza",
       "status_filter": "Stato",
       "all_statuses": "Tutti",

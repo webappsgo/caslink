@@ -2427,6 +2427,9 @@
     },
     "security_reports": {
       "page_title": "تقارير الأمان",
+      "empty_title": "لم يتم العثور على تقارير أمنية",
+      "empty_message": "غيّر عامل تصفية الحالة أو امسحه لعرض التقارير المتاحة.",
+      "clear_filter": "مسح عامل التصفية",
       "detail_title": "تقرير أمان",
       "status_filter": "الحالة",
       "all_statuses": "الكل",

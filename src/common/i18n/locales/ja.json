@@ -2352,6 +2352,9 @@
     },
     "security_reports": {
       "page_title": "セキュリティ報告",
+      "empty_title": "セキュリティ報告が見つかりません",
+      "empty_message": "ステータスフィルターを変更または解除すると、利用可能な報告が表示されます。",
+      "clear_filter": "フィルターを解除",
       "detail_title": "セキュリティ報告",
       "status_filter": "状態",
       "all_statuses": "すべて",

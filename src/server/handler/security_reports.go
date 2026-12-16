@@ -47,7 +47,9 @@ func (h *AdminHandler) AdminSecurityReports(w http.ResponseWriter, r *http.Reque
 		}
 		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, status, selected, template.HTMLEscapeString(t("statuses."+status)))
 	}
-	b.WriteString(`</select><button type="submit">` + template.HTMLEscapeString(t("filter")) + `</button></form><table class="data-table"><thead><tr><th>` + template.HTMLEscapeString(t("tracking_id")) + `</th><th>` + template.HTMLEscapeString(t("summary")) + `</th><th>` + template.HTMLEscapeString(t("severity")) + `</th><th>` + template.HTMLEscapeString(t("status")) + `</th></tr></thead><tbody>`)
+	b.WriteString(`</select><button type="submit">` + template.HTMLEscapeString(t("filter")) + `</button></form>`)
+	var rows strings.Builder
+	rowCount := 0
 	for _, report := range reports {
 		plain, err := h.decryptSecurityReport(securityReportFromDetail(report))
 		if err != nil {
@@ -59,9 +61,15 @@ func (h *AdminHandler) AdminSecurityReports(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		summary, _ := body["summary"].(string)
-		b.WriteString(`<tr><td><a href="` + template.HTMLEscapeString("/server/"+h.adminPath+"/security/reports/"+report.TrackingID) + `">` + template.HTMLEscapeString(report.TrackingID) + `</a></td><td>` + template.HTMLEscapeString(summary) + `</td><td>` + template.HTMLEscapeString(t("severities."+report.Severity)) + `</td><td>` + template.HTMLEscapeString(t("statuses."+report.Status)) + `</td></tr>`)
+		rows.WriteString(`<tr><td><a href="` + template.HTMLEscapeString("/server/"+h.adminPath+"/security/reports/"+report.TrackingID) + `">` + template.HTMLEscapeString(report.TrackingID) + `</a></td><td>` + template.HTMLEscapeString(summary) + `</td><td>` + template.HTMLEscapeString(t("severities."+report.Severity)) + `</td><td>` + template.HTMLEscapeString(t("statuses."+report.Status)) + `</td></tr>`)
+		rowCount++
 	}
-	b.WriteString(`</tbody></table>`)
+	if rowCount == 0 {
+		clearFilter := template.HTMLEscapeString("/server/" + h.adminPath + "/security/reports")
+		b.WriteString(`<section class="empty-state" aria-labelledby="security-reports-empty-title"><svg class="empty-state-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 2 21h20L12 2zm0 5.2 6.1 11.3H5.9L12 7.2zm-1 3.3v4h2v-4h-2zm0 5v2h2v-2h-2z"/></svg><h2 class="empty-state-title" id="security-reports-empty-title">` + template.HTMLEscapeString(t("empty_title")) + `</h2><p class="empty-state-message">` + template.HTMLEscapeString(t("empty_message")) + `</p><a class="btn btn-secondary" href="` + clearFilter + `">` + template.HTMLEscapeString(t("clear_filter")) + `</a></section>`)
+	} else {
+		b.WriteString(`<div class="table-wrapper"><table class="data-table"><caption>` + template.HTMLEscapeString(t("page_title")) + `</caption><thead><tr><th scope="col">` + template.HTMLEscapeString(t("tracking_id")) + `</th><th scope="col">` + template.HTMLEscapeString(t("summary")) + `</th><th scope="col">` + template.HTMLEscapeString(t("severity")) + `</th><th scope="col">` + template.HTMLEscapeString(t("status")) + `</th></tr></thead><tbody>` + rows.String() + `</tbody></table></div>`)
+	}
 	h.adminLayout(w, r, t("page_title"), "security/reports", template.HTML(b.String()), "", "")
 }
 

@@ -2367,6 +2367,9 @@
     },
     "security_reports": {
       "page_title": "Rapports de sécurité",
+      "empty_title": "Aucun rapport de sécurité trouvé",
+      "empty_message": "Modifiez ou effacez le filtre d’état pour voir les rapports disponibles.",
+      "clear_filter": "Effacer le filtre",
       "detail_title": "Rapport de sécurité",
       "status_filter": "État",
       "all_statuses": "Tous",
