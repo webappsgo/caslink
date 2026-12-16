@@ -222,7 +222,8 @@ only by `--config` or `CONFIG_DIR`.
 | `log.audit.file` | Filename | `audit.log` | Yes | Audit log filename under the log directory; changing it requires restart. |
 | `log.audit.type` | Enum | `json` | No | Audit record format. |
 | `log.audit.rotate` | Enum | `daily` | No | Audit log rotation interval. |
-| `log.audit.compress` | Boolean | `false` | No | Compress rotated audit archives. |
+| `log.compress` | Boolean | `false` | No | Compress rotated archives for every log kind; `log.audit.compress` may override the audit log. |
+| `log.audit.compress` | Boolean or empty | Empty (inherits `log.compress`) | No | Override compression for audit archives with `true` or `false`; empty follows the global setting. |
 | `log.audit.group` | Group name | Empty | Yes | Optional group for system-mode audit log access; ignored in user mode. |
 | `log.audit.events.{authentication,configuration,security,tokens,users,backup,server,cluster}` | Boolean map | `true` | No | Select audit event families to record. |
 | `log.audit.events.token_usage` | Boolean | `false` | No | Record token usage events. |
@@ -630,6 +631,8 @@ The following entries complete the key-level catalog for settings not grouped in
 | `log.custom` | String | `""` | No | Format string used when a kind's `type` is `custom` |
 | `log.rotate` | Enum | `weekly,50MB` | No | Rotation policy for every log: `{daily\|weekly\|monthly}[,{size}]` |
 | `log.keep` | String | `none` | No | Rotated files kept; `none` keeps what the rotation policy leaves |
+| `log.compress` | Boolean | `false` | No | Compress rotated archives with gzip; this is the default for every log kind |
+| `log.audit.compress` | Boolean or empty | Empty (inherits `log.compress`) | No | Override compression for audit archives with `true` or `false`; empty follows the global setting |
 
 #### `metrics.*`
 
@@ -1673,6 +1676,25 @@ the group is unset, invalid, or unknown, the directory remains `0755` and the
 audit file is `0600`; an unknown group logs one warning. User mode ignores a
 nonempty group setting, logs one warning, and keeps the directory `0700` and
 the audit file `0600`.
+
+## Remote syslog
+
+Remote syslog delivery is separate from selecting `log.security.type: syslog`:
+the format choice controls local `security.log`, while `log.syslog.enabled`
+forwards access, server, error, audit, and security records through the
+configured transport. Delivery uses a bounded asynchronous queue; when it
+fills, the newest record is dropped and counted by
+`caslink_log_remote_dropped_events_total`. Debug records are forwarded only
+when `log.syslog.forward_debug` is enabled. Transient failures retry with
+bounded exponential backoff, and credentials plus configured secrets are
+redacted before records enter the queue.
+
+UDP and TCP use port 514 by default; TLS uses port 6514. TCP and TLS use
+octet-counted framing. TLS requires TLS 1.2 or newer and verifies the peer by
+default. Optional CA, client certificate, and client key files are resolved
+inside `{config_dir}/ssl/`; the client key must have mode `0600`. In cluster
+deployments, provision referenced files separately on every node. UDP and
+plain TCP provide no confidentiality or peer authentication.
 
 ## Modes
 

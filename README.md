@@ -78,7 +78,7 @@ Use `caslink-cli --help` and `caslink-cli <command> --help` to list commands and
 
 ## Configuration
 
-The server writes `server.yml` under its config directory on first run. Configuration can also be managed from the administrator interface. Key settings include the listen port, run mode, branding, database, TLS, email, security, and scheduled tasks. See the [configuration reference](docs/configuration.md) for paths, environment variables, and examples.
+The server writes `server.yml` under its config directory on first run. Configuration can also be managed from the administrator interface. Key settings include the listen port, run mode, branding, database, TLS, email, security, log formats and syslog, and scheduled tasks. See the [configuration reference](docs/configuration.md) for paths, environment variables, and examples.
 
 ## API
 
