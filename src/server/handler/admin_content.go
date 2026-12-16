@@ -13,7 +13,7 @@ import (
 
 // conformAdminContent applies the shared admin page components to legacy
 // handler fragments before they enter the common layout.
-func conformAdminContent(content template.HTML, r *http.Request, title string) template.HTML {
+func conformAdminContent(content template.HTML, r *http.Request, title, flash, errMsg string) template.HTML {
 	root := &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div}
 	children, err := xhtml.ParseFragment(strings.NewReader(string(content)), root)
 	if err != nil {
@@ -101,6 +101,13 @@ func conformAdminContent(content template.HTML, r *http.Request, title string) t
 		})
 		root.AppendChild(card)
 	}
+	feedbackAnchor := pageHeader.NextSibling
+	if flash != "" {
+		root.InsertBefore(adminFeedbackCard("admin-flash-title", i18n.Tr(r, "common.status"), "alert-success", "status", "polite", flash), feedbackAnchor)
+	}
+	if errMsg != "" {
+		root.InsertBefore(adminFeedbackCard("admin-error-title", i18n.Tr(r, "common.error"), "alert-error", "alert", "", errMsg), feedbackAnchor)
+	}
 
 	conformAdminLabels(root)
 	conformAdminTables(root)
@@ -112,6 +119,24 @@ func conformAdminContent(content template.HTML, r *http.Request, title string) t
 		}
 	}
 	return template.HTML(result.String())
+}
+
+func adminFeedbackCard(headingID, headingText, alertClass, role, live, message string) *xhtml.Node {
+	card := &xhtml.Node{Type: xhtml.ElementNode, Data: "section", DataAtom: atom.Section, Attr: []xhtml.Attribute{
+		{Key: "class", Val: "section-card"},
+		{Key: "aria-labelledby", Val: headingID},
+	}}
+	heading := &xhtml.Node{Type: xhtml.ElementNode, Data: "h2", DataAtom: atom.H2, Attr: []xhtml.Attribute{{Key: "id", Val: headingID}}, FirstChild: &xhtml.Node{Type: xhtml.TextNode, Data: headingText}}
+	heading.FirstChild.Parent = heading
+	card.AppendChild(heading)
+	alertAttrs := []xhtml.Attribute{{Key: "class", Val: "alert " + alertClass}, {Key: "role", Val: role}}
+	if live != "" {
+		alertAttrs = append(alertAttrs, xhtml.Attribute{Key: "aria-live", Val: live})
+	}
+	alert := &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div, Attr: alertAttrs, FirstChild: &xhtml.Node{Type: xhtml.TextNode, Data: message}}
+	alert.FirstChild.Parent = alert
+	card.AppendChild(alert)
+	return card
 }
 
 func normalizeAdminCards(root *xhtml.Node, r *http.Request) {

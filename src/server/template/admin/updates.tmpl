@@ -1,5 +1,7 @@
 {{define "content"}}
 <header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.update_page.title"}}</h1></header>
+{{if .Flash}}<section class="section-card" aria-labelledby="updates-flash-title"><h2 id="updates-flash-title">{{t .Lang "common.status"}}</h2><div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div></section>{{end}}
+{{if .Error}}<section class="section-card" aria-labelledby="updates-error-title"><h2 id="updates-error-title">{{t .Lang "common.error"}}</h2><div class="alert alert-error" role="alert">{{.Error}}</div></section>{{end}}
 <section class="section-card" aria-labelledby="updates-version-title">
   <h2 id="updates-version-title">{{t .Lang "admin.update_page.current_version"}}</h2>
   <dl class="info-list">

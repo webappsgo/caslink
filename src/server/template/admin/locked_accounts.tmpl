@@ -1,5 +1,6 @@
 {{define "content"}}
 <header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.locked_accounts.title"}}</h1><p class="page-lead">{{t .Lang "admin.locked_accounts.description"}}</p></header>
+{{if .Flash}}<section class="section-card" aria-labelledby="locked-accounts-flash-title"><h2 id="locked-accounts-flash-title">{{t .Lang "common.status"}}</h2><div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div></section>{{end}}
 <section class="section-card" aria-labelledby="locked-accounts-list-title">
 <h2 id="locked-accounts-list-title">{{t .Lang "admin.locked_accounts.list_title"}}</h2>
 {{if .Accounts}}

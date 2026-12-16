@@ -226,6 +226,13 @@ func TestAdminLockedAccountsAPIListsAndUnlocks(t *testing.T) {
 	if webResponse.Code != http.StatusSeeOther {
 		t.Fatalf("browser unlock status=%d body=%s, want 303", webResponse.Code, webResponse.Body.String())
 	}
+	feedbackRequest := httptest.NewRequest(http.MethodGet, "/server/admin/security/locked-accounts?unlocked=1", nil)
+	feedbackRequest.AddCookie(cookie)
+	feedbackPage := httptest.NewRecorder()
+	h.ConfigLockedAccounts(feedbackPage, feedbackRequest)
+	if feedbackPage.Code != http.StatusOK || !strings.Contains(feedbackPage.Body.String(), `aria-labelledby="locked-accounts-flash-title"`) || !strings.Contains(feedbackPage.Body.String(), `role="status"`) {
+		t.Fatalf("unlock feedback missing or unstructured: status=%d body=%s", feedbackPage.Code, feedbackPage.Body.String())
+	}
 	var remaining int
 	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM account_auth_lockouts WHERE user_id = ? AND user_type = 'admin'`, admin.ID).Scan(&remaining); err != nil {
 		t.Fatalf("query persisted lockouts after unlock: %v", err)

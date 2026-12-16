@@ -50,6 +50,42 @@ func TestTorVanityPageLocalizesStateAndKeepsMachineState(t *testing.T) {
 	}
 }
 
+func TestTorBandwidthWarningCardHasStableVisibilityWrapper(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	for _, test := range []struct {
+		name    string
+		warning string
+		hidden  bool
+	}{
+		{name: "warning hidden", hidden: true},
+		{name: "warning visible", warning: "Monthly Tor bandwidth is near its limit.", hidden: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/server/admin/network/tor", nil)
+			request.AddCookie(cookie)
+			response := httptest.NewRecorder()
+			i18n.LanguageMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				admin := h.getAdminFromSession(r)
+				data := h.adminTemplateData(r, admin, "Tor", "/network/tor")
+				page := torAdminPage{adminPageData: data, BandwidthWarning: test.warning}
+				h.renderer.Render(w, "template/admin/network_tor.tmpl", page)
+			})).ServeHTTP(response, request)
+			body := response.Body.String()
+			card := `data-tor-bandwidth-warning-card`
+			if test.hidden {
+				card += ` hidden`
+			}
+			if response.Code != http.StatusOK || !strings.Contains(body, card) || !strings.Contains(body, `aria-labelledby="tor-bandwidth-warning-title"`) || !strings.Contains(body, `data-tor-bandwidth-warning`) {
+				t.Fatalf("Tor warning wrapper missing or has incorrect visibility: status=%d body=%s", response.Code, body)
+			}
+			if test.warning != "" && !strings.Contains(body, test.warning) {
+				t.Fatalf("visible Tor warning text missing: %s", body)
+			}
+		})
+	}
+}
+
 func TestTorSettingsValidationDoesNotSave(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)
@@ -69,8 +105,11 @@ func TestTorSettingsValidationDoesNotSave(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("validation POST status = %d; body: %s", response.Code, response.Body.String())
 	}
-	if !strings.Contains(response.Body.String(), "Tor settings are valid.") {
+	if !strings.Contains(response.Body.String(), "Tor settings are valid.") || !strings.Contains(response.Body.String(), `aria-labelledby="tor-notice-title"`) {
 		t.Fatal("validation success message is missing")
+	}
+	if !strings.Contains(response.Body.String(), `data-tor-bandwidth-warning-card`) || !strings.Contains(response.Body.String(), `data-tor-bandwidth-warning`) {
+		t.Fatal("Tor bandwidth warning card is missing the stable polling structure")
 	}
 	if !reflect.DeepEqual(h.cfg.Server.Tor, original) {
 		t.Fatal("validation changed the saved Tor configuration")

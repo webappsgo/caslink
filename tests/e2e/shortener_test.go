@@ -2156,7 +2156,7 @@ func TestTier1AdminClearSiteDataSettings(t *testing.T) {
 	client := conformanceAdminClient(t)
 	page := conformanceFetchPage(t, client, "/server/"+adminPath()+"/settings")
 	for _, key := range []string{"clear_site_data_on_logout", "clear_site_data_on_account_delete", "clear_site_data_on_consent_withdrawal"} {
-		if !regexp.MustCompile(`<input[^>]*name="`+key+`"[^>]*checked`).MatchString(page) {
+		if !regexp.MustCompile(`<input[^>]*name="` + key + `"[^>]*checked`).MatchString(page) {
 			t.Errorf("admin settings page did not render %s enabled by default", key)
 		}
 	}
@@ -2165,6 +2165,65 @@ func TestTier1AdminClearSiteDataSettings(t *testing.T) {
 	}
 	if regexp.MustCompile(`<input[^>]*name="clear_site_data_execution_contexts"[^>]*checked`).MatchString(page) {
 		t.Fatal("execution-context switch must be disabled by default")
+	}
+}
+
+func TestTier1TorBandwidthWarningPollingKeepsLabelledCard(t *testing.T) {
+	ctx, cancel := remoteBrowser(t, false)
+	defer cancel()
+	acceptBrowserConsent(t, ctx, "/server/auth/login")
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, "e2e-admin"),
+		chromedp.SendKeys(`#password`, "E2E-Only-Admin-2026!"),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+	); err != nil {
+		t.Fatalf("log in as the test administrator: %v", err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Navigate(baseURL(t)+"/server/"+adminPath()+"/network/tor")); err != nil {
+		t.Fatalf("open Tor settings: %v", err)
+	}
+	var hidden bool
+	var scriptSource string
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`document.querySelector('script[src*="tor.js"]')?.src || ""`), &scriptSource)); err != nil || scriptSource == "" {
+		t.Fatalf("Tor polling script is missing: src=%q error=%v", scriptSource, err)
+	}
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`document.querySelector("[data-tor-bandwidth-warning-card]").hidden`), &hidden)); err != nil || !hidden {
+		t.Fatalf("Tor warning card should start hidden: hidden=%t error=%v", hidden, err)
+	}
+	if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](`Object.defineProperty(document, "hidden", {configurable: true, value: false});`)); err != nil {
+		t.Fatalf("make the headless page visible to the polling loop: %v", err)
+	}
+	setPollingResponse := func(warning string, hidden bool) {
+		t.Helper()
+		cardAttrs := `aria-labelledby="tor-bandwidth-warning-title" data-tor-bandwidth-warning-card`
+		if hidden {
+			cardAttrs += ` hidden`
+		}
+		body := `<div data-tor-vanity-progress data-state="idle">Idle</div><section class="section-card" ` + cardAttrs + `><h2 id="tor-bandwidth-warning-title">Status</h2><p data-tor-bandwidth-warning role="status">` + warning + `</p></section>`
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](`window.fetch = async () => { window.__torFetchCalls = (window.__torFetchCalls || 0) + 1; return {ok: true, text: async () => `+string(encoded)+`}; };`)); err != nil {
+			t.Fatalf("mock the Tor polling response: %v", err)
+		}
+	}
+	setPollingResponse("Monthly Tor bandwidth is near its limit.", false)
+	var pollCount int
+	var pageHidden bool
+	if err := chromedp.Do(ctx, chromedp.Sleep(2500*time.Millisecond), capture(chromedp.Evaluate[bool](`document.querySelector("[data-tor-bandwidth-warning-card]").hidden`), &hidden), capture(chromedp.Evaluate[int](`window.__torFetchCalls || 0`), &pollCount), capture(chromedp.Evaluate[bool](`document.hidden`), &pageHidden)); err != nil || hidden || pollCount == 0 {
+		t.Fatalf("Tor warning card did not appear after polling: hidden=%t polls=%d page_hidden=%t script=%q error=%v", hidden, pollCount, pageHidden, scriptSource, err)
+	}
+	var labelled bool
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`(() => { const card = document.querySelector("[data-tor-bandwidth-warning-card]"); return card.getAttribute("aria-labelledby") === "tor-bandwidth-warning-title" && card.querySelector("[data-tor-bandwidth-warning]") !== null; })()`), &labelled)); err != nil || !labelled {
+		t.Fatalf("visible Tor warning is not inside its labelled card: labelled=%t error=%v", labelled, err)
+	}
+	setPollingResponse("", true)
+	if err := chromedp.Do(ctx, chromedp.Sleep(2500*time.Millisecond), capture(chromedp.Evaluate[bool](`document.querySelector("[data-tor-bandwidth-warning-card]").hidden`), &hidden), capture(chromedp.Evaluate[int](`window.__torFetchCalls || 0`), &pollCount)); err != nil || !hidden || pollCount < 2 {
+		t.Fatalf("Tor warning card did not hide after polling: hidden=%t polls=%d error=%v", hidden, pollCount, err)
 	}
 }
 

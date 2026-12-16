@@ -1,5 +1,6 @@
 {{define "content"}}
 <header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin_config.ui.web_security_title"}}</h1><p class="page-lead">{{t .Lang "admin_config.ui.web_security_intro"}}</p></header>
+{{if .Flash}}<section class="section-card" aria-labelledby="web-security-flash-title"><h2 id="web-security-flash-title">{{t .Lang "common.status"}}</h2><div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div></section>{{end}}
 <section class="section-card" aria-labelledby="security-settings-title">
   <h2 id="security-settings-title">{{t .Lang "common.details"}}</h2>
   <form method="post" action="{{path .BasePath "/web/security"}}">

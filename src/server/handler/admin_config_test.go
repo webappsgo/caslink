@@ -151,6 +151,48 @@ func TestAdminWebPagesRenderNoJavaScriptFormsAndPreviews(t *testing.T) {
 	}
 }
 
+func TestAdminWebSavedMessagesRenderInLabelledCards(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	for _, page := range []struct {
+		path    string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{path: "/server/admin/web", handler: h.ConfigWeb},
+		{path: "/server/admin/web/robots", handler: h.ConfigWebRobots},
+		{path: "/server/admin/web/security", handler: h.ConfigWebSecurity},
+	} {
+		t.Run(page.path, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, page.path+"?saved=1", nil)
+			request.AddCookie(cookie)
+			response := httptest.NewRecorder()
+			page.handler(response, request)
+			body := response.Body.String()
+			if response.Code != http.StatusOK || !strings.Contains(body, `class="section-card"`) || !strings.Contains(body, `role="status"`) || !strings.Contains(body, "Web settings saved.") {
+				t.Fatalf("saved web settings feedback missing or unstructured: status=%d body=%s", response.Code, body)
+			}
+			pageTitle := strings.Index(body, `<h1 class="page-title">`)
+			feedbackTitle := strings.Index(body, `<h2`)
+			if pageTitle < 0 || feedbackTitle <= pageTitle {
+				t.Fatal("saved feedback heading appears before the page title")
+			}
+		})
+	}
+}
+
+func TestAdminWebWellKnownErrorsRenderInLabelledCards(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/web/well-known", nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.webPageError(response, request, "/web/well-known", "invalid_form")
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, `aria-labelledby="well-known-error-title"`) || !strings.Contains(body, `role="alert"`) {
+		t.Fatalf("well-known error feedback missing or unstructured: status=%d body=%s", response.Code, body)
+	}
+}
+
 func TestConfigGETHandlersUnauthenticatedRedirect(t *testing.T) {
 	for _, tc := range adminConfigGETCases() {
 		t.Run(tc.name, func(t *testing.T) {

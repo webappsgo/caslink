@@ -4,8 +4,6 @@
 {{template "partial/admin/sidebar" .}}
 {{end}}
 <main id="main-content" class="site-main{{if not .MaintenanceShell}} container container-md{{end}}">
-{{if .Flash}}<div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div>{{end}}
-{{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 {{template "content" .}}
 </main>
 {{template "partial/admin/footer" .}}

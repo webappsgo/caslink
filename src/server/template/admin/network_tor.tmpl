@@ -1,7 +1,7 @@
 {{define "content"}}
 <header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.tor.title"}}</h1><p class="page-lead">{{t .Lang "admin.tor.description"}}</p></header>
-{{if .Notice}}<p class="alert alert-info" role="status">{{.Notice}}</p>{{end}}
-<p class="alert alert-warning" role="status" data-tor-bandwidth-warning{{if not .BandwidthWarning}} hidden{{end}}>{{.BandwidthWarning}}</p>
+{{if .Notice}}<section class="section-card" aria-labelledby="tor-notice-title"><h2 id="tor-notice-title">{{t .Lang "common.status"}}</h2><div class="alert alert-info" role="status">{{.Notice}}</div></section>{{end}}
+<section class="section-card" aria-labelledby="tor-bandwidth-warning-title" data-tor-bandwidth-warning-card{{if not .BandwidthWarning}} hidden{{end}}><h2 id="tor-bandwidth-warning-title">{{t .Lang "common.status"}}</h2><p class="alert alert-warning" role="status" data-tor-bandwidth-warning>{{.BandwidthWarning}}</p></section>
 <section class="section-card" aria-labelledby="tor-status-heading">
   <h2 id="tor-status-heading">{{t .Lang "admin.tor.status"}}</h2>
   <dl class="info-list">

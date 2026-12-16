@@ -31,11 +31,13 @@
         if (currentBar && nextBar) currentBar.value = nextBar.value;
         if (currentText && nextText) currentText.textContent = nextText.textContent;
       }
-      const warning = document.querySelector("[data-tor-bandwidth-warning]");
-      const nextWarning = page.querySelector("[data-tor-bandwidth-warning]");
-      if (warning && nextWarning) {
+      const warningCard = document.querySelector("[data-tor-bandwidth-warning-card]");
+      const nextWarningCard = page.querySelector("[data-tor-bandwidth-warning-card]");
+      const warning = warningCard?.querySelector("[data-tor-bandwidth-warning]");
+      const nextWarning = nextWarningCard?.querySelector("[data-tor-bandwidth-warning]");
+      if (warningCard && nextWarningCard && warning && nextWarning) {
         warning.textContent = nextWarning.textContent;
-        warning.hidden = nextWarning.hidden;
+        warningCard.hidden = nextWarningCard.hidden;
       }
     } catch {
       // Keep the last server-rendered status when a poll cannot reach the server.

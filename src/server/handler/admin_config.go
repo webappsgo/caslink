@@ -204,7 +204,7 @@ func (h *AdminHandler) adminLayout(w http.ResponseWriter, r *http.Request, title
 		return
 	}
 	data := h.adminTemplateData(r, admin, title, activePath)
-	data.Content, data.Flash, data.Error = conformAdminContent(content, r, title), flash, errMsg
+	data.Content, data.Flash, data.Error = conformAdminContent(content, r, title, flash, errMsg), flash, errMsg
 	h.renderer.Render(w, "template/admin/generic.tmpl", data)
 }
 

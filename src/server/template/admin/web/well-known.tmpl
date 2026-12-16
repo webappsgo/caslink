@@ -1,6 +1,6 @@
 {{define "content"}}
 <header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin_config.ui.web_well_known_title"}}</h1><p class="page-lead">{{t .Lang "admin_config.ui.web_well_known_intro"}}</p></header>
-{{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+{{if .Error}}<section class="section-card" aria-labelledby="well-known-error-title"><h2 id="well-known-error-title">{{t .Lang "common.error"}}</h2><div class="alert alert-error" role="alert">{{.Error}}</div></section>{{end}}
 <section class="section-card" aria-labelledby="well-known-resources-title">
   <h2 id="well-known-resources-title">{{t .Lang "common.details"}}</h2>
   <p>{{t .Lang "admin_config.ui.web_unsupported_note"}}</p>

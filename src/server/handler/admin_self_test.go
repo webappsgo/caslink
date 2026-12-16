@@ -626,6 +626,12 @@ func TestAdminSelfTokenExistingAdoptsOwnedTokenWithoutEchoingIt(t *testing.T) {
 	if err != nil || record.Name != "profile" || record.Scope != "read" {
 		t.Fatalf("adopted token record=%+v err=%v", record, err)
 	}
+	profilePage := httptest.NewRecorder()
+	profileRequest := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/profile?token_adopted=1", "steward", nil, cookie)
+	h.AdminSelfToken(profilePage, profileRequest)
+	if profilePage.Code != http.StatusOK || !strings.Contains(profilePage.Body.String(), `aria-labelledby="admin-profile-flash-title"`) || !strings.Contains(profilePage.Body.String(), `role="status"`) {
+		t.Fatalf("profile adoption feedback missing or unstructured: status=%d body=%s", profilePage.Code, profilePage.Body.String())
+	}
 }
 
 func TestAdminSelfPreferencesAndNotificationsWorkWithoutJavaScript(t *testing.T) {
@@ -645,6 +651,12 @@ func TestAdminSelfPreferencesAndNotificationsWorkWithoutJavaScript(t *testing.T)
 	h.AdminSelfPreferences(preferencesPostResponse, preferencesPost)
 	if preferencesPostResponse.Code != http.StatusSeeOther || preferencesPostResponse.Header().Get("Location") != "/server/admin/steward/preferences?saved=1" {
 		t.Fatalf("preferences POST status=%d location=%q", preferencesPostResponse.Code, preferencesPostResponse.Header().Get("Location"))
+	}
+	preferencesSaved := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/preferences?saved=1", "steward", nil, cookie)
+	preferencesSavedResponse := httptest.NewRecorder()
+	h.AdminSelfPreferences(preferencesSavedResponse, preferencesSaved)
+	if preferencesSavedResponse.Code != http.StatusOK || !strings.Contains(preferencesSavedResponse.Body.String(), `aria-labelledby="admin-preferences-flash-title"`) || !strings.Contains(preferencesSavedResponse.Body.String(), `role="status"`) {
+		t.Fatalf("preferences saved feedback missing or unstructured: status=%d body=%s", preferencesSavedResponse.Code, preferencesSavedResponse.Body.String())
 	}
 
 	notificationsGet := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/notifications", "steward", nil, cookie)
