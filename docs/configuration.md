@@ -586,7 +586,7 @@ The following entries complete the key-level catalog for settings not grouped in
 
 | Key | Type | Default | Restart | Meaning |
 |-----|------|---------|---------|---------|
-| `db.replicas` | List | `[]` | Yes | Per-node downstream replica connections; each entry needs `name`, `driver`, and `url`. `read_only` prevents application writes; the replication worker still needs database write permission. An optional replica `sync: false` excludes that replica from stream events and acknowledgements |
+| `db.replicas` | List | `[]` | Yes | Per-node downstream replica connections; each entry needs a stable kebab-case or snake_case `name`, `driver`, and `url`. The name `publisher` is reserved for the publisher health check. `read_only` prevents application writes; the replication worker still needs database write permission. An optional replica `sync: false` excludes that replica from stream events and acknowledgements |
 | `db.sync.enabled` | Boolean | `true` | Yes | Enables Mixed Mode synchronization for replicas on a remote shared primary; local SQLite has no Mixed Mode |
 | `db.sync.interval` | Duration | `5s` | Yes | Publisher/replica polling interval; failed events use exponential retry up to five minutes |
 | `db.pool.max_open` | Integer | `25` | Yes | Max open connections |
