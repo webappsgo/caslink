@@ -882,6 +882,9 @@
   "admin": {
     "org_creation_codes": {
       "title": "Organization creation codes",
+      "history": "Code history",
+      "empty_title": "No creation codes yet",
+      "empty_message": "Issue a code above to add the first entry.",
       "issued": "Creation code issued",
       "one_time_notice": "Copy this token now — it is shown only once and cannot be retrieved later.",
       "label": "Label",

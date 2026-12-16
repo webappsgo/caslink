@@ -867,6 +867,9 @@
   "admin": {
     "org_creation_codes": {
       "title": "组织创建代码",
+      "history": "代码历史记录",
+      "empty_title": "暂时没有创建代码",
+      "empty_message": "在上方签发代码以添加第一条记录。",
       "issued": "已签发创建代码",
       "one_time_notice": "请立即复制此令牌。它只显示一次，之后无法找回。",
       "label": "标签",

@@ -46,6 +46,21 @@ func TestModerationOrganizationPagesLocalizeEmptyStatesAndInviteCopy(t *testing.
 	if inviteResponse.Code != http.StatusOK || !strings.Contains(inviteBody, i18n.T("fr", "admin.org_creation_codes.title")) || !strings.Contains(inviteBody, i18n.T("fr", "admin.org_creation_codes.issue")) || strings.Contains(inviteBody, "Organization creation codes") || strings.Contains(inviteBody, ">Issue code<") || !strings.Contains(inviteBody, `for="creation-code-label"`) || !strings.Contains(inviteBody, `id="creation-code-label"`) {
 		t.Fatalf("French organization invite page status=%d body=%s", inviteResponse.Code, inviteResponse.Body.String())
 	}
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("fr", "admin.org_creation_codes.history"),
+		i18n.T("fr", "admin.org_creation_codes.empty_title"),
+		i18n.T("fr", "admin.org_creation_codes.empty_message"),
+		`href="#creation-code-form"`,
+	} {
+		if !strings.Contains(inviteBody, expected) {
+			t.Errorf("French organization invite history missing %q: %s", expected, inviteBody)
+		}
+	}
+	if strings.Contains(inviteBody, `class="data-table"`) {
+		t.Fatal("empty organization invite history rendered a blank table")
+	}
 
 	newRequest := httptest.NewRequest(http.MethodGet, "/server/admin/moderation/orgs/new?lang=fr", nil)
 	newRequest.AddCookie(cookie)
@@ -147,6 +162,11 @@ func TestModerationOrganizationWebActionsAndOneTimeCodeDisclosure(t *testing.T) 
 	code := regexp.MustCompile(`ocr_[A-Za-z0-9]{32}`).FindString(pageResponse.Body.String())
 	if pageResponse.Code != http.StatusOK || code == "" || !strings.Contains(pageResponse.Body.String(), i18n.T("fr", "admin.org_creation_codes.issued")) || !strings.Contains(pageResponse.Body.String(), i18n.T("fr", "admin.org_creation_codes.one_time_notice")) || strings.Contains(pageResponse.Body.String(), "Creation code issued") {
 		t.Fatalf("creation code was not disclosed once: status=%d body=%s", pageResponse.Code, pageResponse.Body.String())
+	}
+	for _, want := range []string{`class="table-wrapper"`, `class="data-table"`, `<caption class="visually-hidden">`, `scope="col"`, "Review team"} {
+		if !strings.Contains(pageResponse.Body.String(), want) {
+			t.Errorf("populated organization invite history is missing %q", want)
+		}
 	}
 	secondPage := httptest.NewRequest(http.MethodGet, "/server/admin/moderation/orgs/invites", nil)
 	secondPage.AddCookie(cookie)

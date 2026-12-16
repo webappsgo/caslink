@@ -882,6 +882,9 @@
   "admin": {
     "org_creation_codes": {
       "title": "Codes de création d’organisation",
+      "history": "Historique des codes",
+      "empty_title": "Aucun code de création pour le moment",
+      "empty_message": "Émettez un code ci-dessus pour ajouter le premier enregistrement.",
       "issued": "Code de création émis",
       "one_time_notice": "Copiez ce jeton maintenant : il ne sera affiché qu’une seule fois et ne pourra plus être récupéré.",
       "label": "Libellé",

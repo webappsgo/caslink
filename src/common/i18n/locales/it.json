@@ -897,6 +897,9 @@
   "admin": {
     "org_creation_codes": {
       "title": "Codici di creazione delle organizzazioni",
+      "history": "Cronologia dei codici",
+      "empty_title": "Nessun codice di creazione ancora",
+      "empty_message": "Emetti un codice qui sopra per aggiungere il primo elemento.",
       "issued": "Codice di creazione emesso",
       "one_time_notice": "Copia subito questo token: viene mostrato una sola volta e non può essere recuperato in seguito.",
       "label": "Etichetta",

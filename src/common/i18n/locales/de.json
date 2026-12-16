@@ -882,6 +882,9 @@
   "admin": {
     "org_creation_codes": {
       "title": "Organisations-Erstellungscodes",
+      "history": "Codeverlauf",
+      "empty_title": "Noch keine Erstellungscodes",
+      "empty_message": "Geben Sie oben einen Code aus, um den ersten Eintrag hinzuzufügen.",
       "issued": "Erstellungscode ausgegeben",
       "one_time_notice": "Kopieren Sie dieses Token jetzt. Es wird nur einmal angezeigt und kann später nicht wiederhergestellt werden.",
       "label": "Bezeichnung",
