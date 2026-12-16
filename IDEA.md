@@ -36,7 +36,7 @@ custom_domains:   true
 - **Admin panel**: server-wide configuration, user and org moderation, domain management, scheduler status, manual backup trigger, system health, admin self-service MFA, lockout and IP-block controls — see PART 17
 - **Security disclosure**: encrypted vulnerability-report intake, managed OpenPGP key publication, researcher status tracking, and an audited admin review workflow
 - **Notifications**: operator-configured email and signed webhook delivery for server, security, and scheduled-task events
-- **Network privacy**: automatic Tor hidden-service support when Tor is available, optional I2P eepsites, and configurable trusted proxies and IP allow/block lists
+- **Network privacy**: automatic Tor hidden-service support when Tor is available, optional I2P eepsites, and configurable trusted proxies and IP allow/block lists with an admin allowlist match checker
 - **Browser privacy**: optional Global Privacy Control and Do Not Track handling, plus configurable site-data clearing after security-sensitive actions
 - **Installable web app**: progressive-enhancement PWA with offline access limited to static assets and public information pages
 - **Billing** (optional, operator opt-in): subscription plans with monthly/yearly pricing; Stripe, Paddle, PayPal, or Manual provider; invoicing, dunning, usage tracking; disabled by default

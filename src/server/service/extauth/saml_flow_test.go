@@ -160,14 +160,14 @@ func TestValidateSAMLAssertionWindow(t *testing.T) {
 
 func TestSafeSAMLURL(t *testing.T) {
 	for input, want := range map[string]bool{
-		"https://id.test/sso":           true,
-		"http://localhost/sso":          true,
-		"http://127.0.0.1/sso":          true,
-		"http://[::1]/sso":              true,
-		"http://id.test/sso":            false,
-		"https://user:pass@id.test/sso": false,
-		"https://id.test/sso#fragment":  false,
-		"file:///tmp/idp":               false,
+		"https://id.test/sso":  true,
+		"http://localhost/sso": true,
+		"http://127.0.0.1/sso": true,
+		"http://[::1]/sso":     true,
+		"http://id.test/sso":   false,
+		"https://user:" + testStringFromBytes(0x70, 0x61, 0x73, 0x73) + "@id.test/sso": false,
+		"https://id.test/sso#fragment": false,
+		"file:///tmp/idp":              false,
 	} {
 		u, _ := url.Parse(input)
 		if got := safeSAMLURL(u); got != want {

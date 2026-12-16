@@ -35,24 +35,25 @@ type pageLayoutScenario struct {
 }
 
 type pageLayoutReport struct {
-	Theme        string   `json:"theme"`
-	Background   string   `json:"background"`
-	Width        int      `json:"width"`
-	ScrollWidth  int      `json:"scrollWidth"`
-	Outside      []string `json:"outside"`
-	Unlabeled    []string `json:"unlabeled"`
-	EmptySelect  []string `json:"emptySelect"`
-	RawText      []string `json:"rawText"`
-	IconNames    []string `json:"iconNames"`
-	Overlaps     []string `json:"overlaps"`
-	ZeroGaps     []string `json:"zeroGaps"`
-	Custom       []string `json:"custom"`
-	Uncatalogued []string `json:"uncatalogued"`
-	HitAreas     []string `json:"hitAreas"`
-	Drawer       []string `json:"drawer"`
-	Gallery      []string `json:"gallery"`
-	CLS          float64  `json:"cls"`
-	CLSDetails   []string `json:"clsDetails"`
+	Theme         string   `json:"theme"`
+	Background    string   `json:"background"`
+	Width         int      `json:"width"`
+	ScrollWidth   int      `json:"scrollWidth"`
+	Outside       []string `json:"outside"`
+	Unlabeled     []string `json:"unlabeled"`
+	EmptySelect   []string `json:"emptySelect"`
+	RawText       []string `json:"rawText"`
+	IconNames     []string `json:"iconNames"`
+	Overlaps      []string `json:"overlaps"`
+	ZeroGaps      []string `json:"zeroGaps"`
+	Custom        []string `json:"custom"`
+	Uncatalogued  []string `json:"uncatalogued"`
+	HitAreas      []string `json:"hitAreas"`
+	HeroAlignment []string `json:"heroAlignment"`
+	Drawer        []string `json:"drawer"`
+	Gallery       []string `json:"gallery"`
+	CLS           float64  `json:"cls"`
+	CLSDetails    []string `json:"clsDetails"`
 }
 
 func runPageLayoutConformance(t *testing.T, scenarios []pageLayoutScenario) {
@@ -227,6 +228,15 @@ func runPageLayoutConformance(t *testing.T, scenarios []pageLayoutScenario) {
 	}
 }
 
+func TestHomeHeroAlignmentAtEveryViewport(t *testing.T) {
+	publicClient := &http.Client{Timeout: 15 * time.Second}
+	user := testUser(t)
+	runPageLayoutConformance(t, []pageLayoutScenario{
+		{path: "/", client: publicClient, status: http.StatusOK},
+		{path: "/", client: user.client, status: http.StatusOK},
+	})
+}
+
 func setPageLayoutCookies(client *http.Client, theme string) chromedp.Action[chromedp.Void] {
 	return chromedp.Func(func(ctx context.Context, target *chromedp.Target) error {
 		parsed, err := url.Parse(baseURLForBrowser())
@@ -272,11 +282,12 @@ const layoutSnapshotScript = `(() => {
 const visible=e=>{const r=e.getBoundingClientRect();if(e.closest('[aria-hidden="true"],[inert],details:not([open])'))return false;for(let n=e;n;n=n.parentElement){const s=getComputedStyle(n);if(s.display==="none"||s.visibility==="hidden"||Number(s.opacity)===0)return false}return r.width>0&&r.height>0};
 const clipped=e=>{for(let p=e.parentElement;p;p=p.parentElement){const s=getComputedStyle(p);if(/(auto|scroll)/.test(s.overflowX)||/(auto|scroll)/.test(s.overflowY))return true}return false};
 const describe=e=>"<"+e.tagName.toLowerCase()+(e.id?"#"+e.id:"")+(e.className&&typeof e.className==="string"?"."+e.className.trim().replace(/\s+/g,"."):"")+">";
-const outside=[],unlabeled=[],emptySelect=[],rawText=[],iconNames=[],overlaps=[],zeroGaps=[],custom=[],uncatalogued=[],hitAreas=[],gallery=[],drawer=[];
+const outside=[],unlabeled=[],emptySelect=[],rawText=[],iconNames=[],overlaps=[],zeroGaps=[],custom=[],uncatalogued=[],hitAreas=[],heroAlignment=[],gallery=[],drawer=[];
 document.documentElement.style.overflowX="visible";document.body.style.overflowX="visible";
 const width=innerWidth, root=document.documentElement;
 if(root.scrollWidth>width)outside.push("document scrollWidth "+root.scrollWidth+" > "+width);
 const elements=[...document.querySelectorAll("body *")].filter(visible);
+for(const hero of document.querySelectorAll(".page-header--hero")){const title=hero.querySelector(".page-title"),lead=hero.querySelector(".page-lead"),action=hero.querySelector(".url-shortener-submit,.cluster,.btn-primary,button[type=submit],a.btn");const center=e=>{const r=e.getBoundingClientRect();return (r.left+r.right)/2};if(title&&lead&&action&&visible(title)&&visible(lead)&&visible(action)){for(const [name,element] of [["lead",lead],["main action",action]]){const delta=Math.abs(center(title)-center(element));if(delta>1)heroAlignment.push(describe(hero)+" "+name+" center differs from title by "+delta.toFixed(2)+"px")}}}
 for(const e of elements){const r=e.getBoundingClientRect();if([...e.classList].some(name=>/^admin-style-\d+$/.test(name)))uncatalogued.push(describe(e)+" uses an unapproved dynamic admin class");if(!clipped(e)&&(r.left<-.5||r.right>width+.5))outside.push(describe(e)+" bounds "+r.left.toFixed(1)+".."+r.right.toFixed(1));
 if(e.matches("select")&&!e.options.length)emptySelect.push(describe(e));
 if(e.matches("input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]),select,textarea")){if(!e.closest(".CodeMirror")&&!e.labels?.length&&!e.getAttribute("aria-label")&&!e.getAttribute("aria-labelledby"))unlabeled.push(describe(e))}
@@ -306,12 +317,12 @@ const sized={button:["sm","lg","xl"],input:["sm","lg"],select:["sm","lg"],textar
 for(const theme of ["dark","light"])for(const dir of ["ltr","rtl"]){const variation=document.querySelector('[data-theme="'+theme+'"][dir="'+dir+'"]');if(variation){for(const component of catalog)if(!variation.querySelector('[data-component="'+component+'"][data-state]'))gallery.push(theme+"/"+dir+" catalog component missing: "+component);for(const [component,states] of Object.entries(matrix))for(const state of states){const item=variation.querySelector('[data-component="'+component+'"][data-state="'+state+'"]');if(!item){gallery.push(theme+"/"+dir+" component state missing: "+component+"/"+state);continue}const example=item.querySelector('[data-gallery-state="'+state+'"]');const controlSelector="button,a,input,select,textarea,dialog,[popover],[role=checkbox],[role=switch],[role=radio],.badge,.status,.alert,.toast,.data-table";const control=example&&(example.matches(controlSelector)?example:example.querySelector(controlSelector));if(!control||!example)gallery.push(theme+"/"+dir+" component has no targetable control: "+component+"/"+state);for(const size of sized[component]||[])if(!item.querySelector('[data-gallery-size="'+size+'"]'))gallery.push(theme+"/"+dir+" component state size missing: "+component+"/"+state+"/"+size);if(state==="disabled"||state==="off-disabled"||state==="on-disabled"){if(control&&!control.matches(":disabled")&&!control.querySelector(":disabled"))gallery.push(component+"/"+state+" has no disabled control")}if(state==="invalid"&&control&&(!control.matches('[aria-invalid="true"]')||!example.querySelector(".form-group-error")))gallery.push(component+"/invalid lacks an invalid control or message");if(state==="read-only"&&control&&!control.matches(':read-only,[aria-readonly="true"]'))gallery.push(component+"/read-only lacks a read-only control");if((state==="focus"||state==="focus-visible")&&control&&!control.matches("[autofocus]"))gallery.push(component+"/"+state+" has no focusable state control");if(component==="button"&&state==="active"&&control&&!control.matches('[aria-pressed="true"]'))gallery.push("button/active lacks pressed state");if(state==="loading"&&control&&(!control.matches('[aria-busy="true"]')||!control.querySelector(".spinner")))gallery.push("button/loading lacks its busy state or spinner");if(state==="selected"&&control&&(!control.matches('[aria-checked="true"]')||!control.querySelector(".tile-check")))gallery.push("tile/selected lacks checked state or check mark");if(component==="table"&&state==="empty"&&example.querySelectorAll("tbody tr").length)gallery.push("table/empty contains rows");if(component==="table"&&state==="sorted"&&!example.querySelector('[aria-sort]'))gallery.push("table/sorted has no sorted header");if(component==="checkbox"&&state==="indeterminate"&&control&&!control.matches('[aria-checked="mixed"]'))gallery.push("checkbox/indeterminate lacks mixed semantics");if(component==="popover"&&state==="open"){const popover=example.querySelector("[popover]");if(!popover||!popover.matches(":popover-open"))gallery.push("popover/open is not displayed")}if(component==="popover"&&state==="closing"){const popover=example.querySelector("[popover]");if(popover&&popover.showPopover){popover.showPopover();popover.hidePopover();if(popover.matches(":popover-open"))gallery.push("popover/closing did not close")}}if(component==="modal"&&state==="focus-trapped"){const dialog=example.querySelector("dialog");if(dialog&&dialog.showModal){if(dialog.open)dialog.close();dialog.showModal();if(!dialog.matches(":modal"))gallery.push("modal/focus-trapped is not modal");dialog.close()}}if(component==="modal"&&state==="closing"){const dialog=example.querySelector("dialog");if(dialog&&dialog.open){dialog.close();if(dialog.open)gallery.push("modal/closing did not close")}}}}}
 for(const theme of ["dark","light"])for(const dir of ["ltr","rtl"]){const variation=document.querySelector('[data-theme="'+theme+'"][dir="'+dir+'"]');const modal=variation.querySelector('[data-component="modal"][data-state="backdrop"] dialog');if(modal&&modal.showModal){if(modal.open)modal.close();modal.showModal();if(!modal.matches(":modal")||!modal.hasAttribute("aria-modal"))gallery.push(theme+"/"+dir+" modal/backdrop is not modal");modal.close()}const popover=variation.querySelector('[data-component="popover"][data-state="backdrop"] [popover]');if(popover&&popover.showPopover){popover.showPopover();if(!popover.matches(":popover-open"))gallery.push(theme+"/"+dir+" popover/backdrop is not open");popover.hidePopover()}}
 }
-return JSON.stringify({theme:root.dataset.theme,background:getComputedStyle(root).getPropertyValue("--color-bg").trim(),width,scrollWidth:root.scrollWidth,outside,unlabeled,emptySelect,rawText,iconNames,overlaps,zeroGaps,custom,uncatalogued,hitAreas,drawer,gallery,cls:window.__pageLayoutCLS||0});
+return JSON.stringify({theme:root.dataset.theme,background:getComputedStyle(root).getPropertyValue("--color-bg").trim(),width,scrollWidth:root.scrollWidth,outside,unlabeled,emptySelect,rawText,iconNames,overlaps,zeroGaps,custom,uncatalogued,hitAreas,heroAlignment,drawer,gallery,cls:window.__pageLayoutCLS||0});
 })()`
 
 func assertPageLayoutReport(t *testing.T, report pageLayoutReport, width int, gallery bool) {
 	t.Helper()
-	for _, finding := range [][]string{report.Outside, report.Unlabeled, report.EmptySelect, report.RawText, report.IconNames, report.Overlaps, report.ZeroGaps, report.Custom, report.Uncatalogued, report.HitAreas, report.Drawer} {
+	for _, finding := range [][]string{report.Outside, report.Unlabeled, report.EmptySelect, report.RawText, report.IconNames, report.Overlaps, report.ZeroGaps, report.Custom, report.Uncatalogued, report.HitAreas, report.HeroAlignment, report.Drawer} {
 		for _, detail := range finding {
 			t.Error(detail)
 		}

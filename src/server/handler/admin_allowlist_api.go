@@ -21,6 +21,24 @@ type allowlistAPIEntry struct {
 	AddedBy     string    `json:"added_by"`
 }
 
+func allowlistMatch(entries []allowlistAPIEntry, address netip.Addr) (allowlistAPIEntry, bool) {
+	address = address.Unmap()
+	var match allowlistAPIEntry
+	matchedBits := -1
+	for _, entry := range entries {
+		prefix, err := netip.ParsePrefix(entry.CIDR)
+		if err != nil {
+			continue
+		}
+		prefix = prefix.Masked()
+		if prefix.Contains(address) && prefix.Bits() > matchedBits {
+			match = entry
+			matchedBits = prefix.Bits()
+		}
+	}
+	return match, matchedBits >= 0
+}
+
 func normalizeAllowlistCIDR(value string) (string, error) {
 	if address, err := netip.ParseAddr(strings.TrimSpace(value)); err == nil {
 		address = address.Unmap()
@@ -104,15 +122,20 @@ func (h *AdminHandler) APIAllowlist(w http.ResponseWriter, r *http.Request) {
 		if ip := chi.URLParam(r, "ip"); ip != "" {
 			address, err := netip.ParseAddr(ip)
 			if err != nil {
-				respondError(w, http.StatusBadRequest, i18n.Tr(r, "admin.allowlist.invalid_cidr"))
+				respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "admin.allowlist.invalid_cidr"))
 				return
 			}
-			allowed, err := h.authService.IsAllowlistedIP(address.String())
+			entries, err := h.loadAllowlistEntries()
 			if err != nil {
 				respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 				return
 			}
-			respondJSON(w, http.StatusOK, map[string]bool{"allowlisted": allowed})
+			entry, allowed := allowlistMatch(entries, address)
+			if !allowed {
+				respondJSON(w, http.StatusOK, map[string]bool{"allowlisted": false})
+				return
+			}
+			respondJSON(w, http.StatusOK, map[string]any{"allowlisted": true, "cidr": entry.CIDR, "description": entry.Description})
 			return
 		}
 		entries, err := h.loadAllowlistEntries()

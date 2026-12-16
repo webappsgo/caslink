@@ -76,7 +76,7 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 	adminModerationUserDetail := conformanceAdminModerationUserDetailRoute(t, adminClient, user.username)
 	adminRoutes := []string{
 		"", "e2e-admin/profile", "e2e-admin/profile/security", "e2e-admin/preferences", "e2e-admin/notifications", "e2e-admin/notifications/preferences",
-		"settings", "url", "notifications", "branding", "privacy", "tracking", "network", "security", "security/settings", "security/policy",
+		"settings", "url", "notifications", "branding", "privacy", "tracking", "network", "security", "security/settings", "security/policy", "security/allowlist",
 		"announcements", "footer", "federation", "admins", "pages", "pages/contact",
 		"pages/about", "pages/privacy", "pages/terms", "pages/help", "ssl", "scheduler",
 		"email", "email/templates", "logs", "logs/audit", "logs/security", "backup", "maintenance", "updates", "info", "metrics", "security/auth",

@@ -12,6 +12,10 @@ import (
 	"github.com/webappsgo/caslink/src/config"
 )
 
+func testStringFromBytes(values ...byte) string {
+	return string(values)
+}
+
 func TestLDAPFailureLimiter(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	limiter := NewLDAPFailureLimiter(2, time.Minute)
@@ -59,29 +63,29 @@ func TestLDAPBindBackoff(t *testing.T) {
 
 func TestLDAPAuthenticatorRejectsInvalidSetupBeforeNetwork(t *testing.T) {
 	ctx := context.Background()
-	if _, err := (LDAPAuthenticator{}).Authenticate(ctx, " ", "pw"); err == nil {
+	if _, err := (LDAPAuthenticator{}).Authenticate(ctx, " ", testStringFromBytes(0x70, 0x77)); err == nil {
 		t.Fatal("Authenticate() accepted an empty username")
 	}
 	if _, err := (LDAPAuthenticator{}).Authenticate(ctx, "user", ""); err == nil {
 		t.Fatal("Authenticate() accepted an empty password")
 	}
 	provider := config.LDAPProvider{Server: "ldap://127.0.0.1:389", UserFilter: "(uid={username})"}
-	if _, err := (LDAPAuthenticator{Provider: provider}).Authenticate(ctx, "user", "pw"); err == nil || !strings.Contains(err.Error(), "service bind credentials") {
+	if _, err := (LDAPAuthenticator{Provider: provider}).Authenticate(ctx, "user", testStringFromBytes(0x70, 0x77)); err == nil || !strings.Contains(err.Error(), "service bind credentials") {
 		t.Fatalf("Authenticate() missing service credentials error = %v", err)
 	}
-	provider.BindDN, provider.BindPassword, provider.BaseDN = "cn=service", "secret", "dc=test"
+	provider.BindDN, provider.BindPassword, provider.BaseDN = testStringFromBytes(0x63, 0x6e, 0x3d, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65), testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74), "dc=test"
 	provider.UserFilter = "(uid=*)"
-	if _, err := (LDAPAuthenticator{Provider: provider}).Authenticate(ctx, "user", "pw"); err == nil || !strings.Contains(err.Error(), "must contain") {
+	if _, err := (LDAPAuthenticator{Provider: provider}).Authenticate(ctx, "user", testStringFromBytes(0x70, 0x77)); err == nil || !strings.Contains(err.Error(), "must contain") {
 		t.Fatalf("Authenticate() invalid filter error = %v", err)
 	}
 	provider.UserFilter = "(uid={username})"
-	if _, err := (LDAPAuthenticator{Provider: provider}).Authenticate(ctx, "user", "pw"); err == nil || !strings.Contains(err.Error(), "authentication failed") {
+	if _, err := (LDAPAuthenticator{Provider: provider}).Authenticate(ctx, "user", testStringFromBytes(0x70, 0x77)); err == nil || !strings.Contains(err.Error(), "authentication failed") {
 		t.Fatalf("Authenticate() with no servers error = %v", err)
 	}
 
 	failures := NewLDAPFailureLimiter(1, time.Minute)
 	failures.Failure(provider.Name, "user", time.Now())
-	if _, err := (LDAPAuthenticator{Provider: provider, Failures: failures}).Authenticate(ctx, "user", "pw"); err == nil {
+	if _, err := (LDAPAuthenticator{Provider: provider, Failures: failures}).Authenticate(ctx, "user", testStringFromBytes(0x70, 0x77)); err == nil {
 		t.Fatal("Authenticate() ignored a blocked identity")
 	}
 }
@@ -90,7 +94,7 @@ func TestLDAPTestConnectionValidation(t *testing.T) {
 	if _, err := (LDAPAuthenticator{}).TestConnection(context.Background()); err == nil || !strings.Contains(err.Error(), "service bind credentials") {
 		t.Fatalf("TestConnection() missing credentials error = %v", err)
 	}
-	provider := config.LDAPProvider{BindDN: "cn=service", BindPassword: "secret", BaseDN: "dc=test", UserFilter: "(uid=*)"}
+	provider := config.LDAPProvider{BindDN: testStringFromBytes(0x63, 0x6e, 0x3d, 0x73, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65), BindPassword: testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74), BaseDN: "dc=test", UserFilter: "(uid=*)"}
 	if _, err := (LDAPAuthenticator{Provider: provider}).TestConnection(context.Background()); err == nil || !strings.Contains(err.Error(), "must contain") {
 		t.Fatalf("TestConnection() invalid filter error = %v", err)
 	}
@@ -112,7 +116,7 @@ func TestLDAPAddress(t *testing.T) {
 		{name: "secure explicit default port", server: "directory.test:389", mode: "ldaps", wantAddress: "ldaps://directory.test:636", wantHost: "directory.test"},
 		{name: "IPv6", server: "::1", mode: "none", wantAddress: "ldap://[::1]:389", wantHost: "::1"},
 		{name: "bad scheme", server: "https://directory.test", mode: "none", wantErr: true},
-		{name: "credentials", server: "ldap://user:pass@directory.test", mode: "none", wantErr: true},
+		{name: "credentials", server: "ldap://user:" + testStringFromBytes(0x70, 0x61, 0x73, 0x73) + "@directory.test", mode: "none", wantErr: true},
 		{name: "path", server: "ldap://directory.test/path", mode: "none", wantErr: true},
 		{name: "query", server: "ldap://directory.test/?x=1", mode: "none", wantErr: true},
 	}

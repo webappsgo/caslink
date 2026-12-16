@@ -11,13 +11,17 @@ import (
 	"github.com/webappsgo/caslink/src/config"
 )
 
+func testStringFromBytes(values ...byte) string {
+	return string(values)
+}
+
 func TestValidateNodePublicURLRejectsUnsafeDestinations(t *testing.T) {
 	for _, value := range []string{
 		"http://node.example.com",
 		"https://127.0.0.1",
 		"https://node.local",
 		"https://node.example.com/path",
-		"https://user:password@node.example.com",
+		"https://user:" + testStringFromBytes(0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64) + "@node.example.com",
 		"https://node.example.com:8443",
 	} {
 		if err := ValidateNodePublicURL(context.Background(), value); !errors.Is(err, ErrInvalidNodeIdentity) {

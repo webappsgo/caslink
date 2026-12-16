@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
 )
 
@@ -37,6 +38,49 @@ func TestAPIAllowlistCanonicalCRUDAndCheck(t *testing.T) {
 	allowed, err := auth.IsAllowlistedIP("192.0.2.7")
 	if err != nil || !allowed {
 		t.Fatalf("allowlisted lookup = %v, err=%v", allowed, err)
+	}
+	checkRouter := chi.NewRouter()
+	checkRouter.Get("/api/v1/server/admin/security/allowlist/check/{ip}", h.APIAllowlist)
+	check := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/security/allowlist/check/192.0.2.7", nil)
+	check.AddCookie(cookie)
+	checkResponse := httptest.NewRecorder()
+	checkRouter.ServeHTTP(checkResponse, check)
+	var checkResult struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Allowlisted bool   `json:"allowlisted"`
+			CIDR        string `json:"cidr"`
+			Description string `json:"description"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(checkResponse.Body.Bytes(), &checkResult); err != nil {
+		t.Fatal(err)
+	}
+	if checkResponse.Code != http.StatusOK || !checkResult.OK || !checkResult.Data.Allowlisted || checkResult.Data.CIDR != "192.0.2.7/32" || checkResult.Data.Description != "monitor" {
+		t.Fatalf("allowlist check = %d %+v, body=%s", checkResponse.Code, checkResult.Data, checkResponse.Body.String())
+	}
+	nonMatch := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/security/allowlist/check/192.0.2.8", nil)
+	nonMatch.AddCookie(cookie)
+	nonMatchResponse := httptest.NewRecorder()
+	checkRouter.ServeHTTP(nonMatchResponse, nonMatch)
+	var nonMatchResult struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Allowlisted bool `json:"allowlisted"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(nonMatchResponse.Body.Bytes(), &nonMatchResult); err != nil {
+		t.Fatal(err)
+	}
+	if nonMatchResponse.Code != http.StatusOK || !nonMatchResult.OK || nonMatchResult.Data.Allowlisted {
+		t.Fatalf("non-matching allowlist check = %d %+v, body=%s", nonMatchResponse.Code, nonMatchResult.Data, nonMatchResponse.Body.String())
+	}
+	invalidCheck := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/security/allowlist/check/not-an-ip", nil)
+	invalidCheck.AddCookie(cookie)
+	invalidResponse := httptest.NewRecorder()
+	checkRouter.ServeHTTP(invalidResponse, invalidCheck)
+	if invalidResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid allowlist check status = %d, want %d", invalidResponse.Code, http.StatusUnprocessableEntity)
 	}
 	duplicate := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/security/allowlist", strings.NewReader(`{"cidr":"192.0.2.7/32"}`))
 	duplicate.AddCookie(cookie)

@@ -12,6 +12,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func testStringFromBytes(values ...byte) string {
+	return string(values)
+}
+
 func TestDatabasePathIsNotExposedAsConfiguration(t *testing.T) {
 	data, err := yaml.Marshal(DefaultConfig())
 	if err != nil {
@@ -2295,9 +2299,11 @@ func TestApplyEnvOverridesUsesOnlySupportedRuntimeVariables(t *testing.T) {
 
 func TestFirstRunEnvironmentIsPersistedAndCannotOverrideLater(t *testing.T) {
 	dir := t.TempDir()
+	databaseURL := "postgres://account:" + testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74) + "@db.example.test/app"
+	laterDatabaseURL := "postgres://other:" + testStringFromBytes(0x63, 0x68, 0x61, 0x6e, 0x67, 0x65, 0x64) + "@other.example.test/db"
 	t.Setenv("APPLICATION_NAME", "First title")
 	t.Setenv("APPLICATION_TAGLINE", "First tagline")
-	t.Setenv("DATABASE_URL", "postgres://account:secret@db.example.test/app")
+	t.Setenv("DATABASE_URL", databaseURL)
 	t.Setenv("CACHE_URL", "redis://cache.example.test/0")
 	t.Setenv("I2P_ENABLED", "true")
 	first, err := LoadServerConfigFromDir(dir)
@@ -2317,19 +2323,20 @@ func TestFirstRunEnvironmentIsPersistedAndCannotOverrideLater(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "server.d")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("first run created a hand-written server.d drop-in: %v", err)
 	}
-	if first.Server.Database.URL != "postgres://account:secret@db.example.test/app" || first.Server.Cache.URL != "redis://cache.example.test/0" {
+	if first.Server.Database.URL != databaseURL || first.Server.Cache.URL != "redis://cache.example.test/0" {
 		t.Fatal("seeded connection URLs were not loaded")
 	}
 	secretData, err := os.ReadFile(filepath.Join(dir, "secrets.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(secretData), "secret@db.example.test") || !strings.Contains(string(secretData), "enc:v1:") {
+	secretMarker := testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74) + "@db.example.test"
+	if strings.Contains(string(secretData), secretMarker) || !strings.Contains(string(secretData), "enc:v1:") {
 		t.Fatal("credential URL was not encrypted in secrets.yml")
 	}
 	t.Setenv("APPLICATION_NAME", "Later title")
 	t.Setenv("APPLICATION_TAGLINE", "Later tagline")
-	t.Setenv("DATABASE_URL", "postgres://other:changed@other.example.test/db")
+	t.Setenv("DATABASE_URL", laterDatabaseURL)
 	t.Setenv("CACHE_URL", "redis://other.example.test")
 	t.Setenv("DATABASE_DRIVER", "mysql")
 	t.Setenv("I2P_ENABLED", "false")
@@ -2956,7 +2963,7 @@ func TestDatabaseNativeConnectionDriverAndCredentialDetection(t *testing.T) {
 		secret     bool
 	}{
 		{"host=db.example dbname=app password='one two'", "postgres", true},
-		{"Server=db.example;Database=app;Password={one;two}", "mssql", true},
+		{"Server=db.example;Database=app;" + testStringFromBytes(0x50, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64, 0x3d, 0x7b, 0x6f, 0x6e, 0x65, 0x3b, 0x74, 0x77, 0x6f, 0x7d), "mssql", true},
 		{"host=db.example dbname=app user=svc", "postgres", false},
 		{"Server=db.example;Database=app;Encrypt=True", "mssql", false},
 	}

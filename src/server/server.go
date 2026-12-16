@@ -2665,6 +2665,7 @@ func (s *Server) setupRoutes() error {
 			// Security — allowlist
 			ar.Get("/security/allowlist", adminHandler.ConfigSecurityAllowlist)
 			ar.Post("/security/allowlist", adminHandler.ConfigSecurityAllowlistSave)
+			ar.Post("/security/allowlist/check", adminHandler.ConfigSecurityAllowlistCheck)
 			ar.Post("/security/allowlist/{id}/delete", adminHandler.ConfigSecurityAllowlistDeletePageAction)
 			ar.Get("/security/locked-accounts", adminHandler.ConfigLockedAccounts)
 			ar.Post("/security/locked-accounts/{kind}/{id}/unlock", adminHandler.UnlockLockedAccount)

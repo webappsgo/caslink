@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -2814,6 +2815,24 @@ func (h *AdminHandler) ConfigSecurityFirewallSave(w http.ResponseWriter, r *http
 // ConfigSecurityAllowlist handles GET /server/{adminPath}/security/allowlist
 func (h *AdminHandler) ConfigSecurityAllowlist(w http.ResponseWriter, r *http.Request) {
 	flash := ""
+	checkIP := strings.TrimSpace(r.URL.Query().Get("check_ip"))
+	checkResult := ""
+	checkError := ""
+	if r.URL.Query().Get("check") == "1" {
+		address, err := netip.ParseAddr(checkIP)
+		if err != nil {
+			checkError = i18n.Tr(r, "admin.allowlist.invalid_cidr")
+		} else {
+			entries, loadErr := h.loadAllowlistEntries()
+			if loadErr != nil {
+				checkError = i18n.Tr(r, "admin.allowlist.load_failed")
+			} else if entry, allowed := allowlistMatch(entries, address); allowed {
+				checkResult = i18n.Trf(r, "admin.allowlist.check_result_allowed", "ip", address.String(), "cidr", entry.CIDR, "description", entry.Description)
+			} else {
+				checkResult = i18n.Trf(r, "admin.allowlist.check_result_not_allowed", "ip", address.String())
+			}
+		}
+	}
 	if r.URL.Query().Get("saved") == "1" {
 		flash = i18n.Tr(r, "admin_config.ui.allowlist_saved")
 	}
@@ -2836,8 +2855,33 @@ func (h *AdminHandler) ConfigSecurityAllowlist(w http.ResponseWriter, r *http.Re
 		}
 		fmt.Fprintf(&content, `<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td><form method="post" action="%s/security/allowlist/%s/delete"><input type="hidden" name="csrf_token" value="%s"><button class="btn btn-danger" type="submit">%s</button></form></td></tr>`, template.HTMLEscapeString(entry.CIDR), template.HTMLEscapeString(entry.Description), template.HTMLEscapeString(source), template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(entry.ID), template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.remove")))
 	}
-	content.WriteString(`</tbody></table></div></section><section class="section-card"><h2>` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.add_entry")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/allowlist") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="allowlist-cidr">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.cidr")) + `</label><input class="input" id="allowlist-cidr" name="cidr" placeholder="` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.cidr_placeholder")) + `" required><label for="allowlist-note">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.description_label")) + `</label><input class="input" id="allowlist-note" name="note" maxlength="200"><button class="btn btn-primary" type="submit">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.add")) + `</button></form></section>`)
+	content.WriteString(`</tbody></table></div></section><section class="section-card"><h2>` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.check_ip")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/allowlist/check") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="allowlist-check-ip">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.check_ip")) + `</label><input class="input" id="allowlist-check-ip" name="ip" value="` + template.HTMLEscapeString(checkIP) + `" required><button class="btn btn-secondary" type="submit">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.check")) + `</button></form>`)
+	if checkError != "" {
+		content.WriteString(`<p role="alert">` + template.HTMLEscapeString(checkError) + `</p>`)
+	}
+	if checkResult != "" {
+		content.WriteString(`<p role="status">` + template.HTMLEscapeString(checkResult) + `</p>`)
+	}
+	content.WriteString(`</section><section class="section-card"><h2>` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.add_entry")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/allowlist") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="allowlist-cidr">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.cidr")) + `</label><input class="input" id="allowlist-cidr" name="cidr" placeholder="` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.cidr_placeholder")) + `" required><label for="allowlist-note">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.description_label")) + `</label><input class="input" id="allowlist-note" name="note" maxlength="200"><button class="btn btn-primary" type="submit">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.add")) + `</button></form></section>`)
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.allowlist"), "/security/allowlist", template.HTML(content.String()), flash, "")
+}
+
+func (h *AdminHandler) ConfigSecurityAllowlistCheck(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	if err := r.ParseForm(); err != nil {
+		r = r.Clone(r.Context())
+		requestURL := *r.URL
+		requestURL.RawQuery = url.Values{"check": {"1"}}.Encode()
+		r.URL = &requestURL
+		h.ConfigSecurityAllowlist(w, r)
+		return
+	}
+	r = r.Clone(r.Context())
+	r.Method = http.MethodGet
+	requestURL := *r.URL
+	requestURL.RawQuery = url.Values{"check": {"1"}, "check_ip": {r.FormValue("ip")}}.Encode()
+	r.URL = &requestURL
+	h.ConfigSecurityAllowlist(w, r)
 }
 
 // ConfigSecurityAllowlistSave handles POST /server/{adminPath}/security/allowlist

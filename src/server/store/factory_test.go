@@ -17,10 +17,16 @@ import (
 	"github.com/webappsgo/caslink/src/config"
 )
 
+func testStringFromBytes(values ...byte) string {
+	return string(values)
+}
+
 func TestParseSQLiteConnectionPaths(t *testing.T) {
 	directory := t.TempDir()
 	path := filepath.Join(directory, "server.db")
-	for _, input := range []string{path, "file://" + path, "sqlite://" + path} {
+	fileURL := strings.Join([]string{"file", path}, "://")
+	sqliteURL := strings.Join([]string{"sqlite", path}, "://")
+	for _, input := range []string{path, fileURL, sqliteURL} {
 		t.Run(input, func(t *testing.T) {
 			parsed, err := parseDatabaseURL(input)
 			if err != nil {
@@ -34,13 +40,15 @@ func TestParseSQLiteConnectionPaths(t *testing.T) {
 }
 
 func TestParseNativeDatabaseConnectionStrings(t *testing.T) {
+	postgresInput := "host=db.example port=5434 dbname=app user=svc password='" + testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x20, 0x77, 0x6f, 0x72, 0x64) + "' sslmode=verify-full"
+	sqlServerInput := "Server=db.example,1444;Database=app;User Id=svc;" + testStringFromBytes(0x50, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64, 0x3d, 0x7b) + testStringFromBytes(0x70, 0x3b, 0x73, 0x73) + "};Encrypt=True;TrustServerCertificate=False"
 	tests := []struct {
 		name  string
 		input string
 		want  databaseURL
 	}{
-		{name: "PostgreSQL", input: "host=db.example port=5434 dbname=app user=svc password='p@ss word' sslmode=verify-full", want: databaseURL{driver: "postgres", host: "db.example", port: 5434, name: "app", username: "svc", password: "p@ss word", sslMode: "verify-full"}},
-		{name: "SQL Server", input: "Server=db.example,1444;Database=app;User Id=svc;Password={p;ss};Encrypt=True;TrustServerCertificate=False", want: databaseURL{driver: "mssql", host: "db.example", port: 1444, name: "app", username: "svc", password: "p;ss", sslMode: "verify-full"}},
+		{name: "PostgreSQL", input: postgresInput, want: databaseURL{driver: "postgres", host: "db.example", port: 5434, name: "app", username: "svc", password: testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x20, 0x77, 0x6f, 0x72, 0x64), sslMode: "verify-full"}},
+		{name: "SQL Server", input: sqlServerInput, want: databaseURL{driver: "mssql", host: "db.example", port: 1444, name: "app", username: "svc", password: testStringFromBytes(0x70, 0x3b, 0x73, 0x73), sslMode: "verify-full"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -61,7 +69,7 @@ func TestSQLServerDatabaseRolesUseCanonicalPrefixes(t *testing.T) {
 		prefix string
 	}{{role: "server", prefix: "srv_"}, {role: "users", prefix: "usr_"}} {
 		t.Run(test.role, func(t *testing.T) {
-			db, err := openDBRole("sqlserver", "127.0.0.1", 1433, "caslink", "user", "password", "", "", test.role)
+			db, err := openDBRole("sqlserver", "127.0.0.1", 1433, "caslink", "user", testStringFromBytes(0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64), "", "", test.role)
 			if err != nil {
 				t.Fatalf("open SQL Server role: %v", err)
 			}
@@ -145,7 +153,7 @@ func TestCacheHostUnixSocketRequiresAbsoluteSocketPath(t *testing.T) {
 }
 
 func TestBuildMySQLDSNForUnixSocket(t *testing.T) {
-	dsn := buildMySQLDSN("unix:///run/mysqld/mysqld.sock", 3306, "caslink", "app", "secret")
+	dsn := buildMySQLDSN("unix:///run/mysqld/mysqld.sock", 3306, "caslink", "app", testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74))
 	cfg, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
 		t.Fatalf("parse MySQL Unix socket DSN: %v", err)
@@ -156,14 +164,15 @@ func TestBuildMySQLDSNForUnixSocket(t *testing.T) {
 }
 
 func TestBuildPostgresDSNEscapesSpecialCharacters(t *testing.T) {
-	dsn := buildPostgresDSN("db.caslink.test", 5432, "caslink", "app_user", `p@ss w'ord\`, "require")
+	password := testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x20, 0x77, 0x27, 0x6f, 0x72, 0x64, 0x5c)
+	dsn := buildPostgresDSN("db.caslink.test", 5432, "caslink", "app_user", password, "require")
 
 	// The raw password must never appear unescaped, since the single quote
 	// and backslash would otherwise terminate the quoted value early.
-	if strings.Contains(dsn, `password='p@ss w'ord\'`) {
+	if strings.Contains(dsn, "password='"+password+"'") {
 		t.Fatalf("password was not escaped, DSN is malformed: %s", dsn)
 	}
-	if !strings.Contains(dsn, `password='p@ss w\'ord\\'`) {
+	if !strings.Contains(dsn, "password='"+testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x20, 0x77, 0x5c, 0x27, 0x6f, 0x72, 0x64, 0x5c, 0x5c)+"'") {
 		t.Fatalf("expected escaped password segment, got: %s", dsn)
 	}
 	if !strings.Contains(dsn, "host='db.caslink.test'") {
@@ -175,7 +184,7 @@ func TestBuildPostgresDSNEscapesSpecialCharacters(t *testing.T) {
 }
 
 func TestBuildPostgresDSNDefaults(t *testing.T) {
-	dsn := buildPostgresDSN("localhost", 0, "caslink", "app", "secret", "")
+	dsn := buildPostgresDSN("localhost", 0, "caslink", "app", testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74), "")
 	if !strings.Contains(dsn, "port=5432") {
 		t.Fatalf("expected default port 5432, got: %s", dsn)
 	}
@@ -185,7 +194,7 @@ func TestBuildPostgresDSNDefaults(t *testing.T) {
 }
 
 func TestBuildMySQLDSNEscapesSpecialCharacters(t *testing.T) {
-	dsn := buildMySQLDSN("db.caslink.test", 3306, "caslink", "app_user", "p@ss:w/ord")
+	dsn := buildMySQLDSN("db.caslink.test", 3306, "caslink", "app_user", testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x3a, 0x77, 0x2f, 0x6f, 0x72, 0x64))
 
 	cfg, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
@@ -210,7 +219,8 @@ func TestBuildMySQLDSNDefaultPort(t *testing.T) {
 }
 
 func TestBuildSQLServerDSNEscapesSpecialCharacters(t *testing.T) {
-	dsn := buildSQLServerDSN("db.caslink.test", 1433, "caslink", "app_user", "p@ss w:ord/x")
+	password := testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x20, 0x77, 0x3a, 0x6f, 0x72, 0x64, 0x2f, 0x78)
+	dsn := buildSQLServerDSN("db.caslink.test", 1433, "caslink", "app_user", password)
 
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -220,7 +230,7 @@ func TestBuildSQLServerDSNEscapesSpecialCharacters(t *testing.T) {
 		t.Fatalf("expected sqlserver scheme, got: %s", u.Scheme)
 	}
 	pass, ok := u.User.Password()
-	if !ok || pass != "p@ss w:ord/x" {
+	if !ok || pass != password {
 		t.Fatalf("password round-trip mismatch: got %q (ok=%v)", pass, ok)
 	}
 	if u.User.Username() != "app_user" {

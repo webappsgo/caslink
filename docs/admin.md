@@ -54,7 +54,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/security/ratelimit` | Rate-limit settings |
 | `/security/firewall` | Firewall rules |
 | `/security/blocked-ips` | Active IP blocks, manual blocks, expiration cleanup, and repeat-offender escalation |
-| `/security/allowlist` | Allowlist settings |
+| `/security/allowlist` | Allowlist entries and an IP-check form; the form posts to `/security/allowlist/check` and renders the matching CIDR and description without JavaScript |
 | `/security/locked-accounts` | Locked user accounts; CSRF-protected unlock forms post to `/security/locked-accounts/{kind}/{id}/unlock` |
 | `/security/keypair` | Security-report OpenPGP key generation, rotation, publication, retirement, and installation-secret rotation |
 | `/security/reports`, `/security/reports/{tracking_id}` | Security report triage and status |

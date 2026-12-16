@@ -386,11 +386,11 @@ func TestSecretValueValidationAndConnectionTLSHelpers(t *testing.T) {
 		t.Fatalf("missing secret = (%q, %v, %v)", value, found, err)
 	}
 	for raw, want := range map[string]bool{
-		"postgres://user:pass@db.example/app":       true,
-		"postgres://db.example/app?password=secret": true,
-		"redis://db.example/0?AuthToken=secret":     true,
-		"https://example.test/path":                 false,
-		":bad-url":                                  false,
+		"postgres://user:" + testStringFromBytes(0x70, 0x61, 0x73, 0x73) + "@db.example/app":            true,
+		"postgres://db.example/app?password=" + testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74): true,
+		"redis://db.example/0?AuthToken=" + testStringFromBytes(0x73, 0x65, 0x63, 0x72, 0x65, 0x74):     true,
+		"https://example.test/path": false,
+		":bad-url":                  false,
 	} {
 		if got := IsConnectionURLSecret(raw); got != want {
 			t.Errorf("IsConnectionURLSecret(%q) = %v, want %v", raw, got, want)

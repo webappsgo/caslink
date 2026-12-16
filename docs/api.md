@@ -399,7 +399,7 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | DELETE | `/security/blocked-ips/expired` | Purge only expired, unreleased temporary blocks |
 | GET/POST | `/security/allowlist` | List trusted IP/CIDR entries or add one with an optional description; addresses normalize to `/32` or `/128`, broad prefixes are rejected, and duplicate normalized entries return `409` |
 | DELETE | `/security/allowlist/{id}` | Remove an entry by the unpadded base64url ID of its normalized CIDR |
-| GET | `/security/allowlist/check/{ip}` | Check whether an IP is allowlisted |
+| GET | `/security/allowlist/check/{ip}` | Check an IP; an allowlisted response includes its matching CIDR and description, a non-match returns `{ "allowlisted": false }`, and invalid addresses return `422` |
 | GET | `/security/tokens` | List only the authenticated administrator's token metadata; plaintext and other admins' records are never returned |
 | DELETE | `/security/tokens/{id}` | Revoke one of the authenticated administrator's tokens; unknown and foreign IDs both return `404` |
 | POST | `/security/tokens/{id}/rotate` | Replace an owned token while preserving name, scope, and expiry; plaintext is returned once |

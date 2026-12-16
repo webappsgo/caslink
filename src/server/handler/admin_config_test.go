@@ -52,6 +52,7 @@ func adminConfigGETCases() []configGETCase {
 		{"ConfigSecurityRateLimit", "/server/admin/security/rate-limit", func(h *AdminHandler) http.HandlerFunc { return h.ConfigSecurityRateLimit }},
 		{"ConfigSecurityFirewall", "/server/admin/security/firewall", func(h *AdminHandler) http.HandlerFunc { return h.ConfigSecurityFirewall }},
 		{"ConfigSecurityAllowlist", "/server/admin/security/allowlist", func(h *AdminHandler) http.HandlerFunc { return h.ConfigSecurityAllowlist }},
+		{"ConfigSecurityAllowlistCheck", "/server/admin/security/allowlist/check", func(h *AdminHandler) http.HandlerFunc { return h.ConfigSecurityAllowlistCheck }},
 		{"ConfigNetworkTor", "/server/admin/network/tor", func(h *AdminHandler) http.HandlerFunc { return h.ConfigNetworkTor }},
 		{"ConfigNetworkGeoIP", "/server/admin/network/geoip", func(h *AdminHandler) http.HandlerFunc { return h.ConfigNetworkGeoIP }},
 		{"ConfigNetworkBlocklists", "/server/admin/network/blocklists", func(h *AdminHandler) http.HandlerFunc { return h.ConfigNetworkBlocklists }},
@@ -627,6 +628,30 @@ func TestConfigSecurityFirewallAndAllowlistSaveRedirect(t *testing.T) {
 	entries, err = h.loadAllowlistEntries()
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("allowlist entries after delete = %+v, err=%v", entries, err)
+	}
+}
+
+func TestConfigSecurityAllowlistCheckRendersMatchWithoutRedirect(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	create := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/security/allowlist", strings.NewReader(`{"cidr":"192.0.2.7","description":"monitor"}`))
+	create.AddCookie(cookie)
+	created := httptest.NewRecorder()
+	h.APIAllowlist(created, create)
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create allowlist entry status = %d, body=%s", created.Code, created.Body.String())
+	}
+
+	form := url.Values{"ip": {"192.0.2.7"}}
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/security/allowlist/check", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	router := chi.NewRouter()
+	router.Post("/server/admin/security/allowlist/check", h.ConfigSecurityAllowlistCheck)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "192.0.2.7/32") || !strings.Contains(response.Body.String(), "monitor") || strings.Contains(response.Body.String(), `inputmode="numeric"`) {
+		t.Fatalf("allowlist check response = %d, body=%s", response.Code, response.Body.String())
 	}
 }
 

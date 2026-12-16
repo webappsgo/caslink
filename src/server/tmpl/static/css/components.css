@@ -256,6 +256,9 @@
   .progress-sm { block-size: var(--space-1); }
   .progress-lg { block-size: var(--space-3); }
   .page-header--hero { padding-block: var(--space-12) var(--space-8); }
+  .page-header--hero { justify-items: center; align-items: center; text-align: center; }
+  .page-header--hero .page-lead { margin-inline: auto; text-align: center; }
+  .page-header--hero .url-shortener-submit { grid-column: 1 / -1; justify-self: center; }
   .page-header--hero .page-title { font-size: clamp(var(--font-size-2xl), 6vw, var(--font-size-4xl)); }
   .hub-icon { inline-size: var(--icon-xl); block-size: var(--icon-xl); color: var(--color-primary); }
   .feature-list { display: grid; gap: var(--space-3); }
