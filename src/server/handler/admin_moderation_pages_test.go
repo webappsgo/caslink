@@ -28,6 +28,56 @@ func TestConfigModerationUsersListsUsersAndNoJSStateActions(t *testing.T) {
 	}
 }
 
+func TestConfigModerationUsersRendersLocalizedEmptyAndSearchStates(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	adminCookie := seedAdminSession(t, h, auth)
+	requestPage := func(path string) string {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.AddCookie(adminCookie)
+		response := httptest.NewRecorder()
+		i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigModerationUsers)).ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("moderation users page status = %d: %s", response.Code, response.Body.String())
+		}
+		return response.Body.String()
+	}
+
+	emptyBody := requestPage("/server/admin/moderation/users?lang=fr")
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("fr", "admin.user_list.empty"),
+		i18n.T("fr", "admin.user_list.empty_message"),
+		`href="/server/admin/users/invites"`,
+		i18n.T("fr", "admin.user_list.invite_first_user"),
+	} {
+		if !strings.Contains(emptyBody, expected) {
+			t.Errorf("French empty moderation list missing %q: %s", expected, emptyBody)
+		}
+	}
+	if strings.Contains(emptyBody, `class="data-table"`) {
+		t.Fatal("empty moderation user list rendered a blank table")
+	}
+
+	searchBody := requestPage("/server/admin/moderation/users?lang=fr&q=%3Cneedle%3E")
+	queryTitle := strings.Replace(i18n.T("fr", "admin.user_list.no_results_for"), "{query}", "&lt;needle&gt;", 1)
+	for _, expected := range []string{
+		`class="empty-state"`,
+		queryTitle,
+		i18n.T("fr", "admin.user_list.no_results_message"),
+		`href="/server/admin/moderation/users"`,
+		i18n.T("fr", "admin.user_list.clear_search"),
+	} {
+		if !strings.Contains(searchBody, expected) {
+			t.Errorf("French no-results moderation state missing %q: %s", expected, searchBody)
+		}
+	}
+	if strings.Contains(searchBody, "<needle>") || strings.Contains(searchBody, `class="data-table"`) {
+		t.Fatal("no-results state exposed raw query text or rendered a blank table")
+	}
+}
+
 func TestConfigModerationUserDetailMasksEmailAndShowsSessions(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
 	adminCookie := seedAdminSession(t, h, auth)

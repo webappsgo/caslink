@@ -3599,12 +3599,23 @@ func (h *AdminHandler) ConfigModerationUsers(w http.ResponseWriter, r *http.Requ
   </td>
 		</tr>`, template.HTMLEscapeString(user.Username), template.HTMLEscapeString(status), template.HTMLEscapeString(requestTimestamp(r, user.CreatedAt)), h.basePath(), user.ID, template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.view")), stateAction)
 	}
+	var emptyState strings.Builder
 	if len(users) == 0 {
-		rows.WriteString(`<tr><td colspan="4">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.empty")) + `</td></tr>`)
+		title := i18n.Tr(r, "admin.user_list.empty")
+		message := i18n.Tr(r, "admin.user_list.empty_message")
+		action := i18n.Tr(r, "admin.user_list.invite_first_user")
+		href := h.basePath() + "/users/invites"
+		if search != "" {
+			title = strings.ReplaceAll(i18n.Tr(r, "admin.user_list.no_results_for"), "{query}", search)
+			message = i18n.Tr(r, "admin.user_list.no_results_message")
+			action = i18n.Tr(r, "admin.user_list.clear_search")
+			href = h.basePath() + "/moderation/users"
+		}
+		emptyState.WriteString(`<section class="empty-state" aria-labelledby="moderation-users-empty-title"><svg class="empty-state-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 2 21h20L12 2zm0 5.2 6.1 11.3H5.9L12 7.2zm-1 3.3v4h2v-4h-2zm0 5v2h2v-2h-2z"/></svg><h2 class="empty-state-title" id="moderation-users-empty-title">` + template.HTMLEscapeString(title) + `</h2><p class="empty-state-message">` + template.HTMLEscapeString(message) + `</p><a class="btn btn-secondary" href="` + template.HTMLEscapeString(href) + `">` + template.HTMLEscapeString(action) + `</a></section>`)
 	}
 	pageCount := (total + 49) / 50
 	var pagination strings.Builder
-	if pageCount > 1 {
+	if pageCount > 1 && len(users) > 0 {
 		for number := 1; number <= pageCount; number++ {
 			href := fmt.Sprintf("%s/moderation/users?page=%d", h.basePath(), number)
 			if search != "" {
@@ -3617,6 +3628,14 @@ func (h *AdminHandler) ConfigModerationUsers(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
+	paginationNav := ""
+	if pagination.Len() > 0 {
+		paginationNav = `<nav aria-label="` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.title")) + `">` + pagination.String() + `</nav>`
+	}
+	tableContent := emptyState.String()
+	if len(users) > 0 {
+		tableContent = `<div class="table-wrapper"><table class="data-table"><caption>` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.title")) + `</caption><thead><tr><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.username")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.status")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.created")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.actions")) + `</th></tr></thead><tbody>` + rows.String() + `</tbody></table></div>`
+	}
 	content := fmt.Sprintf(`
 <h1 class="page-title">%s</h1>
 <div class="card">
@@ -3625,9 +3644,9 @@ func (h *AdminHandler) ConfigModerationUsers(w http.ResponseWriter, r *http.Requ
     <input id="moderation-search" type="search" name="q" value="%s">
     <button class="btn btn-primary" type="submit">%s</button>
   </form>
-  <div class="table-wrapper"><table><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div>
-  <nav aria-label="%s">%s</nav>
-</div>`, template.HTMLEscapeString(i18n.Tr(r, "admin.nav.moderation")), h.basePath(), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.search_placeholder")), template.HTMLEscapeString(search), template.HTMLEscapeString(i18n.Tr(r, "common.search")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.username")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.status")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.created")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.actions")), rows.String(), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.title")), pagination.String())
+  %s
+  %s
+</div>`, template.HTMLEscapeString(i18n.Tr(r, "admin.nav.moderation")), h.basePath(), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.search_placeholder")), template.HTMLEscapeString(search), template.HTMLEscapeString(i18n.Tr(r, "common.search")), tableContent, paginationNav)
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.moderation"), "/moderation/users", template.HTML(localizeAdminHeadings(r, content)), "", "")
 }
 
