@@ -1899,6 +1899,7 @@
     "user_list": {
       "title": "Users",
       "directory_title": "User directory",
+      "directory_empty_message": "Use the form above to create the first account.",
       "search_placeholder": "Search users",
       "id": "ID",
       "username": "Username",

@@ -1828,6 +1828,7 @@
     "user_list": {
       "title": "用户",
       "directory_title": "用户目录",
+      "directory_empty_message": "使用上方表单创建第一个账户。",
       "search_placeholder": "搜索用户",
       "id": "ID",
       "username": "用户名",

@@ -1843,6 +1843,7 @@
     "user_list": {
       "title": "Usuarios",
       "directory_title": "Directorio de usuarios",
+      "directory_empty_message": "Usa el formulario de arriba para crear la primera cuenta.",
       "search_placeholder": "Buscar usuarios",
       "id": "ID",
       "username": "Nombre de usuario",

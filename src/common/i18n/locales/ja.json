@@ -1828,6 +1828,7 @@
     "user_list": {
       "title": "ユーザー",
       "directory_title": "ユーザーディレクトリ",
+      "directory_empty_message": "上のフォームを使って最初のアカウントを作成してください。",
       "search_placeholder": "ユーザーを検索",
       "id": "ID",
       "username": "ユーザー名",

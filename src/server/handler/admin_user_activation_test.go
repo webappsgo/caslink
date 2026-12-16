@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -204,6 +205,50 @@ func TestAdminUserFormListsRegularUserAdminRole(t *testing.T) {
 	h.UserList(response, request)
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `<option value="admin"`) || !strings.Contains(response.Body.String(), "Admin (regular user)") {
 		t.Fatalf("regular-user admin role option missing: status=%d", response.Code)
+	}
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("en", "admin.user_list.empty"),
+		i18n.T("en", "admin.user_list.directory_empty_message"),
+		`href="#create-user-title"`,
+	} {
+		if !strings.Contains(response.Body.String(), expected) {
+			t.Errorf("empty regular-user directory missing %q: %s", expected, response.Body.String())
+		}
+	}
+	if strings.Contains(response.Body.String(), `class="data-table"`) {
+		t.Fatal("empty regular-user directory rendered a blank table")
+	}
+}
+
+func TestAdminUserListRendersLocalizedNoResultsForEscapedQuery(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/users?lang=fr&q=%3Cneedle%3E", nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.UserList)).ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("no-results regular-user directory status = %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	queryTitle := strings.Replace(i18n.T("fr", "admin.user_list.no_results_for"), "{query}", "&lt;needle&gt;", 1)
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		queryTitle,
+		i18n.T("fr", "admin.user_list.no_results_message"),
+		`href="/server/admin/users"`,
+		i18n.T("fr", "admin.user_list.clear_search"),
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("French no-results regular-user directory missing %q: %s", expected, body)
+		}
+	}
+	if strings.Contains(body, "<needle>") || strings.Contains(body, `class="data-table"`) {
+		t.Fatal("no-results state exposed raw query text or rendered a blank table")
 	}
 }
 

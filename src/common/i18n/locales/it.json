@@ -1858,6 +1858,7 @@
     "user_list": {
       "title": "Utenti",
       "directory_title": "Elenco utenti",
+      "directory_empty_message": "Usa il modulo qui sopra per creare il primo account.",
       "search_placeholder": "Cerca utenti",
       "id": "ID",
       "username": "Nome utente",

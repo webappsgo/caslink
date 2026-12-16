@@ -1843,6 +1843,7 @@
     "user_list": {
       "title": "Benutzer",
       "directory_title": "Benutzerverzeichnis",
+      "directory_empty_message": "Verwenden Sie das Formular oben, um das erste Konto anzulegen.",
       "search_placeholder": "Benutzer suchen",
       "id": "ID",
       "username": "Benutzername",

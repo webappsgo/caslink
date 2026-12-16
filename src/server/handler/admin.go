@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -469,7 +470,7 @@ func (h *AdminHandler) UserList(w http.ResponseWriter, r *http.Request) {
 	if page < 1 {
 		page = 1
 	}
-	search := r.URL.Query().Get("q")
+	search := strings.TrimSpace(r.URL.Query().Get("q"))
 
 	users, total, err := h.userAdminService.ListUsers(r.Context(), page, 50, search)
 	if err != nil {
