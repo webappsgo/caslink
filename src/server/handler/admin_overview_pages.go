@@ -36,23 +36,24 @@ func (h *AdminHandler) AdminNetworkOverview(w http.ResponseWriter, r *http.Reque
 		{i18n.Tr(r, "admin.nav.i2p"), string(h.i2pStatus().State)},
 	}
 	var content strings.Builder
-	content.WriteString(`<h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.network")) + `</h1><section><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><dl>`)
+	content.WriteString(`<h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.network")) + `</h1><section class="section-card" aria-labelledby="network-details"><h2 id="network-details">` + template.HTMLEscapeString(i18n.Tr(r, "common.details")) + `</h2><dl>`)
 	for _, row := range rows {
 		content.WriteString(`<dt>` + template.HTMLEscapeString(row[0]) + `</dt><dd class="break-anywhere">` + template.HTMLEscapeString(row[1]) + `</dd>`)
 	}
-	content.WriteString(`</dl></section><nav aria-label="` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.network")) + `"><ul>`)
+	content.WriteString(`</dl></section><section class="section-card" aria-labelledby="network-actions"><h2 id="network-actions">` + template.HTMLEscapeString(i18n.Tr(r, "common.actions")) + `</h2><nav aria-label="` + template.HTMLEscapeString(i18n.Tr(r, "common.actions")) + `"><ul>`)
 	for _, link := range [][2]string{{"/network/tor", "admin.nav.tor"}, {"/network/i2p", "admin.nav.i2p"}, {"/network/geoip", "admin.nav.geoip"}, {"/network/blocklists", "admin.nav.blocklists"}} {
 		content.WriteString(`<li><a href="` + template.HTMLEscapeString(h.basePath()+link[0]) + `">` + template.HTMLEscapeString(i18n.Tr(r, link[1])) + `</a></li>`)
 	}
-	content.WriteString(`</ul></nav>`)
+	content.WriteString(`</ul></nav></section>`)
 	if r.URL.Query().Get("saved") == "1" {
-		content.WriteString(`<p role="status">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.settings_saved")) + `</p>`)
+		content.WriteString(`<section class="section-card" aria-labelledby="network-status"><h2 id="network-status">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><p role="status">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.settings_saved")) + `</p>`)
 		if r.URL.Query().Get("restart_required") == "1" {
 			content.WriteString(`<p role="status">` + template.HTMLEscapeString(i18n.Tr(r, "health.restart_required")) + `</p>`)
 		}
+		content.WriteString(`</section>`)
 	}
 	if r.URL.Query().Get("error") == "1" {
-		content.WriteString(`<p role="alert">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.request_failed")) + `</p>`)
+		content.WriteString(`<section class="section-card" aria-labelledby="network-error"><h2 id="network-error">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><p role="alert">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.request_failed")) + `</p></section>`)
 	}
 	content.WriteString(`<section class="section-card"><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/network") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="network-address">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.address")) + `</label><input id="network-address" name="server.address" value="` + template.HTMLEscapeString(address) + `" required class="input"><label for="network-port">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.port")) + `</label><input id="network-port" name="server.port" value="` + template.HTMLEscapeString(adminPortValue(port, httpsPort)) + `" required class="input"><label for="trusted-proxies">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.trusted_proxies_label")) + `</label><textarea id="trusted-proxies" name="server.trusted_proxies" rows="5" class="input">` + template.HTMLEscapeString(trustedForm) + `</textarea><button class="btn btn-primary" type="submit">` + template.HTMLEscapeString(i18n.Tr(r, "common.save")) + `</button></form></section>`)
 	title := i18n.Tr(r, "admin.nav.network")

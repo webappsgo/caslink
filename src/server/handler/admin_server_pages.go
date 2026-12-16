@@ -69,7 +69,7 @@ func (h *AdminHandler) AdminServerAdmins(w http.ResponseWriter, r *http.Request)
 </section>
 %s`,
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.title")),
-		template.HTMLEscapeString(i18n.T(lang, "admin.admins.title")),
+		template.HTMLEscapeString(i18n.T(lang, "admin.admins.your_account")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.your_account")),
 		template.HTMLEscapeString(admin.Username),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.total_admins")),

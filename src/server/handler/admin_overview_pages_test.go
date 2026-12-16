@@ -31,6 +31,18 @@ func TestAdminOverviewPagesRequireSessionAndRenderSections(t *testing.T) {
 				t.Errorf("GET %s body does not contain %q", test.path, value)
 			}
 		}
+		if test.path == "/server/admin/network" && (!strings.Contains(response.Body.String(), `class="section-card" aria-labelledby="network-details"`) || !strings.Contains(response.Body.String(), `class="section-card" aria-labelledby="network-actions"`)) {
+			t.Errorf("GET %s does not render details and actions as labelled section cards", test.path)
+		}
+	}
+	for _, query := range []string{"saved=1", "error=1"} {
+		request := httptest.NewRequest(http.MethodGet, "/server/admin/network?"+query, nil)
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		h.AdminNetworkOverview(response, request)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `class="section-card" aria-labelledby="network-`) {
+			t.Errorf("GET network with %s status=%d did not place its message in a section card", query, response.Code)
+		}
 	}
 
 	unauthorized := httptest.NewRecorder()

@@ -556,6 +556,13 @@ func TestConfigNetworkBlocklistsPageUsesCanonicalSettingsAndNoJSForms(t *testing
 			t.Errorf("blocklist page missing %q", want)
 		}
 	}
+	body := w.Body.String()
+	if !strings.Contains(body, `class="section-card" aria-labelledby="blocklists-details"`) || !strings.Contains(body, `class="section-card" aria-labelledby="blocklists-settings"`) {
+		t.Fatal("blocklist details and settings must be labelled section cards")
+	}
+	if strings.Contains(body, `<article class="section-card"`) {
+		t.Fatal("blocklist source articles must not create cards nested inside the sources card")
+	}
 }
 
 func TestBlocklistSizeUsesSharedHumanReadableFormatter(t *testing.T) {

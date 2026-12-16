@@ -21,7 +21,7 @@ func (h *AdminHandler) adminInviteHistoryHTML(r *http.Request, admin *service.Ad
 	}
 	invites, err := h.inviteService.ListInviteHistoryByCreator(r.Context(), service.InviteKindAdminRegistration, admin.ID)
 	if err != nil {
-		return "<p role=\"alert\">" + template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_history_error")) + "</p>"
+		return `<section class="section-card" aria-labelledby="admin-invite-history-error"><h2 id="admin-invite-history-error">` + template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_history")) + `</h2><p role="alert">` + template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_history_error")) + `</p></section>`
 	}
 	var rows strings.Builder
 	now := time.Now().UTC()
@@ -41,7 +41,7 @@ func (h *AdminHandler) adminInviteHistoryHTML(r *http.Request, admin *service.Ad
 	if len(invites) == 0 {
 		rows.WriteString(`<tr><td colspan="6">` + template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_history_empty")) + `</td></tr>`)
 	}
-	return fmt.Sprintf(`<section aria-labelledby="admin-invite-history"><h2 id="admin-invite-history">%s</h2><div class="table-wrap"><table><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div></section>`,
+	return fmt.Sprintf(`<section class="section-card" aria-labelledby="admin-invite-history"><h2 id="admin-invite-history">%s</h2><div class="table-wrap"><table><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div></section>`,
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_history")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_id")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_status")),

@@ -32,6 +32,7 @@ func TestAdminServerAdminsShowsOwnAccountAndAggregateOnly(t *testing.T) {
 	body := w.Body.String()
 	for _, expected := range []string{
 		"steward",
+		"Your account",
 		"Total administrators:</strong> 2",
 		"Invite new administrator",
 		"action=\"" + h.basePath() + "/admins/invite\"",
@@ -46,6 +47,7 @@ func TestAdminServerAdminsShowsOwnAccountAndAggregateOnly(t *testing.T) {
 		"name=\"reason\"",
 		"name=\"confirm\"",
 		"Your invitation history",
+		`class="section-card" aria-labelledby="admin-invite-history"`,
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("page does not contain %q", expected)
@@ -55,6 +57,18 @@ func TestAdminServerAdminsShowsOwnAccountAndAggregateOnly(t *testing.T) {
 		if strings.Contains(body, privateValue) {
 			t.Errorf("page exposed private administrator detail %q", privateValue)
 		}
+	}
+}
+
+func TestAdminInviteHistoryLoadErrorUsesLabelledSectionCard(t *testing.T) {
+	h, _, st := newAdminTestHandler(t)
+	if err := st.Close(); err != nil {
+		t.Fatalf("close fixture store to force invite-history query error: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/server/administration/admins", nil)
+	content := h.adminInviteHistoryHTML(request, &service.Admin{ID: 1}, "en")
+	if !strings.Contains(content, `class="section-card" aria-labelledby="admin-invite-history-error"`) || !strings.Contains(content, `<h2 id="admin-invite-history-error">`) || !strings.Contains(content, `role="alert"`) {
+		t.Fatalf("invite-history load error is not contained in a labelled section card: %s", content)
 	}
 }
 

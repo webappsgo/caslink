@@ -384,7 +384,7 @@ func assertPageHTMLConformance(t *testing.T, route, source string) {
 	if err != nil {
 		t.Fatalf("parse %s: %v", route, err)
 	}
-	isPublicServerPage := strings.HasPrefix(route, "/server/") && !isAdminPage(route)
+	isServerPage := strings.HasPrefix(route, "/server/")
 	mainCount, h1Count := 0, 0
 	pageTitleCount, mainLandmarkCount := 0, 0
 	documentTypeCount, titleCount, charsetCount, viewportCount := 0, 0, 0, 0
@@ -422,7 +422,7 @@ func assertPageHTMLConformance(t *testing.T, route, source string) {
 		if node.Type != html.ElementNode {
 			return
 		}
-		if isPublicServerPage && hasAncestorTag(node, "main") && len(node.Data) == 2 && node.Data[0] == 'h' && node.Data[1] >= '1' && node.Data[1] <= '6' {
+		if isServerPage && hasAncestorTag(node, "main") && len(node.Data) == 2 && node.Data[0] == 'h' && node.Data[1] >= '1' && node.Data[1] <= '6' {
 			pageHeadings = append(pageHeadings, node)
 		}
 		if classContains(node, "section-card") {
@@ -444,14 +444,14 @@ func assertPageHTMLConformance(t *testing.T, route, source string) {
 				pageTitleText = strings.TrimSpace(textContent(node))
 			}
 		case "h2":
-			if isPublicServerPage && hasAncestorTag(node, "main") && !hasAncestorClass(node, "section-card") {
+			if isServerPage && hasAncestorTag(node, "main") && !hasAncestorClass(node, "section-card") {
 				t.Errorf("%s has a bare h2 outside a .section-card", route)
 			}
-			if isPublicServerPage && hasAncestorTag(node, "main") && hasAncestorClass(node, "section-card") {
+			if isServerPage && hasAncestorTag(node, "main") && hasAncestorClass(node, "section-card") {
 				cardHeadings = append(cardHeadings, node)
 			}
 		case "h3":
-			if isPublicServerPage && hasAncestorTag(node, "main") && !hasAncestorClass(node, "section-card") {
+			if isServerPage && hasAncestorTag(node, "main") && !hasAncestorClass(node, "section-card") && !hasAncestorClass(node, "panel") {
 				t.Errorf("%s has an h3 outside a .section-card", route)
 			}
 		case "label":
@@ -536,7 +536,7 @@ func assertPageHTMLConformance(t *testing.T, route, source string) {
 		if headingCount != 1 {
 			t.Errorf("%s <%s.section-card> aria-labelledby=%q aria-label=%q children=%s has %d h2 headings, want exactly one", route, card.Data, attr(card, "aria-labelledby"), attr(card, "aria-label"), cardChildSummary(card), headingCount)
 		}
-		if strings.HasPrefix(route, "/server/") && !isAdminPage(route) {
+		if isServerPage {
 			if !sectionCardLabelMatchesHeading(card) {
 				t.Errorf("%s <%s.section-card> aria-labelledby=%q does not reference its h2 heading", route, card.Data, attr(card, "aria-labelledby"))
 			}
