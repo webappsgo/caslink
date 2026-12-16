@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "auth.set_new_password"}}</h1>
+    <p class="page-lead">{{t .Lang "pages.reset_hint"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="activation-form-title">
+    <h2 id="activation-form-title">{{t .Lang "common.details"}}</h2>
+    {{if .Error}}
+    <div class="alert alert-error" role="alert">{{.Error}}</div>
+    {{end}}
+    <form method="POST" action="{{.Action}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="password">{{t .Lang "auth.password"}}</label>
+        <input class="input" type="password" id="password" name="password" required minlength="{{.PasswordMin}}" autocomplete="new-password">
+      </div>
+      <button type="submit" class="btn btn-primary btn--block">{{t .Lang "auth.set_new_password"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

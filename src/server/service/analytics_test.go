@@ -19,9 +19,9 @@ func sqliteTime(t time.Time) string {
 func insertTestURL(t *testing.T, st *store.Store, shortCode string, userID *int64) {
 	t.Helper()
 
-	if _, err := st.ServerDB.Exec(
+	if _, err := st.UsersDB.Exec(
 		`INSERT INTO urls (short_code, long_url, user_id) VALUES (?, ?, ?)`,
-		shortCode, "https://example.com/"+shortCode, userID,
+		shortCode, "https://caslink.test/"+shortCode, userID,
 	); err != nil {
 		t.Fatalf("failed to insert url %q: %v", shortCode, err)
 	}
@@ -33,10 +33,10 @@ func insertTestClick(t *testing.T, st *store.Store, shortCode, ipHash, referrer 
 	t.Helper()
 
 	var urlID int64
-	if err := st.ServerDB.QueryRow(`SELECT id FROM urls WHERE short_code = ?`, shortCode).Scan(&urlID); err != nil {
+	if err := st.UsersDB.QueryRow(`SELECT id FROM urls WHERE short_code = ?`, shortCode).Scan(&urlID); err != nil {
 		t.Fatalf("failed to resolve url id for %q: %v", shortCode, err)
 	}
-	if _, err := st.ServerDB.Exec(
+	if _, err := st.UsersDB.Exec(
 		`INSERT INTO clicks (url_id, ip_hash, referrer, clicked_at) VALUES (?, ?, ?, ?)`,
 		urlID, ipHash, referrer, sqliteTime(clickedAt),
 	); err != nil {
@@ -101,7 +101,7 @@ func TestGetURLStatsAggregation(t *testing.T) {
 	insertTestClick(t, st, "abc123", "ip3", "https://google.com", now.Add(-15*24*time.Hour))
 	// One click outside the 30-day window entirely — must not be counted
 	// in any windowed total, but does count toward TotalClicks/UniqueIPs.
-	insertTestClick(t, st, "abc123", "ip4", "https://old-referrer.example", now.Add(-45*24*time.Hour))
+	insertTestClick(t, st, "abc123", "ip4", "https://old-referrer.invalid", now.Add(-45*24*time.Hour))
 
 	stats, err := svc.GetURLStats(ctx, "abc123")
 	if err != nil {
@@ -158,10 +158,10 @@ func TestGetUserStatsAggregatesAcrossURLs(t *testing.T) {
 	insertTestURL(t, st, "u3", &other)
 
 	now := time.Now().UTC()
-	insertTestClick(t, st, "u1", "ip1", "https://a.example", now.Add(-1*time.Hour))
-	insertTestClick(t, st, "u2", "ip2", "https://b.example", now.Add(-1*time.Hour))
+	insertTestClick(t, st, "u1", "ip1", "https://a.invalid", now.Add(-1*time.Hour))
+	insertTestClick(t, st, "u2", "ip2", "https://b.invalid", now.Add(-1*time.Hour))
 	// Belongs to a different user — must not be counted.
-	insertTestClick(t, st, "u3", "ip3", "https://c.example", now.Add(-1*time.Hour))
+	insertTestClick(t, st, "u3", "ip3", "https://c.invalid", now.Add(-1*time.Hour))
 
 	stats, err := svc.GetUserStats(ctx, owner)
 	if err != nil {

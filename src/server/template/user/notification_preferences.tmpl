@@ -1,0 +1,26 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "notifications.preferences_title"}}</h1></header>
+  {{if .Flash}}<div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" role="status">{{.Flash.Message}}</div>{{end}}
+  <section class="section-card" aria-labelledby="notification-preferences-events-title">
+    <h2 id="notification-preferences-events-title">{{t .Lang "notifications.title"}}</h2>
+    <form method="POST" action="{{path "/users/settings/notifications"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="table-wrapper"><table class="data-table">
+        <thead><tr><th scope="col">{{t .Lang "notifications.event"}}</th><th scope="col">{{t .Lang "notifications.webui"}}</th><th scope="col">{{t .Lang "notifications.email"}}</th></tr></thead>
+        <tbody>
+          <tr><th scope="row" colspan="3">{{t .Lang "notifications.security_locked"}}</th></tr>
+          <tr><th scope="row">{{t .Lang "notifications.security_login"}}</th><td><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "notifications.webui"}}</span></label></td><td><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "notifications.email"}}</span></label></td></tr>
+          <tr><th scope="row">{{t .Lang "notifications.security_password"}}</th><td><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "notifications.webui"}}</span></label></td><td><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "notifications.email"}}</span></label></td></tr>
+          <tr><th scope="row">{{t .Lang "notifications.security_2fa"}}</th><td><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "notifications.webui"}}</span></label></td><td><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "notifications.email"}}</span></label></td></tr>
+          {{range .Events}}
+          <tr><th scope="row">{{.Category}}: {{.Label}}</th><td><label class="check"><input type="checkbox" name="webui_{{.Key}}"{{if .WebUI}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t $.Lang "notifications.webui"}}</span></label></td><td>{{if .HasEmail}}<label class="check"><input type="checkbox" name="email_{{.Key}}"{{if .Email}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t $.Lang "notifications.email"}}</span></label>{{else}}—{{end}}</td></tr>
+          {{end}}
+        </tbody>
+      </table></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "notifications.save_preferences"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

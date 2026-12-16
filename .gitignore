@@ -105,8 +105,12 @@ $RECYCLE.BIN/
 # Build output
 binaries/
 releases/
+# This Go package contains source code for release artifact verification.
+!src/server/binaries/
+!src/server/binaries/*.go
 
 # Runtime volume data (NEVER commit)
+volumes/
 rootfs/
 # docker/rootfs/ is build-time overlay (entrypoint, config); MUST be committed
 !docker/rootfs/
@@ -254,6 +258,7 @@ tmp/
 *.tmp
 *.cache
 .cache/
+/site/
 
 ### Test and coverage ###
 coverage/
@@ -303,4 +308,3 @@ htmlcov/
 # vendor/
 # Go workspace file
 go.work
-

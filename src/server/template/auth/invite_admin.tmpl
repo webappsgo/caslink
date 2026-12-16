@@ -1,0 +1,30 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "admin.admins.invite_title"}}</h1>
+    <p class="page-lead">{{t .Lang "auth.invite_description"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="admin-invite-form-title">
+    <h2 id="admin-invite-form-title">{{t .Lang "common.details"}}</h2>
+    {{if .Error}}
+    <div class="alert alert-error" role="alert">{{.Error}}</div>
+    {{end}}
+    <form method="post" action="{{.Action}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="username">{{t .Lang "auth.username"}}</label>
+        <input class="input" type="text" id="username" name="username" value="{{.Username}}" required maxlength="32" autocomplete="username">
+      </div>
+      <div class="form-group">
+        <label for="email">{{t .Lang "auth.email"}}</label>
+        <input class="input" type="email" id="email" name="email" value="{{.Email}}" required maxlength="254" autocomplete="email">
+      </div>
+      <div class="form-group">
+        <label for="password">{{t .Lang "auth.password"}}</label>
+        <input class="input" type="password" id="password" name="password" required minlength="{{.PasswordMin}}" autocomplete="new-password">
+      </div>
+      <button type="submit" class="btn btn-primary btn--block">{{t .Lang "auth.invite_complete"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

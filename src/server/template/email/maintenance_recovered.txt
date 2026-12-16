@@ -1,0 +1,16 @@
+Subject: Maintenance Recovered - {app_name}
+---
+SERVICE RECOVERED
+
+{app_name} ({fqdn}) has left maintenance mode.
+
+Recovery cause: {cause}
+Recovery time: {recovered_at}
+Current status: {status}
+
+The service is available again. Review the server health and logs if the
+original issue returns.
+
+--
+{app_name}
+{app_url}

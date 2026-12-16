@@ -6,25 +6,42 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/scheduler"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
+	"github.com/webappsgo/caslink/src/server/tmpl"
 	apktor "github.com/webappsgo/caslink/src/tor"
 )
 
 // newAdminTestHandler builds an AdminHandler backed by real, in-memory
 // schema-backed services (no mocks), mirroring newAuthUserTestHandler in
-// auth_user_test.go.
+// auth_user_test.go. Scheduler setup is excluded unless a test needs it.
 func newAdminTestHandler(t *testing.T) (*AdminHandler, *service.AuthService, *store.Store) {
+	return newAdminTestHandlerWithScheduler(t, false)
+}
+
+func newAdminTestHandlerWithScheduler(t *testing.T, startScheduler bool) (*AdminHandler, *service.AuthService, *store.Store) {
 	t.Helper()
 
 	st := newSchemaTestStore(t)
+	for _, schema := range []string{
+		`CREATE TABLE IF NOT EXISTS srv_cluster_join_tokens (id TEXT PRIMARY KEY,token_hash TEXT NOT NULL UNIQUE,hostname TEXT NOT NULL DEFAULT '',label TEXT,created_by TEXT,created_on TEXT NOT NULL DEFAULT '',created_at DATETIME NOT NULL,expires_at DATETIME NOT NULL,used_at DATETIME,used_by TEXT,lockout_until DATETIME)`,
+		`CREATE TABLE IF NOT EXISTS srv_cluster_state (key TEXT NOT NULL,node_id TEXT NOT NULL DEFAULT '',value TEXT NOT NULL,updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(key,node_id))`,
+		`CREATE TABLE IF NOT EXISTS srv_nodes (id TEXT PRIMARY KEY,hostname TEXT NOT NULL,display_name TEXT NOT NULL DEFAULT '',public_url TEXT NOT NULL DEFAULT '',ip_address TEXT NOT NULL DEFAULT '',version TEXT NOT NULL DEFAULT '',commit_hash TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'healthy',joined_at DATETIME NOT NULL,last_heartbeat DATETIME NOT NULL,uptime_seconds BIGINT NOT NULL DEFAULT 0,system_info TEXT NOT NULL DEFAULT '{}',installation_secret_version INTEGER NOT NULL DEFAULT 0,server_security_encryption_key_version INTEGER NOT NULL DEFAULT 0,cookie_signing_key_version INTEGER NOT NULL DEFAULT 0,csrf_token_secret_version INTEGER NOT NULL DEFAULT 0,learned_origins_version TEXT NOT NULL DEFAULT '')`,
+	} {
+		if _, err := st.ServerDB.Exec(schema); err != nil {
+			t.Fatalf("create test cluster schema: %v", err)
+		}
+	}
 	authService := service.NewAuthService(st)
 	userAdminService := service.NewUserAdminService(st)
 	auditService := service.NewAuditService(st)
@@ -33,65 +50,88 @@ func newAdminTestHandler(t *testing.T) (*AdminHandler, *service.AuthService, *st
 
 	noTor := func() *apktor.TorManager { return nil }
 
-	// Wire a real scheduler with the full built-in task set registered so the
-	// admin scheduler pages exercise live data. Start() registers tasks and
-	// seeds scheduler_tasks; its 15s ticker never fires within a sub-second
-	// test, and Stop() (via cleanup) returns immediately when nothing is running.
-	sched := scheduler.New(st, "", "", "", "", "test-version", nil, cfg.Server.Security, false, config.BackupRetentionConfig{}, cfg.Server.Scheduler)
-	sched.Start()
-	t.Cleanup(sched.Stop)
+	var sched *scheduler.Scheduler
+	if startScheduler {
+		// Start registers the built-in tasks and seeds their persisted states.
+		sched = scheduler.New(st, "", "", "", "", "test-version", nil, cfg.Server.Security, false, config.BackupRetentionConfig{}, cfg.Server.Scheduler)
+		sched.Start()
+		t.Cleanup(sched.Stop)
+	}
 
 	h := NewAdminHandler(authService, userAdminService, auditService, domainService, sched, "test-version", "development", "admin", cfg, t.TempDir(), st, noTor)
+	renderer, err := tmpl.New()
+	if err != nil {
+		t.Fatalf("create template renderer: %v", err)
+	}
+	h.SetRenderer(renderer)
 	return h, authService, st
 }
 
-// seedAdminSession creates a primary admin and a valid session cookie for it.
+// seedAdminSession creates a primary admin fixture and a valid session cookie.
 func seedAdminSession(t *testing.T, h *AdminHandler, authService *service.AuthService) *http.Cookie {
 	t.Helper()
-	if err := authService.CreatePrimaryAdmin(t.Context(), "admin", "SuperSecret123!", "admin@example.com"); err != nil {
-		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
-	}
-	admins, err := authService.AuthenticateAdmin(t.Context(), "admin", "SuperSecret123!")
+	now := time.Now().UTC()
+	result, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO admins (username,email,password_hash,password_changed_at,is_primary,created_at) VALUES(?,?,?,?,1,?)`, "steward", "admin@caslink.test", "", now, now)
 	if err != nil {
-		t.Fatalf("AuthenticateAdmin failed: %v", err)
+		t.Fatalf("insert admin session fixture: %v", err)
 	}
-	sessionID, err := authService.CreateSession(t.Context(), admins.ID, false)
+	adminID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatalf("read admin fixture ID: %v", err)
+	}
+	sessionID, err := authService.CreateSession(t.Context(), adminID, false)
 	if err != nil {
 		t.Fatalf("CreateSession failed: %v", err)
 	}
-	return &http.Cookie{Name: "admin_session", Value: sessionID}
+	return &http.Cookie{Name: authService.SessionCookieName("admin"), Value: sessionID}
+}
+
+func seedAdminSessionWithPassword(t *testing.T, h *AdminHandler, authService *service.AuthService, password string) *http.Cookie {
+	t.Helper()
+	if err := authService.CreatePrimaryAdmin(t.Context(), "steward", password, "admin@caslink.test"); err != nil {
+		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
+	}
+	admin, err := authService.AuthenticateAdmin(t.Context(), "steward", password)
+	if err != nil {
+		t.Fatalf("AuthenticateAdmin failed: %v", err)
+	}
+	sessionID, err := authService.CreateSession(t.Context(), admin.ID, false)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+	return &http.Cookie{Name: authService.SessionCookieName("admin"), Value: sessionID}
 }
 
 func TestLoginPageRendersFormWhenNoAdminExists(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/auth/login", nil)
 	w := httptest.NewRecorder()
 	h.LoginPage(w, r)
 
-	// No admin exists yet, so NeedsSetup() is true and we redirect to /setup.
+	// No admin exists yet, so NeedsSetup() redirects to the configured setup route.
 	if w.Code != http.StatusFound {
 		t.Fatalf("expected 302, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "/setup" {
-		t.Fatalf("expected redirect to /setup, got %q", loc)
+	if loc := w.Header().Get("Location"); loc != "/server/admin/setup" {
+		t.Fatalf("expected redirect to setup, got %q", loc)
 	}
 }
 
 func TestLoginPageRendersLoginFormWhenAdminExists(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
-	if err := authService.CreatePrimaryAdmin(t.Context(), "admin", "SuperSecret123!", "admin@example.com"); err != nil {
+	if err := authService.CreatePrimaryAdmin(t.Context(), "steward", "SuperSecret123!", "admin@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/auth/login", nil)
 	w := httptest.NewRecorder()
 	h.LoginPage(w, r)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "Admin Login") {
+	if !strings.Contains(w.Body.String(), `action="/server/auth/login"`) {
 		t.Fatalf("expected login form in body, got %q", w.Body.String())
 	}
 }
@@ -108,27 +148,27 @@ func TestLoginPageRedirectsWhenAlreadyAuthenticated(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("expected 302, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "/server/admin/dashboard" {
+	if loc := w.Header().Get("Location"); loc != "/server/admin" {
 		t.Fatalf("expected redirect to dashboard, got %q", loc)
 	}
 }
 
 func TestLoginSuccessSetsSessionCookieAndRedirects(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
-	if err := authService.CreatePrimaryAdmin(t.Context(), "admin", "SuperSecret123!", "admin@example.com"); err != nil {
+	if err := authService.CreatePrimaryAdmin(t.Context(), "steward", "SuperSecret123!", "admin@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
-	form := url.Values{"username": {"admin"}, "password": {"SuperSecret123!"}}
-	r := httptest.NewRequest(http.MethodPost, "/server/admin/login", strings.NewReader(form.Encode()))
+	form := url.Values{"username": {"steward"}, "password": {"SuperSecret123!"}}
+	r := httptest.NewRequest(http.MethodPost, "/server/auth/login", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	h.Login(w, r)
 
-	if w.Code != http.StatusFound {
-		t.Fatalf("expected 302, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d: %s", w.Code, w.Body.String())
 	}
-	if loc := w.Header().Get("Location"); loc != "/server/admin/dashboard" {
+	if loc := w.Header().Get("Location"); loc != "/server/admin" {
 		t.Fatalf("expected redirect to dashboard, got %q", loc)
 	}
 	found := false
@@ -144,11 +184,11 @@ func TestLoginSuccessSetsSessionCookieAndRedirects(t *testing.T) {
 
 func TestLoginFailureWrongPasswordShowsError(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
-	if err := authService.CreatePrimaryAdmin(t.Context(), "admin", "SuperSecret123!", "admin@example.com"); err != nil {
+	if err := authService.CreatePrimaryAdmin(t.Context(), "steward", "SuperSecret123!", "admin@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
-	form := url.Values{"username": {"admin"}, "password": {"totally-wrong"}}
+	form := url.Values{"username": {"steward"}, "password": {"totally-wrong"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/login", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -199,7 +239,7 @@ func TestLogoutClearsSessionAndRedirects(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/logout", nil)
+	r := httptest.NewRequest(http.MethodPost, "/server/auth/logout", nil)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.Logout(w, r)
@@ -207,7 +247,7 @@ func TestLogoutClearsSessionAndRedirects(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("expected 302, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "/server/admin" {
+	if loc := w.Header().Get("Location"); loc != "/server/auth/login" {
 		t.Fatalf("expected redirect to base path, got %q", loc)
 	}
 
@@ -247,7 +287,7 @@ func TestGetAdminFromSessionValidCookie(t *testing.T) {
 	if admin == nil {
 		t.Fatalf("expected a valid admin from a valid session cookie")
 	}
-	if admin.Username != "admin" {
+	if admin.Username != "steward" {
 		t.Fatalf("expected username 'admin', got %q", admin.Username)
 	}
 }
@@ -282,12 +322,27 @@ func TestDashboardAuthenticatedRenders(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "Dashboard") {
 		t.Fatalf("expected dashboard content in body")
 	}
+	body := w.Body.String()
+	if !strings.Contains(body, `<a class="skip-link" href="#main-content">`) || !strings.Contains(body, `<a class="skip-link" href="#admin-navigation">`) {
+		t.Fatalf("expected content and navigation skip links before the admin chrome")
+	}
+	if strings.Count(body, `<a class="skip-link" href="#main-content">`) != 1 || strings.Count(body, `<a class="skip-link" href="#admin-navigation">`) != 1 {
+		t.Fatalf("expected exactly one content and navigation skip link")
+	}
+	if strings.Index(body, `href="#main-content"`) > strings.Index(body, `<header class="topbar">`) || strings.Index(body, `href="#admin-navigation"`) > strings.Index(body, `<header class="topbar">`) {
+		t.Fatalf("expected skip links to precede the admin header")
+	}
+	for _, landmark := range []string{`<header class="topbar">`, `<nav class="sidebar" id="admin-navigation"`, `<main id="main-content" class="site-main`, `<footer class="admin-footer">`} {
+		if !strings.Contains(body, landmark) {
+			t.Errorf("expected admin landmark %q", landmark)
+		}
+	}
 }
 
 func TestUserListUnauthenticatedRedirects(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/config/users", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/users", nil)
 	w := httptest.NewRecorder()
 	h.UserList(w, r)
 
@@ -300,13 +355,24 @@ func TestUserListAuthenticatedRenders(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/config/users", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/users", nil)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.UserList(w, r)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	breadcrumb := strings.Index(body, `class="breadcrumb"`)
+	title := strings.Index(body, `class="page-title"`)
+	if breadcrumb < 0 || title < 0 || breadcrumb > title {
+		t.Fatalf("expected the admin breadcrumb before the page title")
+	}
+	directory := strings.Index(body, `aria-labelledby="user-directory-title"`)
+	search := strings.Index(body, `role="search"`)
+	if directory < 0 || search < directory || !strings.Contains(body, `<h2 id="user-directory-title">User directory</h2>`) {
+		t.Fatalf("expected the user search and results in the labelled directory card")
 	}
 }
 
@@ -323,7 +389,7 @@ func TestUserDetailAuthenticatedNotFound(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/config/users/999", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/users/999", nil)
 	r.AddCookie(cookie)
 	r = withChiParam(r, "id", "999")
 	w := httptest.NewRecorder()
@@ -339,7 +405,7 @@ func TestUserDetailAuthenticatedNotFound(t *testing.T) {
 func TestAPIUserListReturnsCanonicalEnvelope(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/config/users", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/users", nil)
 	w := httptest.NewRecorder()
 	h.APIUserList(w, r)
 
@@ -375,13 +441,16 @@ func TestAPIUserListReturnsCanonicalEnvelope(t *testing.T) {
 func TestAPIUserDetailNotFoundReturnsError(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/config/users/999", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/users/999?lang=fr", nil)
 	r = withChiParam(r, "id", "999")
 	w := httptest.NewRecorder()
-	h.APIUserDetail(w, r)
+	i18n.LanguageMiddleware(http.HandlerFunc(h.APIUserDetail)).ServeHTTP(w, r)
 
 	if w.Code == http.StatusOK {
 		t.Fatalf("expected a non-200 error status for a missing user, got %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), i18n.T("fr", "errors.not_found")) {
+		t.Fatalf("missing user error is not localized: %s", w.Body.String())
 	}
 	var body struct {
 		OK bool `json:"ok"`
@@ -397,7 +466,7 @@ func TestAPIUserDetailNotFoundReturnsError(t *testing.T) {
 func TestAPISuspendAndActivateUserNotFound(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/config/users/999/suspend", strings.NewReader(`{}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/users/999/suspend", strings.NewReader(`{}`))
 	r = withChiParam(r, "id", "999")
 	w := httptest.NewRecorder()
 	h.APISuspendUser(w, r)
@@ -405,7 +474,7 @@ func TestAPISuspendAndActivateUserNotFound(t *testing.T) {
 		t.Fatalf("expected a non-200 error status suspending a missing user, got %d", w.Code)
 	}
 
-	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/config/users/999/activate", nil)
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/users/999/activate", nil)
 	r2 = withChiParam(r2, "id", "999")
 	w2 := httptest.NewRecorder()
 	h.APIActivateUser(w2, r2)
@@ -420,7 +489,7 @@ func TestAPIRegenerateRecoveryKeysMissingUserReturnsNotFound(t *testing.T) {
 	// ForceRegenerateRecoveryKeys verifies the target user exists before
 	// deleting/inserting recovery_keys rows, per AI.md PART 9's standard
 	// error code table (NOT_FOUND -> 404).
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/config/users/999/recovery-keys", nil)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/users/999/recovery-keys", nil)
 	r = withChiParam(r, "id", "999")
 	w := httptest.NewRecorder()
 	h.APIRegenerateRecoveryKeys(w, r)
@@ -430,10 +499,78 @@ func TestAPIRegenerateRecoveryKeysMissingUserReturnsNotFound(t *testing.T) {
 	}
 }
 
+func TestRegenerateRecoveryKeysPageUsesSharedShell(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	user := registerTestUser(t, authService, "recovery-page-user", "recovery-page@example.test")
+
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/users/"+strconv.FormatInt(user.ID, 10)+"/recovery-keys", nil)
+	r.AddCookie(cookie)
+	r = withChiParam(r, "id", strconv.FormatInt(user.ID, 10))
+	w := httptest.NewRecorder()
+	h.RegenerateRecoveryKeys(w, r)
+
+	body := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(body, `class="page-lead"`) || !strings.Contains(body, `class="section-card" aria-labelledby="recovery-codes-heading"`) || !strings.Contains(body, `id="recovery-codes-heading"`) {
+		t.Fatalf("recovery-key page shell status=%d body=%s", w.Code, body)
+	}
+	if strings.Index(body, `class="breadcrumb"`) > strings.Index(body, `class="page-title"`) {
+		t.Fatalf("recovery-key breadcrumb must precede the page title")
+	}
+}
+
+func TestSuspendUserResponsesClearSiteDataAfterRevocation(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	user, err := auth.RegisterUser(t.Context(), "suspend-header-user", "suspend-header@example.test", "correct-horse-battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(user.ID, 10)
+	assertRevoked := func(t *testing.T, sessionID string) {
+		t.Helper()
+		if _, err := auth.ValidateUserSession(t.Context(), sessionID); err == nil {
+			t.Fatal("suspended user's session remained valid")
+		}
+	}
+
+	apiSession, err := auth.CreateUserSession(t.Context(), user.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apiRequest := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/users/"+id+"/suspend", strings.NewReader(`{"reason":"verified moderation request"}`))
+	apiRequest = withChiParam(apiRequest, "id", id)
+	apiResponse := httptest.NewRecorder()
+	h.APISuspendUser(apiResponse, apiRequest)
+	if apiResponse.Code != http.StatusOK || apiResponse.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("API suspend status=%d headers=%v body=%s", apiResponse.Code, apiResponse.Header(), apiResponse.Body.String())
+	}
+	assertRevoked(t, apiSession)
+
+	webUser, err := auth.RegisterUser(t.Context(), "suspend-header-web", "suspend-header-web@example.test", "correct-horse-battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	webID := strconv.FormatInt(webUser.ID, 10)
+	webSession, err := auth.CreateUserSession(t.Context(), webUser.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webRequest := httptest.NewRequest(http.MethodPost, "/server/admin/users/"+webID+"/suspend", strings.NewReader("reason=verified+moderation+request"))
+	webRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	webRequest.AddCookie(seedAdminSession(t, h, auth))
+	webRequest = withChiParam(webRequest, "id", webID)
+	webResponse := httptest.NewRecorder()
+	h.SuspendUser(webResponse, webRequest)
+	if webResponse.Code != http.StatusSeeOther || webResponse.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("web suspend status=%d headers=%v body=%s", webResponse.Code, webResponse.Header(), webResponse.Body.String())
+	}
+	assertRevoked(t, webSession)
+}
+
 func TestSuspendActivateUserHTMLUnauthenticatedRedirect(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/server/admin/config/users/1/suspend", nil)
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/users/1/suspend", nil)
 	r = withChiParam(r, "id", "1")
 	w := httptest.NewRecorder()
 	h.SuspendUser(w, r)
@@ -441,7 +578,7 @@ func TestSuspendActivateUserHTMLUnauthenticatedRedirect(t *testing.T) {
 		t.Fatalf("expected 302 for unauthenticated suspend, got %d", w.Code)
 	}
 
-	r2 := httptest.NewRequest(http.MethodPost, "/server/admin/config/users/1/activate", nil)
+	r2 := httptest.NewRequest(http.MethodPost, "/server/admin/users/1/activate", nil)
 	r2 = withChiParam(r2, "id", "1")
 	w2 := httptest.NewRecorder()
 	h.ActivateUser(w2, r2)

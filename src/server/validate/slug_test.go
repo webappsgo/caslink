@@ -27,6 +27,8 @@ func TestValidateOrgSlug(t *testing.T) {
 		{"space rejected", "acme corp", true},
 		{"reserved name rejected", "admin", true},
 		{"reserved project name rejected", "caslink", true},
+		{"shared reserved name rejected", "robots", true},
+		{"regular username blocklist does not apply", "helpdesk", false},
 	}
 
 	for _, tc := range cases {

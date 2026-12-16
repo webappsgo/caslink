@@ -2,12 +2,15 @@ package handler
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/tmpl"
@@ -16,9 +19,14 @@ import (
 // PasswordHandler handles password reset operations
 type PasswordHandler struct {
 	authService  *service.AuthService
+	auditService *service.AuditService
 	emailService *service.EmailService
 	renderer     *tmpl.Renderer
-	cfg          *config.Config
+	cfg          *config.ServerConfig
+}
+
+func (h *PasswordHandler) SetAuditService(auditService *service.AuditService) {
+	h.auditService = auditService
 }
 
 // NewPasswordHandler creates a new password handler
@@ -26,7 +34,7 @@ func NewPasswordHandler(
 	authService *service.AuthService,
 	emailService *service.EmailService,
 	renderer *tmpl.Renderer,
-	cfg *config.Config,
+	cfg *config.ServerConfig,
 ) *PasswordHandler {
 	return &PasswordHandler{
 		authService:  authService,
@@ -39,7 +47,7 @@ func NewPasswordHandler(
 // ForgotPasswordPage renders the password reset request page
 func (h *PasswordHandler) ForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
 	if !h.emailService.SMTPConfigured() {
-		// forgot.html unconditionally references .Success and .Email, so
+		// forgot.tmpl unconditionally references .Success and .Email, so
 		// this struct must carry the same fields as the normal-path struct
 		// below or template execution fails outright (500).
 		data := struct {
@@ -48,10 +56,10 @@ func (h *PasswordHandler) ForgotPasswordPage(w http.ResponseWriter, r *http.Requ
 			Email   string
 			Success bool
 		}{
-			Data:  newPageData(h.cfg, r, "Reset Password", nil),
-			Error: "Password reset requires email configuration. Please contact your administrator.",
+			Data:  newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_password"), nil),
+			Error: i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_email_unavailable"),
 		}
-		h.renderer.Render(w, "template/page/auth/forgot.html", data)
+		h.renderer.Render(w, "template/auth/forgot.tmpl", data)
 		return
 	}
 
@@ -61,29 +69,29 @@ func (h *PasswordHandler) ForgotPasswordPage(w http.ResponseWriter, r *http.Requ
 		Email   string
 		Success bool
 	}{
-		Data: newPageData(h.cfg, r, "Reset Password", nil),
+		Data: newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_password"), nil),
 	}
-	h.renderer.Render(w, "template/page/auth/forgot.html", data)
+	h.renderer.Render(w, "template/auth/forgot.tmpl", data)
 }
 
 // ForgotPassword handles password reset request (JSON and form)
 func (h *PasswordHandler) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	isForm := strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded")
+	recordAnonymousUserEvent(r, h.auditService, "user.password_reset_requested", "password_reset", "")
 
 	if !h.emailService.SMTPConfigured() {
 		if isForm {
 			http.Redirect(w, r, "/server/auth/password/forgot", http.StatusSeeOther)
 			return
 		}
-		respondError(w, http.StatusServiceUnavailable, "Email features not available")
+		respondError(w, http.StatusServiceUnavailable, i18n.T(i18n.LangFromContext(r.Context()), "auth.email_unavailable"))
 		return
 	}
-
 	var email string
 	if isForm {
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "Invalid form", http.StatusBadRequest)
+			http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_form"), http.StatusBadRequest)
 			return
 		}
 		email = r.PostFormValue("email")
@@ -92,24 +100,16 @@ func (h *PasswordHandler) ForgotPassword(w http.ResponseWriter, r *http.Request)
 			Email string `json:"email"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			respondError(w, http.StatusBadRequest, "Invalid request body")
+			respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_request_body"))
 			return
 		}
 		email = req.Email
 	}
-
 	token, _ := h.authService.CreatePasswordResetToken(ctx, email, "user")
 	if token != "" {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		resetLink := fmt.Sprintf("%s://%s/server/auth/password/reset/%s", scheme, r.Host, token)
-		clientIP := r.Header.Get("X-Forwarded-For")
-		if clientIP == "" {
-			clientIP = r.RemoteAddr
-		}
-		_ = h.emailService.SendPasswordReset(email, resetLink, clientIP)
+		resetLink := requestBaseURL(r, h.cfg) + "/server/auth/password/reset/" + url.PathEscape(token)
+		clientIP := realClientIP(r)
+		_ = h.emailService.SendPasswordReset(email, resetLink, clientIP, requestTimestamp(r, time.Now()))
 	}
 
 	if isForm {
@@ -119,20 +119,73 @@ func (h *PasswordHandler) ForgotPassword(w http.ResponseWriter, r *http.Request)
 			Email   string
 			Success bool
 		}{
-			Data:    newPageData(h.cfg, r, "Reset Password", nil),
+			Data:    newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_password"), nil),
 			Email:   email,
 			Success: true,
 		}
-		h.renderer.Render(w, "template/page/auth/forgot.html", data)
+		h.renderer.Render(w, "template/auth/forgot.tmpl", data)
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]string{
-		"message": "If an account exists, instructions have been sent.",
+		"message": i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_requested"),
 	})
+}
+
+// ForgotUsernamePage renders the username reminder request form.
+func (h *PasswordHandler) ForgotUsernamePage(w http.ResponseWriter, r *http.Request) {
+	data := struct {
+		tmpl.Data
+		Email   string
+		Success bool
+	}{Data: newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.forgot_username"), nil)}
+	h.renderer.Render(w, "template/auth/username_forgot.tmpl", data)
+}
+
+// ForgotUsername accepts a username reminder request without revealing whether
+// the submitted email belongs to a verified account.
+func (h *PasswordHandler) ForgotUsername(w http.ResponseWriter, r *http.Request) {
+	isForm := strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded")
+	var email string
+	if isForm {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_form"), http.StatusBadRequest)
+			return
+		}
+		email = strings.TrimSpace(r.PostFormValue("email"))
+	} else {
+		var req struct {
+			Email string `json:"email"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_request_body"))
+			return
+		}
+		email = strings.TrimSpace(req.Email)
+	}
+	if email != "" {
+		user, err := h.authService.GetUserByIdentifier(r.Context(), email)
+		if err == nil && user.EmailVerified && strings.EqualFold(user.Email, email) && h.emailService.SMTPConfigured() {
+			_ = h.emailService.SendUsernameReminder(user.Email, user.Username, requestTimestamp(r, time.Now()))
+		}
+	}
+	message := i18n.T(i18n.LangFromContext(r.Context()), "auth.username_reminder_requested")
+	if isForm {
+		data := struct {
+			tmpl.Data
+			Email   string
+			Success bool
+		}{Data: newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.forgot_username"), nil), Email: email, Success: true}
+		h.renderer.Render(w, "template/auth/username_forgot.tmpl", data)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
 }
 
 // ResetPasswordPage renders the password reset form
 func (h *PasswordHandler) ResetPasswordPage(w http.ResponseWriter, r *http.Request) {
+	setOneShotLinkHeaders(w)
 	token := chi.URLParam(r, "token")
 
 	_, _, tokenErr := h.authService.ValidatePasswordResetToken(r.Context(), token)
@@ -143,15 +196,16 @@ func (h *PasswordHandler) ResetPasswordPage(w http.ResponseWriter, r *http.Reque
 		Token        string
 		InvalidToken bool
 	}{
-		Data:         newPageData(h.cfg, r, "Set New Password", nil),
+		Data:         newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.set_new_password"), nil),
 		Token:        token,
 		InvalidToken: tokenErr != nil,
 	}
-	h.renderer.Render(w, "template/page/auth/reset.html", data)
+	h.renderer.Render(w, "template/auth/reset.tmpl", data)
 }
 
 // ResetPassword handles password reset with token (JSON and form)
 func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
+	setOneShotLinkHeaders(w)
 	ctx := r.Context()
 	token := chi.URLParam(r, "token")
 	isForm := strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded")
@@ -159,19 +213,23 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 	var password, passwordConfirm string
 	if isForm {
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "Invalid form", http.StatusBadRequest)
+			http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_form"), http.StatusBadRequest)
 			return
 		}
 		password = r.PostFormValue("password")
 		passwordConfirm = r.PostFormValue("confirm_password")
 	} else {
 		var req struct {
+			Token           string `json:"token"`
 			Password        string `json:"password"`
 			PasswordConfirm string `json:"password_confirm"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			respondError(w, http.StatusBadRequest, "Invalid request body")
+			respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_request_body"))
 			return
+		}
+		if token == "" {
+			token = req.Token
 		}
 		password = req.Password
 		passwordConfirm = req.PasswordConfirm
@@ -184,40 +242,51 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 			Token        string
 			InvalidToken bool
 		}{
-			Data:         newPageData(h.cfg, r, "Set New Password", nil),
+			Data:         newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.set_new_password"), nil),
 			Error:        msg,
 			Token:        token,
 			InvalidToken: invalidToken,
 		}
 		w.WriteHeader(http.StatusUnprocessableEntity)
-		h.renderer.Render(w, "template/page/auth/reset.html", data)
+		h.renderer.Render(w, "template/auth/reset.tmpl", data)
 	}
 
 	if password != passwordConfirm {
 		if isForm {
-			renderErr("Passwords do not match", false)
+			renderErr(i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"), false)
 			return
 		}
-		respondError(w, http.StatusBadRequest, "Passwords do not match")
+		respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"))
 		return
 	}
 	if len(password) < 8 {
 		if isForm {
-			renderErr("Password must be at least 8 characters", false)
+			renderErr(i18n.T(i18n.LangFromContext(r.Context()), "auth.password_min_length"), false)
 			return
 		}
-		respondError(w, http.StatusBadRequest, "Password must be at least 8 characters")
+		respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_min_length"))
 		return
 	}
 
-	if err := h.authService.ResetPassword(ctx, token, password); err != nil {
+	userID, _, err := h.authService.ValidatePasswordResetToken(ctx, token)
+	if err != nil {
 		if isForm {
-			renderErr("Invalid or expired reset link. Please request a new one.", true)
+			renderErr(i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_link_invalid_form"), true)
 			return
 		}
-		respondError(w, http.StatusBadRequest, "Invalid or expired reset token")
+		respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_token_invalid"))
 		return
 	}
+	if err := h.authService.ResetPassword(ctx, token, password); err != nil {
+		if isForm {
+			renderErr(i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_link_invalid_form"), true)
+			return
+		}
+		respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.reset_token_invalid"))
+		return
+	}
+	recordUserEvent(r, h.auditService, userID, "user.password_reset_completed", "user:"+strconv.FormatInt(userID, 10), "")
+	recordUserEvent(r, h.auditService, userID, "user.password_changed", "user:"+strconv.FormatInt(userID, 10), "method=reset_link")
 
 	if isForm {
 		http.Redirect(w, r, "/server/auth/login?reset=1", http.StatusSeeOther)
@@ -225,6 +294,6 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
 		"success": true,
-		"message": "Password has been reset. Please log in with your new password.",
+		"message": i18n.T(i18n.LangFromContext(r.Context()), "auth.password_reset_success"),
 	})
 }

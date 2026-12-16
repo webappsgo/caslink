@@ -1,0 +1,22 @@
+{{define "content"}}
+<div class="page-header">
+  <h1 class="page-title">{{.Title}}</h1>
+  <p>{{.Message}}</p>
+</div>
+{{if .Maintenance}}
+<section class="section-card" aria-labelledby="maintenance-diagnostics-title">
+  <h2 id="maintenance-diagnostics-title">{{t .Lang "errors.maintenance_diagnostics"}}</h2>
+  <dl class="info-list">
+    <dt>{{t .Lang "errors.maintenance_reason"}}</dt>
+    <dd>{{.Maintenance.Reason}}</dd>
+    <dt>{{t .Lang "errors.maintenance_since"}}</dt>
+    <dd>{{.Maintenance.Since}}</dd>
+    <dt>{{t .Lang "errors.maintenance_recovery"}}</dt>
+    <dd>{{if .Maintenance.Exhausted}}{{t .Lang "errors.maintenance_recovery_exhausted"}}{{else}}{{t .Lang "errors.maintenance_recovery_retrying"}}{{end}}</dd>
+    <dt>{{t .Lang "errors.maintenance_attempts"}}</dt>
+    <dd>{{.Maintenance.Attempts}}</dd>
+  </dl>
+  {{if .MissingMaintenanceContact}}<p role="alert">{{t .Lang "errors.maintenance_admin_email_missing"}}</p>{{end}}
+</section>
+{{end}}
+{{end}}

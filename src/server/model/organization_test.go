@@ -59,12 +59,12 @@ func TestUpdateOrgRequestNilVsEmptyName(t *testing.T) {
 // invite DTO, since a typo'd json tag here would silently break invites.
 func TestInviteMemberRequestFields(t *testing.T) {
 	var req InviteMemberRequest
-	payload := `{"email":"bob@example.com","role":"admin"}`
+	payload := `{"email":"bob@caslink.test","role":"admin"}`
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		t.Fatalf("json.Unmarshal failed: %v", err)
 	}
-	if req.Email != "bob@example.com" {
-		t.Errorf("got Email=%q, want %q", req.Email, "bob@example.com")
+	if req.Email != "bob@caslink.test" {
+		t.Errorf("got Email=%q, want %q", req.Email, "bob@caslink.test")
 	}
 	if req.Role != "admin" {
 		t.Errorf("got Role=%q, want %q", req.Role, "admin")

@@ -1,29 +1,43 @@
-name: caslink-dev
+name: caslink
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "1"
 
 services:
   caslink:
-    image: ghcr.io/webappsgo/caslink:latest
-    container_name: caslink-dev
-    restart: unless-stopped
+    image: ghcr.io/webappsgo/caslink:devel
+    container_name: caslink-app
+    hostname: caslink
+    restart: always
+    pull_policy: always
+    logging: *default-logging
     environment:
-      # Development: relaxed security, verbose logging, no caching
-      # Does NOT enable debug endpoints - uncomment DEBUG=true for that
-      - MODE=development
-      - TZ=America/New_York
-      # DEBUG: Uncomment to enable pprof, expvar, detailed request logging
-      # - DEBUG=true
+      DEBUG: true
+      MODE: development
+      PORT: ${CASLINK_CONTAINER_PORTS:-80}
+      TZ: ${TZ:-America/New_York}
     ports:
       # Development: accessible from all interfaces
       - "64580:80"
+      - "64443:443"
     volumes:
-      # TEMP DIR WORKFLOW: ./rootfs/ resolves to $TEMP_DIR/rootfs/
+      # TEMP DIR WORKFLOW: ./volumes/ resolves to $TEMP_DIR/volumes/
       # NEVER run from project directory - always use temp dir workflow
-      - ./rootfs/config:/config
-      - ./rootfs/data:/data
+      - ./volumes/config:/config:z
+      - ./volumes/data:/data:z
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/caslink", "--status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
     networks:
-      - caslink-dev
+      - caslink
 
 networks:
-  caslink-dev:
-    name: caslink-dev
+  caslink:
+    name: caslink
     external: false

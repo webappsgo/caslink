@@ -1,16 +1,97 @@
 package service
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
 
 	"github.com/webappsgo/caslink/src/server/store"
 )
+
+func TestReauthenticationChallengeBindsCredentialAndIsSingleUse(t *testing.T) {
+	svc, st := newWebAuthnTestService(t)
+	insertUser(t, st, "81", "reauth-owner")
+	if err := svc.saveCredential("81", "Owner key", newFakeCredential([]byte("owner-passkey"), 0), true); err != nil {
+		t.Fatal(err)
+	}
+	challengeID, options, err := svc.BeginReauthentication("81", "reauth-owner", "credential-fingerprint-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if challengeID == "" {
+		t.Fatal("reauthentication challenge has no opaque handle")
+	}
+	if string(options.Response.Challenge) == "" {
+		t.Fatal("WebAuthn options contain no challenge")
+	}
+	fingerprintHash := sha256.Sum256([]byte("credential-fingerprint-a"))
+	var purpose, bindingHash, origin, rpID string
+	var storedID string
+	if err := st.UsersDB.QueryRow(`SELECT id,purpose,binding_hash,origin,rp_id FROM webauthn_sessions WHERE user_id=?`, "81").Scan(&storedID, &purpose, &bindingHash, &origin, &rpID); err != nil {
+		t.Fatal(err)
+	}
+	if storedID != challengeID {
+		t.Fatalf("stored challenge ID = %q, want returned handle %q", storedID, challengeID)
+	}
+	if purpose != "reauthentication" || bindingHash != hex.EncodeToString(fingerprintHash[:]) || origin != "https://caslink.test" || rpID != "caslink.test" {
+		t.Fatalf("stored challenge binding = %q/%q/%q/%q", purpose, bindingHash, origin, rpID)
+	}
+	var sessionPayload []byte
+	if err := st.UsersDB.QueryRow(`SELECT session_data FROM webauthn_sessions WHERE user_id=?`, "81").Scan(&sessionPayload); err != nil {
+		t.Fatal(err)
+	}
+	var sessionData webauthn.SessionData
+	if err := json.Unmarshal(sessionPayload, &sessionData); err != nil {
+		t.Fatal(err)
+	}
+	clientData, err := json.Marshal(map[string]string{"type": "webauthn.get", "challenge": sessionData.Challenge, "origin": "https://caslink.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertion, err := json.Marshal(map[string]any{"id": "owner-passkey", "rawId": "b3duZXItcGFzc2tleQ", "type": "public-key", "response": map[string]string{
+		"clientDataJSON": base64.RawURLEncoding.EncodeToString(clientData), "authenticatorData": "AQ", "signature": "AQ",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest("POST", "/", strings.NewReader(string(assertion)))
+	if err := svc.VerifyReauthentication("81", uuid.NewString(), "credential-fingerprint-a", assertion, request); err == nil {
+		t.Fatal("assertion verified against a different challenge handle")
+	}
+	var remaining int
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM webauthn_sessions WHERE user_id=? AND purpose='reauthentication'`, "81").Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("wrong-handle verification left %d challenge rows, want 1", remaining)
+	}
+	request = httptest.NewRequest("POST", "/", strings.NewReader(string(assertion)))
+	if err := svc.VerifyReauthentication("81", challengeID, "credential-fingerprint-b", assertion, request); err == nil {
+		t.Fatal("challenge verified against a different credential fingerprint")
+	}
+	request = httptest.NewRequest("POST", "/", strings.NewReader(string(assertion)))
+	if err := svc.VerifyReauthentication("81", challengeID, "credential-fingerprint-a", assertion, request); err == nil {
+		t.Fatal("invalid assertion unexpectedly verified")
+	}
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM webauthn_sessions WHERE user_id=? AND purpose='reauthentication'`, "81").Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatalf("consumed challenge rows = %d, want 0", remaining)
+	}
+	request = httptest.NewRequest("POST", "/", strings.NewReader(string(assertion)))
+	if err := svc.VerifyReauthentication("81", challengeID, "credential-fingerprint-a", assertion, request); err == nil {
+		t.Fatal("consumed challenge was replayed")
+	}
+}
 
 // newWebAuthnTestService builds a WebAuthnService backed by a full-schema
 // in-memory store, ready for direct exercise of its DB-facing methods
@@ -20,7 +101,7 @@ func newWebAuthnTestService(t *testing.T) (*WebAuthnService, *store.Store) {
 	t.Helper()
 
 	st := newFullSchemaStore(t)
-	svc, err := NewWebAuthnService(st, "example.com", "https://example.com")
+	svc, err := NewWebAuthnService(st, "caslink.test", "https://caslink.test")
 	if err != nil {
 		t.Fatalf("NewWebAuthnService failed: %v", err)
 	}
@@ -33,7 +114,7 @@ func insertUser(t *testing.T, st *store.Store, id, username string) {
 	t.Helper()
 	_, err := st.UsersDB.Exec(
 		`INSERT INTO users (id, username, email, password_hash, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		id, username, username+"@example.com", "argon2id$dummy",
+		id, username, username+"@caslink.test", "argon2id$dummy",
 	)
 	if err != nil {
 		t.Fatalf("failed to insert test user: %v", err)
@@ -63,7 +144,7 @@ func TestSaveAndLoadCredentialRoundTrip(t *testing.T) {
 	insertUser(t, st, "1", "alice")
 
 	cred := newFakeCredential([]byte("credential-id-one"), 0)
-	if err := svc.saveCredential("1", "My Laptop", cred); err != nil {
+	if err := svc.saveCredential("1", "My Laptop", cred, true); err != nil {
 		t.Fatalf("saveCredential failed: %v", err)
 	}
 
@@ -103,6 +184,68 @@ func TestSaveAndLoadCredentialRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHasCredentials(t *testing.T) {
+	svc, st := newWebAuthnTestService(t)
+	insertUser(t, st, "27", "passkey-user")
+	has, err := svc.HasCredentials("27")
+	if err != nil || has {
+		t.Fatalf("HasCredentials before enrollment = %v,%v", has, err)
+	}
+	if err := svc.saveCredential("27", "Test passkey", newFakeCredential([]byte("test-key"), 0), true); err != nil {
+		t.Fatal(err)
+	}
+	has, err = svc.HasCredentials("27")
+	if err != nil || !has {
+		t.Fatalf("HasCredentials after enrollment = %v,%v", has, err)
+	}
+	if err := svc.saveCredential("admin:4", "Admin key", newFakeCredential([]byte("admin-key"), 0), true); err != nil {
+		t.Fatal(err)
+	}
+	has, err = svc.HasCredentials("admin:4")
+	if err != nil || !has {
+		t.Fatalf("admin HasCredentials = %v,%v", has, err)
+	}
+}
+
+func TestPendingPasskeyCannotAuthenticateUntilRecoveryConfirmation(t *testing.T) {
+	svc, _ := newWebAuthnTestService(t)
+	const userID = "admin:42"
+	credentialID, err := svc.saveCredentialWithID(userID, "New key", newFakeCredential([]byte("pending-key"), 0), false)
+	if err != nil {
+		t.Fatalf("save pending passkey: %v", err)
+	}
+	acknowledgementID, err := svc.CreatePendingAcknowledgement(userID, credentialID)
+	if err != nil {
+		t.Fatalf("create pending acknowledgement: %v", err)
+	}
+	pending, err := svc.HasPendingCredentials(userID)
+	if err != nil || !pending {
+		t.Fatalf("pending state = %v, err=%v", pending, err)
+	}
+	active, err := svc.loadCredentials(userID)
+	if err != nil || len(active) != 0 {
+		t.Fatalf("active credentials before confirmation = %d, err=%v; want 0", len(active), err)
+	}
+	credentials, err := svc.GetCredentials(userID)
+	if err != nil {
+		t.Fatalf("list active credentials before confirmation: %v", err)
+	}
+	if len(credentials) != 0 {
+		t.Fatalf("listed %d pending credentials as active", len(credentials))
+	}
+	if err := svc.ActivatePendingCredential(userID, acknowledgementID); err != nil {
+		t.Fatalf("activate after confirmation: %v", err)
+	}
+	pending, err = svc.HasPendingCredentials(userID)
+	if err != nil || pending {
+		t.Fatalf("pending state after confirmation = %v, err=%v", pending, err)
+	}
+	active, err = svc.loadCredentials(userID)
+	if err != nil || len(active) != 1 {
+		t.Fatalf("active credentials after confirmation = %d, err=%v; want 1", len(active), err)
+	}
+}
+
 // TestSaveDuplicateCredentialIDRejected verifies the credential_id UNIQUE
 // constraint actually rejects registering the same authenticator (same raw
 // credential ID) twice, even for two different users — the DB layer is the
@@ -114,12 +257,12 @@ func TestSaveDuplicateCredentialIDRejected(t *testing.T) {
 	insertUser(t, st, "2", "bob")
 
 	cred := newFakeCredential([]byte("shared-credential-id"), 0)
-	if err := svc.saveCredential("1", "Device A", cred); err != nil {
+	if err := svc.saveCredential("1", "Device A", cred, true); err != nil {
 		t.Fatalf("first saveCredential failed: %v", err)
 	}
 
 	dup := newFakeCredential([]byte("shared-credential-id"), 0)
-	if err := svc.saveCredential("2", "Device B", dup); err == nil {
+	if err := svc.saveCredential("2", "Device B", dup, true); err == nil {
 		t.Fatal("expected saveCredential to reject a duplicate credential_id, got nil error")
 	}
 }
@@ -173,7 +316,7 @@ func TestUpdateCredentialAfterLoginPersistsIncreasedSignCount(t *testing.T) {
 	insertUser(t, st, "1", "alice")
 
 	cred := newFakeCredential([]byte("cred-x"), 1)
-	if err := svc.saveCredential("1", "Phone", cred); err != nil {
+	if err := svc.saveCredential("1", "Phone", cred, true); err != nil {
 		t.Fatalf("saveCredential failed: %v", err)
 	}
 
@@ -204,10 +347,10 @@ func TestGetCredentialsScopedToUser(t *testing.T) {
 	insertUser(t, st, "1", "alice")
 	insertUser(t, st, "2", "bob")
 
-	if err := svc.saveCredential("1", "Alice Key", newFakeCredential([]byte("cred-alice"), 0)); err != nil {
+	if err := svc.saveCredential("1", "Alice Key", newFakeCredential([]byte("cred-alice"), 0), true); err != nil {
 		t.Fatalf("saveCredential (alice) failed: %v", err)
 	}
-	if err := svc.saveCredential("2", "Bob Key", newFakeCredential([]byte("cred-bob"), 0)); err != nil {
+	if err := svc.saveCredential("2", "Bob Key", newFakeCredential([]byte("cred-bob"), 0), true); err != nil {
 		t.Fatalf("saveCredential (bob) failed: %v", err)
 	}
 
@@ -236,7 +379,7 @@ func TestDeleteCredential(t *testing.T) {
 	insertUser(t, st, "1", "alice")
 	insertUser(t, st, "2", "bob")
 
-	if err := svc.saveCredential("1", "Alice Key", newFakeCredential([]byte("cred-alice"), 0)); err != nil {
+	if err := svc.saveCredential("1", "Alice Key", newFakeCredential([]byte("cred-alice"), 0), true); err != nil {
 		t.Fatalf("saveCredential failed: %v", err)
 	}
 
@@ -430,7 +573,7 @@ func TestValidateRecoveryKeyCaseInsensitiveAndInvalid(t *testing.T) {
 // (single-use, since LoadSession deletes on read), and an expired session
 // is treated as absent.
 func TestStoreAndLoadWebAuthnSession(t *testing.T) {
-	svc, _ := newWebAuthnTestService(t)
+	svc, st := newWebAuthnTestService(t)
 
 	data := &webauthn.SessionData{
 		Challenge: "test-challenge",
@@ -444,8 +587,12 @@ func TestStoreAndLoadWebAuthnSession(t *testing.T) {
 	if sessID == "" {
 		t.Fatal("expected a non-empty session ID")
 	}
+	otherNode, err := NewWebAuthnService(st, "caslink.test", "https://caslink.test")
+	if err != nil {
+		t.Fatalf("second WebAuthnService failed: %v", err)
+	}
 
-	loaded, userID, err := svc.LoadSession(sessID)
+	loaded, userID, err := otherNode.LoadSession(sessID)
 	if err != nil {
 		t.Fatalf("LoadSession failed: %v", err)
 	}
@@ -456,13 +603,46 @@ func TestStoreAndLoadWebAuthnSession(t *testing.T) {
 		t.Errorf("userID = %q, want %q", userID, "1")
 	}
 
-	// Session must be single-use: loading it again must return nothing.
+	// A consumed shared ceremony must be single-use on every node.
 	second, _, err := svc.LoadSession(sessID)
 	if err != nil {
 		t.Fatalf("second LoadSession failed: %v", err)
 	}
 	if second != nil {
 		t.Error("expected LoadSession to be single-use (nil on second call)")
+	}
+}
+
+func TestStoreSessionReplacesPriorCeremonyForAccount(t *testing.T) {
+	svc, _ := newWebAuthnTestService(t)
+	first, err := svc.StoreSession("1", &webauthn.SessionData{Challenge: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.StoreSession("1", &webauthn.SessionData{Challenge: "second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := svc.LoadSession(first); err != nil || data != nil {
+		t.Fatalf("previous ceremony remains usable: data=%+v err=%v", data, err)
+	}
+	if data, userID, err := svc.LoadSession(second); err != nil || data == nil || data.Challenge != "second" || userID != "1" {
+		t.Fatalf("new ceremony data=%+v user=%q err=%v", data, userID, err)
+	}
+}
+
+func TestDiscardPendingEnrollmentPreservesRecoveryKeysWithoutPendingPasskey(t *testing.T) {
+	svc, st := newWebAuthnTestService(t)
+	insertUser(t, st, "28", "passkey-recovery-owner")
+	if _, err := svc.GenerateRecoveryKeys("28"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DiscardPendingEnrollment("28"); err != nil {
+		t.Fatal(err)
+	}
+	count, err := svc.GetRecoveryKeyCount("28")
+	if err != nil || count != recoveryKeyCount {
+		t.Fatalf("active recovery key count=%d err=%v, want %d", count, err, recoveryKeyCount)
 	}
 }
 
@@ -485,16 +665,15 @@ func TestLoadSessionUnknownIDReturnsNil(t *testing.T) {
 // returned by LoadSession.
 func TestPruneExpiredSessions(t *testing.T) {
 	svc, _ := newWebAuthnTestService(t)
-
-	svc.sessMu.Lock()
-	svc.sessions["expired-session"] = &webauthnSessionEntry{
-		SessionData: &webauthn.SessionData{Challenge: "stale"},
-		UserID:      "1",
-		Expiry:      time.Now().Add(-time.Minute),
+	payload, err := json.Marshal(&webauthn.SessionData{Challenge: "stale"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	svc.sessMu.Unlock()
+	if _, err := svc.store.UsersDB.Exec(`INSERT INTO webauthn_sessions(id,user_id,session_data,expires_at) VALUES(?,?,?,?)`, "expired-session", "1", payload, time.Now().Add(-time.Minute).Unix()); err != nil {
+		t.Fatal(err)
+	}
 
-	// StoreSession runs pruneExpiredSessions internally before inserting.
+	// StoreSession prunes expired shared ceremony rows before inserting.
 	if _, err := svc.StoreSession("2", &webauthn.SessionData{Challenge: "fresh"}); err != nil {
 		t.Fatalf("StoreSession failed: %v", err)
 	}

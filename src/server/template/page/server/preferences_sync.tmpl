@@ -1,0 +1,35 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/server/preferences"}}">← {{t .Lang "preferences.title"}}</a></nav>
+    <h1 class="page-title">{{t .Lang "preferences.sync_title"}}</h1>
+    <p class="page-lead">{{t .Lang "preferences.sync_description"}}</p>
+  </header>
+  {{if .Imported}}<p class="alert alert-success" role="status" aria-live="polite">{{t .Lang "preferences.saved"}}</p>{{end}}
+  <section class="section-card" aria-labelledby="sync-export-url-heading">
+    <h2 id="sync-export-url-heading">{{t .Lang "preferences.export_url"}}</h2>
+    <div class="code-block">
+      <code id="sync-export-url" class="monospace-data copy-value" tabindex="0">{{.ExportURL}}</code>
+      <button type="button" class="btn copy-btn" data-js-copy aria-controls="sync-export-url" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    </div>
+  </section>
+  <section class="section-card" aria-labelledby="sync-export-code-heading">
+    <h2 id="sync-export-code-heading">{{t .Lang "preferences.export_code"}}</h2>
+    <div class="code-block">
+      <code id="sync-export-code-value" class="monospace-data copy-value" tabindex="0">{{.ExportCode}}</code>
+      <button type="button" class="btn copy-btn" data-js-copy aria-controls="sync-export-code-value" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    </div>
+  </section>
+  <section class="section-card" aria-labelledby="sync-import-heading">
+    <h2 id="sync-import-heading">{{t .Lang "preferences.import"}}</h2>
+    <form method="POST" action="{{path "/server/preferences/sync"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="sync-code">{{t .Lang "preferences.export_code"}}</label>
+        <textarea id="sync-code" name="code" class="input" rows="3" autocomplete="off"></textarea>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "preferences.import"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

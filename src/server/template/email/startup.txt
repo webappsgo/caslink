@@ -1,0 +1,12 @@
+Subject: {app_name} Started - {app_name}
+---
+SERVER STARTED
+
+Host: {hostname}
+Version: {version}
+Mode: {mode}
+Time: {timestamp}
+
+--
+{app_name}
+{app_url}

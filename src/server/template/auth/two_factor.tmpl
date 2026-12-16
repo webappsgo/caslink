@@ -1,0 +1,37 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "pages.two_factor_authentication"}}</h1>
+    <p class="page-lead">{{t .Lang "pages.six_digit_code"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="two-factor-form-title">
+    <h2 id="two-factor-form-title">{{t .Lang "common.details"}}</h2>
+    <form method="POST" action="{{path "/server/auth/2fa"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="partial_token" value="{{.PartialToken}}">
+      <div class="form-group">
+        <label for="code">{{t .Lang "pages.six_digit_code"}}</label>
+        <input class="input" type="text" id="code" name="code" maxlength="6" pattern="[0-9]{6}" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+      </div>
+      <button type="submit" class="btn btn-primary btn--block">{{t .Lang "pages.continue"}}</button>
+    </form>
+    {{if .PasskeysEnabled}}
+    <p class="mt-3"><button type="button" class="btn btn-secondary btn--block" data-passkey-login data-error-label="{{t .Lang "pages.passkey_sign_in_failed"}}" data-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}">{{t .Lang "pages.sign_in_with_passkey"}}</button></p>
+    <p class="alert alert-error" data-passkey-error role="alert" hidden></p>
+    {{end}}
+  </section>
+  <section class="section-card" aria-labelledby="recovery-form-title">
+    <h2 id="recovery-form-title">{{t .Lang "pages.recovery_keys"}}</h2>
+    <p>{{t .Lang "pages.recovery_explanation"}}</p>
+    <form method="POST" action="{{path "/server/auth/recovery/use"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="partial_token" value="{{.PartialToken}}">
+      <div class="form-group">
+        <label for="recovery_key">{{t .Lang "auth.recovery_key"}}</label>
+        <input class="input" type="text" id="recovery_key" name="recovery_key" autocomplete="one-time-code" required>
+      </div>
+      <button type="submit" class="btn btn-secondary btn--block">{{t .Lang "pages.continue"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

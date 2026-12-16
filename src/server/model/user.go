@@ -13,7 +13,16 @@ type User struct {
 	EmailVerified bool       `json:"email_verified"`
 	DisplayName   *string    `json:"display_name,omitempty"`
 	Avatar        *string    `json:"avatar,omitempty"`
+	AvatarType    string     `json:"avatar_type"`
+	AvatarURL     *string    `json:"avatar_url,omitempty"`
 	Bio           *string    `json:"bio,omitempty"`
+	Timezone      string     `json:"timezone,omitempty"`
+	Visibility    string     `json:"visibility"`
+	OrgVisibility bool       `json:"org_visibility"`
+	ShowEmail     bool       `json:"show_email"`
+	ShowActivity  bool       `json:"show_activity"`
+	ShowOrgs      bool       `json:"show_orgs"`
+	Searchable    bool       `json:"searchable"`
 	TOTPEnabled   bool       `json:"totp_enabled"`
 	CreatedAt     time.Time  `json:"created_at"`
 	LastLogin     *time.Time `json:"last_login,omitempty"`
@@ -33,7 +42,6 @@ type RegisterUserRequest struct {
 type LoginRequest struct {
 	Identifier string `json:"identifier" validate:"required"` // Username or email
 	Password   string `json:"password" validate:"required"`
-	RememberMe bool   `json:"remember_me"`
 }
 
 // Error definitions

@@ -1,0 +1,24 @@
+Subject: Recovery Key Used - {app_name}
+---
+RECOVERY KEY USED
+
+This email was sent to: {recipient_email}
+From: {app_name} ({fqdn})
+
+A recovery key was used to sign in to your account on {app_name}.
+
+Recovery keys remaining: {remaining_keys}
+
+If this was you, review your account security and generate replacement keys
+when needed:
+{security_url}
+
+If you did not use a recovery key, change your password immediately and
+review your active sessions:
+{security_url}
+
+This message never contains a recovery key.
+
+--
+{app_name}
+{app_url}

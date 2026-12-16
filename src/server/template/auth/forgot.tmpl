@@ -1,0 +1,32 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "auth.reset_password"}}</h1>
+    <p class="page-lead">{{t .Lang "pages.forgot_hint"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="auth-form-title">
+    <h2 id="auth-form-title">{{t .Lang "common.details"}}</h2>
+    {{if .Error}}
+    <div class="alert alert-error">{{.Error}}</div>
+    {{end}}
+    {{if .Success}}
+    <div class="alert alert-success">
+      {{t .Lang "pages.forgot_success"}}
+    </div>
+    {{else}}
+    <form method="POST" action="{{path "/server/auth/password/forgot"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="email">{{t .Lang "auth.email"}}</label>
+        <input class="input" type="email" id="email" name="email"
+               value="{{.Email}}" required autocomplete="email" autofocus>
+      </div>
+      <button type="submit" class="btn btn-primary btn--block">{{t .Lang "pages.password_reset_send"}}</button>
+    </form>
+    {{end}}
+    <div>
+      <a href="{{path "/server/auth/login"}}">{{t .Lang "pages.back_sign_in"}}</a>
+    </div>
+  </section>
+</div>
+{{end}}

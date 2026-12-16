@@ -1,12 +1,17 @@
 package service
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +36,32 @@ func computeTOTPCode(t *testing.T, secretB32 string, timeStep int64) string {
 	offset := hash[len(hash)-1] & 0x0F
 	truncated := binary.BigEndian.Uint32(hash[offset:offset+4]) & 0x7FFFFFFF
 	return fmt.Sprintf("%06d", truncated%1000000)
+}
+
+func TestTOTPEncryptionKeyRefreshIsConcurrentSafe(t *testing.T) {
+	service := NewTOTPService(nil, make([]byte, 32), 1)
+	var group sync.WaitGroup
+	for worker := 0; worker < 6; worker++ {
+		group.Add(1)
+		go func(worker int) {
+			defer group.Done()
+			for iteration := 0; iteration < 200; iteration++ {
+				if worker == 0 {
+					if err := service.SetEncryptionKey(bytes.Repeat([]byte{byte(iteration%255 + 1)}, 32), iteration+1); err != nil {
+						t.Errorf("SetEncryptionKey: %v", err)
+						return
+					}
+					continue
+				}
+				stored, version, err := service.encryptSecret("concurrent-secret")
+				if err != nil || stored == "" || version < 1 {
+					t.Errorf("encryptSecret() = %q, version %d, error %v", stored, version, err)
+					return
+				}
+			}
+		}(worker)
+	}
+	group.Wait()
 }
 
 // testEncryptionKey returns a real 32-byte AES-256-GCM key via the same
@@ -97,6 +128,34 @@ func TestGenerateRecoveryKeys(t *testing.T) {
 	}
 }
 
+func TestRegenerateRecoveryKeysForReplacesOldKeysOnlyForEnabledAccount(t *testing.T) {
+	svc := NewTOTPService(newFullSchemaStore(t), testEncryptionKey(t), 1)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	oldKeys, err := svc.EnableTOTPFor("user", 1, secret)
+	if err != nil {
+		t.Fatalf("EnableTOTPFor: %v", err)
+	}
+	newKeys, err := svc.RegenerateRecoveryKeysFor("user", 1)
+	if err != nil {
+		t.Fatalf("RegenerateRecoveryKeysFor: %v", err)
+	}
+	if len(newKeys) != 10 {
+		t.Fatalf("got %d replacement keys, want 10", len(newKeys))
+	}
+	if err := svc.UseRecoveryKeyFor("user", 1, oldKeys[0]); err == nil {
+		t.Fatal("old recovery key remained valid after regeneration")
+	}
+	if err := svc.UseRecoveryKeyFor("user", 1, newKeys[0]); err != nil {
+		t.Fatalf("new recovery key was not accepted: %v", err)
+	}
+	if _, err := svc.RegenerateRecoveryKeysFor("user", 2); err == nil {
+		t.Fatal("regenerated keys for an account without enabled TOTP")
+	}
+}
+
 func TestHashAndVerifyRecoveryKey(t *testing.T) {
 	svc := NewTOTPService(newFullSchemaStore(t), nil, 0)
 
@@ -105,8 +164,8 @@ func TestHashAndVerifyRecoveryKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HashRecoveryKey failed: %v", err)
 	}
-	if hash == "" {
-		t.Fatal("expected non-empty hash")
+	if len(hash) != 64 {
+		t.Fatalf("SHA-256 recovery-key hash length=%d, want 64 hex characters", len(hash))
 	}
 
 	if !svc.VerifyRecoveryKey(key, hash) {
@@ -126,12 +185,19 @@ func TestHashAndVerifyRecoveryKey(t *testing.T) {
 	if svc.VerifyRecoveryKey("wrong-key-000", hash) {
 		t.Error("VerifyRecoveryKey returned true for wrong key")
 	}
+	legacyHash, err := hashPasswordArgon2id(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.VerifyRecoveryKey(key, legacyHash) {
+		t.Error("legacy Argon2id recovery-key hash stopped verifying")
+	}
 }
 
 func TestGenerateQRCodeURL(t *testing.T) {
 	svc := NewTOTPService(newFullSchemaStore(t), nil, 0)
 
-	url := svc.GenerateQRCodeURL("JBSWY3DPEHPK3PXP", "Caslink", "user@example.com")
+	url := svc.GenerateQRCodeURL("JBSWY3DPEHPK3PXP", "Caslink", "user@caslink.test")
 
 	if !strings.HasPrefix(url, "otpauth://totp/") {
 		t.Errorf("URL %q does not have expected otpauth prefix", url)
@@ -463,5 +529,351 @@ func TestHasTOTPUnknownUser(t *testing.T) {
 
 	if svc.HasTOTP(12345) {
 		t.Error("expected HasTOTP to be false for unknown user")
+	}
+}
+
+func TestAdminTOTPSetupSecretPersistsAndEnables(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := st.UsersDB.Exec(`INSERT INTO admins(id,username,email,password_hash) VALUES(23,'totp-admin','totp-admin@example.test','hash')`); err != nil {
+		t.Fatal(err)
+	}
+	first := NewTOTPService(st, nil, 0)
+	secret, err := first.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = first.StorePendingTOTPFor("admin", 23, secret); err != nil {
+		t.Fatal(err)
+	}
+	second := NewTOTPService(st, nil, 0)
+	pending, err := second.GetPendingTOTPFor("admin", 23)
+	if err != nil || pending != secret {
+		t.Fatalf("shared pending TOTP secret = %q, err=%v", pending, err)
+	}
+	keys, err := second.EnableTOTPFor("admin", 23, secret)
+	if err != nil {
+		t.Fatalf("enable admin TOTP: %v", err)
+	}
+	if len(keys) != 10 {
+		t.Fatalf("generated %d recovery keys, want 10", len(keys))
+	}
+	var enabled bool
+	if err = st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND enabled=1)`, 23).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if !enabled {
+		t.Fatal("admin TOTP state was not enabled")
+	}
+	if err = second.DisableTOTPFor("admin", 23); err != nil {
+		t.Fatalf("disable admin TOTP: %v", err)
+	}
+	if err = st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND enabled=1)`, 23).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		t.Fatal("admin TOTP state remained enabled after disable")
+	}
+}
+
+func TestAdminTOTPActivationWaitsForRecoveryKeyAcknowledgement(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := st.UsersDB.Exec(`INSERT INTO admins(id,username,email,password_hash) VALUES(24,'mfa-admin','mfa-admin@example.test','hash')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(st, nil, 0)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.StorePendingTOTPFor("admin", 24, secret); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := svc.PrepareTOTPActivationFor("admin", 24, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 10 {
+		t.Fatalf("recovery key count=%d", len(keys))
+	}
+	acknowledgementID, err := svc.CreateTOTPActivationAcknowledgement("admin", 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var enabled bool
+	if err = st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=24 AND enabled=1)`).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		t.Fatal("TOTP activated before recovery keys were acknowledged")
+	}
+	if err = svc.ConfirmTOTPActivationByAcknowledgement("admin", 24, acknowledgementID); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=24 AND enabled=1)`).Scan(&enabled); err != nil {
+		t.Fatal(err)
+	}
+	if !enabled {
+		t.Fatal("TOTP not activated after recovery key acknowledgement")
+	}
+}
+
+func TestPendingTOTPSetupExpiresAfterFifteenMinutes(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := st.UsersDB.Exec(`INSERT INTO users(id,username,email,password_hash) VALUES(25,'pending-user','pending@example.test','hash')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(st, nil, 0)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = svc.StorePendingTOTPFor("user", 25, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.UsersDB.Exec(`UPDATE totp_secrets SET created_at=strftime('%s','now')-901 WHERE user_type='user' AND user_id=25`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.GetPendingTOTPFor("user", 25); err == nil {
+		t.Fatal("expired pending TOTP setup was returned")
+	}
+	var count int
+	if err = st.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=25`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("expired pending TOTP row count=%d, want 0", count)
+	}
+}
+
+func TestTOTPActivationAcknowledgementIsHashedBoundAndOneUse(t *testing.T) {
+	st := newFullSchemaStore(t)
+	for _, user := range []struct {
+		id       int
+		username string
+	}{
+		{31, "totp-alice"},
+		{32, "totp-bob"},
+	} {
+		if _, err := st.UsersDB.Exec(`INSERT INTO users(id,username,email,password_hash) VALUES(?,?,?,?)`, user.id, user.username, user.username+"@example.test", "hash"); err != nil {
+			t.Fatalf("insert user %d: %v", user.id, err)
+		}
+	}
+	svc := NewTOTPService(st, nil, 0)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StorePendingTOTPFor("user", 31, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PrepareTOTPActivationFor("user", 31, secret); err != nil {
+		t.Fatal(err)
+	}
+	acknowledgementID, err := svc.CreateTOTPActivationAcknowledgement("user", 31)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(acknowledgementID))
+	idHash := hex.EncodeToString(hash[:])
+	var storedHash string
+	if err := st.UsersDB.QueryRow(`SELECT id_hash FROM totp_pending_acknowledgements WHERE user_type='user' AND user_id=31`).Scan(&storedHash); err != nil {
+		t.Fatal(err)
+	}
+	if storedHash != idHash || storedHash == acknowledgementID {
+		t.Fatal("acknowledgement was not stored as its SHA-256 hash")
+	}
+	if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 32, acknowledgementID); !errors.Is(err, ErrTOTPActivationAcknowledgementInvalid) {
+		t.Fatalf("cross-user acknowledgement error = %v, want invalid", err)
+	}
+	var enabled bool
+	if err := st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=31 AND enabled=1)`).Scan(&enabled); err != nil || enabled {
+		t.Fatalf("TOTP enabled before owner acknowledgement: enabled=%t err=%v", enabled, err)
+	}
+	if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 31, acknowledgementID); err != nil {
+		t.Fatalf("owner acknowledgement: %v", err)
+	}
+	if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 31, acknowledgementID); !errors.Is(err, ErrTOTPActivationAcknowledgementInvalid) {
+		t.Fatalf("replayed acknowledgement error = %v, want invalid", err)
+	}
+	if err := st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=31 AND enabled=1)`).Scan(&enabled); err != nil || !enabled {
+		t.Fatalf("TOTP not enabled after acknowledgement: enabled=%t err=%v", enabled, err)
+	}
+}
+
+func TestExpiredTOTPActivationAcknowledgementFailsAndDiscardsSetup(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := st.UsersDB.Exec(`INSERT INTO users(id,username,email,password_hash) VALUES(33,'totp-expired','expired@example.test','hash')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(st, nil, 0)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StorePendingTOTPFor("user", 33, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PrepareTOTPActivationFor("user", 33, secret); err != nil {
+		t.Fatal(err)
+	}
+	acknowledgementID, err := svc.CreateTOTPActivationAcknowledgement("user", 33)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte(acknowledgementID))
+	idHash := hex.EncodeToString(hash[:])
+	if _, err := st.UsersDB.Exec(`UPDATE totp_pending_acknowledgements SET expires_at=? WHERE id_hash=?`, time.Now().UTC().Add(-time.Second).Unix(), idHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 33, acknowledgementID); !errors.Is(err, ErrTOTPActivationAcknowledgementExpired) {
+		t.Fatalf("expired acknowledgement error = %v, want expired", err)
+	}
+	var setupCount, ackCount int
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=33`).Scan(&setupCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_pending_acknowledgements WHERE id_hash=?`, idHash).Scan(&ackCount); err != nil {
+		t.Fatal(err)
+	}
+	if setupCount != 0 || ackCount != 0 {
+		t.Fatalf("expired pending state remains: setup=%d acknowledgement=%d", setupCount, ackCount)
+	}
+}
+
+func TestTOTPActivationAcknowledgementCannotMatchSameSecondReplacement(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired_%t", expired), func(t *testing.T) {
+			st := newFullSchemaStore(t)
+			if _, err := st.UsersDB.Exec(`INSERT INTO users(id,username,email,password_hash) VALUES(34,'totp-replaced','replaced@example.test','hash')`); err != nil {
+				t.Fatal(err)
+			}
+			svc := NewTOTPService(st, nil, 0)
+			oldSecret, err := svc.GenerateTOTPSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.StorePendingTOTPFor("user", 34, oldSecret); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.PrepareTOTPActivationFor("user", 34, oldSecret); err != nil {
+				t.Fatal(err)
+			}
+			acknowledgementID, err := svc.CreateTOTPActivationAcknowledgement("user", 34)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash := sha256.Sum256([]byte(acknowledgementID))
+			idHash := hex.EncodeToString(hash[:])
+			var oldSetupCreatedAt int64
+			if err := st.UsersDB.QueryRow(`SELECT setup_created_at FROM totp_pending_acknowledgements WHERE id_hash=?`, idHash).Scan(&oldSetupCreatedAt); err != nil {
+				t.Fatal(err)
+			}
+			if expired {
+				if _, err := st.UsersDB.Exec(`UPDATE totp_pending_acknowledgements SET expires_at=? WHERE id_hash=?`, time.Now().UTC().Add(-time.Second).Unix(), idHash); err != nil {
+					t.Fatal(err)
+				}
+			}
+			newSecret, err := svc.GenerateTOTPSecret()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.StorePendingTOTPFor("user", 34, newSecret); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.PrepareTOTPActivationFor("user", 34, newSecret); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.UsersDB.Exec(`UPDATE totp_secrets SET created_at=? WHERE user_type='user' AND user_id=34`, oldSetupCreatedAt); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 34, acknowledgementID); !errors.Is(err, ErrTOTPActivationAcknowledgementInvalid) {
+				t.Fatalf("old acknowledgement error = %v, want invalid", err)
+			}
+			var enabled bool
+			if err := st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=34 AND enabled=1)`).Scan(&enabled); err != nil || enabled {
+				t.Fatalf("replacement TOTP enabled by old acknowledgement: enabled=%t err=%v", enabled, err)
+			}
+			var storedSecret string
+			var setupCount, ackCount int
+			if err := st.UsersDB.QueryRow(`SELECT secret FROM totp_secrets WHERE user_type='user' AND user_id=34 AND enabled=0`).Scan(&storedSecret); err != nil {
+				t.Fatal(err)
+			}
+			if storedSecret != newSecret {
+				t.Fatal("replacement pending TOTP setup was changed or removed")
+			}
+			if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=34`).Scan(&setupCount); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_pending_acknowledgements WHERE id_hash=?`, idHash).Scan(&ackCount); err != nil {
+				t.Fatal(err)
+			}
+			if setupCount != 1 || ackCount != 0 {
+				t.Fatalf("replacement state counts: setup=%d acknowledgement=%d, want 1 and 0", setupCount, ackCount)
+			}
+		})
+	}
+}
+
+func TestTOTPActivationAcknowledgementBindsRecoveryKeySet(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := st.UsersDB.Exec(`INSERT INTO users(id,username,email,password_hash) VALUES(35,'totp-keys-replaced','keys-replaced@example.test','hash')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(st, nil, 0)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StorePendingTOTPFor("user", 35, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PrepareTOTPActivationFor("user", 35, secret); err != nil {
+		t.Fatal(err)
+	}
+	acknowledgementID, err := svc.CreateTOTPActivationAcknowledgement("user", 35)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PrepareTOTPActivationFor("user", 35, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 35, acknowledgementID); !errors.Is(err, ErrTOTPActivationAcknowledgementInvalid) {
+		t.Fatalf("acknowledgment after recovery-key replacement = %v, want invalid", err)
+	}
+	var enabled bool
+	if err := st.UsersDB.QueryRow(`SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=35 AND enabled=1)`).Scan(&enabled); err != nil || enabled {
+		t.Fatalf("replaced recovery set activated TOTP: enabled=%t err=%v", enabled, err)
+	}
+}
+
+func TestDiscardPendingTOTPInvalidatesPriorAcknowledgement(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := st.UsersDB.Exec(`INSERT INTO users(id,username,email,password_hash) VALUES(36,'totp-discarded','discarded@example.test','hash')`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(st, nil, 0)
+	secret, err := svc.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.StorePendingTOTPFor("user", 36, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PrepareTOTPActivationFor("user", 36, secret); err != nil {
+		t.Fatal(err)
+	}
+	acknowledgementID, err := svc.CreateTOTPActivationAcknowledgement("user", 36)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DiscardPendingTOTPFor("user", 36); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ConfirmTOTPActivationByAcknowledgement("user", 36, acknowledgementID); !errors.Is(err, ErrTOTPActivationAcknowledgementInvalid) {
+		t.Fatalf("discarded setup acknowledgment error=%v, want invalid", err)
+	}
+	var count int
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=36`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("pending TOTP rows=%d err=%v, want 0", count, err)
 	}
 }

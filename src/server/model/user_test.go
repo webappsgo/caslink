@@ -13,7 +13,7 @@ func TestUserOptionalFieldsOmittedWhenNil(t *testing.T) {
 	u := User{
 		ID:       1,
 		Username: "alice",
-		Email:    "alice@example.com",
+		Email:    "alice@caslink.test",
 	}
 
 	out, err := json.Marshal(u)
@@ -47,7 +47,7 @@ func TestUserOptionalFieldsOmittedWhenNil(t *testing.T) {
 // a json:"-" tag, this test's JSON round-trip of a populated User would
 // need to be updated deliberately rather than silently start leaking data.
 func TestUserStructHasNoPasswordField(t *testing.T) {
-	u := User{ID: 1, Username: "alice", Email: "alice@example.com"}
+	u := User{ID: 1, Username: "alice", Email: "alice@caslink.test"}
 	out, err := json.Marshal(u)
 	if err != nil {
 		t.Fatalf("json.Marshal failed: %v", err)
@@ -69,34 +69,13 @@ func TestUserStructHasNoPasswordField(t *testing.T) {
 // tags map correctly — a typo here would silently drop a required field
 // from every registration request.
 func TestRegisterUserRequestFieldMapping(t *testing.T) {
-	payload := `{"username":"alice","email":"alice@example.com","password":"hunter22"}`
+	payload := `{"username":"alice","email":"alice@caslink.test","password":"hunter22"}`
 	var req RegisterUserRequest
 	if err := json.Unmarshal([]byte(payload), &req); err != nil {
 		t.Fatalf("json.Unmarshal failed: %v", err)
 	}
-	if req.Username != "alice" || req.Email != "alice@example.com" || req.Password != "hunter22" {
+	if req.Username != "alice" || req.Email != "alice@caslink.test" || req.Password != "hunter22" {
 		t.Errorf("field mapping mismatch: %+v", req)
-	}
-}
-
-// TestLoginRequestRememberMeDefaultsFalse confirms the zero value for the
-// non-pointer RememberMe bool is false when omitted from the payload, and
-// that it's honored when explicitly set.
-func TestLoginRequestRememberMeDefaultsFalse(t *testing.T) {
-	var req LoginRequest
-	if err := json.Unmarshal([]byte(`{"identifier":"alice","password":"secret"}`), &req); err != nil {
-		t.Fatalf("json.Unmarshal failed: %v", err)
-	}
-	if req.RememberMe {
-		t.Error("expected RememberMe to default to false when omitted")
-	}
-
-	var reqTrue LoginRequest
-	if err := json.Unmarshal([]byte(`{"identifier":"alice","password":"secret","remember_me":true}`), &reqTrue); err != nil {
-		t.Fatalf("json.Unmarshal failed: %v", err)
-	}
-	if !reqTrue.RememberMe {
-		t.Error("expected RememberMe to be true when explicitly set")
 	}
 }
 

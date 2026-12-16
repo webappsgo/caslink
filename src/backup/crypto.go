@@ -3,99 +3,105 @@ package backup
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"golang.org/x/crypto/argon2"
 )
 
-// Argon2id parameters mirrored from src/server/service/password.go for
-// consistency across the codebase (OWASP-recommended).
 const (
-	argon2Time    = 1
-	argon2Memory  = 64 * 1024 // 64 MB
-	argon2Threads = 4
-	argon2KeyLen  = 32
-	saltLen       = 16
+	argon2Time       uint32 = 3
+	argon2Memory     uint32 = 64 * 1024
+	argon2Threads    uint8  = 4
+	argon2KeyLen            = 32
+	saltLen                 = 16
+	backupHeaderSize        = 55
 )
 
-// EncryptionMethod is the algorithm name recorded in manifest.json per
-// AI.md PART 22.
 const EncryptionMethod = "AES-256-GCM"
 
-// deriveKey runs password through Argon2id with the given salt, producing a
-// 256-bit AES key. The salt must be unique per backup and travels alongside
-// the ciphertext — the password itself is NEVER stored.
 func deriveKey(password string, salt []byte) []byte {
 	return argon2.IDKey([]byte(password), salt, argon2Time, argon2Memory, argon2Threads, argon2KeyLen)
 }
 
-// encryptArchive encrypts plaintext with AES-256-GCM using an Argon2id key
-// derived from password. Output framing: [salt(16)][nonce(12)][ciphertext+tag].
 func encryptArchive(plaintext []byte, password string) ([]byte, error) {
+	return encryptArchiveBase(plaintext, password, "")
+}
+
+func encryptArchiveBase(plaintext []byte, password, base string) ([]byte, error) {
+	if len(base) > 255 || strings.ContainsAny(base, "/\\") {
+		return nil, fmt.Errorf("invalid base backup name")
+	}
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
-		return nil, fmt.Errorf("backup encryption: salt generation failed: %w", err)
+		return nil, err
 	}
 	key := deriveKey(password, salt)
-
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, fmt.Errorf("backup encryption: cipher init failed: %w", err)
+		return nil, err
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, fmt.Errorf("backup encryption: gcm init failed: %w", err)
+		return nil, err
 	}
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
-		return nil, fmt.Errorf("backup encryption: nonce generation failed: %w", err)
+		return nil, err
 	}
-
-	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
-
-	out := make([]byte, 0, saltLen+len(nonce)+len(ciphertext))
-	out = append(out, salt...)
-	out = append(out, nonce...)
-	out = append(out, ciphertext...)
-	return out, nil
+	h := make([]byte, backupHeaderSize+len(base))
+	copy(h, "BKUP1")
+	copy(h[5:21], salt)
+	binary.BigEndian.PutUint32(h[21:25], argon2Memory)
+	binary.BigEndian.PutUint32(h[25:29], argon2Time)
+	binary.BigEndian.PutUint32(h[29:33], uint32(argon2Threads))
+	copy(h[33:45], nonce)
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("key-id"))
+	copy(h[45:53], []byte(hex.EncodeToString(mac.Sum(nil)[:4])))
+	binary.BigEndian.PutUint16(h[53:55], uint16(len(base)))
+	copy(h[55:], base)
+	return append(h, gcm.Seal(nil, nonce, plaintext, h)...), nil
 }
 
-// decryptArchive reverses encryptArchive. A wrong password surfaces as a GCM
-// authentication failure rather than a distinguishable error, by AEAD design.
 func decryptArchive(data []byte, password string) ([]byte, error) {
-	if len(data) < saltLen+12 {
-		return nil, fmt.Errorf("backup decryption: file too short to contain salt+nonce")
+	if len(data) < backupHeaderSize || string(data[:5]) != "BKUP1" {
+		return nil, fmt.Errorf("backup decryption: invalid header")
 	}
-	salt := data[:saltLen]
-	key := deriveKey(password, salt)
-
+	baseLen := int(binary.BigEndian.Uint16(data[53:55]))
+	if baseLen > 255 || len(data) < backupHeaderSize+baseLen+16 {
+		return nil, fmt.Errorf("backup decryption: truncated header or payload")
+	}
+	if strings.ContainsAny(string(data[55:55+baseLen]), "/\\") {
+		return nil, fmt.Errorf("backup decryption: invalid base name")
+	}
+	m := binary.BigEndian.Uint32(data[21:25])
+	t := binary.BigEndian.Uint32(data[25:29])
+	p := binary.BigEndian.Uint32(data[29:33])
+	if m < 8192 || m > 1048576 || t < 1 || t > 10 || p < 1 || p > 16 || m < 8*p {
+		return nil, fmt.Errorf("backup decryption: unsafe Argon2 parameters")
+	}
+	key := argon2.IDKey([]byte(password), data[5:21], t, m, uint8(p), argon2KeyLen)
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("key-id"))
+	if !hmac.Equal([]byte(hex.EncodeToString(mac.Sum(nil)[:4])), data[45:53]) {
+		return nil, fmt.Errorf("backup decryption: wrong password or corrupt key id")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, fmt.Errorf("backup decryption: cipher init failed: %w", err)
+		return nil, err
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, fmt.Errorf("backup decryption: gcm init failed: %w", err)
+		return nil, err
 	}
-	nonceLen := gcm.NonceSize()
-	if len(data) < saltLen+nonceLen {
-		return nil, fmt.Errorf("backup decryption: file too short to contain nonce")
-	}
-	nonce := data[saltLen : saltLen+nonceLen]
-	ciphertext := data[saltLen+nonceLen:]
-
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return nil, fmt.Errorf("backup decryption: authentication failed (wrong password or corrupt file): %w", err)
-	}
-	return plaintext, nil
+	header := data[:backupHeaderSize+baseLen]
+	return gcm.Open(nil, data[33:45], data[len(header):], header)
 }
 
-// sha256Hex returns the lowercase hex SHA-256 digest of data.
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
+func sha256Hex(data []byte) string { sum := sha256.Sum256(data); return hex.EncodeToString(sum[:]) }

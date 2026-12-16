@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -12,7 +13,7 @@ import (
 // AuthConfig holds external identity-provider configuration (OIDC, LDAP, SAML)
 // per AI.md PART 34 ("External Identity Provider Requirements"). Each protocol
 // supports multiple named providers, managed from the admin panel under
-// /server/{admin_path}/config/security/auth/*. This is the CONFIG + ADMIN
+// /server/{admin_path}/security/auth/*. This is the CONFIG + ADMIN
 // MANAGEMENT layer only; browser login flows live in a separate feature.
 type AuthConfig struct {
 	OIDC OIDCAuthConfig `yaml:"oidc"`
@@ -22,7 +23,8 @@ type AuthConfig struct {
 
 // encPrefix marks an already-encrypted secret value so EncryptSecrets never
 // double-encrypts and DecryptSecret knows the payload is ciphertext.
-const encPrefix = "enc:"
+const encPrefix = "enc:v1:"
+const legacyEncPrefix = "enc:"
 
 // secretMask is returned in place of a stored secret for API/UI output.
 const secretMask = "********"
@@ -62,6 +64,7 @@ type OIDCClaimsMapping struct {
 // OIDCProvider is a single OIDC identity provider definition.
 type OIDCProvider struct {
 	Name               string              `yaml:"name" json:"name"`
+	Enabled            *bool               `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	DisplayName        string              `yaml:"display_name" json:"display_name"`
 	Issuer             string              `yaml:"issuer" json:"issuer"`
 	ClientID           string              `yaml:"client_id" json:"client_id"`
@@ -80,9 +83,16 @@ type OIDCProvider struct {
 	DiscoveryCacheTTL      string `yaml:"discovery_cache_ttl" json:"discovery_cache_ttl"`
 	ClockSkew              string `yaml:"clock_skew" json:"clock_skew"`
 	TokenRefreshInterval   string `yaml:"token_refresh_interval" json:"token_refresh_interval"`
-	RPInitiatedLogout      bool   `yaml:"rp_initiated_logout" json:"rp_initiated_logout"`
+	RPInitiatedLogout      *bool  `yaml:"rp_initiated_logout" json:"rp_initiated_logout"`
 	BackchannelLogout      bool   `yaml:"backchannel_logout" json:"backchannel_logout"`
 	RevokeSessionsOnDelete bool   `yaml:"revoke_sessions_on_delete" json:"revoke_sessions_on_delete"`
+}
+
+// IsEnabled returns the configured value; omitted provider flags default on.
+func (p OIDCProvider) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
+
+func (p OIDCProvider) RPInitiatedLogoutEnabled() bool {
+	return p.RPInitiatedLogout == nil || *p.RPInitiatedLogout
 }
 
 // LDAPAuthConfig is the LDAP section: an enable flag plus named providers.
@@ -97,6 +107,7 @@ type LDAPAttributes struct {
 	Email    string `yaml:"email" json:"email"`
 	Name     string `yaml:"name" json:"name"`
 	Groups   string `yaml:"groups" json:"groups"`
+	UniqueID string `yaml:"unique_id" json:"unique_id"`
 }
 
 // LDAPPool sizes the connection pool for the service (bind) account.
@@ -109,6 +120,7 @@ type LDAPPool struct {
 // LDAPProvider is a single LDAP/AD directory definition.
 type LDAPProvider struct {
 	Name               string              `yaml:"name" json:"name"`
+	Enabled            *bool               `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	DisplayName        string              `yaml:"display_name" json:"display_name"`
 	Server             string              `yaml:"server" json:"server"`
 	BindDN             string              `yaml:"bind_dn" json:"bind_dn"`
@@ -140,6 +152,9 @@ type LDAPProvider struct {
 	BindFailureBackoff string   `yaml:"bind_failure_backoff" json:"bind_failure_backoff"`
 }
 
+// IsEnabled returns the configured value; omitted provider flags default on.
+func (p LDAPProvider) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
+
 // SAMLAuthConfig is the SAML section: an enable flag plus named providers.
 type SAMLAuthConfig struct {
 	Enabled   bool           `yaml:"enabled" json:"enabled"`
@@ -148,16 +163,18 @@ type SAMLAuthConfig struct {
 
 // SAMLAttributeMapping maps assertion attributes to user fields.
 type SAMLAttributeMapping struct {
-	Username string `yaml:"username" json:"username"`
-	Email    string `yaml:"email" json:"email"`
-	Name     string `yaml:"name" json:"name"`
-	Groups   string `yaml:"groups" json:"groups"`
+	Username   string `yaml:"username" json:"username"`
+	Email      string `yaml:"email" json:"email"`
+	Name       string `yaml:"name" json:"name"`
+	Groups     string `yaml:"groups" json:"groups"`
+	ExternalID string `yaml:"external_id" json:"external_id"`
 }
 
 // SAMLProvider is a single SAML 2.0 IdP definition (the app acts as SP only).
 type SAMLProvider struct {
 	Name               string               `yaml:"name" json:"name"`
 	DisplayName        string               `yaml:"display_name" json:"display_name"`
+	Enabled            *bool                `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	IDPMetadataURL     string               `yaml:"idp_metadata_url" json:"idp_metadata_url"`
 	IDPMetadataXML     string               `yaml:"idp_metadata_xml" json:"idp_metadata_xml"`
 	SPEntityID         string               `yaml:"sp_entity_id" json:"sp_entity_id"`
@@ -168,15 +185,50 @@ type SAMLProvider struct {
 	AdminGroups        []string             `yaml:"admin_groups" json:"admin_groups"`
 	RoleMapping        map[string][]string  `yaml:"role_mapping" json:"role_mapping"`
 
-	NameIDFormat     string `yaml:"nameid_format" json:"nameid_format"`
-	AutoGenerateCert bool   `yaml:"auto_generate_cert" json:"auto_generate_cert"`
-	SPCertPath       string `yaml:"sp_cert_path" json:"sp_cert_path"`
-	SPKeyPath        string `yaml:"sp_key_path" json:"sp_key_path"`
-	SPPrivateKey     string `yaml:"sp_private_key" json:"sp_private_key"`
+	NameIDFormat      string `yaml:"nameid_format" json:"nameid_format"`
+	SignRequests      *bool  `yaml:"sign_requests" json:"sign_requests"`
+	ClockSkew         string `yaml:"clock_skew" json:"clock_skew"`
+	CertExpiryDays    int    `yaml:"cert_expiry_days" json:"cert_expiry_days"`
+	AutoGenerateCert  *bool  `yaml:"auto_generate_cert" json:"auto_generate_cert,omitempty"`
+	SPCertPath        string `yaml:"sp_cert_path" json:"sp_cert_path"`
+	SPKeyPath         string `yaml:"sp_key_path" json:"sp_key_path"`
+	SPCertificate     string `yaml:"sp_certificate_pem" json:"-"`
+	SPCertificateNext string `yaml:"sp_certificate_pem_next" json:"-"`
+	SPPromoteAt       string `yaml:"sp_promote_at" json:"-"`
+	SPPrivateKey      string `yaml:"sp_private_key_pem" json:"sp_private_key_pem"`
+	SPPrivateKeyNext  string `yaml:"sp_private_key_pem_next" json:"sp_private_key_pem_next"`
 
 	SLOEnabled        bool   `yaml:"slo_enabled" json:"slo_enabled"`
 	IDPSLOURL         string `yaml:"idp_slo_url" json:"idp_slo_url"`
 	AllowIDPInitiated bool   `yaml:"allow_idp_initiated" json:"allow_idp_initiated"`
+}
+
+// ResolveSAMLProviderPath resolves operator-supplied SAML files relative to the
+// private config SSL directory. Absolute paths remain unchanged.
+func ResolveSAMLProviderPath(configDir, path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", fmt.Errorf("SAML provider file path is empty")
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path), nil
+	}
+	root := filepath.Join(configDir, "ssl")
+	resolved := filepath.Join(root, path)
+	relative, err := filepath.Rel(root, resolved)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("relative SAML provider file path must remain under %s", root)
+	}
+	return resolved, nil
+}
+
+// IsEnabled returns the configured value; omitted provider flags default on.
+func (p SAMLProvider) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
+
+// UsesAutoGeneratedCertificate applies the zero-config default while retaining
+// an explicit false value for operator-supplied certificate paths.
+func (p SAMLProvider) UsesAutoGeneratedCertificate() bool {
+	return p.AutoGenerateCert == nil || *p.AutoGenerateCert
 }
 
 // isValidProviderName reports whether name is a lowercase-safe slug.
@@ -197,6 +249,10 @@ func validateResolution(res UsernameResolution) error {
 // minimally-specified provider is valid and secure (PKCE S256, state, nonce).
 func (p *OIDCProvider) Normalize() {
 	p.Name = strings.TrimSpace(p.Name)
+	if p.RPInitiatedLogout == nil {
+		enabled := true
+		p.RPInitiatedLogout = &enabled
+	}
 	if p.UsernameResolution.Mode == "" {
 		p.UsernameResolution.Mode = "prompt_on_first_login"
 	}
@@ -234,6 +290,10 @@ func (p OIDCProvider) Validate() error {
 // Normalize fills LDAP defaults (tls_mode, tls_verify, resolution mode).
 func (p *LDAPProvider) Normalize() {
 	p.Name = strings.TrimSpace(p.Name)
+	p.Attributes.UniqueID = strings.TrimSpace(p.Attributes.UniqueID)
+	if p.Attributes.UniqueID == "" {
+		p.Attributes.UniqueID = "entryUUID"
+	}
 	if p.TLSMode == "" {
 		p.TLSMode = "starttls"
 	}
@@ -309,6 +369,20 @@ func (p *SAMLProvider) Normalize() {
 	if p.NameIDFormat == "" {
 		p.NameIDFormat = "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent"
 	}
+	if p.SignRequests == nil {
+		sign := true
+		p.SignRequests = &sign
+	}
+	if p.ClockSkew == "" {
+		p.ClockSkew = "2m"
+	}
+	if p.CertExpiryDays == 0 {
+		p.CertExpiryDays = 3650
+	}
+	if p.AutoGenerateCert == nil {
+		autoGenerate := true
+		p.AutoGenerateCert = &autoGenerate
+	}
 }
 
 // Validate enforces the SAML provider invariants from AI.md PART 34. acs_url and
@@ -322,9 +396,11 @@ func (p SAMLProvider) Validate() error {
 	if hasURL == hasXML {
 		return fmt.Errorf("saml provider %q: exactly one of idp_metadata_url or idp_metadata_xml is required", p.Name)
 	}
-	if !p.AutoGenerateCert {
-		if strings.TrimSpace(p.SPCertPath) == "" || strings.TrimSpace(p.SPKeyPath) == "" {
-			return fmt.Errorf("saml provider %q: sp_cert_path and sp_key_path are required when auto_generate_cert is false", p.Name)
+	if !p.UsesAutoGeneratedCertificate() {
+		hasPathPair := strings.TrimSpace(p.SPCertPath) != "" && strings.TrimSpace(p.SPKeyPath) != ""
+		hasInlinePair := strings.TrimSpace(p.SPCertificate) != "" && strings.TrimSpace(p.SPPrivateKey) != ""
+		if !hasPathPair && !hasInlinePair {
+			return fmt.Errorf("saml provider %q: an SP certificate and key are required when auto_generate_cert is false", p.Name)
 		}
 	}
 	return validateResolution(p.UsernameResolution)
@@ -335,6 +411,13 @@ func (p SAMLProvider) Validate() error {
 func encryptOne(key []byte, val string) (string, error) {
 	if val == "" || strings.HasPrefix(val, encPrefix) {
 		return val, nil
+	}
+	if strings.HasPrefix(val, legacyEncPrefix) {
+		plain, err := crypto.DecryptGCM(key, strings.TrimPrefix(val, legacyEncPrefix))
+		if err != nil {
+			return "", fmt.Errorf("decrypt legacy provider secret: %w", err)
+		}
+		val = string(plain)
 	}
 	enc, err := crypto.EncryptGCM(key, []byte(val))
 	if err != nil {
@@ -366,6 +449,11 @@ func (c *AuthConfig) EncryptSecrets(key []byte) error {
 			return err
 		}
 		c.SAML.Providers[i].SPPrivateKey = v
+		v, err = encryptOne(key, c.SAML.Providers[i].SPPrivateKeyNext)
+		if err != nil {
+			return err
+		}
+		c.SAML.Providers[i].SPPrivateKeyNext = v
 	}
 	return nil
 }
@@ -373,10 +461,14 @@ func (c *AuthConfig) EncryptSecrets(key []byte) error {
 // DecryptSecret reverses encryptOne for a single value. A value without the
 // enc: marker is returned unchanged (freshly-entered plaintext).
 func DecryptSecret(key []byte, val string) (string, error) {
-	if !strings.HasPrefix(val, encPrefix) {
+	prefix := encPrefix
+	if strings.HasPrefix(val, legacyEncPrefix) && !strings.HasPrefix(val, encPrefix) {
+		prefix = legacyEncPrefix
+	}
+	if !strings.HasPrefix(val, prefix) {
 		return val, nil
 	}
-	plain, err := crypto.DecryptGCM(key, strings.TrimPrefix(val, encPrefix))
+	plain, err := crypto.DecryptGCM(key, strings.TrimPrefix(val, prefix))
 	if err != nil {
 		return "", err
 	}
@@ -398,16 +490,25 @@ func (c AuthConfig) MaskedCopy() AuthConfig {
 	copy(out.OIDC.Providers, c.OIDC.Providers)
 	for i := range out.OIDC.Providers {
 		out.OIDC.Providers[i].ClientSecret = maskSecret(c.OIDC.Providers[i].ClientSecret)
+		if out.OIDC.Providers[i].Enabled == nil {
+			enabled := true
+			out.OIDC.Providers[i].Enabled = &enabled
+		}
 	}
 	out.LDAP.Providers = make([]LDAPProvider, len(c.LDAP.Providers))
 	copy(out.LDAP.Providers, c.LDAP.Providers)
 	for i := range out.LDAP.Providers {
 		out.LDAP.Providers[i].BindPassword = maskSecret(c.LDAP.Providers[i].BindPassword)
+		if out.LDAP.Providers[i].Enabled == nil {
+			enabled := true
+			out.LDAP.Providers[i].Enabled = &enabled
+		}
 	}
 	out.SAML.Providers = make([]SAMLProvider, len(c.SAML.Providers))
 	copy(out.SAML.Providers, c.SAML.Providers)
 	for i := range out.SAML.Providers {
 		out.SAML.Providers[i].SPPrivateKey = maskSecret(c.SAML.Providers[i].SPPrivateKey)
+		out.SAML.Providers[i].SPPrivateKeyNext = maskSecret(c.SAML.Providers[i].SPPrivateKeyNext)
 	}
 	return out
 }

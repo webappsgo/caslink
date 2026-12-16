@@ -5,194 +5,106 @@ import (
 	"testing"
 )
 
-// testCfg builds a representative BannerConfig for the render tests below.
-func testCfg() BannerConfig {
-	return BannerConfig{
-		AppName:    "caslink",
-		Version:    "1.2.3",
-		CommitID:   "abc1234",
-		BuildDate:  "2026-07-30T00:00:00Z",
-		Mode:       "production",
-		ServerURL:  "https://example.test",
-		AdminURL:   "https://example.test/server/admin",
-		SetupToken: "setup_tok_xyz",
-		Debug:      false,
+type countingStringWriter struct {
+	calls int
+	value string
+}
+
+func (writer *countingStringWriter) WriteString(value string) (int, error) {
+	writer.calls++
+	writer.value = value
+	return len(value), nil
+}
+
+func sampleBanner() Banner {
+	return Banner{
+		Groups: [][]Line{
+			{{Plain: "caslink · 1.2.3", Fancy: "🚀 caslink · 📦 1.2.3"}},
+			{{Icon: "🔒", Plain: "Running in mode: production"}},
+			{{Icon: "📡", Plain: "Listening on https://example.test"}},
+		},
+		Micro: "caslink https://example.test",
+		After: []string{"Admin token (shown once): adm_example"},
 	}
 }
 
-// TestPrintFullContainsAllFields verifies the full (>=80 col) banner includes
-// every populated config field and the ASCII logo — this is the richest
-// variant and must not silently drop fields.
-func TestPrintFullContainsAllFields(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	printFull(&buf, cfg)
-	out := buf.String()
-
-	for _, want := range []string{
-		asciiLogo,
-		cfg.AppName,
-		cfg.Version,
-		cfg.CommitID,
-		cfg.BuildDate,
-		cfg.Mode,
-		cfg.ServerURL,
-		cfg.AdminURL,
-		cfg.SetupToken,
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("printFull output missing %q\nfull output:\n%s", want, out)
-		}
+func TestRenderSelectsResponsiveLayouts(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "")
+	banner := sampleBanner()
+	tests := []struct {
+		name     string
+		width    int
+		terminal bool
+		emoji    bool
+		want     []string
+		unwant   []string
+	}{
+		{name: "micro", width: 39, terminal: true, emoji: true, want: []string{"caslink https://example.test", "Admin token"}, unwant: []string{"Running in mode", "🚀"}},
+		{name: "medium", width: 50, terminal: true, emoji: true, want: []string{"caslink · 1.2.3", "Running in mode", "Admin token"}, unwant: []string{"🚀", "╭"}},
+		{name: "large", width: 70, terminal: true, emoji: true, want: []string{"🚀 caslink", "🔒 Running in mode", "Admin token"}, unwant: []string{"╭"}},
+		{name: "plain service output", width: 120, terminal: false, emoji: true, want: []string{"caslink · 1.2.3", "Running in mode", "Listening on", "Admin token"}, unwant: []string{"🚀", "╭"}},
+		{name: "emoji disabled", width: 120, terminal: true, emoji: false, want: []string{"caslink · 1.2.3", "Listening on"}, unwant: []string{"🚀", "╭"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := render(banner, test.width, test.terminal, test.emoji)
+			for _, want := range test.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("render() missing %q in %q", want, got)
+				}
+			}
+			for _, unwanted := range test.unwant {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("render() unexpectedly contains %q in %q", unwanted, got)
+				}
+			}
+		})
 	}
 }
 
-// TestPrintFullOmitsUnknownCommitAndBuildDate verifies the documented
-// suppression of placeholder "unknown" values so a dev build doesn't print
-// a misleading literal "unknown" line.
-func TestPrintFullOmitsUnknownCommitAndBuildDate(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	cfg.CommitID = "unknown"
-	cfg.BuildDate = "unknown"
-	printFull(&buf, cfg)
-	out := buf.String()
-
-	if strings.Contains(out, "Commit:") {
-		t.Error("printFull should omit the Commit line when CommitID is \"unknown\"")
+func TestRenderBoxSeparatesGroupsAndFallsBackWhenTooWide(t *testing.T) {
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "")
+	banner := sampleBanner()
+	boxed := render(banner, 120, true, true)
+	if !strings.Contains(boxed, "╭") || !strings.Contains(boxed, "├") || !strings.Contains(boxed, "╰") {
+		t.Fatalf("wide layout is not grouped in a box: %q", boxed)
 	}
-	if strings.Contains(out, "Built:") {
-		t.Error("printFull should omit the Built line when BuildDate is \"unknown\"")
+	if strings.Index(boxed, "Admin token") < strings.Index(boxed, "╰") {
+		t.Fatalf("after-lines were included in the box: %q", boxed)
 	}
-}
-
-// TestPrintFullOmitsEmptyOptionalFields verifies empty optional fields
-// (AdminURL, SetupToken, ServerURL) don't leave stray labels in the output —
-// relevant for the CLI client banner, which has no AdminURL.
-func TestPrintFullOmitsEmptyOptionalFields(t *testing.T) {
-	var buf strings.Builder
-	cfg := BannerConfig{AppName: "caslink-cli", Version: "1.0.0", Mode: "production"}
-	printFull(&buf, cfg)
-	out := buf.String()
-
-	for _, unwanted := range []string{"Admin URL:", "Server URL:", "SETUP TOKEN", "Debug:"} {
-		if strings.Contains(out, unwanted) {
-			t.Errorf("printFull output unexpectedly contains %q for empty-field config:\n%s", unwanted, out)
-		}
+	banner.Groups[2][0].Plain += " " + strings.Repeat("long-url", 10)
+	banner.Groups[2][0].Icon = "📡"
+	fallback := render(banner, 80, true, true)
+	if strings.Contains(fallback, "╭") || !strings.Contains(fallback, "🚀 caslink") {
+		t.Fatalf("oversized boxed line did not fall back to large layout: %q", fallback)
 	}
 }
 
-// TestPrintFullShowsDebugFlag verifies Debug:true renders the debug line,
-// and that it's absent when false.
-func TestPrintFullShowsDebugFlag(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	cfg.Debug = true
-	printFull(&buf, cfg)
-	if !strings.Contains(buf.String(), "Debug:") {
-		t.Error("printFull with Debug=true must include a Debug: line")
+func TestRenderNoColorAndDumbTerminalUsePlainLines(t *testing.T) {
+	banner := sampleBanner()
+	t.Setenv("TERM", "xterm")
+	t.Setenv("NO_COLOR", "1")
+	noColor := render(banner, 120, true, true)
+	if strings.Contains(noColor, "🚀") || strings.Contains(noColor, "╭") || !strings.Contains(noColor, "Listening on") {
+		t.Fatalf("NO_COLOR output = %q", noColor)
 	}
-
-	buf.Reset()
-	cfg.Debug = false
-	printFull(&buf, cfg)
-	if strings.Contains(buf.String(), "Debug:") {
-		t.Error("printFull with Debug=false must not include a Debug: line")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "dumb")
+	dumb := render(banner, 120, true, true)
+	if strings.Contains(dumb, "🚀") || strings.Contains(dumb, "╭") || !strings.Contains(dumb, "Listening on") {
+		t.Fatalf("TERM=dumb output = %q", dumb)
 	}
 }
 
-// TestPrintCompactContainsCoreFields verifies the compact (60-79 col)
-// variant keeps version, mode, URL, and setup token but drops the ASCII art.
-func TestPrintCompactContainsCoreFields(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	printCompact(&buf, cfg)
-	out := buf.String()
-
-	if strings.Contains(out, asciiLogo) {
-		t.Error("printCompact must not include the full ASCII logo")
+func TestPrintWritesWholeBannerOnce(t *testing.T) {
+	writer := &countingStringWriter{}
+	printTo(writer, sampleBanner())
+	if writer.calls != 1 {
+		t.Fatalf("WriteString calls = %d, want 1", writer.calls)
 	}
-	for _, want := range []string{cfg.Version, cfg.Mode, cfg.ServerURL, cfg.SetupToken} {
-		if !strings.Contains(out, want) {
-			t.Errorf("printCompact output missing %q\noutput:\n%s", want, out)
-		}
-	}
-}
-
-// TestPrintMinimalContainsVersionAndMode verifies the minimal (40-59 col)
-// variant is a single summary line plus optional token line.
-func TestPrintMinimalContainsVersionAndMode(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	printMinimal(&buf, cfg)
-	out := buf.String()
-
-	if !strings.Contains(out, cfg.Version) || !strings.Contains(out, cfg.Mode) {
-		t.Errorf("printMinimal output missing version/mode: %q", out)
-	}
-	if !strings.Contains(out, cfg.SetupToken) {
-		t.Errorf("printMinimal output missing setup token: %q", out)
-	}
-	if strings.Contains(out, cfg.ServerURL) {
-		t.Error("printMinimal must not include the full server URL (too verbose for 40-59 cols)")
-	}
-}
-
-// TestPrintMinimalOmitsTokenWhenEmpty verifies no stray "token:" line appears
-// once setup is complete (SetupToken == "").
-func TestPrintMinimalOmitsTokenWhenEmpty(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	cfg.SetupToken = ""
-	printMinimal(&buf, cfg)
-	if strings.Contains(buf.String(), "token:") {
-		t.Error("printMinimal must omit the token line when SetupToken is empty")
-	}
-}
-
-// TestPrintMicroContainsOnlyVersion verifies the micro (<40 col) variant is
-// reduced to the bare minimum — no ASCII, no mode, no token, no URLs — since
-// anything more would overflow the terminal width.
-func TestPrintMicroContainsOnlyVersion(t *testing.T) {
-	var buf strings.Builder
-	cfg := testCfg()
-	printMicro(&buf, cfg)
-	out := buf.String()
-
-	if !strings.Contains(out, cfg.Version) {
-		t.Errorf("printMicro output missing version: %q", out)
-	}
-	for _, unwanted := range []string{cfg.Mode, cfg.SetupToken, cfg.ServerURL, cfg.AdminURL, asciiLogo} {
-		if unwanted != "" && strings.Contains(out, unwanted) {
-			t.Errorf("printMicro output unexpectedly contains %q: %q", unwanted, out)
-		}
-	}
-}
-
-// TestPrintStartupBannerNilWriterDefaultsToStdout verifies passing a nil
-// io.Writer doesn't panic (it falls back to os.Stdout per the doc comment).
-// We can't easily capture os.Stdout output here without redirecting the
-// process-wide fd, so this test only asserts the call completes safely.
-func TestPrintStartupBannerNilWriterDefaultsToStdout(t *testing.T) {
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("PrintStartupBanner(nil, cfg) panicked: %v", r)
-		}
-	}()
-	PrintStartupBanner(nil, testCfg())
-}
-
-// TestPrintStartupBannerEmptyConfig is a boundary test: an entirely zero
-// BannerConfig must render without panicking and must still show something
-// for Version (even if empty) rather than crash on nil map/slice access.
-func TestPrintStartupBannerEmptyConfig(t *testing.T) {
-	var buf strings.Builder
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("PrintStartupBanner with zero-value config panicked: %v", r)
-		}
-	}()
-	PrintStartupBanner(&buf, BannerConfig{})
-	if buf.Len() == 0 {
-		t.Fatal("PrintStartupBanner with zero-value config produced no output at all")
+	if !strings.Contains(writer.value, "Admin token (shown once)") {
+		t.Fatalf("single write omitted after-line disclosure: %q", writer.value)
 	}
 }

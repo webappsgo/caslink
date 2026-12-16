@@ -1,4 +1,4 @@
-# nginx proxy address - http://172.17.0.1:64580
+# nginx proxy address - http://172.17.0.1:${CASLINK_HTTP_PORT:-64580}
 
 name: caslink
 
@@ -18,14 +18,16 @@ services:
     pull_policy: always
     logging: *default-logging
     environment:
-      PORT: 80
+      # Set CASLINK_CONTAINER_PORTS=80,443 and configure TLS in server.yml to enable HTTPS.
+      PORT: ${CASLINK_CONTAINER_PORTS:-80}
       TZ: ${TZ:-America/New_York}
       CONTAINER_NAME: caslink-app
+      CACHE_URL: valkey://caslink-cache:6379
       HOSTNAME: ${BASE_HOST_NAME:-$HOSTNAME}
       # DOMAIN (optional - auto-detects from reverse proxy headers)
       # DOMAIN: myapp.com,www.myapp.com
       # SMTP (optional - autodetects if not set)
-      # SMTP_HOST: smtp.example.com
+      # SMTP_HOST: smtp.caslink.test
       # SMTP_PORT: 587
       # SMTP_USERNAME: user
       # SMTP_PASSWORD: pass
@@ -33,13 +35,34 @@ services:
       - ./volumes/config:/config:z
       - ./volumes/data:/data:z
     ports:
-      - "172.17.0.1:64580:80"
+      - "172.17.0.1:${CASLINK_HTTP_PORT:-64580}:80"
+      - "172.17.0.1:${CASLINK_HTTPS_PORT:-64443}:443"
     healthcheck:
       test: ["CMD", "/usr/local/bin/caslink", "--status"]
       interval: 10s
       timeout: 5s
       retries: 3
       start_period: 90s
+    depends_on:
+      caslink-cache:
+        condition: service_healthy
+    networks:
+      - caslink
+
+  caslink-cache:
+    image: valkey/valkey:alpine
+    container_name: caslink-cache
+    restart: always
+    pull_policy: always
+    logging: *default-logging
+    volumes:
+      - ./volumes/data/db/valkey:/data:z
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     networks:
       - caslink
 

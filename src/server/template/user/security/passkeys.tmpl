@@ -1,0 +1,73 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/security"}}">{{t .Lang "pages.back_security"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.passkeys"}}</h1><p>{{t .Lang "pages.passkeys_help"}}</p></header>
+
+  <section class="section-card mb-4" aria-labelledby="{{if .Credentials}}passkeys-list-title{{else}}add-passkey-title{{end}}">
+    {{if .Credentials}}
+    <div class="mb-4">
+      <h2 id="passkeys-list-title">{{t .Lang "pages.registered_passkeys"}}</h2>
+      <ul class="hub-list mb-3" id="passkey-list">
+        {{range .Credentials}}
+        <li class="hub-item cluster gap-2">
+          <div>
+            <span>{{.Name}}</span>
+            <span class="text-muted">{{t $.Lang "pages.added"}} {{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</span>
+            {{if .LastUsed}}
+            <span class="text-muted">· {{t $.Lang "pages.last_used"}} {{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .LastUsed}}</span>
+            {{end}}
+          </div>
+          <form method="POST" action="{{path "/users/security/passkeys"}}" data-confirm="{{t $.Lang "pages.remove_passkey"}}">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="action" value="delete">
+            <input type="hidden" name="credential_id" value="{{.ID}}">
+            <button type="submit" class="btn btn-sm btn-danger">{{t $.Lang "pages.remove"}}</button>
+          </form>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+    {{end}}
+
+    <div id="register-section" data-confirm-url="{{path .BaseURL "/users/security/recovery-keys/ack"}}" data-csrf-token="{{.CSRFToken}}" data-passkey-default-name="{{t .Lang "pages.passkey_default_name"}}" data-passkey-waiting-label="{{t .Lang "pages.passkey_waiting"}}" data-passkey-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}" data-passkey-success-label="{{t .Lang "pages.passkey_registered"}}" data-passkey-failure-label="{{t .Lang "pages.passkey_register_failed"}}" data-passkey-register-label="{{t .Lang "pages.register_passkey"}}" data-confirm-error-label="{{t .Lang "pages.recovery_confirmation_failed"}}">
+      <h2 id="add-passkey-title">{{t .Lang "pages.add_passkey"}}</h2>
+      <p class="text-muted mb-3">
+        {{t .Lang "pages.passkey_name_help"}}
+      </p>
+      <div class="form-group mb-3">
+        <label for="passkey-name" class="form-group-label">{{t .Lang "pages.passkey_name"}}</label>
+        <input type="text" id="passkey-name" class="input" placeholder="{{t .Lang "pages.passkeys"}}" maxlength="64" value="{{t .Lang "pages.passkeys"}}">
+      </div>
+      <div class="form-group mb-3">
+        <label for="passkey-current-password" class="form-group-label">{{t .Lang "pages.current_password"}}</label>
+        <input type="password" id="passkey-current-password" class="input" autocomplete="current-password" required>
+      </div>
+      <button type="button" id="register-btn" class="btn btn-primary">
+        {{t .Lang "pages.register_passkey"}}
+      </button>
+      <div id="register-status" class="alert alert-info mt-3" role="status" hidden></div>
+      <div id="passkey-recovery-keys" class="mt-3" hidden>
+        <h3>{{t .Lang "pages.your_recovery_keys"}}</h3>
+        <p>{{t .Lang "pages.save_keys_securely"}}</p>
+        <pre tabindex="0" class="break-anywhere" id="passkey-recovery-values"></pre>
+        <div class="form-actions">
+          <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="passkey-recovery-values">{{t .Lang "pages.download_txt"}}</button>
+          <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="passkey-recovery-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+        </div>
+        <label class="check"><input type="checkbox" id="passkey-recovery-confirm"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label>
+        <button type="button" class="btn btn-primary" id="passkey-activate" disabled>{{t .Lang "pages.confirm_passkey_activation"}}</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="section-card" aria-labelledby="passkey-about-title">
+    <h2 id="passkey-about-title">{{t .Lang "pages.passkey_about"}}</h2>
+    <ul class="text-muted mt-2 stack-4">
+      <li>{{t .Lang "pages.passkey_store"}}</li>
+      <li>{{t .Lang "pages.passkey_phishing"}}</li>
+      <li>{{t .Lang "pages.passkey_each"}}</li>
+      <li>{{t .Lang "pages.passkey_recover"}}</li>
+    </ul>
+  </section>
+</div>
+{{end}}

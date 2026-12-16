@@ -1,0 +1,62 @@
+{{define "identity-fields"}}
+<div class="form-group"><label>{{t .Lang "users.data_requests.password_prompt"}}<input class="input" type="password" name="password" autocomplete="current-password" required></label></div>
+<div class="form-group"><label>{{t .Lang "users.data_requests.second_factor"}}<select class="input" name="second_factor_type"><option value="">{{t .Lang "users.data_requests.no_second_factor"}}</option><option value="totp">{{t .Lang "users.data_requests.totp"}}</option><option value="recovery_key">{{t .Lang "users.data_requests.recovery_factor"}}</option></select></label></div>
+<div class="form-group"><label>{{t .Lang "users.data_requests.proof"}}<input class="input" type="password" name="second_factor_proof" autocomplete="one-time-code"></label></div>
+{{end}}
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "users.data_requests.title"}}</h1></header>
+  <p>{{t .Lang "users.data_requests.summary"}}</p>
+  {{if .Flash}}<div class="alert alert-success" role="status">{{.Flash.Message}}</div>{{end}}
+  {{if .Capability}}
+  <section class="section-card mb-4" aria-labelledby="deletion-capability-title">
+    <h2 id="deletion-capability-title">{{t .Lang "users.data_requests.capability_title"}}</h2>
+    <p>{{t .Lang "users.data_requests.capability_help"}}</p>
+    <pre tabindex="0"><code>{{.Capability}}</code></pre>
+  </section>
+  {{end}}
+  <section class="section-card mb-4" aria-labelledby="data-export-title">
+    <h2 id="data-export-title">{{t .Lang "users.data_requests.export"}}</h2>
+    <form method="POST" action="{{path "/users/data/export"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      {{template "identity-fields" .}}
+      <button type="submit" class="btn btn-primary">{{t .Lang "users.data_requests.export"}}</button>
+    </form>
+  </section>
+  <section class="section-card mb-4" aria-labelledby="data-delete-title">
+    <h2 id="data-delete-title">{{t .Lang "users.data_requests.deletion"}}</h2>
+    <p>{{t .Lang "users.data_requests.cooling_period"}}</p>
+    <form method="POST" action="{{path "/users/data/delete"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      {{template "identity-fields" .}}
+      <div class="form-group"><label class="check"><input type="checkbox" name="confirm" required><span class="check-box"></span><span class="check-label">{{t .Lang "users.data_requests.confirm_delete"}}</span></label></div>
+      <button type="submit" class="btn btn-danger">{{t .Lang "users.data_requests.deletion"}}</button>
+    </form>
+  </section>
+  <section class="section-card" aria-labelledby="data-request-history">
+    <h2 id="data-request-history">{{t .Lang "admin.compliance_dashboard.data_requests"}}</h2>
+    {{if .Requests}}
+    <div class="table-wrapper"><table class="data-table">
+      <thead><tr><th scope="col">{{t .Lang "common.details"}}</th><th scope="col">{{t .Lang "admin.compliance_dashboard.request_status"}}</th><th scope="col">{{t .Lang "pages.created"}}</th><th scope="col">{{t .Lang "common.actions"}}</th></tr></thead>
+      <tbody>{{range .Requests}}
+        <tr>
+          <td>{{if eq .Kind "export"}}{{t $.Lang "users.data_requests.export"}}{{else}}{{t $.Lang "users.data_requests.deletion"}}{{end}}<br><code>{{.ID}}</code></td>
+          <td>{{.StatusLabel}}</td><td>{{.CreatedAt}}</td><td>
+            {{if and (eq .Kind "export") (eq .Status "ready")}}<a class="btn btn-secondary btn-sm" href="{{path "/users/data/export/" .ID}}">{{t $.Lang "common.download"}}</a>{{end}}
+            {{if eq .Kind "deletion"}}<a class="btn btn-secondary btn-sm" href="{{path "/users/data/requests/" .ID "/status"}}">{{t $.Lang "users.data_requests.status_page"}}</a>{{end}}
+            {{if and (eq .Kind "deletion") (eq .Status "queued")}}
+            <form method="POST" action="{{path "/users/data/delete/" .ID "/cancel"}}">
+              <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+              {{template "identity-fields" $}}
+              <button type="submit" class="btn btn-secondary btn-sm">{{t $.Lang "users.data_requests.cancel_deletion"}}</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+      {{end}}</tbody>
+    </table></div>
+    {{else}}<p class="text-muted">{{t .Lang "users.data_requests.no_requests"}}</p>{{end}}
+  </section>
+</div>
+{{end}}

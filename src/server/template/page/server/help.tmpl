@@ -1,0 +1,54 @@
+{{define "content"}}
+<div class="container container-md">
+  <article>
+    <header class="page-header mb-4">
+      <h1 class="page-title">{{t .Lang "pages.help_documentation"}}</h1>
+      <p class="page-lead">{{tf .Lang "pages.help_intro" "app_name" .AppName}}</p>
+    </header>
+
+    <section class="section-card help-content" aria-labelledby="help-content-heading">
+      <h2 id="help-content-heading">{{t .Lang "help.title"}}</h2>
+      {{.ContentHTML}}
+    </section>
+
+    <section class="section-card install-card" id="install" aria-labelledby="install-heading">
+      <h2 id="install-heading">{{t .Lang "pwa.install"}}</h2>
+      <p>{{t .Lang "pwa.install_why"}}</p>
+      <p>{{t .Lang "pwa.install_limits"}}</p>
+      <h3>{{t .Lang "pwa.install_how"}}</h3>
+      <ul>
+        <li>{{t .Lang "pwa.install_chrome_edge"}}</li>
+        <li>{{t .Lang "pwa.install_safari_ios"}}</li>
+        <li>{{t .Lang "pwa.install_safari_macos"}}</li>
+        <li>{{t .Lang "pwa.install_firefox_android"}}</li>
+        <li>{{t .Lang "pwa.install_firefox_desktop"}}</li>
+      </ul>
+      <button type="button" class="btn btn-primary" data-install-action hidden>{{t .Lang "pwa.install"}}</button>
+    </section>
+
+    {{if .TorEnabled}}
+    <section class="section-card" aria-labelledby="help-tor-access">
+      <h2 id="help-tor-access">{{t .Lang "pages.tor_onion_access"}}</h2>
+      <p>{{t .Lang "pages.tor_reachable"}}</p>
+      <div class="code-block break-anywhere onion-address"><pre tabindex="0"><code>http://{{.TorAddress}}</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="http://{{.TorAddress}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <p class="text-muted"><a href="https://www.torproject.org/download/" target="_blank" rel="noopener noreferrer">{{t .Lang "help.download_tor"}}</a> {{t .Lang "pages.tor_proxy_hint"}}</p>
+    </section>
+    {{end}}
+
+    {{if .I2PEnabled}}
+    <section class="section-card" aria-labelledby="help-i2p-access">
+      <h2 id="help-i2p-access">{{t .Lang "help.i2p_access"}}</h2>
+      <p>{{t .Lang "help.i2p_reachable"}}</p>
+      <div class="code-block break-anywhere"><a href="http://{{.I2PAddress}}">http://{{.I2PAddress}}</a><button class="btn copy-btn" type="button" data-js-copy data-copy="http://{{.I2PAddress}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+    </section>
+    {{end}}
+
+    <section class="section-card" aria-labelledby="more-help">
+      <h2 id="more-help">{{t .Lang "help.more_help"}}</h2>
+      <ul class="hub-list">
+        {{range .Pages}}<li class="hub-item"><a class="hub-link" href="{{path .Path}}"><span class="hub-title">{{.Title}}</span><span class="hub-desc">{{.Description}}</span></a></li>{{end}}
+      </ul>
+    </section>
+  </article>
+</div>
+{{end}}

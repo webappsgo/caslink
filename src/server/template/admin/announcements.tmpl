@@ -1,0 +1,22 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "announcements.title"}}</h1><p class="page-lead">{{t .Lang "announcements.description"}}</p></header>
+{{if .Message}}<p class="alert {{if eq .Message (t .Lang "announcements.invalid")}}alert-error{{else}}alert-success{{end}}" role="status">{{.Message}}</p>{{end}}
+<form method="post" action="{{path .BasePath "/announcements"}}">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<section class="section-card" aria-labelledby="announcement-settings"><h2 id="announcement-settings">{{t .Lang "announcements.settings"}}</h2>
+<label for="announcements-enabled">{{t .Lang "announcements.enabled"}}</label><select id="announcements-enabled" name="enabled" class="input"><option value="true" {{if .Config.Enabled}}selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false" {{if not .Config.Enabled}}selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+</section>
+<section class="section-card" aria-labelledby="announcement-list"><h2 id="announcement-list">{{t .Lang "announcements.list"}}</h2>
+{{range .Messages}}<fieldset><legend>{{.ID}}</legend>
+<label>{{t $.Lang "announcements.id"}} <input class="input" name="id" required maxlength="64" value="{{.ID}}"></label>
+<label>{{t $.Lang "announcements.type"}} <select class="input" name="type"><option value="info" {{if eq .Type "info"}}selected{{end}}>{{t $.Lang "announcements.type_info"}}</option><option value="warning" {{if eq .Type "warning"}}selected{{end}}>{{t $.Lang "announcements.type_warning"}}</option><option value="error" {{if eq .Type "error"}}selected{{end}}>{{t $.Lang "announcements.type_error"}}</option><option value="success" {{if eq .Type "success"}}selected{{end}}>{{t $.Lang "announcements.type_success"}}</option></select></label>
+<label>{{t $.Lang "announcements.title_label"}} <input class="input" name="title" required maxlength="200" value="{{.Title}}"></label>
+<label>{{t $.Lang "announcements.message"}} <textarea class="input" name="message" required maxlength="10000" rows="4">{{.Message}}</textarea></label>
+<label>{{t $.Lang "announcements.start"}} <input class="input" name="start" type="datetime-local" value="{{.StartInput}}"></label>
+<label>{{t $.Lang "announcements.end"}} <input class="input" name="end" type="datetime-local" value="{{.EndInput}}"></label>
+<label>{{t $.Lang "announcements.dismissible"}} <select class="input" name="dismissible"><option value="true" {{if .Dismissible}}selected{{end}}>{{t .Lang "common.yes"}}</option><option value="false" {{if not .Dismissible}}selected{{end}}>{{t .Lang "common.no"}}</option></select></label>
+<button class="btn btn-danger" type="submit" name="action" value="delete:{{.ID}}">{{t $.Lang "announcements.delete"}}</button>
+</fieldset>{{else}}<p>{{t .Lang "announcements.empty"}}</p>{{end}}
+<button class="btn btn-secondary" type="submit" name="action" value="add">{{t .Lang "announcements.add"}}</button>
+</section><button class="btn btn-primary" type="submit">{{t .Lang "common.save"}}</button></form>
+{{end}}

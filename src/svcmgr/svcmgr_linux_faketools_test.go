@@ -5,6 +5,7 @@ package svcmgr
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -28,6 +29,29 @@ func writeFakeBin(t *testing.T, dir, name, body string) {
 func prependPATH(t *testing.T, dir string) {
 	t.Helper()
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func enableFakeSystemdRuntime(t *testing.T) {
+	t.Helper()
+	runtimeDir := filepath.Join(t.TempDir(), "systemd")
+	if err := os.Mkdir(runtimeDir, 0o755); err != nil {
+		t.Fatalf("create fake systemd runtime: %v", err)
+	}
+	previous := systemdRuntimePath
+	systemdRuntimePath = runtimeDir
+	t.Cleanup(func() { systemdRuntimePath = previous })
+}
+
+func enableFakeRunitRuntime(t *testing.T) {
+	t.Helper()
+	serviceDir := t.TempDir()
+	target := t.TempDir()
+	if err := os.Symlink(target, filepath.Join(serviceDir, "caslink")); err != nil {
+		t.Fatalf("create fake runit service: %v", err)
+	}
+	previous := runitServiceDir
+	runitServiceDir = serviceDir
+	t.Cleanup(func() { runitServiceDir = previous })
 }
 
 const fakeSystemctlOK = `#!/bin/sh
@@ -70,6 +94,7 @@ esac
 // "systemd" when a working systemctl is first on PATH — the only realistic
 // way to exercise this branch in a container that has no real systemd.
 func TestDetectInitSystem_FakeSystemd(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlOK)
 	prependPATH(t, dir)
@@ -85,6 +110,7 @@ func TestDetectInitSystem_FakeSystemd(t *testing.T) {
 // else on PATH looks like openrc/runit/sysvinit in this container — falls
 // all the way through to "unknown".
 func TestDetectInitSystem_BrokenSystemctlFallsThrough(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlBrokenVersion)
 	prependPATH(t, dir)
@@ -97,6 +123,7 @@ func TestDetectInitSystem_BrokenSystemctlFallsThrough(t *testing.T) {
 // TestDetectInitSystem_FakeRunit proves detectInitSystem() returns "runit"
 // when `sv` is on PATH and no systemctl/openrc/init.d is present.
 func TestDetectInitSystem_FakeRunit(t *testing.T) {
+	enableFakeRunitRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "sv", fakeSvOK)
 	prependPATH(t, dir)
@@ -110,6 +137,7 @@ func TestDetectInitSystem_FakeRunit(t *testing.T) {
 // when systemctl is-active succeeds, verifying the trimmed stdout is
 // returned verbatim.
 func TestCheckStatus_Systemd_Active(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlOK)
 	prependPATH(t, dir)
@@ -124,6 +152,7 @@ func TestCheckStatus_Systemd_Active(t *testing.T) {
 // function must fall through to the default "unknown" return rather than
 // panicking or returning stale/fabricated data.
 func TestCheckStatus_Systemd_IsActiveFails(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlFailIsActive)
 	prependPATH(t, dir)
@@ -135,6 +164,7 @@ func TestCheckStatus_Systemd_IsActiveFails(t *testing.T) {
 
 // TestCheckStatus_Runit exercises the "runit" case of checkStatus.
 func TestCheckStatus_Runit(t *testing.T) {
+	enableFakeRunitRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "sv", fakeSvOK)
 	prependPATH(t, dir)
@@ -147,6 +177,7 @@ func TestCheckStatus_Runit(t *testing.T) {
 // TestDisable_Systemd_Success exercises disable()'s "systemd" case end to
 // end (stop then disable) when both commands succeed.
 func TestDisable_Systemd_Success(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlOK)
 	prependPATH(t, dir)
@@ -160,6 +191,7 @@ func TestDisable_Systemd_Success(t *testing.T) {
 // `systemctl disable` even though the preceding `systemctl stop` succeeded —
 // stop's error is intentionally swallowed (best-effort) but disable's is not.
 func TestDisable_Systemd_DisableFails(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlFailDisable)
 	prependPATH(t, dir)
@@ -171,6 +203,7 @@ func TestDisable_Systemd_DisableFails(t *testing.T) {
 
 // TestDisable_Runit_Success exercises disable()'s "runit" case (sv down).
 func TestDisable_Runit_Success(t *testing.T) {
+	enableFakeRunitRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "sv", fakeSvOK)
 	prependPATH(t, dir)
@@ -184,6 +217,7 @@ func TestDisable_Runit_Success(t *testing.T) {
 // startSvc/stopSvc/restartSvc/reloadSvc when the underlying systemctl calls
 // all succeed.
 func TestStartStopRestartReload_Systemd_Success(t *testing.T) {
+	enableFakeSystemdRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "systemctl", fakeSystemctlOK)
 	prependPATH(t, dir)
@@ -207,6 +241,7 @@ func TestStartStopRestartReload_Systemd_Success(t *testing.T) {
 // (no dedicated "runit" case, so it calls restartSvc), the same code path
 // again through reloadSvc.
 func TestRestartReload_Runit_Success(t *testing.T) {
+	enableFakeRunitRuntime(t)
 	dir := t.TempDir()
 	writeFakeBin(t, dir, "sv", fakeSvOK)
 	prependPATH(t, dir)
@@ -311,5 +346,144 @@ func TestUninstall_ConfirmedRemovesDirsAndPidFile(t *testing.T) {
 	}
 	if _, statErr := os.Stat(pidFile); !os.IsNotExist(statErr) {
 		t.Errorf("pidFile %s still exists after confirmed Uninstall()", pidFile)
+	}
+}
+
+func TestCreateServiceGroupUsesBusyBoxWhenShadowToolsAreAbsent(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(t.TempDir(), "addgroup.args")
+	writeFakeBin(t, dir, "addgroup", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ACCOUNT_ARGS\"\n")
+	t.Setenv("PATH", dir)
+	t.Setenv("ACCOUNT_ARGS", record)
+
+	group, err := createServiceGroup("899", false)
+	if err != nil {
+		t.Fatalf("createServiceGroup() error = %v", err)
+	}
+	if group != "caslink" {
+		t.Fatalf("createServiceGroup() group = %q, want caslink", group)
+	}
+	got, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("read fake addgroup arguments: %v", err)
+	}
+	if string(got) != "-S\n-g\n899\ncaslink\n" {
+		t.Fatalf("addgroup arguments = %q", got)
+	}
+}
+
+func TestCreateServiceAccountUsesBusyBoxWhenShadowToolsAreAbsent(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(t.TempDir(), "adduser.args")
+	dataDir := filepath.Join(t.TempDir(), "service-data")
+	writeFakeBin(t, dir, "adduser", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ACCOUNT_ARGS\"\n")
+	t.Setenv("PATH", dir)
+	t.Setenv("ACCOUNT_ARGS", record)
+
+	if err := createServiceAccount("899", "caslink", dataDir); err != nil {
+		t.Fatalf("createServiceAccount() error = %v", err)
+	}
+	got, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("read fake adduser arguments: %v", err)
+	}
+	want := "-S\n-D\n-H\n-u\n899\n-G\ncaslink\n-h\n" + dataDir + "\n-s\n/sbin/nologin\n-g\ncaslink service account\ncaslink\n"
+	if string(got) != want {
+		t.Fatalf("adduser arguments = %q, want %q", got, want)
+	}
+}
+
+func TestCreateServiceGroupUsesExistingNamedGroup(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	group, err := createServiceGroup("899", true)
+	if err != nil {
+		t.Fatalf("createServiceGroup(existing) error = %v", err)
+	}
+	if group != "caslink" {
+		t.Fatalf("createServiceGroup(existing) = %q, want caslink", group)
+	}
+}
+
+func TestCreateServiceAccountsPreferShadowUtilities(t *testing.T) {
+	dir := t.TempDir()
+	groupArgs := filepath.Join(t.TempDir(), "groupadd.args")
+	userArgs := filepath.Join(t.TempDir(), "useradd.args")
+	writeFakeBin(t, dir, "groupadd", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GROUP_ARGS\"\n")
+	writeFakeBin(t, dir, "useradd", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$USER_ARGS\"\n")
+	t.Setenv("PATH", dir)
+	t.Setenv("GROUP_ARGS", groupArgs)
+	t.Setenv("USER_ARGS", userArgs)
+
+	group, err := createServiceGroup("899", false)
+	if err != nil || group != "899" {
+		t.Fatalf("createServiceGroup() = %q, %v; want numeric gid", group, err)
+	}
+	if err := createServiceAccount("899", group, "/var/lib/webappsgo/caslink"); err != nil {
+		t.Fatalf("createServiceAccount() error = %v", err)
+	}
+	gotGroup, err := os.ReadFile(groupArgs)
+	if err != nil {
+		t.Fatalf("read fake groupadd arguments: %v", err)
+	}
+	if string(gotGroup) != "--system\n--gid\n899\ncaslink\n" {
+		t.Fatalf("groupadd arguments = %q", gotGroup)
+	}
+	gotUser, err := os.ReadFile(userArgs)
+	if err != nil {
+		t.Fatalf("read fake useradd arguments: %v", err)
+	}
+	if !strings.Contains(string(gotUser), "--shell\n/sbin/nologin\n") || !strings.HasSuffix(string(gotUser), "caslink\n") {
+		t.Fatalf("useradd arguments = %q", gotUser)
+	}
+}
+
+func TestCreateServiceAccountReportsMissingPlatformTools(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	err := createServiceAccount("899", "caslink", "/var/lib/webappsgo/caslink")
+	if err == nil || !strings.Contains(err.Error(), "neither useradd nor adduser") {
+		t.Fatalf("createServiceAccount() error = %v, want missing-tools error", err)
+	}
+}
+
+func TestS6ServiceActionsUseDetectedScanDirectory(t *testing.T) {
+	binDir := t.TempDir()
+	scanDir := t.TempDir()
+	serviceRoot := t.TempDir()
+	procRoot := t.TempDir()
+	oldSystemdRuntime := systemdRuntimePath
+	systemdRuntimePath = filepath.Join(t.TempDir(), "systemd-unavailable")
+	oldRunit, oldServiceRoot, oldFallback, oldProc := runitServiceDir, s6ServiceRoot, s6FallbackScanDir, s6ProcRoot
+	runitServiceDir, s6ServiceRoot, s6FallbackScanDir, s6ProcRoot = filepath.Join(t.TempDir(), "runit-unavailable"), serviceRoot, scanDir, procRoot
+	t.Cleanup(func() {
+		systemdRuntimePath = oldSystemdRuntime
+		runitServiceDir, s6ServiceRoot, s6FallbackScanDir, s6ProcRoot = oldRunit, oldServiceRoot, oldFallback, oldProc
+	})
+	for _, tool := range []string{"s6-svscan", "s6-svstat", "s6-svscanctl", "s6-svc"} {
+		writeFakeBin(t, binDir, tool, "#!/bin/sh\ncase \"$1\" in --version) echo s6;; esac\nexit 0\n")
+	}
+	prependPATH(t, binDir)
+	if got := detectInitSystem(); got != "s6" {
+		t.Fatalf("detectInitSystem() = %q, want s6", got)
+	}
+	link := filepath.Join(scanDir, "caslink")
+	if err := os.Symlink(filepath.Join(serviceRoot, "caslink"), link); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkStatus("caslink"); got != "" {
+		t.Fatalf("checkStatus(s6) = %q, want trimmed empty output", got)
+	}
+	for _, action := range []struct {
+		name string
+		call func(string) error
+	}{{"start", startSvc}, {"stop", stopSvc}, {"restart", restartSvc}} {
+		if err := action.call("caslink"); err != nil {
+			t.Errorf("%s s6 service: %v", action.name, err)
+		}
+	}
+	if err := disable("caslink"); err != nil {
+		t.Fatalf("disable s6 service: %v", err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("s6 service link remains after disable (stat error %v)", err)
 	}
 }

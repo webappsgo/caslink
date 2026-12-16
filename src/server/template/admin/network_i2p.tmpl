@@ -1,0 +1,30 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.i2p.title"}}</h1><p class="page-lead">{{t .Lang "admin.i2p.description"}}</p></header>
+<section class="section-card" aria-labelledby="i2p-status-heading">
+  <h2 id="i2p-status-heading">{{t .Lang "admin.i2p.status"}}</h2>
+  <dl class="info-list">
+    <div><dt class="info-label">{{t .Lang "admin.i2p.state"}}</dt><dd class="info-value">{{t .Lang (printf "admin.i2p.state_%s" .Status.State)}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.i2p.provider"}}</dt><dd class="info-value">{{.Status.Provider}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.i2p.binary_path"}}</dt><dd class="info-value break-anywhere">{{.Status.BinaryPath}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.i2p.sam_address"}}</dt><dd class="info-value break-anywhere">{{.Status.SAMAddress}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.i2p.address"}}</dt><dd class="info-value break-anywhere"><code>{{.Status.EepsiteAddress}}</code></dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.i2p.uptime"}}</dt><dd class="info-value">{{duration .Lang .Status.UptimeSeconds}}</dd></div>
+  </dl>
+</section>
+<section class="section-card" aria-labelledby="i2p-settings-heading"><h2 id="i2p-settings-heading">{{t .Lang "common.details"}}</h2>
+<form method="post" action="{{path .BasePath "/network/i2p"}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <fieldset><legend>{{t .Lang "admin.i2p.settings"}}</legend>
+    <label for="i2p-enabled">{{t .Lang "admin.i2p.enabled"}}</label>
+    <select id="i2p-enabled" name="enabled" class="input"><option value="true"{{if .Config.Enabled}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.Enabled}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="i2p-expose">{{t .Lang "admin.i2p.expose"}}</label>
+    <select id="i2p-expose" name="expose" class="input"><option value="true"{{if .Config.Expose}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.Expose}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="i2p-binary">{{t .Lang "admin.i2p.binary"}}</label><input id="i2p-binary" name="binary" value="{{.Config.Binary}}" autocomplete="off" class="input">
+    <label for="i2p-sam-address">{{t .Lang "admin.i2p.sam_address_label"}}</label><input id="i2p-sam-address" name="sam_address" value="{{.Config.SAMAddress}}" aria-describedby="i2p-sam-address-help" class="input"><p id="i2p-sam-address-help" class="form-group-help text-muted">{{t .Lang "admin.i2p.sam_address_help"}}</p>
+  </fieldset>
+  {{range $field, $message := .Errors}}<p class="form-group-error" role="alert"><strong>{{t $.Lang (printf "admin.i2p.field_%s" $field)}}:</strong> {{$message}}</p>{{end}}
+  <button class="btn btn-primary" type="submit">{{t .Lang "admin.i2p.save"}}</button>
+</form></section>
+<form method="post" action="{{path .BasePath "/network/i2p/restart"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-primary" type="submit">{{t .Lang "admin.i2p.restart"}}</button></form>
+<form method="post" action="{{path .BasePath "/network/i2p/regenerate"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><label for="i2p-confirm-regenerate">{{t .Lang "admin.i2p.confirm_regenerate"}}</label><input id="i2p-confirm-regenerate" name="confirm" required class="input"><button class="btn btn-primary" type="submit">{{t .Lang "admin.i2p.regenerate"}}</button></form>
+{{end}}

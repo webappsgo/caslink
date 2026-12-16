@@ -50,7 +50,7 @@ func (s *AnalyticsService) GetURLStats(ctx context.Context, shortCode string) (*
 
 	// Resolve short_code → url_id
 	var urlID int64
-	err := s.store.ServerDB.QueryRowContext(ctx,
+	err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT id FROM urls WHERE short_code = ?`, shortCode,
 	).Scan(&urlID)
 	if err == sql.ErrNoRows {
@@ -63,7 +63,7 @@ func (s *AnalyticsService) GetURLStats(ctx context.Context, shortCode string) (*
 	stats := &URLStats{ShortCode: shortCode}
 
 	// Total clicks and unique IPs
-	err = s.store.ServerDB.QueryRowContext(ctx,
+	err = s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*), COUNT(DISTINCT ip_hash) FROM clicks WHERE url_id = ?`, urlID,
 	).Scan(&stats.TotalClicks, &stats.UniqueIPs)
 	if err != nil {
@@ -71,28 +71,28 @@ func (s *AnalyticsService) GetURLStats(ctx context.Context, shortCode string) (*
 	}
 
 	// Last 24 h
-	if err := s.store.ServerDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM clicks WHERE url_id = ? AND clicked_at >= datetime('now', '-1 day')`, urlID,
 	).Scan(&stats.Last24h); err != nil {
 		return nil, fmt.Errorf("failed to query last-24h clicks: %w", err)
 	}
 
 	// Last 7 d
-	if err := s.store.ServerDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM clicks WHERE url_id = ? AND clicked_at >= datetime('now', '-7 days')`, urlID,
 	).Scan(&stats.Last7d); err != nil {
 		return nil, fmt.Errorf("failed to query last-7d clicks: %w", err)
 	}
 
 	// Last 30 d
-	if err := s.store.ServerDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM clicks WHERE url_id = ? AND clicked_at >= datetime('now', '-30 days')`, urlID,
 	).Scan(&stats.Last30d); err != nil {
 		return nil, fmt.Errorf("failed to query last-30d clicks: %w", err)
 	}
 
 	// Top referrers (top 10)
-	refRows, err := s.store.ServerDB.QueryContext(ctx,
+	refRows, err := s.store.UsersDB.QueryContext(ctx,
 		`SELECT COALESCE(referrer, ''), COUNT(*) AS cnt
 		 FROM clicks WHERE url_id = ?
 		 GROUP BY referrer ORDER BY cnt DESC LIMIT 10`, urlID,
@@ -100,7 +100,7 @@ func (s *AnalyticsService) GetURLStats(ctx context.Context, shortCode string) (*
 	if err != nil {
 		return nil, fmt.Errorf("failed to query top referrers: %w", err)
 	}
-	defer refRows.Close()
+	defer func() { _ = refRows.Close() }()
 	for refRows.Next() {
 		var rs RefererSummary
 		if err := refRows.Scan(&rs.Referer, &rs.Clicks); err != nil {
@@ -113,7 +113,7 @@ func (s *AnalyticsService) GetURLStats(ctx context.Context, shortCode string) (*
 	}
 
 	// Daily clicks — last 30 days
-	dailyRows, err := s.store.ServerDB.QueryContext(ctx,
+	dailyRows, err := s.store.UsersDB.QueryContext(ctx,
 		`SELECT strftime('%Y-%m-%d', clicked_at) AS day, COUNT(*) AS cnt
 		 FROM clicks
 		 WHERE url_id = ? AND clicked_at >= datetime('now', '-30 days')
@@ -122,7 +122,7 @@ func (s *AnalyticsService) GetURLStats(ctx context.Context, shortCode string) (*
 	if err != nil {
 		return nil, fmt.Errorf("failed to query daily clicks: %w", err)
 	}
-	defer dailyRows.Close()
+	defer func() { _ = dailyRows.Close() }()
 	for dailyRows.Next() {
 		var cs ClickSummary
 		if err := dailyRows.Scan(&cs.Date, &cs.Clicks); err != nil {
@@ -145,7 +145,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	stats := &URLStats{ShortCode: ""}
 
 	// Total clicks and unique IPs across all URLs for this user
-	err := s.store.ServerDB.QueryRowContext(ctx,
+	err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*), COUNT(DISTINCT c.ip_hash)
 		 FROM clicks c
 		 JOIN urls u ON u.id = c.url_id
@@ -156,7 +156,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	}
 
 	// Last 24 h
-	if err := s.store.ServerDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM clicks c
 		 JOIN urls u ON u.id = c.url_id
 		 WHERE u.user_id = ? AND c.clicked_at >= datetime('now', '-1 day')`, userID,
@@ -165,7 +165,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	}
 
 	// Last 7 d
-	if err := s.store.ServerDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM clicks c
 		 JOIN urls u ON u.id = c.url_id
 		 WHERE u.user_id = ? AND c.clicked_at >= datetime('now', '-7 days')`, userID,
@@ -174,7 +174,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	}
 
 	// Last 30 d
-	if err := s.store.ServerDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM clicks c
 		 JOIN urls u ON u.id = c.url_id
 		 WHERE u.user_id = ? AND c.clicked_at >= datetime('now', '-30 days')`, userID,
@@ -183,7 +183,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	}
 
 	// Top referrers (top 10)
-	refRows, err := s.store.ServerDB.QueryContext(ctx,
+	refRows, err := s.store.UsersDB.QueryContext(ctx,
 		`SELECT COALESCE(c.referrer, ''), COUNT(*) AS cnt
 		 FROM clicks c
 		 JOIN urls u ON u.id = c.url_id
@@ -193,7 +193,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	if err != nil {
 		return nil, fmt.Errorf("failed to query top referrers: %w", err)
 	}
-	defer refRows.Close()
+	defer func() { _ = refRows.Close() }()
 	for refRows.Next() {
 		var rs RefererSummary
 		if err := refRows.Scan(&rs.Referer, &rs.Clicks); err != nil {
@@ -206,7 +206,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	}
 
 	// Daily clicks — last 30 days
-	dailyRows, err := s.store.ServerDB.QueryContext(ctx,
+	dailyRows, err := s.store.UsersDB.QueryContext(ctx,
 		`SELECT strftime('%Y-%m-%d', c.clicked_at) AS day, COUNT(*) AS cnt
 		 FROM clicks c
 		 JOIN urls u ON u.id = c.url_id
@@ -216,7 +216,7 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 	if err != nil {
 		return nil, fmt.Errorf("failed to query daily clicks: %w", err)
 	}
-	defer dailyRows.Close()
+	defer func() { _ = dailyRows.Close() }()
 	for dailyRows.Next() {
 		var cs ClickSummary
 		if err := dailyRows.Scan(&cs.Date, &cs.Clicks); err != nil {
@@ -228,5 +228,24 @@ func (s *AnalyticsService) GetUserStats(ctx context.Context, userID int64) (*URL
 		return nil, fmt.Errorf("daily-clicks iteration error: %w", err)
 	}
 
+	return stats, nil
+}
+
+// GetOrgStats returns aggregate click statistics across all URLs owned by an
+// organization.
+func (s *AnalyticsService) GetOrgStats(ctx context.Context, orgID int64) (*URLStats, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	stats := &URLStats{}
+	err := s.store.UsersDB.QueryRowContext(ctx,
+		`SELECT COUNT(*), COUNT(DISTINCT c.ip_hash)
+		 FROM clicks c
+		 JOIN urls u ON u.id = c.url_id
+		 WHERE u.org_id = ?`, orgID,
+	).Scan(&stats.TotalClicks, &stats.UniqueIPs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query organization click statistics: %w", err)
+	}
 	return stats, nil
 }

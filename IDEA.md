@@ -30,13 +30,14 @@ custom_domains:   true
 - **Click analytics**: per-click recording of timestamp, referrer, user-agent, device type, country and city via GeoIP; real-time dashboard per link; aggregate reports across owned links; bot exclusion configurable
 - **QR codes**: on-demand generation for any short link in PNG, SVG, or PDF; customizable color, logo overlay, error correction level, and quiet zone
 - **Bulk operations**: import links from CSV or JSON; export owned links to CSV or JSON
-- **Multi-user accounts**: public registration (operator-configurable); Argon2id password hashing; TOTP 2FA (RFC 6238, QR setup, 10 single-use recovery codes); Passkeys/WebAuthn; "remember this device" (30-day cookie); OAuth2/OIDC social login (Google, GitHub, etc.)
+- **Multi-user accounts**: public registration (operator-configurable); Argon2id password hashing; TOTP 2FA (RFC 6238, QR setup, 10 single-use recovery codes); Passkeys/WebAuthn; "remember this device" (30-day cookie); OIDC, LDAP, and SAML identity providers with first-login account confirmation
 - **Organizations**: up to 5 orgs per user (configurable); roles: owner, admin, member; org-scoped API tokens; ownership transfer; audit log for all permission and link changes
 - **Custom domains**: up to 5 per user, 20 per org (configurable); DNS TXT verification with exponential-backoff retry; automatic SSL via Let's Encrypt (HTTP-01, DNS-01); apex and subdomain support
 - **Admin panel**: server-wide configuration, user and org moderation, domain management, scheduler status, manual backup trigger, system health, admin self-service MFA, lockout and IP-block controls — see PART 17
 - **Security disclosure**: encrypted vulnerability-report intake, managed OpenPGP key publication, researcher status tracking, and an audited admin review workflow
 - **Notifications**: operator-configured email and signed webhook delivery for server, security, and scheduled-task events
-- **I2P**: optional server-hosted eepsite using an app-managed i2pd provider or an external SAM bridge
+- **Network privacy**: automatic Tor hidden-service support when Tor is available, optional I2P eepsites, and configurable trusted proxies and IP allow/block lists
+- **Browser privacy**: optional Global Privacy Control and Do Not Track handling, plus configurable site-data clearing after security-sensitive actions
 - **Installable web app**: progressive-enhancement PWA with offline access limited to static assets and public information pages
 - **Billing** (optional, operator opt-in): subscription plans with monthly/yearly pricing; Stripe, Paddle, PayPal, or Manual provider; invoicing, dunning, usage tracking; disabled by default
 - **Federation** (optional): peer instances exchange signed URL announcements; paginated pull sync with since/until range; discovery via `/.well-known/caslink`; disabled by default

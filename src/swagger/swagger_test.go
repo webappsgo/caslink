@@ -6,7 +6,388 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/server/routecontract"
 )
+
+func TestOperationsShareStableIDsAndExcludeCredentials(t *testing.T) {
+	router := chi.NewRouter()
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Get("/urls/{code}", func(http.ResponseWriter, *http.Request) {})
+		api.Patch("/urls/{code}", func(http.ResponseWriter, *http.Request) {})
+		api.Get("/users/tokens", func(http.ResponseWriter, *http.Request) {})
+		api.Post("/server/administration/config", func(http.ResponseWriter, *http.Request) {})
+	})
+	operations := Operations(router, "/api/v1", "administration")
+	if len(operations) != 3 {
+		t.Fatalf("got %d operations, want three non-credential API operations: %+v", len(operations), operations)
+	}
+	for _, operation := range operations {
+		if operation.ID == "getUrlsCode" {
+			return
+		}
+	}
+	t.Fatalf("stable camelCase operation ID getUrlsCode missing: %#v", operations)
+}
+
+func TestUserTokenCreateOpenAPISchemaDocumentsCanonicalScopes(t *testing.T) {
+	schema := operationInputSchema(http.MethodPost, "/users/tokens")
+	properties, ok := schema["properties"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("properties type = %T", schema["properties"])
+	}
+	scope, ok := properties["scope"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("scope schema type = %T", properties["scope"])
+	}
+	if scope["default"] != "global" {
+		t.Errorf("scope default = %v, want global", scope["default"])
+	}
+	enum, ok := scope["enum"].([]string)
+	if !ok || strings.Join(enum, ",") != "global,read-write,read" {
+		t.Errorf("scope enum = %#v, want global, read-write, read", scope["enum"])
+	}
+	required, ok := schema["required"].([]string)
+	if !ok || len(required) != 1 || required[0] != "name" {
+		t.Errorf("required = %#v, want only name", schema["required"])
+	}
+	spec := generateOpenAPISpec("dev", "/api/v1")
+	AddOperations(spec, []Operation{{Method: http.MethodPost, Path: "/users/tokens", InputSchema: schema}})
+	paths, _ := spec["paths"].(map[string]interface{})
+	path, _ := paths["/users/tokens"].(map[string]interface{})
+	post, _ := path["post"].(map[string]interface{})
+	if post["requestBody"] == nil {
+		t.Fatal("OpenAPI POST /users/tokens has no request body")
+	}
+	getSchema := operationInputSchema(http.MethodGet, "/users/tokens")
+	getProperties, _ := getSchema["properties"].(map[string]interface{})
+	if _, exists := getProperties["scope"]; exists {
+		t.Error("GET /users/tokens unexpectedly exposes token creation inputs")
+	}
+}
+
+func TestNativeLDAPOpenAPISchemasDescribeCredentialAndExchangeBodies(t *testing.T) {
+	login := operationInputSchema(http.MethodPost, "/server/auth/ldap/{provider}")
+	loginProperties, _ := login["properties"].(map[string]interface{})
+	loginRequired, _ := login["required"].([]string)
+	if loginProperties["username"] == nil || loginProperties["password"] == nil || strings.Join(loginRequired, ",") != "username,password" {
+		t.Fatalf("LDAP credential login schema = %#v", login)
+	}
+	exchange := operationInputSchema(http.MethodPost, "/server/auth/ldap/{provider}/exchange")
+	exchangeProperties, _ := exchange["properties"].(map[string]interface{})
+	exchangeRequired, _ := exchange["required"].([]string)
+	requestID, _ := exchangeProperties["request_id"].(map[string]interface{})
+	if requestID["minLength"] != 43 || requestID["maxLength"] != 43 || exchangeProperties["code"] == nil || strings.Join(exchangeRequired, ",") != "request_id" {
+		t.Fatalf("LDAP exchange schema = %#v", exchange)
+	}
+}
+
+func TestDiscoveryOperationsIncludesAuthAndTokensButExcludesAdmin(t *testing.T) {
+	router := chi.NewRouter()
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Post("/server/auth/login", func(http.ResponseWriter, *http.Request) {})
+		api.Post("/users/tokens", func(http.ResponseWriter, *http.Request) {})
+		api.Get("/server/administration/settings", func(http.ResponseWriter, *http.Request) {})
+		api.Get("/server/mcp", func(http.ResponseWriter, *http.Request) {})
+	})
+	operations := DiscoveryOperations(router, "/api/v1", "administration")
+	if len(operations) != 2 {
+		t.Fatalf("got %d discovery operations, want login and token creation: %+v", len(operations), operations)
+	}
+	for _, operation := range operations {
+		if operation.Path == "/server/administration/settings" || operation.Path == "/server/mcp" {
+			t.Errorf("internal operation leaked into discovery: %+v", operation)
+		}
+	}
+}
+
+func TestRegistryMetadataFeedsOpenAPIAndDiscovery(t *testing.T) {
+	registry := routecontract.NewRegistry(routecontract.Options{APIVersion: "v1", AdminPath: "admin"}, nil)
+	router := routecontract.WrapRouter(chi.NewRouter(), registry)
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Get("/urls", func(http.ResponseWriter, *http.Request) {})
+		api.Get("/server/admin/settings", func(http.ResponseWriter, *http.Request) {})
+	})
+
+	openAPI := OpenAPIOperations(router, "/api/v1", "admin")
+	if len(openAPI) != 2 {
+		t.Fatalf("OpenAPIOperations = %#v, want listed GET and HEAD routes", openAPI)
+	}
+	discovery := DiscoveryOperations(router, "/api/v1", "admin")
+	if len(discovery) != 1 || discovery[0].Path != "/urls" {
+		t.Fatalf("DiscoveryOperations = %#v, want only the listed public route", discovery)
+	}
+	if discovery[0].Method != http.MethodGet {
+		t.Fatalf("DiscoveryOperations method = %q, want GET without duplicate HEAD tools", discovery[0].Method)
+	}
+	openAPIMethods := make(map[string]bool, len(openAPI))
+	for _, operation := range openAPI {
+		openAPIMethods[operation.Method] = true
+	}
+	if !openAPIMethods[http.MethodGet] || !openAPIMethods[http.MethodHead] {
+		t.Fatalf("OpenAPI methods = %#v, want GET and HEAD", openAPIMethods)
+	}
+	for _, operation := range openAPI {
+		if operation.ID == "" || operation.Summary == "" || operation.Auth == "" {
+			t.Errorf("registry metadata missing from operation: %#v", operation)
+		}
+	}
+}
+
+func TestOIDCBackchannelLogoutIsListedInOpenAPIOnlyWhenEnabled(t *testing.T) {
+	registry := routecontract.NewRegistry(routecontract.Options{APIVersion: "v1", AdminPath: "administration"}, nil)
+	router := routecontract.WrapRouter(chi.NewRouter(), registry)
+	router.Post("/server/auth/oidc/{provider}/backchannel-logout", func(http.ResponseWriter, *http.Request) {})
+
+	configWithLogout := config.DefaultConfig()
+	configWithLogout.Server.Auth.OIDC.Enabled = true
+	configWithLogout.Server.Auth.OIDC.Providers = []config.OIDCProvider{{Name: "corp", BackchannelLogout: true}}
+	response := httptest.NewRecorder()
+	SpecHandlerWithRoutes("dev", "/api/v1", "administration", router, configWithLogout)(response, httptest.NewRequest(http.MethodGet, "/api/swagger", nil))
+	var enabledSpec struct {
+		Paths map[string]map[string]map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &enabledSpec); err != nil {
+		t.Fatal(err)
+	}
+	path := "/server/auth/oidc/{provider}/backchannel-logout"
+	operation, ok := enabledSpec.Paths[path]["post"]
+	if !ok {
+		t.Fatal("enabled OIDC back-channel route is missing from OpenAPI")
+	}
+	if operation["x-mounted-when"] != "OIDC provider {provider} has backchannel_logout: true" {
+		t.Fatalf("x-mounted-when = %v", operation["x-mounted-when"])
+	}
+
+	disabled := config.DefaultConfig()
+	response = httptest.NewRecorder()
+	SpecHandlerWithRoutes("dev", "/api/v1", "administration", router, disabled)(response, httptest.NewRequest(http.MethodGet, "/api/swagger", nil))
+	var disabledSpec struct {
+		Paths map[string]map[string]map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &disabledSpec); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := disabledSpec.Paths[path]; exists {
+		t.Fatal("disabled OIDC back-channel route remained in OpenAPI")
+	}
+	if operations := Operations(router, "/api/v1"); len(operations) != 0 {
+		t.Fatalf("back-channel logout route leaked into MCP operations: %#v", operations)
+	}
+}
+
+func TestOpenAPIDocumentsMCPAliasesWithRootServers(t *testing.T) {
+	router := chi.NewRouter()
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Post("/server/mcp", func(http.ResponseWriter, *http.Request) {})
+	})
+	router.Post("/api/mcp", func(http.ResponseWriter, *http.Request) {})
+	router.Post("/mcp", func(http.ResponseWriter, *http.Request) {})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/swagger", nil)
+	SpecHandlerWithRoutes("dev", "/api/v1", "administration", router)(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	var spec struct {
+		Paths map[string]map[string]map[string]interface{} `json:"paths"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &spec); err != nil {
+		t.Fatalf("decode OpenAPI document: %v", err)
+	}
+	operationIDs := make(map[string]bool)
+	var canonicalDescription interface{}
+	for _, path := range []string{"/server/mcp", "/api/mcp", "/mcp"} {
+		post, exists := spec.Paths[path]["post"]
+		if !exists {
+			t.Errorf("OpenAPI path %s has no POST operation", path)
+			continue
+		}
+		if post["summary"] == "" || post["description"] == "" || post["x-caslink-auth"] != "Bearer required" {
+			t.Errorf("OpenAPI MCP operation %s lacks its description or auth metadata: %#v", path, post)
+		}
+		if description, ok := post["description"].(string); !ok || !strings.Contains(description, "MCP Streamable HTTP endpoint") {
+			t.Errorf("OpenAPI MCP operation %s lacks its localized endpoint description: %#v", path, post["description"])
+		}
+		if path == "/server/mcp" {
+			canonicalDescription = post["description"]
+		} else if post["description"] != canonicalDescription {
+			t.Errorf("OpenAPI MCP alias %s has different endpoint documentation", path)
+		}
+		if post["x-description"] != post["description"] {
+			t.Errorf("OpenAPI MCP operation %s has mismatched description extension", path)
+		}
+		if post["operationId"] == "" || post["requestBody"] == nil {
+			t.Errorf("OpenAPI MCP operation %s lacks an operation ID or request body", path)
+		}
+		operationID, _ := post["operationId"].(string)
+		if operationIDs[operationID] {
+			t.Errorf("OpenAPI MCP route has duplicate operation ID %q", operationID)
+		}
+		operationIDs[operationID] = true
+		if path != "/server/mcp" {
+			servers, ok := post["servers"].([]interface{})
+			var serverURL interface{}
+			if ok && len(servers) == 1 {
+				if server, serverOK := servers[0].(map[string]interface{}); serverOK {
+					serverURL = server["url"]
+				}
+			}
+			if serverURL != "/" {
+				t.Errorf("OpenAPI MCP alias %s does not use the root server: %#v", path, post["servers"])
+			}
+		}
+	}
+}
+
+func TestLocalizeOpenAPISpecTranslatesOperationFields(t *testing.T) {
+	spec := map[string]interface{}{
+		"info": map[string]interface{}{},
+		"paths": map[string]interface{}{
+			"/urls": map[string]interface{}{
+				"get": map[string]interface{}{
+					"summary":     "Read /urls",
+					"description": "Read resource",
+					"parameters":  []map[string]interface{}{{"name": "page", "schema": map[string]interface{}{"type": "integer"}}},
+					"x-caslink-input-schema": map[string]interface{}{
+						"type":       "object",
+						"properties": map[string]interface{}{"code": map[string]interface{}{"type": "string"}},
+					},
+					"responses": map[string]interface{}{
+						"200": map[string]interface{}{
+							"description": "Successful response",
+							"content": map[string]interface{}{"application/json": map[string]interface{}{
+								"schema": map[string]interface{}{"type": "object"},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	localizeOpenAPISpec(spec, "es")
+	info := spec["info"].(map[string]interface{})
+	if info["title"] != "API de Caslink" || info["description"] != "API de acortador de URL autohospedado." {
+		t.Fatalf("localized OpenAPI info = %#v", info)
+	}
+	operation := spec["paths"].(map[string]interface{})["/urls"].(map[string]interface{})["get"].(map[string]interface{})
+	if operation["summary"] != "Leer /urls" || operation["description"] != operation["x-description"] {
+		t.Fatalf("localized OpenAPI operation = %#v", operation)
+	}
+	response := operation["responses"].(map[string]interface{})["200"].(map[string]interface{})
+	if response["description"] != "Respuesta correcta" {
+		t.Fatalf("localized response = %#v", response)
+	}
+	parameter := operation["parameters"].([]map[string]interface{})[0]
+	if parameter["description"] != "Parámetro de la solicitud: page." {
+		t.Fatalf("localized parameter = %#v", parameter)
+	}
+	inputSchema := operation["x-caslink-input-schema"].(map[string]interface{})
+	if inputSchema["description"] != "Esquema de request." || inputSchema["properties"].(map[string]interface{})["code"].(map[string]interface{})["description"] != "Esquema de code." {
+		t.Fatalf("localized input schema = %#v", inputSchema)
+	}
+	responseSchema := response["content"].(map[string]interface{})["application/json"].(map[string]interface{})["schema"].(map[string]interface{})
+	if responseSchema["description"] != "Esquema de response." {
+		t.Fatalf("localized response schema = %#v", responseSchema)
+	}
+}
+
+func TestOpenAPIOperationsUseRegisteredMCPMetadata(t *testing.T) {
+	registry := routecontract.NewRegistry(routecontract.Options{APIVersion: "v1", AdminPath: "administration"}, nil)
+	router := routecontract.WrapRouter(chi.NewRouter(), registry)
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Post("/server/mcp", func(http.ResponseWriter, *http.Request) {})
+	})
+	router.Post("/api/mcp", func(http.ResponseWriter, *http.Request) {})
+	router.Post("/mcp", func(http.ResponseWriter, *http.Request) {})
+
+	operations := OpenAPIOperations(router, "/api/v1", "administration")
+	byPath := make(map[string]Operation, len(operations))
+	for _, operation := range operations {
+		byPath[operation.Path] = operation
+	}
+	var canonicalDescription string
+	for _, path := range []string{"/server/mcp", "/api/mcp", "/mcp"} {
+		operation, ok := byPath[path]
+		if !ok {
+			t.Errorf("registered MCP route %s is missing from OpenAPI operations", path)
+			continue
+		}
+		if operation.Auth != "Bearer required" {
+			t.Errorf("MCP route %s auth = %q, want bearer requirement", path, operation.Auth)
+		}
+		if path == "/server/mcp" {
+			canonicalDescription = operation.Description
+		} else if operation.Description != canonicalDescription {
+			t.Errorf("MCP alias %s description differs from canonical route", path)
+		}
+	}
+}
+
+func TestOpenAPIDocumentsRegisteredAdminAndAuthRoutes(t *testing.T) {
+	router := chi.NewRouter()
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Get("/server/administration/settings", func(http.ResponseWriter, *http.Request) {})
+		api.Post("/server/auth/logout", func(http.ResponseWriter, *http.Request) {})
+		api.Get("/server/metrics", func(http.ResponseWriter, *http.Request) {})
+	})
+	router.Get("/api/graphql", func(http.ResponseWriter, *http.Request) {})
+	recorder := httptest.NewRecorder()
+	SpecHandlerWithRoutes("dev", "/api/v1", "administration", router)(recorder, httptest.NewRequest(http.MethodGet, "/api/swagger", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("OpenAPI status = %d", recorder.Code)
+	}
+	var spec struct {
+		Paths map[string]map[string]map[string]any `json:"paths"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &spec); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []struct{ path, method string }{
+		{"/server/auth/logout", "post"},
+		{"/api/graphql", "get"},
+	} {
+		if spec.Paths[route.path][route.method] == nil {
+			t.Errorf("OpenAPI is missing %s %s", route.method, route.path)
+		}
+	}
+	if _, exists := spec.Paths["/server/administration/settings"]; exists {
+		t.Fatal("public OpenAPI exposed an operator-only route")
+	}
+	if _, exists := spec.Paths["/api/v1/api/graphql"]; exists {
+		t.Fatal("unversioned root alias was incorrectly nested below the API prefix")
+	}
+	if _, exists := spec.Paths["/server/metrics"]; exists {
+		t.Fatal("internal metrics endpoint was exposed in OpenAPI")
+	}
+}
+
+func TestOperationIDsAreAssignedBeforeVisibilityFilters(t *testing.T) {
+	router := chi.NewRouter()
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Get("/server/administration/settings", func(http.ResponseWriter, *http.Request) {})
+		api.Get("/server/admin/settings", func(http.ResponseWriter, *http.Request) {})
+	})
+	mcp := Operations(router, "/api/v1", "administration")
+	discovery := DiscoveryOperations(router, "/api/v1", "administration")
+	var publicMCPID, publicDiscoveryID string
+	for _, operation := range mcp {
+		if operation.Path == "/server/admin/settings" {
+			publicMCPID = operation.ID
+		}
+	}
+	for _, operation := range discovery {
+		if operation.Path == "/server/admin/settings" {
+			publicDiscoveryID = operation.ID
+		}
+	}
+	if publicMCPID == "" || publicDiscoveryID == "" || publicMCPID != publicDiscoveryID {
+		t.Fatalf("visible operation IDs differ: MCP=%q discovery=%q", publicMCPID, publicDiscoveryID)
+	}
+}
 
 // TestGetTheme covers the priority order documented in swagger/theme.go:
 // request > config > default(dark), with invalid values at either level
@@ -54,33 +435,60 @@ func TestGenerateOpenAPISpec_VersionSubstitution(t *testing.T) {
 	}
 }
 
-// TestGenerateOpenAPISpec_RequiredPaths verifies the documented REST surface
-// (PART 14 route scopes) is present with the correct HTTP methods, since a
-// swagger spec that silently drops an endpoint is worse than no spec at all.
-func TestGenerateOpenAPISpec_RequiredPaths(t *testing.T) {
+// TestGenerateOpenAPISpec_DoesNotInventRoutes ensures route descriptions come
+// from the registered route metadata instead of a stale hardcoded list.
+func TestGenerateOpenAPISpec_DoesNotInventRoutes(t *testing.T) {
 	spec := generateOpenAPISpec("dev", "/api/v1")
 	paths, ok := spec["paths"].(map[string]interface{})
 	if !ok {
 		t.Fatalf("spec[\"paths\"] is not a map: %T", spec["paths"])
 	}
-
-	wantPathMethods := map[string][]string{
-		"/healthz":     {"get"},
-		"/version":     {"get"},
-		"/urls":        {"get", "post"},
-		"/urls/{code}": {"get", "patch", "delete"},
+	if len(paths) != 0 {
+		t.Fatalf("base OpenAPI document invented route paths: %#v", paths)
 	}
-	for path, methods := range wantPathMethods {
-		entry, ok := paths[path].(map[string]interface{})
-		if !ok {
-			t.Errorf("paths[%q] missing or not a map", path)
-			continue
-		}
-		for _, method := range methods {
-			if _, ok := entry[method]; !ok {
-				t.Errorf("paths[%q] missing method %q", path, method)
-			}
-		}
+}
+
+func TestSpecHandlerUsesRegisteredRoutes(t *testing.T) {
+	router := chi.NewRouter()
+	router.Route("/api/v1", func(api chi.Router) {
+		api.Get("/urls/{code}", func(http.ResponseWriter, *http.Request) {})
+	})
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/swagger", nil)
+	SpecHandlerWithRoutes("dev", "/api/v1", "administration", router)(recorder, request)
+	var spec map[string]interface{}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &spec); err != nil {
+		t.Fatalf("decode OpenAPI document: %v", err)
+	}
+	paths, ok := spec["paths"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("spec paths type = %T", spec["paths"])
+	}
+	if _, ok := paths["/urls/{code}"]; !ok {
+		t.Fatalf("registered route missing from OpenAPI paths: %#v", paths)
+	}
+	if _, ok := paths["/urls"]; ok {
+		t.Fatalf("unregistered route leaked into OpenAPI paths: %#v", paths)
+	}
+}
+
+func TestSpecHandlerBuildsRequestScopedServerURL(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "http://example.test/mount/server/swagger", nil)
+	serverConfig := &config.ServerConfig{}
+	serverConfig.Server.Mode = "development"
+	serverConfig.Server.Domains = []string{"example.test"}
+	serverConfig.Server.BaseURL = "/mount"
+	recorder := httptest.NewRecorder()
+	SpecHandlerWithRoutes("dev", "/api/v1", "administration", chi.NewRouter(), serverConfig)(recorder, request)
+
+	var spec struct {
+		Servers []map[string]string `json:"servers"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &spec); err != nil {
+		t.Fatalf("decode OpenAPI document: %v", err)
+	}
+	if len(spec.Servers) != 1 || spec.Servers[0]["url"] != "http://example.test/mount/" {
+		t.Fatalf("servers = %#v, want request-scoped public origin with base path", spec.Servers)
 	}
 }
 
@@ -148,10 +556,23 @@ func TestHandler_ThemeSelection(t *testing.T) {
 			if !strings.Contains(body, tt.wantSubstr) {
 				t.Errorf("body missing expected theme marker %q", tt.wantSubstr)
 			}
-			if !strings.Contains(body, "Caslink API Documentation") {
+			if !strings.Contains(body, "API Documentation — Caslink") {
 				t.Error("body missing page title")
 			}
 		})
+	}
+}
+
+func TestHandlerLocalizesPageShellAndSpecLanguage(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/server/docs/swagger?lang=es", nil)
+	recorder := httptest.NewRecorder()
+	handler := i18n.LanguageMiddleware(Handler("1.0.0", "/api/v1"))
+	handler.ServeHTTP(recorder, request)
+	body := recorder.Body.String()
+	for _, expected := range []string{`<html lang="es" dir="ltr">`, "Documentación de API - Caslink", `\/api\/v1\/server\/swagger?lang=es`} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("localized Swagger page missing %q", expected)
+		}
 	}
 }
 

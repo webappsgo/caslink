@@ -1,0 +1,1 @@
+{{define "partial/admin/footer"}}<footer class="admin-footer"><div class="admin-footer-content"><span>{{.AppName}} {{.Version}}</span><span aria-hidden="true">·</span><a href="{{path "/server/healthz"}}">{{t .Lang "nav.status"}}</a><span aria-hidden="true">·</span><a href="{{path "/server/preferences"}}">{{t .Lang "nav.preferences"}}</a></div></footer>{{end}}

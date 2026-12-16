@@ -3,12 +3,9 @@
 // admin panel per AI.md PART 34. Each boundary is an interface so the admin
 // "Test" action works against mocks in tests and real endpoints in production.
 //
-// This is the CONFIG + ADMIN MANAGEMENT layer only. Full OIDC code exchange,
-// LDAP bind/search, and SAML assertion validation belong to the separate
-// login-flow feature; the default implementations here deliberately do the
-// minimum needed to confirm an operator's provider config is reachable and
-// well-formed, using only the standard library so no heavy auth dependencies
-// are pulled in before the login feature needs them.
+// The package also contains the OIDC, LDAP and SAML login-flow implementations;
+// this file keeps the smaller configuration and admin connection-test
+// boundaries separate from those protocol flows.
 package extauth
 
 import (
@@ -86,7 +83,7 @@ func httpGet(ctx context.Context, target string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, err

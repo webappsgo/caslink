@@ -1,0 +1,31 @@
+{{define "content"}}
+<div class="container container-sm">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header cluster mb-4">
+    <h1 class="page-title">{{t .Lang "pages.bulk_import_export"}}</h1>
+    <a href="{{path "/users/dashboard"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.back_dashboard"}}</a>
+  </header>
+
+  <section class="section-card mb-4" aria-labelledby="export-links-title">
+    <h2 id="export-links-title">{{t .Lang "pages.export_links"}}</h2>
+    <p class="text-muted">{{t .Lang "pages.download_owned"}}</p>
+    <p>
+      <a class="btn btn-secondary btn-sm" href="{{path "/users/urls/export?format=csv"}}">{{t .Lang "pages.export_csv"}}</a>
+      <a class="btn btn-secondary btn-sm" href="{{path "/users/urls/export?format=json"}}">{{t .Lang "pages.export_json"}}</a>
+    </p>
+  </section>
+
+  <section class="section-card" aria-labelledby="import-links-title">
+    <h2 id="import-links-title">{{t .Lang "pages.import_links"}}</h2>
+    <p class="text-muted">{{t .Lang "pages.upload_links"}}</p>
+    <form method="POST" action="{{path "/users/urls/import"}}" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="file">{{t .Lang "pages.file"}}</label>
+        <input class="input" type="file" id="file" name="file" accept=".csv,.json" required>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.import"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

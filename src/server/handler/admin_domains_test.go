@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -14,7 +15,7 @@ import (
 // the AdminHandler's own domain service, returning the domain name.
 func seedAdminUserDomain(t *testing.T, h *AdminHandler, authService *service.AuthService, name string) string {
 	t.Helper()
-	user, err := authService.RegisterUser(context.Background(), "domainowner", "owner@example.com", "correct-horse-battery-staple")
+	user, err := authService.RegisterUser(context.Background(), "domainowner", "owner@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -30,7 +31,7 @@ func TestConfigDomainsListEmpty(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/config/domains", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/domains", nil)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigDomains(w, r)
@@ -47,9 +48,9 @@ func TestConfigDomainsListEmpty(t *testing.T) {
 func TestConfigDomainsListShowsDomain(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
-	name := seedAdminUserDomain(t, h, authService, "example.com")
+	name := seedAdminUserDomain(t, h, authService, "caslink.test")
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/config/domains", nil)
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/domains", nil)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigDomains(w, r)
@@ -62,13 +63,47 @@ func TestConfigDomainsListShowsDomain(t *testing.T) {
 	}
 }
 
+func TestConfigDomainDetailOffersSSLRenewal(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	name := seedAdminUserDomain(t, h, authService, "renew.caslink.test")
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/domains/"+name, nil)
+	r = withChiURLParam(r, "domain", name)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ConfigDomainDetail(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("domain detail status=%d body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		`method="post"`, `/domains/` + name + `/suspend`, `/domains/` + name + `/delete`,
+		`name="confirm"`, `This cannot be undone.`, `/domains/` + name + `/ssl/renew`, `name="csrf_token"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("domain detail missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, `href="/server/admin/domains/`+name+`/suspend"`) || strings.Contains(body, `href="/server/admin/domains/`+name+`/delete"`) {
+		t.Fatal("mutating domain actions are linked with GET")
+	}
+	localized := httptest.NewRequest(http.MethodGet, "/server/admin/domains/"+name+"?lang=fr", nil)
+	localized = withChiURLParam(localized, "domain", name)
+	localized.AddCookie(cookie)
+	localizedResponse := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigDomainDetail)).ServeHTTP(localizedResponse, localized)
+	if localizedResponse.Code != http.StatusOK || !strings.Contains(localizedResponse.Body.String(), "Domaines personnalisés") || !strings.Contains(localizedResponse.Body.String(), "Forcer le renouvellement SSL") {
+		t.Fatalf("French domain detail was not localized: status=%d body=%s", localizedResponse.Code, localizedResponse.Body.String())
+	}
+}
+
 // TestConfigDomainDetailNotFound renders an error for an unknown domain.
 func TestConfigDomainDetailNotFound(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	r := httptest.NewRequest(http.MethodGet, "/server/admin/config/domains/nope.example", nil)
-	r = withChiURLParam(r, "domain", "nope.example")
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/domains/nope.invalid", nil)
+	r = withChiURLParam(r, "domain", "nope.invalid")
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigDomainDetail(w, r)
@@ -83,10 +118,10 @@ func TestConfigDomainDetailNotFound(t *testing.T) {
 func TestConfigDomainSuspendUnsuspend(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
-	name := seedAdminUserDomain(t, h, authService, "example.com")
+	name := seedAdminUserDomain(t, h, authService, "caslink.test")
 
 	// Suspend.
-	r := httptest.NewRequest(http.MethodPost, "/server/admin/config/domains/"+name+"/suspend", nil)
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/domains/"+name+"/suspend", nil)
 	r = withChiURLParam(r, "domain", name)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
@@ -103,7 +138,7 @@ func TestConfigDomainSuspendUnsuspend(t *testing.T) {
 	}
 
 	// Unsuspend.
-	r = httptest.NewRequest(http.MethodPost, "/server/admin/config/domains/"+name+"/unsuspend", nil)
+	r = httptest.NewRequest(http.MethodPost, "/server/admin/domains/"+name+"/unsuspend", nil)
 	r = withChiURLParam(r, "domain", name)
 	r.AddCookie(cookie)
 	w = httptest.NewRecorder()
@@ -124,9 +159,22 @@ func TestConfigDomainSuspendUnsuspend(t *testing.T) {
 func TestConfigDomainDelete(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
-	name := seedAdminUserDomain(t, h, authService, "example.com")
+	name := seedAdminUserDomain(t, h, authService, "caslink.test")
 
-	r := httptest.NewRequest(http.MethodPost, "/server/admin/config/domains/"+name+"/delete", nil)
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/domains/"+name+"/delete", strings.NewReader("confirm=wrong"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r = withChiURLParam(r, "domain", name)
+	r.AddCookie(cookie)
+	invalid := httptest.NewRecorder()
+	h.ConfigDomainDelete(invalid, r)
+	if _, err := h.domainService.GetDomainByName(context.Background(), name); err != nil {
+		t.Fatalf("domain was deleted without exact confirmation: %v", err)
+	}
+	if invalid.Code != http.StatusOK || !strings.Contains(invalid.Body.String(), i18n.Tr(r, "admin_config.invalid_request")) {
+		t.Fatalf("invalid confirmation response=%d body=%s", invalid.Code, invalid.Body.String())
+	}
+	r = httptest.NewRequest(http.MethodPost, "/server/admin/domains/"+name+"/delete", strings.NewReader("confirm="+name))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r = withChiURLParam(r, "domain", name)
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()

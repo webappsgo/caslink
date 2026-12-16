@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,7 +49,7 @@ type exportRow struct {
 
 // fetchExportRows queries all URLs owned by userID with their click counts.
 func (s *BulkService) fetchExportRows(ctx context.Context, userID int64) ([]exportRow, error) {
-	rows, err := s.store.ServerDB.QueryContext(ctx,
+	rows, err := s.store.UsersDB.QueryContext(ctx,
 		`SELECT u.short_code, u.long_url, COALESCE(u.title,''), u.created_at, u.expires_at,
 		        (SELECT COUNT(*) FROM clicks c WHERE c.url_id = u.id) AS clicks
 		 FROM urls u
@@ -58,8 +59,6 @@ func (s *BulkService) fetchExportRows(ctx context.Context, userID int64) ([]expo
 	if err != nil {
 		return nil, fmt.Errorf("failed to query URLs: %w", err)
 	}
-	defer rows.Close()
-
 	var result []exportRow
 	for rows.Next() {
 		var r exportRow
@@ -67,7 +66,7 @@ func (s *BulkService) fetchExportRows(ctx context.Context, userID int64) ([]expo
 		var expiresAt *time.Time
 
 		if err := rows.Scan(&r.ShortCode, &r.DestinationURL, &r.Title, &createdAt, &expiresAt, &r.Clicks); err != nil {
-			return nil, fmt.Errorf("failed to scan row: %w", err)
+			return nil, fmt.Errorf("failed to scan row: %w", errors.Join(err, rows.Close()))
 		}
 		r.CreatedAt = createdAt.UTC().Format(time.RFC3339)
 		if expiresAt != nil {
@@ -75,7 +74,13 @@ func (s *BulkService) fetchExportRows(ctx context.Context, userID int64) ([]expo
 		}
 		result = append(result, r)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close URL export rows: %w", err)
+	}
+	return result, nil
 }
 
 // ExportCSV returns a CSV of all URLs owned by userID.

@@ -1,35 +1,94 @@
 package handler
 
 import (
-	"encoding/json"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"html/template"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
+	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httputil"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/geoip"
+	"github.com/webappsgo/caslink/src/server/requestprivacy"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/tmpl"
+	servertracking "github.com/webappsgo/caslink/src/server/tracking"
 )
 
-// realClientIP extracts the real client IP, respecting X-Forwarded-For /
-// X-Real-IP. Trust is enforced upstream: realIPMiddleware strips these
-// headers for any peer that is not a configured trusted proxy, so by the
-// time a handler calls this the headers are only present for trusted
-// proxy chains (mirrors server.realIP, which this package cannot import
-// directly without an import cycle).
+type torCircuitContextKey struct{}
+
+type offlineVariantContextKey struct{}
+
+func WithOfflineVariant(r *http.Request, variant string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), offlineVariantContextKey{}, variant))
+}
+
+func OfflineVariantFromRequest(r *http.Request) string {
+	variant, _ := r.Context().Value(offlineVariantContextKey{}).(string)
+	return variant
+}
+
+func writeIndentedJSON(w http.ResponseWriter, status int, value any) error {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	return jsonutil.Write(w, value)
+}
+
+func sessionCookieSettings(r *http.Request, settings config.SessionConfig) (bool, bool, http.SameSite) {
+	secure := config.RequestProto(r) == "https"
+	switch settings.Secure {
+	case "true":
+		secure = true
+	case "false":
+		secure = false
+	}
+	httpOnly := settings.HTTPOnly
+	sameSite := http.SameSiteStrictMode
+	switch strings.ToLower(strings.TrimSpace(settings.SameSite)) {
+	case "lax":
+		sameSite = http.SameSiteLaxMode
+	case "none":
+		sameSite = http.SameSiteNoneMode
+	}
+	return secure, httpOnly, sameSite
+}
+
+// WithTorCircuitID marks a request accepted by the dedicated Tor PROXY listener.
+func WithTorCircuitID(r *http.Request, circuitID string) *http.Request {
+	identity := "tor"
+	if circuitID != "" {
+		identity += ":" + circuitID
+	}
+	return r.WithContext(context.WithValue(r.Context(), torCircuitContextKey{}, identity))
+}
+
+// TorClientIdentity returns the privacy-safe identity attached by the Tor listener.
+func TorClientIdentity(r *http.Request) (string, bool) {
+	identity, ok := r.Context().Value(torCircuitContextKey{}).(string)
+	return identity, ok
+}
+
+// realClientIP returns the normalized address resolved by the server's
+// trusted-proxy middleware.
 func realClientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		parts := strings.SplitN(fwd, ",", 2)
-		return strings.TrimSpace(parts[0])
+	if identity, ok := TorClientIdentity(r); ok {
+		return identity
 	}
-	if real := r.Header.Get("X-Real-IP"); real != "" {
-		return real
-	}
-	addr := r.RemoteAddr
-	if idx := strings.LastIndex(addr, ":"); idx != -1 {
-		return addr[:idx]
-	}
-	return addr
+	return config.NormalizeClientIP(config.PeerIP(r.RemoteAddr))
+}
+
+// isTextBrowser identifies interactive browsers that cannot execute JavaScript.
+func isTextBrowser(r *http.Request) bool {
+	return httputil.IsTextBrowser(r)
 }
 
 // apiActorID returns the bearer token owner's ID for audit-log attribution
@@ -75,10 +134,12 @@ type APIResponse struct {
 
 // Pagination holds list pagination metadata per AI.md PART 9.
 type Pagination struct {
-	Page  int `json:"page"`
-	Limit int `json:"limit"`
-	Total int `json:"total"`
-	Pages int `json:"pages"`
+	Page    int    `json:"page,omitempty"`
+	Limit   int    `json:"limit"`
+	Total   int    `json:"total,omitempty"`
+	Pages   int    `json:"pages,omitempty"`
+	Cursor  string `json:"cursor,omitempty"`
+	HasMore *bool  `json:"has_more,omitempty"`
 }
 
 // NewPagination builds a Pagination value and clamps limit to sane bounds.
@@ -103,9 +164,9 @@ func NewPagination(page, limit, total int) *Pagination {
 // Pass http.StatusOK / StatusCreated etc.; the status is written before the
 // body. The shape never varies — callers MUST NOT pre-wrap data themselves.
 func respondJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(APIResponse{OK: true, Data: data})
+	if err := writeIndentedJSON(w, status, APIResponse{OK: true, Data: data}); err != nil {
+		http.Error(w, i18n.T(i18n.DefaultLanguage(), "errors.server_error"), http.StatusInternalServerError)
+	}
 }
 
 // respondError sends a canonical error envelope:
@@ -115,13 +176,24 @@ func respondJSON(w http.ResponseWriter, status int, data interface{}) {
 // existing call sites (which historically passed only an HTTP status + a
 // message) keep working unchanged while emitting the canonical shape.
 func respondError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(APIResponse{
+	respondErrorWithData(w, status, message, nil)
+}
+
+func respondErrorCode(w http.ResponseWriter, status int, code, message string) {
+	if err := writeIndentedJSON(w, status, APIResponse{OK: false, Error: code, Message: message}); err != nil {
+		http.Error(w, i18n.T(i18n.DefaultLanguage(), "errors.server_error"), http.StatusInternalServerError)
+	}
+}
+
+func respondErrorWithData(w http.ResponseWriter, status int, message string, data interface{}) {
+	if err := writeIndentedJSON(w, status, APIResponse{
 		OK:      false,
+		Data:    data,
 		Error:   errCodeFromStatus(status),
 		Message: message,
-	})
+	}); err != nil {
+		http.Error(w, i18n.T(i18n.DefaultLanguage(), "errors.server_error"), http.StatusInternalServerError)
+	}
 }
 
 // errCodeFromStatus maps an HTTP status code to the canonical error code
@@ -170,6 +242,8 @@ const (
 	// attached by server.BearerAuthMiddleware on Bearer-authenticated API
 	// requests.
 	BearerContextKey ContextKey = "bearer_user"
+	// CredentialFingerprintContextKey identifies the exact active session or bearer credential without retaining its secret.
+	CredentialFingerprintContextKey ContextKey = "credential_fingerprint"
 	// CustomDomainContextKey is the context key for the *service.CustomDomain
 	// attached by server.CustomDomainMiddleware when a request arrives on a
 	// verified, active custom domain (PART 36 resolver).
@@ -207,10 +281,36 @@ func csrfToken(r *http.Request) string {
 	return ""
 }
 
+func setOneTimeTokenCookie(w http.ResponseWriter, r *http.Request, path, token string) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{
+		Name: "rotated_api_token", Value: token, Path: path, MaxAge: 60,
+		HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func consumeOneTimeTokenCookie(w http.ResponseWriter, r *http.Request, path string) string {
+	cookie, err := r.Cookie("rotated_api_token")
+	if err != nil || cookie.Value == "" {
+		return ""
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.SetCookie(w, &http.Cookie{
+		Name: "rotated_api_token", Value: "", Path: path, MaxAge: -1,
+		HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteStrictMode,
+	})
+	return cookie.Value
+}
+
 // newPageData builds a base tmpl.Data from config and request, optionally
 // attaching the authenticated user. Includes language info for the UI selector
 // per AI.md PART 31.
-func newPageData(cfg *config.Config, r *http.Request, title string, user *service.User) tmpl.Data {
+func newPageData(cfg *config.ServerConfig, r *http.Request, title string, user *service.User) tmpl.Data {
+	timezone := requestTimeLocation(r, user).String()
+	if user != nil {
+		avatar := avatarURLsForRequest(r, service.AvatarSettings{Type: user.AvatarType, URL: user.AvatarURL}, user.Email, "user", user.ID)["32"]
+		user.Avatar = &avatar
+	}
 	appName := cfg.Server.Branding.Title
 	if appName == "" {
 		appName = "Caslink"
@@ -220,11 +320,19 @@ func newPageData(cfg *config.Config, r *http.Request, title string, user *servic
 		appDesc = "Self-hosted URL shortener"
 	}
 
-	// Populate language selector data (PART 31).
+	// Resolve locale direction for the document root.
 	activeLang := i18n.LangFromContext(r.Context())
 	langs := i18n.Languages()
+	direction := "ltr"
+	activeLanguageName := activeLang
 	var opts []tmpl.LangOption
 	for _, l := range langs {
+		if l.Code == activeLang && l.Direction == "rtl" {
+			direction = "rtl"
+		}
+		if l.Code == activeLang {
+			activeLanguageName = l.NativeName
+		}
 		opts = append(opts, tmpl.LangOption{
 			Code:       l.Code,
 			NativeName: l.NativeName,
@@ -235,8 +343,7 @@ func newPageData(cfg *config.Config, r *http.Request, title string, user *servic
 	// Cookie-consent banner (PART 12): the server decides whether to render
 	// the banner by looking for the cookie_consent cookie, so it works with
 	// JavaScript disabled. When the cookie is absent, build the view.
-	_, consentErr := r.Cookie("cookie_consent")
-	hasConsent := consentErr == nil
+	_, hasConsent := parseConsentCookie(r)
 	var consentView *tmpl.ConsentView
 	if !hasConsent {
 		p := cfg.Server.Privacy
@@ -253,17 +360,218 @@ func newPageData(cfg *config.Config, r *http.Request, title string, user *servic
 		}
 	}
 
-	return tmpl.Data{
-		AppName:            appName,
-		AppDesc:            appDesc,
-		Title:              title,
-		CSRFToken:          csrfToken(r),
-		Theme:              "dark",
-		Lang:               activeLang,
-		AvailableLanguages: opts,
-		User:               user,
-		HasConsentCookie:   hasConsent,
-		Consent:            consentView,
-		CurrentPath:        r.URL.RequestURI(),
+	theme := cfg.Web.UI.Theme
+	if theme != "dark" && theme != "light" && theme != "auto" {
+		theme = "dark"
 	}
+	if user != nil && (user.Theme == "dark" || user.Theme == "light" || user.Theme == "auto") {
+		theme = user.Theme
+	}
+	if user == nil && hasCurrentPreferenceConsent(r, cfg) {
+		if c, err := r.Cookie("theme"); err == nil {
+			switch c.Value {
+			case "dark", "light", "auto":
+				theme = c.Value
+			}
+		}
+	}
+	themeNext := "light"
+	switch theme {
+	case "light":
+		themeNext = "auto"
+	case "auto":
+		themeNext = "dark"
+	}
+	_, languageCookieErr := r.Cookie("lang")
+	baseURL := config.RequestBaseURL(r, cfg.Server.BaseURL)
+	currentRoute := tmpl.TemplatePath(baseURL, r.URL.Path)
+	requestHost := r.Host
+	if hostname, _, err := net.SplitHostPort(requestHost); err == nil {
+		requestHost = hostname
+	}
+	requestHost = strings.ToLower(strings.TrimSuffix(strings.Trim(requestHost, "[]"), "."))
+	data := tmpl.Data{
+		BaseURL:              baseURL,
+		AppName:              appName,
+		AppDesc:              appDesc,
+		BuildStamp:           r.Header.Get("X-Build"),
+		OfflineVariant:       OfflineVariantFromRequest(r),
+		RuntimeCSSURL:        tmpl.RuntimeCSSURL(baseURL, cfg.Web.UI.Accent, cfg.Server.Notifications.WebUI.Duration, cfg.Server.Notifications.WebUI.WarningDuration),
+		ToastDuration:        cfg.Server.Notifications.WebUI.Duration,
+		ToastWarningDuration: cfg.Server.Notifications.WebUI.WarningDuration,
+		ThemeColor:           "#282a36",
+		RobotsNoIndex:        r.URL.Path == "/server/contact" || r.URL.Path == "/server/contact/",
+		Title:                title,
+		CSRFToken:            csrfToken(r),
+		Theme:                theme,
+		Lang:                 activeLang,
+		Timezone:             timezone,
+		DateFormat:           userDateFormat(user),
+		TimeFormat:           userTimeFormat(user),
+		FontSize:             userFontSize(user),
+		ReduceMotion:         userReduceMotion(user),
+		Direction:            direction,
+		RegistrationOpen:     cfg.Server.Users.Enabled && cfg.Server.Users.Registration.PublicSelfRegistrationAllowed(),
+		MultiUserEnabled:     cfg.Server.Users.Enabled,
+		SignedIn:             user != nil,
+		FederationEnabled:    cfg.Server.Features.Federation.Enabled,
+		ThemeNext:            themeNext,
+		ActiveLanguageName:   activeLanguageName,
+		LanguageCookieSet:    languageCookieErr == nil && hasCurrentPreferenceConsent(r, cfg),
+		AvailableLanguages:   opts,
+		User:                 user,
+		HasConsentCookie:     hasConsent,
+		Consent:              consentView,
+		CurrentPath:          tmpl.TemplatePath(baseURL, r.URL.RequestURI()),
+		CurrentRoute:         currentRoute,
+		OnOverlay:            strings.HasSuffix(requestHost, ".onion") || strings.HasSuffix(requestHost, ".i2p"),
+		GPCNotice:            requestprivacy.GPCOptOut(r),
+		DNTNotice:            requestprivacy.FromRequest(r).DNTOptOut,
+		Announcements:        activeAnnouncements(cfg, r),
+	}
+	if theme == "light" {
+		data.ThemeColor = "#ffffff"
+	}
+	if cfg.Server.Tor.Expose {
+		host := strings.ToLower(hostnameOnly(r.Host))
+		onOverlay := config.RequestOverlayHost(r) != "" || strings.HasSuffix(host, ".onion") || strings.HasSuffix(host, ".i2p")
+		data.OnionLocation = buildOnionLocation(true, config.RequestOnionAdvertisement(r) != "", onOverlay, config.RequestOnionAdvertisement(r), data.CurrentPath)
+	}
+	if hasCurrentAnalyticsConsent(r, cfg) {
+		authority := config.RequestAuthorityConfigured(r, cfg, cfg.Server.EffectivePortForProto(config.RequestProto(r)))
+		if authority == "" {
+			authority = r.Host
+		}
+		if hostname, _, err := net.SplitHostPort(authority); err == nil {
+			authority = hostname
+		}
+		if !strings.HasSuffix(requestHost, ".onion") && !strings.HasSuffix(requestHost, ".i2p") && !strings.HasSuffix(strings.ToLower(authority), ".onion") && !strings.HasSuffix(strings.ToLower(authority), ".i2p") {
+			trackingURL := strings.TrimRight(baseURL, "/") + "/server/tracking.js"
+			if output, ok := servertracking.Build(cfg.Server.Tracking, trackingURL); ok {
+				data.TrackingTags = template.HTML(output.Tags)
+				data.TrackingNoscript = template.HTML(output.Noscript)
+			}
+		}
+	}
+	if registered, ok := operatorPageRenderers.Load(cfg); ok {
+		pages := registered.(*PagesHandler)
+		data.OperatorContent = func(name string) template.HTML { return pages.operatorHTML(r, name) }
+	}
+	return data
+}
+
+// OfflineVariant identifies the public rendering inputs without exposing a
+// consent cookie value or any visitor identifier to the service worker.
+func OfflineVariant(cfg *config.ServerConfig, r *http.Request) string {
+	if cfg == nil || r == nil {
+		return ""
+	}
+	theme := cfg.Web.UI.Theme
+	if theme != "dark" && theme != "light" && theme != "auto" {
+		theme = "dark"
+	}
+	lang := i18n.LangFromContext(r.Context())
+	if hasCurrentPreferenceConsent(r, cfg) {
+		if cookie, err := r.Cookie("theme"); err == nil && (cookie.Value == "dark" || cookie.Value == "light" || cookie.Value == "auto") {
+			theme = cookie.Value
+		}
+		if cookie, err := r.Cookie("lang"); err == nil && isSupported(cookie.Value) {
+			lang = cookie.Value
+		}
+	}
+	consent := readConsentState(r)
+	ccpaChoice := ""
+	if cookie, err := r.Cookie("ccpa_opt_out"); err == nil {
+		ccpaChoice = cookie.Value
+	}
+	consentValues := fmt.Sprintf("%t:%t:%t:%t:%t:%s", consent.Essential, consent.Preferences, consent.Analytics, requestprivacy.GPCOptOut(r), requestprivacy.FromRequest(r).DNTOptOut, ccpaChoice)
+	hash := sha256.Sum256([]byte(consentValues))
+	return theme + "." + lang + "." + hex.EncodeToString(hash[:8])
+}
+
+func requestTimeLocation(r *http.Request, user *service.User) *time.Location {
+	if geoip.IsTorRequest(r.Context()) {
+		return time.UTC
+	}
+	if user != nil {
+		if location, err := time.LoadLocation(user.Timezone); err == nil && strings.TrimSpace(user.Timezone) != "" {
+			return location
+		}
+	}
+	return commonformat.ServerLocation()
+}
+
+func requestTimestamp(r *http.Request, value time.Time) string {
+	user, _ := getUserFromRequest(r)
+	return commonformat.FormatTimeWithPreferences(value, i18n.LangFromContext(r.Context()), requestTimeLocation(r, user), userDateFormat(user), userTimeFormat(user))
+}
+
+func userDateFormat(user *service.User) string {
+	if user == nil {
+		return ""
+	}
+	return user.DateFormat
+}
+
+func userTimeFormat(user *service.User) string {
+	if user == nil {
+		return ""
+	}
+	return user.TimeFormat
+}
+
+func userFontSize(user *service.User) string {
+	if user == nil {
+		return "medium"
+	}
+	return user.FontSize
+}
+
+func userReduceMotion(user *service.User) bool {
+	return user != nil && user.ReduceMotion
+}
+
+func activeAnnouncements(cfg *config.ServerConfig, r *http.Request) []tmpl.AnnouncementView {
+	if !cfg.Web.Announcements.Enabled {
+		return nil
+	}
+	dismissed := map[string]bool{}
+	if cookie, err := r.Cookie("dismissed_announcements"); err == nil {
+		value, _ := url.QueryUnescape(cookie.Value)
+		for _, id := range strings.Split(value, ",") {
+			dismissed[id] = true
+		}
+	}
+	now := time.Now().UTC()
+	views := make([]tmpl.AnnouncementView, 0)
+	for _, item := range cfg.Web.Announcements.Messages {
+		if dismissed[item.ID] {
+			continue
+		}
+		startErr, endErr := error(nil), error(nil)
+		var start, end time.Time
+		if item.Start != "" {
+			start, startErr = time.Parse(time.RFC3339, item.Start)
+		}
+		if item.End != "" {
+			end, endErr = time.Parse(time.RFC3339, item.End)
+		}
+		if startErr != nil || endErr != nil || item.Start != "" && now.Before(start) || item.End != "" && !now.Before(end) {
+			continue
+		}
+		role := "status"
+		if item.Type == "warning" || item.Type == "error" {
+			role = "alert"
+		}
+		views = append(views, tmpl.AnnouncementView{ID: item.ID, Type: item.Type, Title: item.Title, Message: item.Message, Role: role, CSRFToken: csrfToken(r), Dismissible: item.Dismissible})
+	}
+	return views
+}
+
+func avatarURLsForRequest(r *http.Request, settings service.AvatarSettings, email, ownerType string, ownerID int64) map[string]string {
+	if config.RequestOverlayHost(r) != "" {
+		fallback := "/static/icons/avatar-default.svg"
+		return map[string]string{"original": fallback, "256": fallback, "128": fallback, "64": fallback, "32": fallback}
+	}
+	return service.AvatarURLs(settings, email, ownerType, ownerID)
 }

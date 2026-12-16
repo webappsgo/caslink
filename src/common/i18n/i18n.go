@@ -8,8 +8,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+
+	"golang.org/x/text/feature/plural"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+	"golang.org/x/text/number"
+
+	"github.com/webappsgo/caslink/src/config"
 )
 
 // Embeds src/common/i18n/locales/*.json (path relative to this package).
@@ -23,7 +31,7 @@ type contextKey struct{}
 var langKey = contextKey{}
 
 // supportedLanguages lists every language code embedded in the binary.
-var supportedLanguages = []string{"en", "es", "fr", "de", "zh", "ar", "ja"}
+var supportedLanguages = []string{"en", "es", "fr", "de", "it", "zh", "ar", "ja"}
 
 // defaultLanguage is the fallback language used when no Accept-Language
 // header, cookie, or query parameter selects one. Set via SetDefaultLanguage.
@@ -106,20 +114,21 @@ func LanguageMiddleware(next http.Handler) http.Handler {
 		// 1. Query parameter — highest priority; also sets a persistent cookie.
 		if q := r.URL.Query().Get("lang"); q != "" && isSupported(q) {
 			lang = q
-			http.SetCookie(w, &http.Cookie{
-				Name:     "lang",
-				Value:    lang,
-				Path:     "/",
-				MaxAge:   365 * 24 * 60 * 60, // 1 year
-				SameSite: http.SameSiteLaxMode,
-				Secure:   r.TLS != nil,
-				HttpOnly: true,
-			})
+			if hasPreferencesConsent(r) {
+				http.SetCookie(w, &http.Cookie{
+					Name:     "lang",
+					Value:    lang,
+					Path:     "/",
+					MaxAge:   365 * 24 * 60 * 60, // 1 year
+					SameSite: http.SameSiteLaxMode,
+					Secure:   config.RequestProto(r) == "https",
+				})
+			}
 		}
 
 		// 2. Persistent cookie.
 		if lang == "" {
-			if c, err := r.Cookie("lang"); err == nil && isSupported(c.Value) {
+			if c, err := r.Cookie("lang"); err == nil && isSupported(c.Value) && hasPreferencesConsent(r) {
 				lang = c.Value
 			}
 		}
@@ -137,6 +146,21 @@ func LanguageMiddleware(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), langKey, lang)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func hasPreferencesConsent(r *http.Request) bool {
+	cookie, err := r.Cookie("cookie_consent")
+	if err != nil {
+		return false
+	}
+	raw, err := url.QueryUnescape(cookie.Value)
+	if err != nil {
+		return false
+	}
+	var consent struct {
+		Preferences bool `json:"preferences"`
+	}
+	return json.Unmarshal([]byte(raw), &consent) == nil && consent.Preferences
 }
 
 // LangFromContext returns the active language stored in ctx, defaulting to "en".
@@ -173,6 +197,81 @@ func Tf(lang, key string, args ...string) string {
 		s = strings.ReplaceAll(s, "{"+args[i]+"}", args[i+1])
 	}
 	return s
+}
+
+var pluralKeys = map[plural.Form]string{
+	plural.Zero: "zero", plural.One: "one", plural.Two: "two",
+	plural.Few: "few", plural.Many: "many", plural.Other: "other",
+}
+
+// Pluralize selects a translated CLDR cardinal plural message and substitutes
+// its localized count. An explicit zero form takes precedence when present.
+func Pluralize(lang, key string, count int) string {
+	return PluralizeValue(lang, key, count, localizedCount(lang, count))
+}
+
+// PluralizeValue selects a translated CLDR cardinal plural form while using a
+// caller-formatted value for the {count} placeholder.
+func PluralizeValue(lang, key string, count int, display string) string {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if !isSupported(lang) {
+		lang = DefaultLanguage()
+	}
+	mu.RLock()
+	value := pluralMessage(translations[lang], key)
+	if value == nil && lang != "en" {
+		value = pluralMessage(translations["en"], key)
+	}
+	mu.RUnlock()
+	if value == nil {
+		return key
+	}
+	if count == 0 {
+		if text := value["zero"]; text != "" {
+			return strings.ReplaceAll(text, "{count}", display)
+		}
+	}
+	tag, err := language.Parse(lang)
+	if err != nil {
+		tag = language.English
+	}
+	form := plural.Cardinal.MatchPlural(tag, count, 0, 0, 0, 0)
+	text := value[pluralKeys[form]]
+	if text == "" {
+		text = value["other"]
+	}
+	return strings.ReplaceAll(text, "{count}", display)
+}
+
+func pluralMessage(locale map[string]any, key string) map[string]string {
+	parts := strings.Split(key, ".")
+	value := any(locale)
+	for _, part := range parts {
+		parent, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		value = parent[part]
+	}
+	categoryMap, ok := value.(map[string]any)
+	if !ok {
+		return nil
+	}
+	message := make(map[string]string, len(categoryMap))
+	for category, text := range categoryMap {
+		if text, ok := text.(string); ok {
+			message[category] = text
+		}
+	}
+	return message
+}
+
+func localizedCount(lang string, count int) string {
+	tag, err := language.Parse(lang)
+	if err != nil {
+		tag = language.English
+	}
+	return message.NewPrinter(tag).Sprintf("%v", number.Decimal(count))
 }
 
 // Tr translates a key from the language stored in the request context.

@@ -8,8 +8,7 @@ import (
 
 // Username validation rules per AI.md PART 23
 var (
-	usernameRegex    = regexp.MustCompile(`^[a-z][a-z0-9_-]*[a-z0-9]$`)
-	consecutiveRegex = regexp.MustCompile(`__|--|_-|-_`)
+	usernameRegex = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 )
 
 // UsernameBlocklist per AI.md PART 23
@@ -106,32 +105,61 @@ var criticalTerms = []string{
 	"admin", "root", "system", "mod", "official", "verified",
 }
 
+// adminRouteSections contains every fixed first segment defined by AI.md
+// PART 17. Admin usernames may not shadow a server-management route.
+var adminRouteSections = map[string]struct{}{
+	"admins": {}, "agents": {}, "announcements": {}, "backup": {},
+	"branding": {}, "breaches": {}, "cluster": {}, "compliance": {},
+	"database": {}, "domains": {}, "email": {}, "footer": {},
+	"info": {}, "logs": {}, "maintenance": {}, "metrics": {},
+	"moderation": {}, "network": {}, "nodes": {}, "notifications": {},
+	"notify": {}, "orgs": {}, "pages": {}, "privacy": {},
+	"reports": {}, "restart": {}, "roles": {}, "scheduler": {},
+	"security": {}, "seo": {}, "settings": {}, "setup": {},
+	"ssl": {}, "stats": {}, "status": {}, "tracking": {},
+	"update": {}, "updates": {}, "url": {}, "users": {}, "web": {},
+}
+
+// ValidateAdminRouteUsername rejects usernames that conflict with fixed
+// PART 17 server-management route segments.
+func ValidateAdminRouteUsername(username string) error {
+	if _, reserved := adminRouteSections[NormalizeNameCandidate(username)]; reserved {
+		return fmt.Errorf("admin username conflicts with a reserved admin route")
+	}
+	return nil
+}
+
 // ValidateUsername validates a username per AI.md PART 23 rules
 func ValidateUsername(username string, isAdmin bool) error {
-	// Server admins are exempt from blocklist
-	if isAdmin {
-		return nil
+	// Apply the shared namespace normalization before reserved-name or
+	// collision checks, so compatibility forms cannot bypass the reservation.
+	username = NormalizeNameCandidate(username)
+	if err := ValidateReservedName(username); err != nil {
+		if isAdmin {
+			return fmt.Errorf("username is unavailable")
+		}
+		return fmt.Errorf("unable to complete registration")
 	}
-
-	// Convert to lowercase (case-insensitive)
-	username = strings.ToLower(strings.TrimSpace(username))
 
 	// Check length
-	if len(username) < 3 {
-		return fmt.Errorf("username must be at least 3 characters")
+	if len(username) < 2 {
+		return fmt.Errorf("username must be at least 2 characters")
 	}
-	if len(username) > 32 {
-		return fmt.Errorf("username cannot exceed 32 characters")
+	if len(username) > 39 {
+		return fmt.Errorf("username cannot exceed 39 characters")
 	}
 
-	// Check format (must start with letter, lowercase alphanumeric + _ -)
+	// Check format (lowercase alphanumeric and hyphens only).
 	if !usernameRegex.MatchString(username) {
-		return fmt.Errorf("username can only contain lowercase letters, numbers, underscore, and hyphen")
+		return fmt.Errorf("username must contain only lowercase letters, numbers, and hyphens, and start and end with a letter or number")
 	}
 
-	// Check for consecutive special chars
-	if consecutiveRegex.MatchString(username) {
-		return fmt.Errorf("username cannot contain consecutive underscores or hyphens")
+	if strings.Contains(username, "--") {
+		return fmt.Errorf("username cannot contain consecutive hyphens")
+	}
+
+	if isAdmin {
+		return nil
 	}
 
 	// Check blocklist (exact match, case-insensitive)

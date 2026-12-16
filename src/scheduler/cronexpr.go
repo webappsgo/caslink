@@ -38,7 +38,19 @@ func parseCronSchedule(expr string) (*cronSchedule, error) {
 	expr = strings.TrimSpace(expr)
 	switch {
 	case strings.HasPrefix(expr, "@every "):
-		d, err := time.ParseDuration(strings.TrimSpace(strings.TrimPrefix(expr, "@every ")))
+		interval := strings.TrimSpace(strings.TrimPrefix(expr, "@every "))
+		if len(interval) < 2 {
+			return nil, fmt.Errorf("invalid @every duration %q", expr)
+		}
+		unit := interval[len(interval)-1]
+		if unit != 's' && unit != 'm' && unit != 'h' {
+			return nil, fmt.Errorf("invalid @every unit in %q: use seconds, minutes, or hours", expr)
+		}
+		value, valueErr := strconv.Atoi(interval[:len(interval)-1])
+		if valueErr != nil || value <= 0 || (unit == 's' && value < 10) {
+			return nil, fmt.Errorf("invalid @every duration %q: seconds must be at least 10 and other intervals must be positive integers", expr)
+		}
+		d, err := time.ParseDuration(interval)
 		if err != nil {
 			return nil, fmt.Errorf("invalid @every duration %q: %w", expr, err)
 		}

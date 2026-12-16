@@ -23,7 +23,11 @@ func newTestURLStore(t *testing.T) *store.Store {
 	if err != nil {
 		t.Fatalf("failed to open in-memory DB: %v", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
 
 	schema := []string{
 		`CREATE TABLE IF NOT EXISTS urls (
@@ -65,6 +69,21 @@ func newTestURLStore(t *testing.T) *store.Store {
 
 var alphanumericRE = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
 
+func TestIsMissingFederationSchemaRecognizesSupportedDatabaseErrors(t *testing.T) {
+	for _, message := range []string{
+		"no such table: federation_publications",
+		"relation federation_publications does not exist",
+		"Invalid object name 'usr_federation_publications'.",
+	} {
+		if !isMissingFederationSchema(fmt.Errorf("%s", message)) {
+			t.Errorf("isMissingFederationSchema(%q) = false", message)
+		}
+	}
+	if isMissingFederationSchema(fmt.Errorf("permission denied for federation_publications")) {
+		t.Fatal("permission error was treated as a missing table")
+	}
+}
+
 func TestShortCodeGeneration(t *testing.T) {
 	st := newTestURLStore(t)
 	svc := NewURLService(st)
@@ -105,9 +124,9 @@ func TestShortCodeUniqueness(t *testing.T) {
 		seen[code] = struct{}{}
 
 		// Insert the code so subsequent calls see it as "taken".
-		if _, err := st.ServerDB.ExecContext(ctx,
+		if _, err := st.UsersDB.ExecContext(ctx,
 			`INSERT INTO urls (short_code, long_url) VALUES (?, ?)`,
-			code, "https://example.com",
+			code, "https://caslink.test",
 		); err != nil {
 			t.Fatalf("failed to insert code %q: %v", code, err)
 		}
@@ -119,12 +138,12 @@ func TestUpdateURL(t *testing.T) {
 	svc := NewURLService(st)
 	ctx := context.Background()
 
-	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://example.com/old"})
+	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://caslink.test/old"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
 
-	newURL := "https://example.com/new"
+	newURL := "https://caslink.test/new"
 	newTitle := "New Title"
 	updated, err := svc.UpdateURL(ctx, created.ShortCode, &model.UpdateURLRequest{
 		LongURL: &newURL,
@@ -150,7 +169,7 @@ func TestUpdateURLRejectsInvalidURL(t *testing.T) {
 	svc := NewURLService(st)
 	ctx := context.Background()
 
-	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://example.com/old"})
+	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://caslink.test/old"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -166,8 +185,8 @@ func TestUpdateURLRejectsInvalidURL(t *testing.T) {
 // served as redirects.
 func TestValidateDestinationURL(t *testing.T) {
 	valid := []string{
-		"https://example.com/x",
-		"http://example.com",
+		"https://caslink.test/x",
+		"http://caslink.test",
 		"HTTPS://Example.com/Path?q=1",
 	}
 	for _, u := range valid {
@@ -179,7 +198,7 @@ func TestValidateDestinationURL(t *testing.T) {
 		"javascript:alert(1)",
 		"data:text/html,<script>alert(1)</script>",
 		"file:///etc/passwd",
-		"ftp://example.com/x",
+		"ftp://caslink.test/x",
 		"not a url",
 		"https://",
 		"/relative/path",
@@ -197,7 +216,7 @@ func TestUpdateURLCanReviveExpiredLink(t *testing.T) {
 	ctx := context.Background()
 
 	past := time.Now().Add(-time.Hour)
-	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://example.com/old", ExpiresAt: &past})
+	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://caslink.test/old", ExpiresAt: &past})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -221,7 +240,7 @@ func TestDeleteURL(t *testing.T) {
 	svc := NewURLService(st)
 	ctx := context.Background()
 
-	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://example.com/old"})
+	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://caslink.test/old"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -244,16 +263,16 @@ func TestGetURLByCodeForOwner(t *testing.T) {
 	svc := NewURLService(st)
 	ctx := context.Background()
 
-	userLink, err := svc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://example.com/u"})
+	userLink, err := svc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://caslink.test/u"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser: %v", err)
 	}
-	orgLink, err := svc.CreateURLForOrg(ctx, 42, &model.CreateURLRequest{LongURL: "https://example.com/o"})
+	orgLink, err := svc.CreateURLForOrg(ctx, 42, &model.CreateURLRequest{LongURL: "https://caslink.test/o"})
 	if err != nil {
 		t.Fatalf("CreateURLForOrg: %v", err)
 	}
 	past := time.Now().Add(-time.Hour)
-	expiredLink, err := svc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://example.com/x", ExpiresAt: &past})
+	expiredLink, err := svc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://caslink.test/x", ExpiresAt: &past})
 	if err != nil {
 		t.Fatalf("CreateURLForUser(expired): %v", err)
 	}
@@ -294,6 +313,43 @@ func TestGetURLByCodeForOwner(t *testing.T) {
 	})
 }
 
+func TestOwnerCreatedURLsHashPassword(t *testing.T) {
+	st := newTestURLStore(t)
+	svc := NewURLService(st)
+	ctx := context.Background()
+
+	for _, create := range []struct {
+		name string
+		fn   func() (*model.URL, error)
+	}{
+		{
+			name: "user",
+			fn: func() (*model.URL, error) {
+				return svc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://caslink.test/user-protected", Password: "link-password"})
+			},
+		},
+		{
+			name: "organization",
+			fn: func() (*model.URL, error) {
+				return svc.CreateURLForOrg(ctx, 42, &model.CreateURLRequest{LongURL: "https://caslink.test/org-protected", Password: "link-password"})
+			},
+		},
+	} {
+		t.Run(create.name, func(t *testing.T) {
+			got, err := create.fn()
+			if err != nil {
+				t.Fatalf("create protected owner URL: %v", err)
+			}
+			if !URLRequiresPassword(got) || got.PasswordHash == nil || *got.PasswordHash == "link-password" {
+				t.Fatal("owner-created URL did not retain a non-plaintext password hash")
+			}
+			if !VerifyURLPassword(got, "link-password") || VerifyURLPassword(got, "wrong-password") {
+				t.Fatal("owner-created URL did not enforce its password")
+			}
+		})
+	}
+}
+
 func TestParseExpiration(t *testing.T) {
 	if got := parseExpiration("never"); got != nil {
 		t.Errorf(`parseExpiration("never") = %v, want nil`, got)
@@ -323,7 +379,7 @@ func TestCreateURLNeverExpireIsNotInstantlyExpired(t *testing.T) {
 
 	for _, expireAfter := range []string{"never", ""} {
 		created, err := svc.CreateURL(ctx, &model.CreateURLRequest{
-			LongURL:     "https://example.com/keepme",
+			LongURL:     "https://caslink.test/keepme",
 			ExpireAfter: expireAfter,
 		})
 		if err != nil {
@@ -336,7 +392,7 @@ func TestCreateURLNeverExpireIsNotInstantlyExpired(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetURLByCode(ExpireAfter=%q) failed: %v (link was treated as expired on creation)", expireAfter, err)
 		}
-		if got.LongURL != "https://example.com/keepme" {
+		if got.LongURL != "https://caslink.test/keepme" {
 			t.Errorf("GetURLByCode LongURL = %q, want the created URL", got.LongURL)
 		}
 	}

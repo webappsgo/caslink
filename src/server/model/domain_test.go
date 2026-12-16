@@ -15,7 +15,7 @@ func TestCustomDomainOptionalFieldsOmittedWhenNil(t *testing.T) {
 		ID:                 1,
 		OwnerType:          "user",
 		OwnerID:            10,
-		Domain:             "links.example.com",
+		Domain:             "links.caslink.test",
 		VerificationStatus: "pending",
 		Status:             "pending",
 	}
@@ -57,7 +57,7 @@ func TestAddDomainRequestRoundTrip(t *testing.T) {
 		payload string
 		want    string
 	}{
-		{name: "simple domain", payload: `{"domain":"links.example.com"}`, want: "links.example.com"},
+		{name: "simple domain", payload: `{"domain":"links.caslink.test"}`, want: "links.caslink.test"},
 		{name: "empty domain", payload: `{"domain":""}`, want: ""},
 		{name: "missing key", payload: `{}`, want: ""},
 	}

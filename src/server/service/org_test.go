@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/webappsgo/caslink/src/server/store"
 )
@@ -26,13 +28,82 @@ func insertOrgTestUser(t *testing.T, st *store.Store, username, email string) in
 	return id
 }
 
+func TestOrganizationEmailVerificationIsOneShot(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewOrgService(st)
+	ctx := context.Background()
+	ownerID := insertOrgTestUser(t, st, "email-owner", "owner@caslink.test")
+	org, err := svc.CreateOrganization(ctx, ownerID, "Email Org", "email-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := svc.BeginOrgEmailVerification(ctx, org.ID, "org@caslink.test", "sha256-token-hash", now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := svc.GetOrgEmailSettings(ctx, org.ID)
+	if err != nil || settings.Email != "" || !settings.Pending {
+		t.Fatalf("pending settings = %#v, err %v", settings, err)
+	}
+	valid, err := svc.OrgEmailVerificationValid(ctx, "sha256-token-hash", now)
+	if err != nil || !valid {
+		t.Fatalf("valid = %v, err %v", valid, err)
+	}
+	verifiedOrgID, err := svc.VerifyOrgEmail(ctx, "sha256-token-hash", now)
+	if err != nil || verifiedOrgID != org.ID {
+		t.Fatalf("VerifyOrgEmail() = %d, %v", verifiedOrgID, err)
+	}
+	settings, err = svc.GetOrgEmailSettings(ctx, org.ID)
+	if err != nil || settings.Email != "org@caslink.test" || !settings.Verified || settings.Pending {
+		t.Fatalf("verified settings = %#v, err %v", settings, err)
+	}
+	if _, err := svc.VerifyOrgEmail(ctx, "sha256-token-hash", now); err == nil {
+		t.Fatal("replayed organization email token was accepted")
+	}
+}
+
+func TestOrganizationPreferencesInitializeAndUpdate(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewOrgService(st)
+	svc.SetOrgPreferenceDefaults("member", true, false)
+	ctx := context.Background()
+	ownerID := insertOrgTestUser(t, st, "prefs-owner", "prefs-owner@caslink.test")
+	org, err := svc.CreateOrganization(ctx, ownerID, "Preference Org", "preference-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefs, err := svc.GetOrCreateOrgPreferences(ctx, org.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefs.DefaultMemberRole != "member" || !prefs.Require2FA || prefs.AllowInvites {
+		t.Fatalf("initial preferences = %#v", prefs)
+	}
+	if !prefs.ShowMembers || !prefs.ShowActivity || !prefs.NotifyNewMember || !prefs.NotifyMemberLeave {
+		t.Fatalf("database preference defaults = %#v", prefs)
+	}
+	if err := svc.UpdateOrgPreferences(ctx, org.ID, "admin", false); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err = svc.GetOrCreateOrgPreferences(ctx, org.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefs.DefaultMemberRole != "admin" || prefs.Require2FA {
+		t.Fatalf("updated preferences = %#v", prefs)
+	}
+	if err := svc.UpdateOrgPreferences(ctx, org.ID, "owner", false); err == nil {
+		t.Fatal("invalid default role was accepted")
+	}
+}
+
 // Covers the happy path plus slug auto-generation and uniqueness — org
 // creation is the entry point every other org operation depends on.
 func TestCreateOrganization(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	ownerID := insertOrgTestUser(t, st, "owner1", "owner1@example.com")
+	ownerID := insertOrgTestUser(t, st, "owner1", "owner1@caslink.test")
 
 	tests := []struct {
 		name      string
@@ -113,8 +184,8 @@ func TestCreateOrganizationDuplicateSlug(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	ownerID := insertOrgTestUser(t, st, "owner2", "owner2@example.com")
-	otherID := insertOrgTestUser(t, st, "owner3", "owner3@example.com")
+	ownerID := insertOrgTestUser(t, st, "owner2", "owner2@caslink.test")
+	otherID := insertOrgTestUser(t, st, "owner3", "owner3@caslink.test")
 
 	if _, err := svc.CreateOrganization(ctx, ownerID, "First Org", "first-org"); err != nil {
 		t.Fatalf("initial CreateOrganization failed: %v", err)
@@ -142,8 +213,8 @@ func TestGetUserOrganizations(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	userA := insertOrgTestUser(t, st, "usera", "usera@example.com")
-	userB := insertOrgTestUser(t, st, "userb", "userb@example.com")
+	userA := insertOrgTestUser(t, st, "usera", "usera@caslink.test")
+	userB := insertOrgTestUser(t, st, "userb", "userb@caslink.test")
 
 	orgOne, err := svc.CreateOrganization(ctx, userA, "Org One", "org-one")
 	if err != nil {
@@ -161,7 +232,7 @@ func TestGetUserOrganizations(t *testing.T) {
 		t.Fatalf("expected 0 orgs for userB, got %d", len(orgsB))
 	}
 
-	if err := svc.AddMemberByEmail(ctx, orgOne.ID, "userb@example.com", "member"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, orgOne.ID, "userb@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
@@ -191,14 +262,14 @@ func TestGetUserOrganizationsWithSummary(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "sumowner", "sumowner@example.com")
-	member := insertOrgTestUser(t, st, "summember", "summember@example.com")
+	owner := insertOrgTestUser(t, st, "sumowner", "sumowner@caslink.test")
+	member := insertOrgTestUser(t, st, "summember", "summember@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Summary Org", "summary-org")
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := svc.AddMemberByEmail(ctx, org.ID, "summember@example.com", "member"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "summember@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
@@ -234,7 +305,7 @@ func TestGetOrganizationBySlug(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "slugowner", "slugowner@example.com")
+	owner := insertOrgTestUser(t, st, "slugowner", "slugowner@caslink.test")
 
 	created, err := svc.CreateOrganization(ctx, owner, "Slug Org", "slug-org")
 	if err != nil {
@@ -260,7 +331,7 @@ func TestUpdateOrganization(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "updowner", "updowner@example.com")
+	owner := insertOrgTestUser(t, st, "updowner", "updowner@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Upd Org", "upd-org")
 	if err != nil {
@@ -270,7 +341,7 @@ func TestUpdateOrganization(t *testing.T) {
 	err = svc.UpdateOrganization(ctx, org.ID, OrgProfileUpdate{
 		Name:        "Renamed Org",
 		Description: "A new description",
-		Website:     "https://example.org",
+		Website:     "https://caslink.invalid",
 		Location:    "Phoenix, AZ",
 		Visibility:  "PRIVATE",
 	})
@@ -288,8 +359,8 @@ func TestUpdateOrganization(t *testing.T) {
 	if got.Description != "A new description" {
 		t.Errorf("description = %q, want %q", got.Description, "A new description")
 	}
-	if got.Website != "https://example.org" {
-		t.Errorf("website = %q, want %q", got.Website, "https://example.org")
+	if got.Website != "https://caslink.invalid" {
+		t.Errorf("website = %q, want %q", got.Website, "https://caslink.invalid")
 	}
 	if got.Location != "Phoenix, AZ" {
 		t.Errorf("location = %q, want %q", got.Location, "Phoenix, AZ")
@@ -315,7 +386,7 @@ func TestUpdateOrganizationVisibilityDefaultsPublic(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "visowner", "visowner@example.com")
+	owner := insertOrgTestUser(t, st, "visowner", "visowner@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Vis Org", "vis-org")
 	if err != nil {
@@ -335,6 +406,14 @@ func TestUpdateOrganizationVisibilityDefaultsPublic(t *testing.T) {
 	if got.Visibility != "public" {
 		t.Errorf("visibility = %q, want %q", got.Visibility, "public")
 	}
+	svc.SetDefaultVisibility("private")
+	privateOrg, err := svc.CreateOrganization(ctx, owner, "Private Org", "private-org")
+	if err != nil {
+		t.Fatalf("CreateOrganization with private default failed: %v", err)
+	}
+	if privateOrg.Visibility != "private" {
+		t.Errorf("new org visibility = %q, want private", privateOrg.Visibility)
+	}
 }
 
 // Membership add/list/detail round trip, including the username join in
@@ -343,31 +422,31 @@ func TestAddMemberByEmailAndListMembers(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "memowner", "memowner@example.com")
-	insertOrgTestUser(t, st, "newmember", "newmember@example.com")
+	owner := insertOrgTestUser(t, st, "memowner", "memowner@caslink.test")
+	insertOrgTestUser(t, st, "newmember", "newmember@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Membership Org", "membership-org")
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
 
-	if err := svc.AddMemberByEmail(ctx, org.ID, "newmember@example.com", "admin"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "newmember@caslink.test", "admin"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
 	// Unknown email must fail.
-	if err := svc.AddMemberByEmail(ctx, org.ID, "nobody@example.com", "member"); err == nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "nobody@caslink.test", "member"); err == nil {
 		t.Error("expected error adding member with unknown email")
 	}
 
 	// Already-a-member must fail (owner is already a member).
-	if err := svc.AddMemberByEmail(ctx, org.ID, "memowner@example.com", "member"); err == nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "memowner@caslink.test", "member"); err == nil {
 		t.Error("expected error adding an existing member again")
 	}
 
 	// Invalid role falls back to "member" rather than erroring.
-	insertOrgTestUser(t, st, "roleuser", "roleuser@example.com")
-	if err := svc.AddMemberByEmail(ctx, org.ID, "roleuser@example.com", "superadmin"); err != nil {
+	insertOrgTestUser(t, st, "roleuser", "roleuser@caslink.test")
+	if err := svc.AddMemberByEmail(ctx, org.ID, "roleuser@caslink.test", "superadmin"); err != nil {
 		t.Fatalf("AddMemberByEmail with invalid role unexpectedly failed: %v", err)
 	}
 
@@ -407,8 +486,8 @@ func TestIsMember(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "ismemowner", "ismemowner@example.com")
-	stranger := insertOrgTestUser(t, st, "stranger", "stranger@example.com")
+	owner := insertOrgTestUser(t, st, "ismemowner", "ismemowner@caslink.test")
+	stranger := insertOrgTestUser(t, st, "stranger", "stranger@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "IsMember Org", "ismember-org")
 	if err != nil {
@@ -441,18 +520,18 @@ func TestRemoveMember(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "rmowner", "rmowner@example.com")
-	insertOrgTestUser(t, st, "rmmember", "rmmember@example.com")
+	owner := insertOrgTestUser(t, st, "rmowner", "rmowner@caslink.test")
+	insertOrgTestUser(t, st, "rmmember", "rmmember@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Remove Org", "remove-org")
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := svc.AddMemberByEmail(ctx, org.ID, "rmmember@example.com", "member"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "rmmember@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
-	memberID := memberUserID(t, ctx, st, org.ID, "rmmember@example.com")
+	memberID := memberUserID(t, ctx, st, org.ID, "rmmember@caslink.test")
 
 	// Removing the owner must be refused.
 	if err := svc.RemoveMember(ctx, org.ID, owner); err == nil {
@@ -496,17 +575,17 @@ func TestChangeMemberRole(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "crowner", "crowner@example.com")
-	insertOrgTestUser(t, st, "crmember", "crmember@example.com")
+	owner := insertOrgTestUser(t, st, "crowner", "crowner@caslink.test")
+	insertOrgTestUser(t, st, "crmember", "crmember@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "ChangeRole Org", "changerole-org")
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := svc.AddMemberByEmail(ctx, org.ID, "crmember@example.com", "member"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "crmember@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
-	memberID := memberUserID(t, ctx, st, org.ID, "crmember@example.com")
+	memberID := memberUserID(t, ctx, st, org.ID, "crmember@caslink.test")
 
 	// member -> admin
 	if err := svc.ChangeMemberRole(ctx, org.ID, memberID, "admin"); err != nil {
@@ -540,7 +619,7 @@ func TestChangeMemberRole(t *testing.T) {
 	}
 
 	// Unknown member.
-	stranger := insertOrgTestUser(t, st, "crstranger", "crstranger@example.com")
+	stranger := insertOrgTestUser(t, st, "crstranger", "crstranger@caslink.test")
 	if err := svc.ChangeMemberRole(ctx, org.ID, stranger, "admin"); err == nil {
 		t.Error("expected error changing role of a non-member")
 	}
@@ -555,20 +634,20 @@ func TestTransferOwnership(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "tostart", "tostart@example.com")
-	insertOrgTestUser(t, st, "tonew", "tonew@example.com")
+	owner := insertOrgTestUser(t, st, "tostart", "tostart@caslink.test")
+	insertOrgTestUser(t, st, "tonew", "tonew@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Transfer Org", "transfer-org")
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := svc.AddMemberByEmail(ctx, org.ID, "tonew@example.com", "member"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "tonew@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
-	newOwnerID := memberUserID(t, ctx, st, org.ID, "tonew@example.com")
+	newOwnerID := memberUserID(t, ctx, st, org.ID, "tonew@caslink.test")
 
 	// Non-member cannot be promoted to owner.
-	nonMember := insertOrgTestUser(t, st, "tononmember", "tononmember@example.com")
+	nonMember := insertOrgTestUser(t, st, "tononmember", "tononmember@caslink.test")
 	if err := svc.TransferOwnership(ctx, org.ID, owner, nonMember); err == nil {
 		t.Error("expected error transferring ownership to a non-member")
 	}
@@ -617,14 +696,14 @@ func TestDeleteOrganizationCascadesMembers(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "delowner", "delowner@example.com")
-	insertOrgTestUser(t, st, "delmember", "delmember@example.com")
+	owner := insertOrgTestUser(t, st, "delowner", "delowner@caslink.test")
+	insertOrgTestUser(t, st, "delmember", "delmember@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Delete Org", "delete-org")
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := svc.AddMemberByEmail(ctx, org.ID, "delmember@example.com", "member"); err != nil {
+	if err := svc.AddMemberByEmail(ctx, org.ID, "delmember@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
@@ -659,7 +738,7 @@ func TestOrgTokenLifecycle(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
-	owner := insertOrgTestUser(t, st, "tokowner", "tokowner@example.com")
+	owner := insertOrgTestUser(t, st, "tokowner", "tokowner@caslink.test")
 
 	org, err := svc.CreateOrganization(ctx, owner, "Token Org", "token-org")
 	if err != nil {
@@ -716,5 +795,131 @@ func TestOrgTokenLifecycle(t *testing.T) {
 	// Revoking an already-revoked (nonexistent) token must error.
 	if err := svc.RevokeOrgToken(ctx, tok.ID, org.ID); err == nil {
 		t.Error("expected error revoking an already-revoked token")
+	}
+}
+
+func TestOrgTokenExpiryPersists(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewOrgService(st)
+	ctx := context.Background()
+	owner := insertOrgTestUser(t, st, "expireowner", "expireowner@caslink.test")
+	org, err := svc.CreateOrganization(ctx, owner, "Expiry Org", "expiry-org")
+	if err != nil {
+		t.Fatalf("CreateOrganization failed: %v", err)
+	}
+
+	expiresAt := time.Now().UTC().AddDate(0, 1, 0)
+	token, _, err := svc.CreateOrgTokenWithExpiry(ctx, org.ID, owner, "monthly-token", []string{"read"}, &expiresAt)
+	if err != nil {
+		t.Fatalf("CreateOrgTokenWithExpiry failed: %v", err)
+	}
+	if token.ExpiresAt == nil || !token.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("created expiry = %v, want %v", token.ExpiresAt, expiresAt)
+	}
+
+	tokens, err := svc.ListOrgTokens(ctx, org.ID)
+	if err != nil {
+		t.Fatalf("ListOrgTokens failed: %v", err)
+	}
+	if len(tokens) != 1 || tokens[0].ExpiresAt == nil || !tokens[0].ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("listed token expiry was not persisted: %+v", tokens)
+	}
+}
+
+func TestOrgTokenExpiryPolicy(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewOrgService(st)
+	svc.SetTokenExpiryPolicy(30*24*time.Hour, 60*24*time.Hour)
+	ctx := context.Background()
+	owner := insertOrgTestUser(t, st, "policyowner", "policyowner@caslink.test")
+	org, err := svc.CreateOrganization(ctx, owner, "Policy Org", "policy-org")
+	if err != nil {
+		t.Fatalf("CreateOrganization failed: %v", err)
+	}
+
+	token, _, err := svc.CreateOrgAPIToken(ctx, org.ID, owner, "default-token", nil, nil)
+	if err != nil || token.ExpiresAt == nil {
+		t.Fatalf("default org token = %+v, err = %v; want configured expiry", token, err)
+	}
+	remaining := time.Until(*token.ExpiresAt)
+	if remaining < 29*24*time.Hour || remaining > 30*24*time.Hour {
+		t.Fatalf("default org token lifetime = %s, want about 30 days", remaining)
+	}
+
+	tooLate := time.Now().UTC().Add(61 * 24 * time.Hour)
+	if _, _, err := svc.CreateOrgTokenWithExpiry(ctx, org.ID, owner, "too-long", nil, &tooLate); !errors.Is(err, ErrTokenExpiryTooLong) {
+		t.Fatalf("CreateOrgTokenWithExpiry() error = %v, want ErrTokenExpiryTooLong", err)
+	}
+}
+
+func TestOrganizationModerationPaginationStatusAndDeletion(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewOrgService(st)
+	ctx := context.Background()
+	ownerID := insertOrgTestUser(t, st, "moderation-owner", "moderation-owner@caslink.test")
+	first, err := svc.CreateOrganization(ctx, ownerID, "Alpha Moderation", "alpha-moderation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.CreateOrganization(ctx, ownerID, "Beta Moderation", "beta-moderation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, more, err := svc.ListModerationPage(ctx, 0, 1, "", "")
+	if err != nil || len(items) != 1 || !more || items[0].Slug != second.Slug {
+		t.Fatalf("first moderation page = %#v, more=%v, err=%v", items, more, err)
+	}
+	cursorID := items[0].ID
+	items, more, err = svc.ListModerationPage(ctx, cursorID, 1, "", "ALPHA")
+	if err != nil || len(items) != 1 || more || items[0].Slug != first.Slug {
+		t.Fatalf("second moderation page = %#v, more=%v, err=%v", items, more, err)
+	}
+	if err := svc.SetModerationStatus(ctx, first.Slug, "disabled", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetModerationStatus(ctx, first.Slug, "disabled", 1); err != nil {
+		t.Fatalf("repeated disable must be idempotent: %v", err)
+	}
+	if member, _, err := svc.IsMember(ctx, first.ID, ownerID); err != nil || member {
+		t.Fatalf("disabled organization membership = %v, err=%v; want blocked", member, err)
+	}
+	items, _, err = svc.ListModerationPage(ctx, 0, 10, "disabled", "alpha")
+	if err != nil || len(items) != 1 || items[0].Status != "disabled" {
+		t.Fatalf("disabled organization filter = %#v, err=%v", items, err)
+	}
+	purgeAfter, err := svc.SoftDeleteForModeration(ctx, first.Slug)
+	if err != nil || time.Until(purgeAfter) < 29*24*time.Hour || time.Until(purgeAfter) > 31*24*time.Hour {
+		t.Fatalf("soft-delete purge deadline = %s, err=%v", purgeAfter, err)
+	}
+	if _, err := svc.SoftDeleteForModeration(ctx, first.Slug); !errors.Is(err, ErrModerationOrgDeleted) {
+		t.Fatalf("repeated delete error = %v, want ErrModerationOrgDeleted", err)
+	}
+	if _, err := svc.GetOrganizationBySlug(ctx, first.Slug); err == nil {
+		t.Fatal("soft-deleted organization remained visible through the member-facing lookup")
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO org_audit_log (org_id, actor_id, action, target, details) VALUES (?, ?, ?, ?, ?)`, first.ID, ownerID, "org.member_removed", "member", "test retention"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO urls (short_code, long_url, org_id) VALUES (?, ?, ?)`, "moderation-purge-test", "https://example.test", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE organizations SET deleted_at=? WHERE id=?`, time.Now().UTC().Add(-31*24*time.Hour), first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.PurgeDeletedOrganizations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var orgCount, urlCount, auditCount int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM organizations WHERE id=?`, first.ID).Scan(&orgCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE org_id=?`, first.ID).Scan(&urlCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM org_audit_log WHERE org_id=? AND slug_snapshot=?`, first.ID, first.Slug).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if orgCount != 0 || urlCount != 0 || auditCount != 1 {
+		t.Fatalf("purge counts organization=%d URLs=%d slug-snapshotted audits=%d", orgCount, urlCount, auditCount)
 	}
 }

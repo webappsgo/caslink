@@ -1,0 +1,183 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// PaddleProvider creates hosted transaction checkouts and verifies notification signatures.
+type PaddleProvider struct {
+	credentials func(context.Context) (map[string]string, error)
+	testMode    func(context.Context) (bool, error)
+	client      *http.Client
+}
+
+func newPaddleProvider(credentials func(context.Context) (map[string]string, error), testMode func(context.Context) (bool, error)) *PaddleProvider {
+	return &PaddleProvider{credentials: credentials, testMode: testMode, client: &http.Client{Timeout: 15 * time.Second}}
+}
+
+func (*PaddleProvider) ID() string                        { return "paddle" }
+func (*PaddleProvider) Capabilities() BillingCapabilities { return BillingCapabilities{Checkout: true} }
+func (p *PaddleProvider) base(test bool) string {
+	if test {
+		return "https://sandbox-api.paddle.com"
+	}
+	return "https://api.paddle.com"
+}
+
+func (p *PaddleProvider) ValidateCredentials(ctx context.Context, credentials map[string]string, test bool) error {
+	key := strings.TrimSpace(credentials["api_key"])
+	if key == "" {
+		return ErrBillingInvalid
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base(test)+"/transactions?per_page=1", nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+key)
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
+}
+
+func (p *PaddleProvider) CreateCheckout(ctx context.Context, input BillingCheckoutRequest, credentials map[string]string, test bool) (BillingCheckout, error) {
+	key := strings.TrimSpace(credentials["api_key"])
+	priceID := strings.TrimSpace(credentials["price_id_"+input.PlanID])
+	if key == "" || priceID == "" || !strings.HasPrefix(priceID, "pri_") || input.AccountID == "" || input.InvoiceID == "" || input.IdempotencyKey == "" {
+		return BillingCheckout{}, ErrBillingInvalid
+	}
+	parsed, err := url.Parse(input.ReturnURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return BillingCheckout{}, ErrBillingInvalid
+	}
+	payload := map[string]any{"items": []any{map[string]any{"price_id": priceID, "quantity": 1}}, "collection_mode": "automatic", "custom_data": map[string]string{"billing_account_id": input.AccountID, "invoice_id": input.InvoiceID}}
+	body, _ := json.Marshal(payload)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base(test)+"/transactions", bytes.NewReader(body))
+	if err != nil {
+		return BillingCheckout{}, err
+	}
+	request.Header.Set("Authorization", "Bearer "+key)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := p.client.Do(request)
+	if err != nil {
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	var result struct {
+		Data struct {
+			ID       string `json:"id"`
+			Checkout struct {
+				URL string `json:"url"`
+			} `json:"checkout"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) != nil || result.Data.ID == "" || result.Data.Checkout.URL == "" {
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	return BillingCheckout{ProviderReference: result.Data.ID, RedirectURL: result.Data.Checkout.URL}, nil
+}
+
+func (*PaddleProvider) Refund(context.Context, BillingRefundRequest, map[string]string, bool) error {
+	return ErrBillingUnsupported
+}
+func (*PaddleProvider) Authorize(context.Context, BillingCheckoutRequest, map[string]string, bool) (string, error) {
+	return "", ErrBillingUnsupported
+}
+func (*PaddleProvider) Capture(context.Context, string, int64, string, string, map[string]string, bool) (string, error) {
+	return "", ErrBillingUnsupported
+}
+func (*PaddleProvider) CreateProviderSubscription(context.Context, BillingCheckoutRequest, map[string]string, bool) (string, error) {
+	return "", ErrBillingUnsupported
+}
+func (*PaddleProvider) CancelProviderSubscription(context.Context, string, map[string]string, bool) error {
+	return ErrBillingUnsupported
+}
+func (*PaddleProvider) LookupTransaction(context.Context, string, map[string]string, bool) (BillingTransaction, error) {
+	return BillingTransaction{}, ErrBillingUnsupported
+}
+func (*PaddleProvider) ListTransactions(context.Context, string, map[string]string, bool) ([]BillingTransaction, error) {
+	return nil, ErrBillingUnsupported
+}
+
+func (p *PaddleProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {
+	if p.credentials == nil || headers == nil || len(body) == 0 || len(body) > 1<<20 {
+		return BillingWebhook{}, ErrBillingInvalid
+	}
+	credentials, err := p.credentials(context.Background())
+	if err != nil {
+		return BillingWebhook{}, err
+	}
+	secret := strings.TrimSpace(credentials["webhook_secret"])
+	if secret == "" {
+		return BillingWebhook{}, ErrBillingInvalid
+	}
+	var timestamp string
+	var signatures []string
+	for _, part := range strings.Split(headers.Get("Paddle-Signature"), ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "ts":
+			timestamp = value
+		case "h1":
+			signatures = append(signatures, value)
+		}
+	}
+	unix, err := strconv.ParseInt(timestamp, 10, 64)
+	if err != nil || time.Since(time.Unix(unix, 0)) > 5*time.Minute || time.Until(time.Unix(unix, 0)) > 5*time.Minute {
+		return BillingWebhook{}, ErrBillingInvalid
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = fmt.Fprintf(mac, "%s:", timestamp)
+	_, _ = mac.Write(body)
+	want := mac.Sum(nil)
+	valid := false
+	for _, signature := range signatures {
+		got, e := hex.DecodeString(signature)
+		if e == nil && hmac.Equal(want, got) {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return BillingWebhook{}, ErrBillingInvalid
+	}
+	var event struct {
+		ID   string `json:"event_id"`
+		Type string `json:"event_type"`
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &event) != nil || event.ID == "" || event.Type == "" {
+		return BillingWebhook{}, ErrBillingInvalid
+	}
+	return BillingWebhook{EventID: event.ID, EventType: event.Type, Reference: event.Data.ID, Payload: append(json.RawMessage(nil), body...)}, nil
+}
+
+var _ BillingProvider = (*PaddleProvider)(nil)
+var _ BillingProviderLifecycle = (*PaddleProvider)(nil)

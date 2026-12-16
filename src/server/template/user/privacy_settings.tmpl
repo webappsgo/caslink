@@ -1,0 +1,41 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "users.settings_privacy.title"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" role="status">{{.Flash.Message}}</div>
+  {{end}}
+  <form method="POST" action="{{path "/users/settings/privacy"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <section class="section-card mb-3" aria-labelledby="privacy-visibility-title">
+      <h2 id="privacy-visibility-title">{{t .Lang "users.settings_privacy.visibility"}}</h2>
+      <p class="text-muted">{{t .Lang "users.settings_privacy.visibility_help"}}</p>
+      <div class="form-group">
+        <label for="profile-visibility">{{t .Lang "users.settings_privacy.profile_visibility"}}</label>
+        <select class="input" id="profile-visibility" name="visibility" required>
+          <option value="public"{{if eq .Visibility "public"}} selected{{end}}>{{t .Lang "users.settings_privacy.public"}}</option>
+          <option value="private"{{if eq .Visibility "private"}} selected{{end}}>{{t .Lang "users.settings_privacy.private"}}</option>
+        </select>
+      </div>
+    </section>
+    <section class="section-card mb-3" aria-labelledby="privacy-public-title">
+      <h2 id="privacy-public-title">{{t .Lang "users.settings_privacy.public_options"}}</h2>
+      <p class="text-muted">{{t .Lang "users.settings_privacy.public_options_help"}}</p>
+      <input type="hidden" name="show_email" value="0">
+      <label class="check"><input type="checkbox" name="show_email" value="1"{{if .ShowEmail}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "users.settings_privacy.show_email"}}</span></label>
+      <p class="text-muted">{{t .Lang "users.settings_privacy.show_email_help"}}</p>
+      <input type="hidden" name="show_orgs" value="0">
+      <label class="check"><input type="checkbox" name="show_orgs" value="1"{{if .ShowOrgs}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "users.settings_privacy.show_orgs"}}</span></label>
+      <p class="text-muted">{{t .Lang "users.settings_privacy.show_orgs_help"}}</p>
+    </section>
+    <section class="section-card mb-3" aria-labelledby="privacy-org-title">
+      <h2 id="privacy-org-title">{{t .Lang "users.settings_privacy.organization_options"}}</h2>
+      <p class="text-muted">{{t .Lang "users.settings_privacy.organization_options_help"}}</p>
+      <input type="hidden" name="org_visibility" value="0">
+      <label class="check"><input type="checkbox" name="org_visibility" value="1"{{if .OrgVisibility}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "users.settings_privacy.org_visibility"}}</span></label>
+      <p class="text-muted">{{t .Lang "users.settings_privacy.org_visibility_help"}}</p>
+    </section>
+    <button type="submit" class="btn btn-primary">{{t .Lang "users.settings_privacy.save"}}</button>
+  </form>
+</div>
+{{end}}

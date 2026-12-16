@@ -15,7 +15,7 @@ func TestParseCronScheduleShorthands(t *testing.T) {
 }
 
 func TestParseCronScheduleInvalid(t *testing.T) {
-	cases := []string{"", "not a cron", "60 * * * *", "* * * * * *", "@every -5m", "@every 0m"}
+	cases := []string{"", "not a cron", "60 * * * *", "* * * * * *", "@every -5m", "@every 0m", "@every 1s", "@every 1d", "@every 1.5h"}
 	for _, expr := range cases {
 		if _, err := parseCronSchedule(expr); err == nil {
 			t.Errorf("parseCronSchedule(%q) expected an error, got nil", expr)

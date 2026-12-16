@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -9,14 +11,54 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/webappsgo/caslink/src/client/config"
+	commonbanner "github.com/webappsgo/caslink/src/common/banner"
+	commonformat "github.com/webappsgo/caslink/src/common/format"
 )
 
 func newTestModel() model {
 	return model{
-		cfg:        &config.CLIConfig{Server: "https://link.example.com", Token: "sometoken12345"},
+		cfg:        &config.CLIConfig{Server: "https://link.caslink.test", Token: "sometoken12345", Lang: "en"},
+		banner:     commonbanner.Client("caslink-cli", "dev", "https://link.caslink.test"),
 		activeView: viewLinks,
 		loading:    true,
 		styles:     newStyles(),
+	}
+}
+
+func TestFetchLinksCmd_UsesServerURLContract(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/urls" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			t.Errorf("missing bearer authorization")
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"urls":[{"short_code":"abc","long_url":"https://caslink.test"}]}}`))
+	}))
+	defer ts.Close()
+	msg := fetchLinksCmd(&config.CLIConfig{Server: ts.URL, Token: "test-token"})().(fetchLinksMsg)
+	if msg.err != nil {
+		t.Fatalf("fetchLinksCmd() error = %v", msg.err)
+	}
+	if len(msg.links) != 1 || msg.links[0].Code != "abc" || msg.links[0].URL != "https://caslink.test" {
+		t.Errorf("links = %+v", msg.links)
+	}
+}
+
+func TestFetchStatsCmd_UsesServerStatsContract(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/urls/abc/stats" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"short_code":"abc","total_clicks":8,"unique_ips":5,"last_24h":2}}`))
+	}))
+	defer ts.Close()
+	msg := fetchStatsCmd(&config.CLIConfig{Server: ts.URL}, "abc")().(fetchStatsMsg)
+	if msg.err != nil {
+		t.Fatalf("fetchStatsCmd() error = %v", msg.err)
+	}
+	if msg.stats == nil || msg.stats.TotalClicks != 8 || msg.stats.UniqueIPs != 5 || msg.stats.Last24h != 2 {
+		t.Errorf("stats = %+v", msg.stats)
 	}
 }
 
@@ -31,7 +73,7 @@ func TestUpdate_WindowSizeMsgSetsDimensions(t *testing.T) {
 
 func TestUpdate_FetchLinksMsg_Success(t *testing.T) {
 	m := newTestModel()
-	links := []linkRecord{{Code: "abc", URL: "https://example.com", Clicks: 3, Active: true}}
+	links := []linkRecord{{Code: "abc", URL: "https://caslink.test"}}
 
 	newM, _ := m.Update(fetchLinksMsg{links: links})
 	got := newM.(model)
@@ -57,6 +99,19 @@ func TestUpdate_FetchLinksMsg_Error(t *testing.T) {
 	}
 	if got.err != "boom" {
 		t.Errorf("err = %q, want %q", got.err, "boom")
+	}
+}
+
+func TestUpdate_FetchLinksMsg_RevokedTokenOffersRelogin(t *testing.T) {
+	m := newTestModel()
+	m.width = 100
+	updated, _ := m.Update(fetchLinksMsg{err: revokedTokenError{}})
+	got := updated.(model)
+	if !got.revoked {
+		t.Fatal("revoked = false, want true")
+	}
+	if !strings.Contains(got.View(), "Your session has been revoked.") || !strings.Contains(got.View(), "l: re-login") {
+		t.Fatalf("revoked view does not offer re-login:\n%s", got.View())
 	}
 }
 
@@ -214,7 +269,7 @@ func TestRenderLinks_States(t *testing.T) {
 		m.loading = false
 		m.err = ""
 		m.links = []linkRecord{
-			{Code: "abc", URL: strings.Repeat("x", 200), Clicks: 1, CreatedAt: time.Now()},
+			{Code: "abc", URL: strings.Repeat("x", 200), CreatedAt: time.Now()},
 		}
 		out := m.renderLinks()
 		if !strings.Contains(out, "abc") {
@@ -249,15 +304,30 @@ func TestRenderStatsPanel_States(t *testing.T) {
 
 	t.Run("selected link shown", func(t *testing.T) {
 		mm := m
-		mm.links = []linkRecord{{Code: "abc", URL: "https://example.com", ShortURL: "https://l.co/abc", Clicks: 5, Active: true}}
+		mm.links = []linkRecord{{Code: "abc", URL: "https://caslink.test", ShortURL: "https://l.co/abc"}}
 		mm.cursor = 0
+		mm.stats = &statsRecord{TotalClicks: 5, UniqueIPs: 3, Last24h: 1, Last7d: 2, Last30d: 4}
 		out := mm.renderStatsPanel()
-		for _, want := range []string{"abc", "https://example.com", "https://l.co/abc", "5", "true"} {
+		for _, want := range []string{"abc", "https://caslink.test", "https://l.co/abc", "Clicks:      5", "Unique IPs:  3", "Last 24h:    1"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("renderStatsPanel() = %q, want it to contain %q", out, want)
 			}
 		}
 	})
+}
+
+func TestRenderLinksAndStatsUseHumanReadableValues(t *testing.T) {
+	m := newTestModel()
+	m.width = 100
+	m.loading = false
+	m.links = []linkRecord{{Code: "abc", URL: "https://caslink.test", CreatedAt: time.Date(2026, time.January, 5, 14, 3, 7, 0, time.UTC)}}
+	m.stats = &statsRecord{TotalClicks: 12847, UniqueIPs: 3, Last24h: 1, Last7d: 2, Last30d: 4}
+	if out := m.renderLinks(); !strings.Contains(out, commonformat.TimestampLocale(m.cfg.Lang, m.links[0].CreatedAt)) {
+		t.Errorf("renderLinks() omitted human-readable timestamp: %q", out)
+	}
+	if out := m.renderStatsPanel(); !strings.Contains(out, "Clicks:      12,847") {
+		t.Errorf("renderStatsPanel() omitted locale-grouped count: %q", out)
+	}
 }
 
 func TestRenderSettings_MasksToken(t *testing.T) {
@@ -319,11 +389,11 @@ func TestView_FullRenderContainsExpectedSections(t *testing.T) {
 	m.width = 100
 	m.height = 40
 	m.loading = false
-	m.links = []linkRecord{{Code: "abc", URL: "https://example.com", Clicks: 1}}
+	m.links = []linkRecord{{Code: "abc", URL: "https://caslink.test"}}
 
 	out := m.View()
-	if !strings.Contains(out, "CASLINK") {
-		t.Error("View() missing title")
+	if !strings.Contains(out, "caslink-cli · dev") || !strings.Contains(out, "Server: https://link.caslink.test") {
+		t.Error("View() missing startup banner lines")
 	}
 	if !strings.Contains(out, "quit") {
 		t.Error("View() missing help bar")

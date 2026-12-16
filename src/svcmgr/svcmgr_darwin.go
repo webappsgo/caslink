@@ -11,6 +11,9 @@ import (
 const plistName = "us.casapps.caslink"
 const plistPath = "/Library/LaunchDaemons/" + plistName + ".plist"
 
+// RestartsAfterExit75 reports the launchd KeepAlive policy used by this service.
+func RestartsAfterExit75() bool { return true }
+
 const launchdPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

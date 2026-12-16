@@ -1,0 +1,72 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/security"}}">{{t .Lang "pages.back_security"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.recovery_keys"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+
+  {{if .HasMFA}}
+  <section class="section-card mb-4" aria-labelledby="recovery-status-title">
+    <h2 id="recovery-status-title">{{t .Lang "pages.recovery_status"}}</h2>
+    <p class="text-muted mt-1">
+      {{t .Lang "pages.recovery_explanation"}}
+    </p>
+    <ul class="text-muted mt-2 mb-3">
+      <li>{{t .Lang "pages.ten_keys_enabled"}}</li>
+      <li>{{t .Lang "pages.key_format"}} <code>a1b2c3d4-e5f6</code></li>
+      <li>{{t .Lang "pages.single_use_setup"}}</li>
+    </ul>
+    {{if .RecoveryKeysRemaining}}
+    <p>
+      <span class="status status-ok">{{tf .Lang "pages.remaining_count" "count" (count .Lang .RecoveryKeysRemaining)}}</span>
+      {{t .Lang "pages.recovery_available"}}
+    </p>
+    {{else}}
+    <p>
+      <span class="badge badge-error">{{t .Lang "pages.zero_remaining"}}</span>
+      {{t .Lang "pages.all_used"}}
+    </p>
+    {{end}}
+  </section>
+  <section class="section-card" aria-labelledby="regenerate-recovery-title">
+    <h2 id="regenerate-recovery-title">{{t .Lang "pages.regenerate_recovery"}}</h2>
+    <p class="text-muted">
+      {{t .Lang "pages.regenerate_explain"}}
+    </p>
+    <form method="POST" action="{{path "/users/security/recovery/regenerate"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="regenerate">
+      <div class="form-group">
+        <label for="password">{{t .Lang "pages.confirm_password"}}</label>
+        <input class="input" type="password" id="password" name="password"
+               required autocomplete="current-password">
+      </div>
+      <div class="form-group">
+        <label for="totp-code">{{t .Lang "auth.2fa_enter_code"}}</label>
+        <input class="input" type="text" id="totp-code" name="totp_code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required>
+      </div>
+      <button type="submit" class="btn btn-danger">{{t .Lang "pages.regenerate_recovery"}}</button>
+    </form>
+  </section>
+
+  {{else}}
+  <section class="section-card" aria-labelledby="recovery-unavailable-title">
+    <h2 id="recovery-unavailable-title">{{t .Lang "pages.recovery_unavailable"}}</h2>
+    <p class="text-muted mt-1">
+      {{t .Lang "pages.recovery_created_mfa"}}
+    </p>
+    <ul class="text-muted mt-2 mb-3">
+      <li>{{t .Lang "pages.ten_keys_mfa"}}</li>
+      <li>{{t .Lang "pages.key_format"}} <code>a1b2c3d4-e5f6</code></li>
+      <li>{{t .Lang "pages.single_use_once"}}</li>
+      <li>{{t .Lang "pages.store_securely"}}</li>
+    </ul>
+    <p class="text-muted">
+      <strong>{{t .Lang "pages.status"}}:</strong> {{t .Lang "pages.mfa_not_enabled"}}
+    </p>
+    <a href="{{path "/users/security/2fa"}}" class="btn btn-primary mt-3">{{t .Lang "pages.enable_two_factor"}}</a>
+  </section>
+  {{end}}
+</div>
+{{end}}

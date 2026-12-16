@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="container container-sm"><article>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.security_report_status"}}</h1><p class="page-lead">{{t .Lang "pages.security_report_status_intro"}}</p></header>
+  <section class="section-card" aria-labelledby="security-report-details-title">
+    <h2 id="security-report-details-title">{{t .Lang "common.details"}}</h2>
+    <dl class="info-list"><dt>{{t .Lang "pages.tracking_id"}}</dt><dd>{{.TrackingID}}</dd><dt>{{t .Lang "pages.report_status"}}</dt><dd>{{.Status}}</dd>
+    {{if .Comment}}<dt>{{t .Lang "pages.maintainer_comment"}}</dt><dd>{{.Comment}}</dd>{{end}}
+    {{if .DisclosureDate}}<dt>{{t .Lang "pages.expected_disclosure_date"}}</dt><dd>{{.DisclosureDate}}</dd>{{end}}</dl>
+  </section>
+</article></div>
+{{end}}

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/service/acmedns"
@@ -24,12 +25,27 @@ func newDomainTestHandler(t *testing.T) (*DomainHandler, *service.OrgService, *s
 	orgService := service.NewOrgService(st)
 	authService := service.NewAuthService(st)
 
-	user, err := authService.RegisterUser(context.Background(), "alice", "alice@example.com", "correct-horse-battery-staple")
+	user, err := authService.RegisterUser(context.Background(), "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
 	auditService := service.NewAuditService(st)
 	return NewDomainHandler(domainService, authService, orgService, auditService), orgService, authService, user
+}
+
+func TestListUserDomainsLocalizesAuthenticationError(t *testing.T) {
+	h := NewDomainHandler(nil, nil, nil, nil)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/domains", nil)
+	request.Header.Set("Accept-Language", "fr")
+	response := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.ListUserDomains)).ServeHTTP(response, request)
+
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusUnauthorized)
+	}
+	if !strings.Contains(response.Body.String(), i18n.T("fr", "errors.unauthorized")) {
+		t.Fatalf("response does not contain the French message: %s", response.Body.String())
+	}
 }
 
 // TestListUserDomainsUnauthenticated verifies 401 when no user is attached.
@@ -74,7 +90,7 @@ func TestListUserDomainsEmpty(t *testing.T) {
 func TestAddUserDomainUnauthenticated(t *testing.T) {
 	h, _, _, _ := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(`{"domain":"example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(`{"domain":"caslink.test"}`))
 	w := httptest.NewRecorder()
 	h.AddUserDomain(w, r)
 
@@ -110,7 +126,7 @@ func TestAddUserDomainInvalidBody(t *testing.T) {
 func TestAddUserDomainSuccess(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(`{"domain":"links.example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(`{"domain":"links.caslink.test"}`))
 	r.Header.Set("Content-Type", "application/json")
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
@@ -126,7 +142,7 @@ func TestAddUserDomainSuccess(t *testing.T) {
 func TestAddUserDomainDuplicateRejected(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
 
-	body := `{"domain":"dup.example.com"}`
+	body := `{"domain":"dup.caslink.test"}`
 	r1 := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(body))
 	r1 = withUser(r1, user)
 	w1 := httptest.NewRecorder()
@@ -148,8 +164,8 @@ func TestAddUserDomainDuplicateRejected(t *testing.T) {
 func TestVerifyUserDomainUnauthenticated(t *testing.T) {
 	h, _, _, _ := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/example.com/verify", nil)
-	r = withChiURLParam(r, "domain", "example.com")
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/caslink.test/verify", nil)
+	r = withChiURLParam(r, "domain", "caslink.test")
 	w := httptest.NewRecorder()
 	h.VerifyUserDomain(w, r)
 
@@ -163,8 +179,8 @@ func TestVerifyUserDomainUnauthenticated(t *testing.T) {
 func TestVerifyUserDomainNotFound(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/nope.example.com/verify", nil)
-	r = withChiURLParam(r, "domain", "nope.example.com")
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/nope.caslink.test/verify", nil)
+	r = withChiURLParam(r, "domain", "nope.caslink.test")
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
 	h.VerifyUserDomain(w, r)
@@ -285,7 +301,7 @@ func TestListOrgDomainsSuccessForMember(t *testing.T) {
 func TestAddOrgDomainUnauthenticated(t *testing.T) {
 	h, _, _, _ := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/acme/domains", strings.NewReader(`{"domain":"acme.example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/acme/domains", strings.NewReader(`{"domain":"acme.caslink.test"}`))
 	r = withChiURLParam(r, "slug", "acme")
 	w := httptest.NewRecorder()
 	h.AddOrgDomain(w, r)
@@ -299,7 +315,7 @@ func TestAddOrgDomainUnauthenticated(t *testing.T) {
 func TestAddOrgDomainOrgNotFound(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/nonexistent/domains", strings.NewReader(`{"domain":"x.example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/nonexistent/domains", strings.NewReader(`{"domain":"x.caslink.test"}`))
 	r = withChiURLParam(r, "slug", "nonexistent")
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
@@ -315,7 +331,7 @@ func TestAddOrgDomainOrgNotFound(t *testing.T) {
 func TestAddOrgDomainForbiddenForMemberRole(t *testing.T) {
 	h, orgService, authService, user := newDomainTestHandler(t)
 
-	owner, err := authService.RegisterUser(context.Background(), "orgowner", "owner@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "orgowner", "owner@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -323,11 +339,11 @@ func TestAddOrgDomainForbiddenForMemberRole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@example.com", "member"); err != nil {
+	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.caslink.test"}`))
 	r = withChiURLParam(r, "slug", org.Slug)
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
@@ -349,7 +365,7 @@ func TestAddOrgDomainSuccessForOwner(t *testing.T) {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.caslink.test"}`))
 	r.Header.Set("Content-Type", "application/json")
 	r = withChiURLParam(r, "slug", org.Slug)
 	r = withUser(r, user)
@@ -382,9 +398,9 @@ func TestAddOrgDomainSuccessForOwner(t *testing.T) {
 func TestVerifyOrgDomainUnauthenticated(t *testing.T) {
 	h, _, _, _ := newDomainTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/acme/domains/acme.example.com/verify", nil)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/acme/domains/acme.caslink.test/verify", nil)
 	r = withChiURLParam(r, "slug", "acme")
-	r = withChiURLParam(r, "domain", "acme.example.com")
+	r = withChiURLParam(r, "domain", "acme.caslink.test")
 	w := httptest.NewRecorder()
 	h.VerifyOrgDomain(w, r)
 
@@ -398,7 +414,7 @@ func TestVerifyOrgDomainUnauthenticated(t *testing.T) {
 func TestVerifyOrgDomainForbiddenForMemberRole(t *testing.T) {
 	h, orgService, authService, user := newDomainTestHandler(t)
 
-	owner, err := authService.RegisterUser(context.Background(), "orgowner", "owner@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "orgowner", "owner@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -406,13 +422,13 @@ func TestVerifyOrgDomainForbiddenForMemberRole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@example.com", "member"); err != nil {
+	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/acme.example.com/verify", nil)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/acme.caslink.test/verify", nil)
 	r = withChiURLParam(r, "slug", org.Slug)
-	r = withChiURLParam(r, "domain", "acme.example.com")
+	r = withChiURLParam(r, "domain", "acme.caslink.test")
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
 	h.VerifyOrgDomain(w, r)
@@ -432,9 +448,9 @@ func TestVerifyOrgDomainNotFound(t *testing.T) {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/nope.example.com/verify", nil)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/nope.caslink.test/verify", nil)
 	r = withChiURLParam(r, "slug", org.Slug)
-	r = withChiURLParam(r, "domain", "nope.example.com")
+	r = withChiURLParam(r, "domain", "nope.caslink.test")
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
 	h.VerifyOrgDomain(w, r)
@@ -563,7 +579,7 @@ func TestAPIAddUserDomainBearerSuccess(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(`{"domain":"api.example.com"}`)), rec)
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains", strings.NewReader(`{"domain":"api.caslink.test"}`)), rec)
 	w := httptest.NewRecorder()
 	h.APIAddUserDomain(w, r)
 
@@ -588,8 +604,8 @@ func TestAPIVerifyUserDomainNotFound(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/nope.example.com/verify", nil), rec)
-	r = withChiURLParam(r, "domain", "nope.example.com")
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/nope.caslink.test/verify", nil), rec)
+	r = withChiURLParam(r, "domain", "nope.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIVerifyUserDomain(w, r)
 
@@ -603,7 +619,7 @@ func TestAPIVerifyUserDomainNotFound(t *testing.T) {
 func TestAPIListOrgDomainsBearerNonMemberForbidden(t *testing.T) {
 	h, orgService, authService, user := newDomainTestHandler(t)
 
-	owner, err := authService.RegisterUser(context.Background(), "orgowner2", "owner2@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "orgowner2", "owner2@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -628,7 +644,7 @@ func TestAPIListOrgDomainsBearerNonMemberForbidden(t *testing.T) {
 func TestAPIAddOrgDomainBearerMemberRoleForbidden(t *testing.T) {
 	h, orgService, authService, user := newDomainTestHandler(t)
 
-	owner, err := authService.RegisterUser(context.Background(), "orgowner3", "owner3@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "orgowner3", "owner3@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -636,12 +652,12 @@ func TestAPIAddOrgDomainBearerMemberRoleForbidden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@example.com", "member"); err != nil {
+	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.example.com"}`)), rec)
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.caslink.test"}`)), rec)
 	r = withChiURLParam(r, "slug", org.Slug)
 	w := httptest.NewRecorder()
 	h.APIAddOrgDomain(w, r)
@@ -662,7 +678,7 @@ func TestAPIAddOrgDomainBearerOwnerSuccess(t *testing.T) {
 	}
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.example.com"}`)), rec)
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains", strings.NewReader(`{"domain":"acme.caslink.test"}`)), rec)
 	r = withChiURLParam(r, "slug", org.Slug)
 	w := httptest.NewRecorder()
 	h.APIAddOrgDomain(w, r)
@@ -698,10 +714,10 @@ func adminBearerReq(method, target, domain string) *http.Request {
 // with the canonical paginated envelope.
 func TestAPIAdminListDomains(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	seedUserDomain(t, h, user.ID, "one.example.com")
-	seedUserDomain(t, h, user.ID, "two.example.com")
+	seedUserDomain(t, h, user.ID, "one.caslink.test")
+	seedUserDomain(t, h, user.ID, "two.caslink.test")
 
-	r := adminBearerReq(http.MethodGet, "/api/v1/server/admin/config/domains", "")
+	r := adminBearerReq(http.MethodGet, "/api/v1/server/admin/domains", "")
 	w := httptest.NewRecorder()
 	h.APIAdminListDomains(w, r)
 
@@ -723,16 +739,16 @@ func TestAPIAdminListDomains(t *testing.T) {
 // TestAPIAdminGetDomain verifies detail lookup by name, and 404 for unknown.
 func TestAPIAdminGetDomain(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "get.example.com")
+	name := seedUserDomain(t, h, user.ID, "get.caslink.test")
 
-	r := adminBearerReq(http.MethodGet, "/api/v1/server/admin/config/domains/"+name, name)
+	r := adminBearerReq(http.MethodGet, "/api/v1/server/admin/domains/"+name, name)
 	w := httptest.NewRecorder()
 	h.APIAdminGetDomain(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 
-	r2 := adminBearerReq(http.MethodGet, "/api/v1/server/admin/config/domains/nope.example.com", "nope.example.com")
+	r2 := adminBearerReq(http.MethodGet, "/api/v1/server/admin/domains/nope.caslink.test", "nope.caslink.test")
 	w2 := httptest.NewRecorder()
 	h.APIAdminGetDomain(w2, r2)
 	if w2.Code != http.StatusNotFound {
@@ -744,9 +760,9 @@ func TestAPIAdminGetDomain(t *testing.T) {
 // stored status, and that both succeed for an admin.
 func TestAPIAdminSuspendUnsuspendDomain(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "susp.example.com")
+	name := seedUserDomain(t, h, user.ID, "susp.caslink.test")
 
-	rs := adminBearerReq(http.MethodPost, "/api/v1/server/admin/config/domains/"+name+"/suspend", name)
+	rs := adminBearerReq(http.MethodPost, "/api/v1/server/admin/domains/"+name+"/suspend", name)
 	ws := httptest.NewRecorder()
 	h.APIAdminSuspendDomain(ws, rs)
 	if ws.Code != http.StatusOK {
@@ -756,7 +772,7 @@ func TestAPIAdminSuspendUnsuspendDomain(t *testing.T) {
 		t.Fatalf("expected status suspended, got %v (err %v)", statusOf(d), err)
 	}
 
-	ru := adminBearerReq(http.MethodPost, "/api/v1/server/admin/config/domains/"+name+"/unsuspend", name)
+	ru := adminBearerReq(http.MethodPost, "/api/v1/server/admin/domains/"+name+"/unsuspend", name)
 	wu := httptest.NewRecorder()
 	h.APIAdminUnsuspendDomain(wu, ru)
 	if wu.Code != http.StatusOK {
@@ -770,9 +786,9 @@ func TestAPIAdminSuspendUnsuspendDomain(t *testing.T) {
 // TestAPIAdminDeleteDomain verifies force-delete removes the domain (404 after).
 func TestAPIAdminDeleteDomain(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "del.example.com")
+	name := seedUserDomain(t, h, user.ID, "del.caslink.test")
 
-	r := adminBearerReq(http.MethodDelete, "/api/v1/server/admin/config/domains/"+name, name)
+	r := adminBearerReq(http.MethodDelete, "/api/v1/server/admin/domains/"+name, name)
 	w := httptest.NewRecorder()
 	h.APIAdminDeleteDomain(w, r)
 	if w.Code != http.StatusOK {
@@ -787,11 +803,29 @@ func TestAPIAdminDeleteDomain(t *testing.T) {
 // domain rather than a 400 or a panic.
 func TestAPIAdminSuspendDomainNotFound(t *testing.T) {
 	h, _, _, _ := newDomainTestHandler(t)
-	r := adminBearerReq(http.MethodPost, "/api/v1/server/admin/config/domains/ghost.example.com/suspend", "ghost.example.com")
+	r := adminBearerReq(http.MethodPost, "/api/v1/server/admin/domains/ghost.caslink.test/suspend", "ghost.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIAdminSuspendDomain(w, r)
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("expected 404, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIAdminSSLRenewRequiresExistingConfiguredDomain(t *testing.T) {
+	h, _, _, user := newDomainTestHandler(t)
+	name := seedUserDomain(t, h, user.ID, "renew.caslink.test")
+	r := adminBearerReq(http.MethodPost, "/api/v1/server/admin/domains/"+name+"/ssl/renew", name)
+	w := httptest.NewRecorder()
+	h.APIAdminSSLRenew(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "SSL not configured") {
+		t.Fatalf("renew without configured SSL status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	missing := adminBearerReq(http.MethodPost, "/api/v1/server/admin/domains/missing.caslink.test/ssl/renew", "missing.caslink.test")
+	missingResponse := httptest.NewRecorder()
+	h.APIAdminSSLRenew(missingResponse, missing)
+	if missingResponse.Code != http.StatusNotFound {
+		t.Fatalf("renew missing domain status=%d body=%s", missingResponse.Code, missingResponse.Body.String())
 	}
 }
 
@@ -819,7 +853,7 @@ func seedOrgDomain(t *testing.T, h *DomainHandler, orgID int64, name string) str
 // gets both the domain object and its dns_instructions.
 func TestAPIGetUserDomainSuccess(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "detail.example.com")
+	name := seedUserDomain(t, h, user.ID, "detail.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/users/domains/"+name, nil), rec)
@@ -849,9 +883,9 @@ func TestAPIGetUserDomainSuccess(t *testing.T) {
 // another user's domain — it 404s rather than leaking the record.
 func TestAPIGetUserDomainNotFoundForOtherUser(t *testing.T) {
 	h, _, authService, owner := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, owner.ID, "private.example.com")
+	name := seedUserDomain(t, h, owner.ID, "private.caslink.test")
 
-	other, err := authService.RegisterUser(context.Background(), "bob", "bob@example.com", "correct-horse-battery-staple")
+	other, err := authService.RegisterUser(context.Background(), "bob", "bob@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -870,7 +904,7 @@ func TestAPIGetUserDomainNotFoundForOtherUser(t *testing.T) {
 // TestAPIUserDomainDNSSuccess verifies the DNS-instructions-only endpoint.
 func TestAPIUserDomainDNSSuccess(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "dns.example.com")
+	name := seedUserDomain(t, h, user.ID, "dns.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/users/domains/"+name+"/dns", nil), rec)
@@ -896,7 +930,7 @@ func TestAPIUserDomainDNSSuccess(t *testing.T) {
 // the row is actually removed.
 func TestAPIDeleteUserDomainSuccess(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "gone.example.com")
+	name := seedUserDomain(t, h, user.ID, "gone.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodDelete, "/api/v1/users/domains/"+name, nil), rec)
@@ -916,9 +950,9 @@ func TestAPIDeleteUserDomainSuccess(t *testing.T) {
 // another user's domain — 404, and the row survives.
 func TestAPIDeleteUserDomainCrossOwnerRejected(t *testing.T) {
 	h, _, authService, owner := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, owner.ID, "keep.example.com")
+	name := seedUserDomain(t, h, owner.ID, "keep.caslink.test")
 
-	other, err := authService.RegisterUser(context.Background(), "mallory", "mallory@example.com", "correct-horse-battery-staple")
+	other, err := authService.RegisterUser(context.Background(), "mallory", "mallory@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -946,7 +980,7 @@ func TestAPIGetOrgDomainSuccessForMember(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	name := seedOrgDomain(t, h, org.ID, "org.example.com")
+	name := seedOrgDomain(t, h, org.ID, "org.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/orgs/"+org.Slug+"/domains/"+name, nil), rec)
@@ -968,7 +1002,7 @@ func TestAPIDeleteOrgDomainSuccessForOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	name := seedOrgDomain(t, h, org.ID, "orgdel.example.com")
+	name := seedOrgDomain(t, h, org.ID, "orgdel.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodDelete, "/api/v1/orgs/"+org.Slug+"/domains/"+name, nil), rec)
@@ -989,7 +1023,7 @@ func TestAPIDeleteOrgDomainSuccessForOwner(t *testing.T) {
 // owner/admin) cannot delete an org domain, and the row survives.
 func TestAPIDeleteOrgDomainForbiddenForMember(t *testing.T) {
 	h, orgService, authService, user := newDomainTestHandler(t)
-	owner, err := authService.RegisterUser(context.Background(), "orgowner3", "owner3@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "orgowner3", "owner3@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -997,10 +1031,10 @@ func TestAPIDeleteOrgDomainForbiddenForMember(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@example.com", "member"); err != nil {
+	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
-	name := seedOrgDomain(t, h, org.ID, "orgkeep.example.com")
+	name := seedOrgDomain(t, h, org.ID, "orgkeep.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodDelete, "/api/v1/orgs/"+org.Slug+"/domains/"+name, nil), rec)
@@ -1023,7 +1057,7 @@ func TestAPIDeleteOrgDomainForbiddenForMember(t *testing.T) {
 // gets the ssl object back.
 func TestAPIUserDomainSSLSuccess(t *testing.T) {
 	h, _, _, user := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, user.ID, "ssl.example.com")
+	name := seedUserDomain(t, h, user.ID, "ssl.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/users/domains/"+name+"/ssl", nil), rec)
@@ -1044,11 +1078,11 @@ func TestAPIUserDomainSSLSuccess(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected ssl object, got %v", env.Data)
 	}
-	if ssl["challenge_type"] != "http-01" {
-		t.Errorf("expected http-01 challenge for non-wildcard domain, got %v", ssl["challenge_type"])
+	if ssl["challenge_type"] != "auto" {
+		t.Errorf("expected automatic challenge selection, got %v", ssl["challenge_type"])
 	}
-	if auto, _ := ssl["auto_managed"].(bool); !auto {
-		t.Errorf("expected auto_managed true for non-wildcard domain, got %v", ssl["auto_managed"])
+	if auto, _ := ssl["auto_managed"].(bool); auto {
+		t.Errorf("expected unverified domain SSL to remain unmanaged, got %v", ssl["auto_managed"])
 	}
 }
 
@@ -1056,9 +1090,9 @@ func TestAPIUserDomainSSLSuccess(t *testing.T) {
 // another user's SSL status — it 404s rather than leaking the record.
 func TestAPIUserDomainSSLNotFoundForOtherUser(t *testing.T) {
 	h, _, authService, owner := newDomainTestHandler(t)
-	name := seedUserDomain(t, h, owner.ID, "sslprivate.example.com")
+	name := seedUserDomain(t, h, owner.ID, "sslprivate.caslink.test")
 
-	other, err := authService.RegisterUser(context.Background(), "carol", "carol@example.com", "correct-horse-battery-staple")
+	other, err := authService.RegisterUser(context.Background(), "carol", "carol@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -1082,7 +1116,7 @@ func TestAPIOrgDomainSSLSuccessForMember(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	name := seedOrgDomain(t, h, org.ID, "orgssl.example.com")
+	name := seedOrgDomain(t, h, org.ID, "orgssl.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/orgs/"+org.Slug+"/domains/"+name+"/ssl", nil), rec)
@@ -1100,7 +1134,7 @@ func TestAPIOrgDomainSSLSuccessForMember(t *testing.T) {
 // an org domain's SSL status.
 func TestAPIOrgDomainSSLForbiddenForNonMember(t *testing.T) {
 	h, orgService, authService, user := newDomainTestHandler(t)
-	owner, err := authService.RegisterUser(context.Background(), "sslowner", "sslowner@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "sslowner", "sslowner@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -1108,7 +1142,7 @@ func TestAPIOrgDomainSSLForbiddenForNonMember(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	name := seedOrgDomain(t, h, org.ID, "orgsslkeep.example.com")
+	name := seedOrgDomain(t, h, org.ID, "orgsslkeep.caslink.test")
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
 	r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/orgs/"+org.Slug+"/domains/"+name+"/ssl", nil), rec)
@@ -1142,11 +1176,11 @@ func newSSLDomainTestHandler(t *testing.T, issuer acmedns.Issuer) (*DomainHandle
 
 	st := newSchemaTestStore(t)
 	domainService := service.NewDomainService(st, config.CustomDomainsConfig{})
-	domainService.EnableDNS01SSL(issuer, handlerSSLKey(), 1, "admin@example.com", true, nil)
+	domainService.EnableDNS01SSL(issuer, handlerSSLKey(), 1, "admin@caslink.test", true, nil)
 	orgService := service.NewOrgService(st)
 	authService := service.NewAuthService(st)
 
-	user, err := authService.RegisterUser(context.Background(), "alice", "alice@example.com", "correct-horse-battery-staple")
+	user, err := authService.RegisterUser(context.Background(), "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -1183,8 +1217,8 @@ func registerHandlerTestProvider(name string) {
 func TestAPIUserDomainSSLConfigureUnauthenticated(t *testing.T) {
 	h, _, _, _, _ := newSSLDomainTestHandler(t, &acmedns.MockIssuer{})
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/x.example.com/ssl", strings.NewReader(`{"challenge":"auto"}`))
-	r = withChiURLParam(r, "domain", "x.example.com")
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/x.caslink.test/ssl", strings.NewReader(`{"challenge":"auto"}`))
+	r = withChiURLParam(r, "domain", "x.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIUserDomainSSLConfigure(w, r)
 
@@ -1198,11 +1232,11 @@ func TestAPIUserDomainSSLConfigureUnauthenticated(t *testing.T) {
 // message noting issuance is automatic.
 func TestAPIUserDomainSSLConfigureAutoStatusOnly(t *testing.T) {
 	h, _, _, user, st := newSSLDomainTestHandler(t, &acmedns.MockIssuer{})
-	insertVerifiedDomainRow(t, st, "user", user.ID, "auto.example.com", false)
+	insertVerifiedDomainRow(t, st, "user", user.ID, "auto.caslink.test", false)
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/auto.example.com/ssl", strings.NewReader(`{"challenge":"auto"}`)), rec)
-	r = withChiURLParam(r, "domain", "auto.example.com")
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/auto.caslink.test/ssl", strings.NewReader(`{"challenge":"auto"}`)), rec)
+	r = withChiURLParam(r, "domain", "auto.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIUserDomainSSLConfigure(w, r)
 
@@ -1232,12 +1266,12 @@ func TestAPIUserDomainSSLConfigureDNS01Success(t *testing.T) {
 		CertPEM: []byte("CERT"), KeyPEM: []byte("KEY"), NotAfter: time.Now().Add(90 * 24 * time.Hour),
 	}}
 	h, _, _, user, st := newSSLDomainTestHandler(t, issuer)
-	insertVerifiedDomainRow(t, st, "user", user.ID, "dns01.example.com", false)
+	insertVerifiedDomainRow(t, st, "user", user.ID, "dns01.caslink.test", false)
 
 	body := `{"challenge":"dns-01","provider":"` + prov + `","credentials":{"api_token":"tok"}}`
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/dns01.example.com/ssl", strings.NewReader(body)), rec)
-	r = withChiURLParam(r, "domain", "dns01.example.com")
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/dns01.caslink.test/ssl", strings.NewReader(body)), rec)
+	r = withChiURLParam(r, "domain", "dns01.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIUserDomainSSLConfigure(w, r)
 
@@ -1257,8 +1291,8 @@ func TestAPIUserDomainSSLConfigureDNS01Success(t *testing.T) {
 	if ssl["status"] != "active" {
 		t.Errorf("expected ssl status active, got %v", ssl["status"])
 	}
-	if d := issuer.Domains(); len(d) != 1 || d[0] != "dns01.example.com" {
-		t.Errorf("issuer called with %v, want [dns01.example.com]", d)
+	if d := issuer.Domains(); len(d) != 1 || d[0] != "dns01.caslink.test" {
+		t.Errorf("issuer called with %v, want [dns01.caslink.test]", d)
 	}
 }
 
@@ -1268,12 +1302,12 @@ func TestAPIUserDomainSSLConfigureDNS01BadCredentials(t *testing.T) {
 	prov := "handler-dns01-badcreds"
 	registerHandlerTestProvider(prov)
 	h, _, _, user, st := newSSLDomainTestHandler(t, &acmedns.MockIssuer{})
-	insertVerifiedDomainRow(t, st, "user", user.ID, "badcreds.example.com", false)
+	insertVerifiedDomainRow(t, st, "user", user.ID, "badcreds.caslink.test", false)
 
 	body := `{"challenge":"dns-01","provider":"` + prov + `","credentials":{}}`
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/badcreds.example.com/ssl", strings.NewReader(body)), rec)
-	r = withChiURLParam(r, "domain", "badcreds.example.com")
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/badcreds.caslink.test/ssl", strings.NewReader(body)), rec)
+	r = withChiURLParam(r, "domain", "badcreds.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIUserDomainSSLConfigure(w, r)
 
@@ -1286,11 +1320,11 @@ func TestAPIUserDomainSSLConfigureDNS01BadCredentials(t *testing.T) {
 // no DNS provider configured returns 400 (SSL not configured).
 func TestAPIUserDomainSSLRenewNoProvider(t *testing.T) {
 	h, _, _, user, st := newSSLDomainTestHandler(t, &acmedns.MockIssuer{})
-	insertVerifiedDomainRow(t, st, "user", user.ID, "renewnp.example.com", false)
+	insertVerifiedDomainRow(t, st, "user", user.ID, "renewnp.caslink.test", false)
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/renewnp.example.com/ssl/renew", nil), rec)
-	r = withChiURLParam(r, "domain", "renewnp.example.com")
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/renewnp.caslink.test/ssl/renew", nil), rec)
+	r = withChiURLParam(r, "domain", "renewnp.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIUserDomainSSLRenew(w, r)
 
@@ -1308,20 +1342,20 @@ func TestAPIUserDomainSSLRenewSuccess(t *testing.T) {
 		CertPEM: []byte("CERT"), KeyPEM: []byte("KEY"), NotAfter: time.Now().Add(90 * 24 * time.Hour),
 	}}
 	h, _, _, user, st := newSSLDomainTestHandler(t, issuer)
-	insertVerifiedDomainRow(t, st, "user", user.ID, "renew.example.com", false)
+	insertVerifiedDomainRow(t, st, "user", user.ID, "renew.caslink.test", false)
 
 	configBody := `{"challenge":"dns-01","provider":"` + prov + `","credentials":{"api_token":"tok"}}`
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	cr := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/renew.example.com/ssl", strings.NewReader(configBody)), rec)
-	cr = withChiURLParam(cr, "domain", "renew.example.com")
+	cr := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/renew.caslink.test/ssl", strings.NewReader(configBody)), rec)
+	cr = withChiURLParam(cr, "domain", "renew.caslink.test")
 	cw := httptest.NewRecorder()
 	h.APIUserDomainSSLConfigure(cw, cr)
 	if cw.Code != http.StatusOK {
 		t.Fatalf("configure precondition failed: %d: %s", cw.Code, cw.Body.String())
 	}
 
-	rr := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/renew.example.com/ssl/renew", nil), rec)
-	rr = withChiURLParam(rr, "domain", "renew.example.com")
+	rr := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/renew.caslink.test/ssl/renew", nil), rec)
+	rr = withChiURLParam(rr, "domain", "renew.caslink.test")
 	rw := httptest.NewRecorder()
 	h.APIUserDomainSSLRenew(rw, rr)
 
@@ -1334,7 +1368,7 @@ func TestAPIUserDomainSSLRenewSuccess(t *testing.T) {
 // configure SSL for an org domain.
 func TestAPIOrgDomainSSLConfigureForbiddenForMember(t *testing.T) {
 	h, orgService, authService, user, st := newSSLDomainTestHandler(t, &acmedns.MockIssuer{})
-	owner, err := authService.RegisterUser(context.Background(), "orgowner", "owner@example.com", "correct-horse-battery-staple")
+	owner, err := authService.RegisterUser(context.Background(), "orgowner", "owner@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -1342,15 +1376,15 @@ func TestAPIOrgDomainSSLConfigureForbiddenForMember(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@example.com", "member"); err != nil {
+	if err := orgService.AddMemberByEmail(context.Background(), org.ID, "alice@caslink.test", "member"); err != nil {
 		t.Fatalf("AddMemberByEmail failed: %v", err)
 	}
-	insertVerifiedDomainRow(t, st, "org", org.ID, "orgssl.example.com", false)
+	insertVerifiedDomainRow(t, st, "org", org.ID, "orgssl.caslink.test", false)
 
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/orgssl.example.com/ssl", strings.NewReader(`{"challenge":"auto"}`)), rec)
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/orgssl.caslink.test/ssl", strings.NewReader(`{"challenge":"auto"}`)), rec)
 	r = withChiURLParam(r, "slug", org.Slug)
-	r = withChiURLParam(r, "domain", "orgssl.example.com")
+	r = withChiURLParam(r, "domain", "orgssl.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIOrgDomainSSLConfigure(w, r)
 
@@ -1372,20 +1406,20 @@ func TestAPIOrgDomainSSLConfigureDNS01SuccessForOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOrganization failed: %v", err)
 	}
-	insertVerifiedDomainRow(t, st, "org", org.ID, "orgdns01.example.com", false)
+	insertVerifiedDomainRow(t, st, "org", org.ID, "orgdns01.caslink.test", false)
 
 	body := `{"challenge":"dns-01","provider":"` + prov + `","credentials":{"api_token":"tok"}}`
 	rec := &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}
-	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/orgdns01.example.com/ssl", strings.NewReader(body)), rec)
+	r := withBearer(httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/domains/orgdns01.caslink.test/ssl", strings.NewReader(body)), rec)
 	r = withChiURLParam(r, "slug", org.Slug)
-	r = withChiURLParam(r, "domain", "orgdns01.example.com")
+	r = withChiURLParam(r, "domain", "orgdns01.caslink.test")
 	w := httptest.NewRecorder()
 	h.APIOrgDomainSSLConfigure(w, r)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	if d := issuer.Domains(); len(d) != 1 || d[0] != "orgdns01.example.com" {
-		t.Errorf("issuer called with %v, want [orgdns01.example.com]", d)
+	if d := issuer.Domains(); len(d) != 1 || d[0] != "orgdns01.caslink.test" {
+		t.Errorf("issuer called with %v, want [orgdns01.caslink.test]", d)
 	}
 }

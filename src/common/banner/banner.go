@@ -1,111 +1,150 @@
-// Package banner provides the startup banner for caslink binaries.
+// Package banner renders startup banners shared by caslink binaries.
 package banner
 
 import (
-	"fmt"
-	"io"
 	"os"
 	"strings"
-	"time"
 
-	"github.com/webappsgo/caslink/src/common/terminal"
+	"github.com/charmbracelet/lipgloss"
+	"golang.org/x/term"
+
+	"github.com/webappsgo/caslink/src/common/display"
+	"github.com/webappsgo/caslink/src/logger"
 )
 
-// BannerConfig holds the information needed to render the startup banner.
-type BannerConfig struct {
-	// AppName is the display name of the binary (e.g. "caslink", "caslink-cli").
-	AppName string
-	// Version is the release version string.
-	Version string
-	// CommitID is the short git SHA embedded at build time.
-	CommitID string
-	// BuildDate is the ISO 8601 build timestamp.
-	BuildDate string
-	// Mode is the application mode ("production" or "development").
-	Mode string
-	// ServerURL is the public URL the server is listening on.
-	ServerURL string
-	// AdminURL is the admin panel URL (server binary only; empty for client).
-	AdminURL string
-	// SetupToken is the first-run setup token (empty after setup completes).
-	SetupToken string
-	// Debug indicates whether debug mode is active.
-	Debug bool
+// Line contains the plain and decorated forms of one banner line.
+type Line struct {
+	Icon  string
+	Plain string
+	Fancy string
 }
 
-// PrintStartupBanner writes the appropriate banner to w based on terminal width.
-// It adapts from full (≥80 cols) → compact (60–79) → minimal (40–59) → micro (<40).
-func PrintStartupBanner(w io.Writer, cfg BannerConfig) {
-	if w == nil {
-		w = os.Stdout
+func (line Line) fancy() string {
+	if line.Fancy != "" {
+		return line.Fancy
 	}
-	size := terminal.GetTerminalSize()
+	if line.Icon != "" {
+		return line.Icon + " " + line.Plain
+	}
+	return line.Plain
+}
 
+// Banner describes ordered line groups, an optional narrow-terminal line,
+// and unboxed disclosure lines printed after the banner.
+type Banner struct {
+	Groups [][]Line
+	Micro  string
+	After  []string
+}
+
+// Client builds the shared startup banner for the CLI client.
+func Client(binaryName, version, serverURL string) Banner {
+	return Banner{
+		Groups: [][]Line{
+			{{Icon: "🚀", Plain: binaryName + " · " + version}},
+			{{Icon: "📡", Plain: "Server: " + serverURL}},
+		},
+		Micro: binaryName + " " + serverURL,
+	}
+}
+
+// Lines returns the banner content without layout framing.
+func Lines(b Banner, fancy bool) []string {
+	var lines []string
+	for _, group := range b.Groups {
+		for _, line := range group {
+			if fancy {
+				lines = append(lines, line.fancy())
+			} else {
+				lines = append(lines, line.Plain)
+			}
+		}
+	}
+	return lines
+}
+
+// Render builds the entire banner in the layout selected by stdout.
+func Render(b Banner) string {
+	fd := int(os.Stdout.Fd())
+	width, _, err := term.GetSize(fd)
+	if err != nil || width < 1 {
+		width = 80
+	}
+	return render(b, width, term.IsTerminal(fd), display.EmojiEnabled())
+}
+
+func render(b Banner, width int, isTerminal, emojiEnabled bool) string {
+	var out strings.Builder
+	plain := !isTerminal || !emojiEnabled || os.Getenv("TERM") == "dumb" || os.Getenv("NO_COLOR") != ""
+	writeLines := func(fancy bool) {
+		for _, group := range b.Groups {
+			for _, line := range group {
+				if fancy {
+					out.WriteString(line.fancy())
+				} else {
+					out.WriteString(line.Plain)
+				}
+				out.WriteByte('\n')
+			}
+		}
+	}
 	switch {
-	case size.IsFull():
-		printFull(w, cfg)
-	case size.IsCompact():
-		printCompact(w, cfg)
-	case size.IsMinimal():
-		printMinimal(w, cfg)
+	case plain:
+		writeLines(false)
+	case width < 40:
+		out.WriteString(b.Micro)
+		out.WriteByte('\n')
+	case width < 60:
+		writeLines(false)
+	case width < 80:
+		writeLines(true)
 	default:
-		printMicro(w, cfg)
+		if box, ok := renderBox(b.Groups, width); ok {
+			out.WriteString(box)
+		} else {
+			writeLines(true)
+		}
 	}
+	for _, line := range b.After {
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	return out.String()
 }
 
-// printFull renders the banner with full ASCII art logo (≥80 columns).
-func printFull(w io.Writer, cfg BannerConfig) {
-	fmt.Fprintln(w, asciiLogo)
-	fmt.Fprintln(w, strings.Repeat("─", 60))
-	fmt.Fprintf(w, "  %-20s %s\n", "Application:", cfg.AppName)
-	fmt.Fprintf(w, "  %-20s %s\n", "Version:", cfg.Version)
-	if cfg.CommitID != "" && cfg.CommitID != "unknown" {
-		fmt.Fprintf(w, "  %-20s %s\n", "Commit:", cfg.CommitID)
+func renderBox(groups [][]Line, width int) (string, bool) {
+	inner := 0
+	for _, group := range groups {
+		for _, line := range group {
+			inner = max(inner, lipgloss.Width(line.fancy()))
+		}
 	}
-	if cfg.BuildDate != "" && cfg.BuildDate != "unknown" {
-		fmt.Fprintf(w, "  %-20s %s\n", "Built:", cfg.BuildDate)
+	if inner+6 > width {
+		return "", false
 	}
-	fmt.Fprintf(w, "  %-20s %s\n", "Mode:", cfg.Mode)
-	if cfg.Debug {
-		fmt.Fprintf(w, "  %-20s enabled\n", "Debug:")
+	bar := strings.Repeat("─", inner+4)
+	var out strings.Builder
+	out.WriteString("╭" + bar + "╮\n")
+	for groupIndex, group := range groups {
+		if groupIndex > 0 {
+			out.WriteString("├" + bar + "┤\n")
+		}
+		for _, line := range group {
+			fancy := line.fancy()
+			out.WriteString("│  " + fancy + strings.Repeat(" ", inner-lipgloss.Width(fancy)) + "  │\n")
+		}
 	}
-	if cfg.ServerURL != "" {
-		fmt.Fprintf(w, "  %-20s %s\n", "Server URL:", cfg.ServerURL)
-	}
-	if cfg.AdminURL != "" {
-		fmt.Fprintf(w, "  %-20s %s\n", "Admin URL:", cfg.AdminURL)
-	}
-	if cfg.SetupToken != "" {
-		fmt.Fprintln(w, strings.Repeat("─", 60))
-		fmt.Fprintln(w, "  FIRST-RUN SETUP TOKEN (expires in 1 hour):")
-		fmt.Fprintf(w, "  %s\n", cfg.SetupToken)
-	}
-	fmt.Fprintln(w, strings.Repeat("─", 60))
-	fmt.Fprintf(w, "  Started at %s\n\n", time.Now().Format(time.RFC1123))
+	out.WriteString("╰" + bar + "╯\n")
+	return out.String(), true
 }
 
-// printCompact renders a banner without ASCII art (60–79 columns).
-func printCompact(w io.Writer, cfg BannerConfig) {
-	fmt.Fprintln(w, strings.Repeat("─", 50))
-	fmt.Fprintf(w, "  CASLINK  %s  (%s)\n", cfg.Version, cfg.Mode)
-	if cfg.ServerURL != "" {
-		fmt.Fprintf(w, "  URL: %s\n", cfg.ServerURL)
-	}
-	if cfg.SetupToken != "" {
-		fmt.Fprintf(w, "  Setup token: %s\n", cfg.SetupToken)
-	}
-	fmt.Fprintln(w, strings.Repeat("─", 50))
+// Print writes the whole banner once while holding the logger's console lock.
+func Print(b Banner) {
+	printTo(os.Stdout, b)
 }
 
-// printMinimal renders a single-line summary (40–59 columns).
-func printMinimal(w io.Writer, cfg BannerConfig) {
-	fmt.Fprintf(w, "caslink %s [%s]\n", cfg.Version, cfg.Mode)
-	if cfg.SetupToken != "" {
-		fmt.Fprintf(w, "token: %s\n", cfg.SetupToken)
-	}
-}
-
-// printMicro renders an absolute minimum banner (<40 columns).
-func printMicro(w io.Writer, cfg BannerConfig) {
-	fmt.Fprintf(w, "caslink %s\n", cfg.Version)
+func printTo(w interface{ WriteString(string) (int, error) }, b Banner) {
+	logger.ConsoleMu.Lock()
+	defer logger.ConsoleMu.Unlock()
+	_, _ = w.WriteString(Render(b))
 }

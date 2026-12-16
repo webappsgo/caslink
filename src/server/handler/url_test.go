@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/geoip"
 	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -55,7 +57,7 @@ func decodeAPIResponse(t *testing.T, w *httptest.ResponseRecorder) APIResponse {
 func TestCreateURLJSONSuccess(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/target"}`
+	body := `{"url":"https://caslink.test/target"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -80,10 +82,10 @@ func TestCreateURLJSONSuccess(t *testing.T) {
 func TestCreateURLInvalidBody(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader("{not json"))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls?lang=fr", strings.NewReader("{not json"))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	h.CreateURL(w, r)
+	i18n.LanguageMiddleware(http.HandlerFunc(h.CreateURL)).ServeHTTP(w, r)
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", w.Code)
@@ -91,6 +93,9 @@ func TestCreateURLInvalidBody(t *testing.T) {
 	resp := decodeAPIResponse(t, w)
 	if resp.Error != "BAD_REQUEST" {
 		t.Errorf("expected BAD_REQUEST, got %q", resp.Error)
+	}
+	if resp.Message != i18n.T("fr", "errors.bad_request") {
+		t.Errorf("error message = %q, want French translation", resp.Message)
 	}
 }
 
@@ -116,7 +121,7 @@ func TestCreateURLMalformedTarget(t *testing.T) {
 func TestCreateURLCustomAliasAvailable(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/one","custom_code":"myalias"}`
+	body := `{"url":"https://caslink.test/one","custom_code":"myalias"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -135,7 +140,7 @@ func TestCreateURLCustomAliasAvailable(t *testing.T) {
 func TestCreateURLCustomAliasTaken(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/one","custom_code":"dupe"}`
+	body := `{"url":"https://caslink.test/one","custom_code":"dupe"}`
 	r1 := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r1.Header.Set("Content-Type", "application/json")
 	w1 := httptest.NewRecorder()
@@ -144,7 +149,7 @@ func TestCreateURLCustomAliasTaken(t *testing.T) {
 		t.Fatalf("expected first create to succeed with 201, got %d: %s", w1.Code, w1.Body.String())
 	}
 
-	body2 := `{"url":"https://example.com/two","custom_code":"dupe"}`
+	body2 := `{"url":"https://caslink.test/two","custom_code":"dupe"}`
 	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body2))
 	r2.Header.Set("Content-Type", "application/json")
 	w2 := httptest.NewRecorder()
@@ -159,24 +164,24 @@ func TestCreateURLCustomAliasTaken(t *testing.T) {
 	}
 }
 
-func TestCreateURLCustomAliasReservedWord(t *testing.T) {
+func TestCreateURLCustomAliasReservedNamesMatchTakenResponse(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/one","custom_code":"admin"}`
+	body := `{"url":"https://caslink.test/one","custom_code":"admin"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.CreateURL(w, r)
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409, got %d: %s", w.Code, w.Body.String())
 	}
 }
 
 func TestCreateURLCustomAliasTooShort(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/one","custom_code":"ab"}`
+	body := `{"url":"https://caslink.test/one","custom_code":"ab"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -190,7 +195,7 @@ func TestCreateURLCustomAliasTooShort(t *testing.T) {
 func TestCreateURLCustomAliasInvalidChars(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/one","custom_code":"bad-code!"}`
+	body := `{"url":"https://caslink.test/one","custom_code":"bad-code!"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -206,7 +211,7 @@ func TestCreateURLCustomAliasInvalidChars(t *testing.T) {
 func TestCreateURLFormEncoded(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader("long_url=https%3A%2F%2Fexample.com%2Fform"))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader("long_url=https%3A%2F%2Fcaslink.test%2Fform"))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	h.CreateURL(w, r)
@@ -221,7 +226,7 @@ func TestCreateURLFormEncoded(t *testing.T) {
 func TestCreateURLOwnedByUserToken(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	body := `{"url":"https://example.com/owned"}`
+	body := `{"url":"https://caslink.test/owned"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r = withBearer(r, &service.TokenRecord{OwnerType: "user", OwnerID: 42})
@@ -249,7 +254,7 @@ func TestCreateURLOwnedByUserToken(t *testing.T) {
 func TestRedirectURLFound(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://example.com/dest"})
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://caslink.test/dest"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -262,8 +267,8 @@ func TestRedirectURLFound(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("expected 302, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "https://example.com/dest" {
-		t.Errorf("expected redirect to https://example.com/dest, got %q", loc)
+	if loc := w.Header().Get("Location"); loc != "https://caslink.test/dest" {
+		t.Errorf("expected redirect to https://caslink.test/dest, got %q", loc)
 	}
 }
 
@@ -274,7 +279,7 @@ func TestRedirectURLPasswordProtectedPrompts(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL:  "https://example.com/secret",
+		LongURL:  "https://caslink.test/secret",
 		Password: "s3cret-pass",
 	})
 	if err != nil {
@@ -300,7 +305,7 @@ func TestRedirectURLPasswordWrong(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL:  "https://example.com/secret",
+		LongURL:  "https://caslink.test/secret",
 		Password: "s3cret-pass",
 	})
 	if err != nil {
@@ -325,7 +330,7 @@ func TestRedirectURLPasswordCorrect(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL:  "https://example.com/secret",
+		LongURL:  "https://caslink.test/secret",
 		Password: "s3cret-pass",
 	})
 	if err != nil {
@@ -342,7 +347,7 @@ func TestRedirectURLPasswordCorrect(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("correct password did not unlock redirect, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "https://example.com/secret" {
+	if loc := w.Header().Get("Location"); loc != "https://caslink.test/secret" {
 		t.Errorf("expected redirect to destination, got %q", loc)
 	}
 }
@@ -353,7 +358,7 @@ func TestRedirectURLPasswordJSON(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL:  "https://example.com/secret",
+		LongURL:  "https://caslink.test/secret",
 		Password: "s3cret-pass",
 	})
 	if err != nil {
@@ -384,6 +389,43 @@ func TestRedirectURLNotFound(t *testing.T) {
 	}
 }
 
+func TestRedirectURLHonorsUnknownContentRestriction(t *testing.T) {
+	h, urlService, _ := newURLTestHandler(t)
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
+		LongURL: "https://caslink.test/restricted",
+	})
+	if err != nil {
+		t.Fatalf("CreateURL failed: %v", err)
+	}
+	geo, err := geoip.New(config.GeoIPConfig{
+		ContentRestrictions: map[string][]string{"UNKNOWN": {"url:1"}},
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("geoip.New failed: %v", err)
+	}
+	t.Cleanup(func() { _ = geo.Close() })
+	urlService.SetGeoIP(geo)
+
+	r := httptest.NewRequest(http.MethodGet, "/"+u.ShortCode, nil)
+	r.RemoteAddr = "192.0.2.10:12345"
+	r = withChiURLParam(r, "code", u.ShortCode)
+	w := httptest.NewRecorder()
+	h.RedirectURL(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected restricted content to return 404, got %d", w.Code)
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/urls/"+u.ShortCode, nil)
+	request.RemoteAddr = "192.0.2.10:12345"
+	request = withChiURLParam(request, "code", u.ShortCode)
+	response := httptest.NewRecorder()
+	h.GetURL(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("expected restricted public URL API to return 404, got %d", response.Code)
+	}
+}
+
 func TestRedirectURLEmptyCode(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
@@ -403,7 +445,7 @@ func TestRedirectURLExpired(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL: "https://example.com/expired",
+		LongURL: "https://caslink.test/expired",
 	})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
@@ -436,8 +478,8 @@ func TestRedirectURLDeviceTargeting(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL:   "https://example.com/desktop",
-		MobileURL: "https://example.com/mobile",
+		LongURL:   "https://caslink.test/desktop",
+		MobileURL: "https://caslink.test/mobile",
 	})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
@@ -452,7 +494,7 @@ func TestRedirectURLDeviceTargeting(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("expected 302, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "https://example.com/mobile" {
+	if loc := w.Header().Get("Location"); loc != "https://caslink.test/mobile" {
 		t.Errorf("expected mobile override, got %q", loc)
 	}
 }
@@ -463,7 +505,7 @@ func TestRedirectURLUTMPassthrough(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL:   "https://example.com/utm",
+		LongURL:   "https://caslink.test/utm",
 		UTMSource: "newsletter",
 	})
 	if err != nil {
@@ -538,10 +580,10 @@ func TestListURLsEmpty(t *testing.T) {
 func TestListURLsOwnershipScoping(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	if _, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/a"}); err != nil {
+	if _, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/a"}); err != nil {
 		t.Fatalf("CreateURLForUser(1) failed: %v", err)
 	}
-	if _, err := urlService.CreateURLForUser(context.Background(), 2, &model.CreateURLRequest{LongURL: "https://example.com/b"}); err != nil {
+	if _, err := urlService.CreateURLForUser(context.Background(), 2, &model.CreateURLRequest{LongURL: "https://caslink.test/b"}); err != nil {
 		t.Fatalf("CreateURLForUser(2) failed: %v", err)
 	}
 
@@ -560,7 +602,7 @@ func TestListURLsOwnershipScoping(t *testing.T) {
 		t.Fatalf("expected exactly 1 URL owned by user 1, got %d: %v", len(urls), urls)
 	}
 	first := urls[0].(map[string]interface{})
-	if first["long_url"] != "https://example.com/a" {
+	if first["long_url"] != "https://caslink.test/a" {
 		t.Errorf("expected user 1's own link, got %v", first["long_url"])
 	}
 }
@@ -570,7 +612,7 @@ func TestListURLsPagination(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	for i := 0; i < 3; i++ {
-		if _, err := urlService.CreateURLForUser(context.Background(), 7, &model.CreateURLRequest{LongURL: "https://example.com/page/" + string(rune('a'+i))}); err != nil {
+		if _, err := urlService.CreateURLForUser(context.Background(), 7, &model.CreateURLRequest{LongURL: "https://caslink.test/page/" + string(rune('a'+i))}); err != nil {
 			t.Fatalf("CreateURLForUser failed: %v", err)
 		}
 	}
@@ -599,10 +641,10 @@ func TestListURLsPagination(t *testing.T) {
 func TestListURLsOrgScoping(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	if _, err := urlService.CreateURLForOrg(context.Background(), 10, &model.CreateURLRequest{LongURL: "https://example.com/org"}); err != nil {
+	if _, err := urlService.CreateURLForOrg(context.Background(), 10, &model.CreateURLRequest{LongURL: "https://caslink.test/org"}); err != nil {
 		t.Fatalf("CreateURLForOrg failed: %v", err)
 	}
-	if _, err := urlService.CreateURLForUser(context.Background(), 10, &model.CreateURLRequest{LongURL: "https://example.com/user"}); err != nil {
+	if _, err := urlService.CreateURLForUser(context.Background(), 10, &model.CreateURLRequest{LongURL: "https://caslink.test/user"}); err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
 
@@ -618,7 +660,7 @@ func TestListURLsOrgScoping(t *testing.T) {
 		t.Fatalf("expected exactly 1 org-owned URL, got %d: %v", len(urls), urls)
 	}
 	first := urls[0].(map[string]interface{})
-	if first["long_url"] != "https://example.com/org" {
+	if first["long_url"] != "https://caslink.test/org" {
 		t.Errorf("expected the org's link, got %v", first["long_url"])
 	}
 }
@@ -654,7 +696,7 @@ func TestGetURLNotFound(t *testing.T) {
 func TestGetURLPublicVisibleToAnyone(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://example.com/public"})
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://caslink.test/public"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -675,7 +717,7 @@ func TestGetURLPrivateHiddenFromStranger(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{
-		LongURL:    "https://example.com/private",
+		LongURL:    "https://caslink.test/private",
 		Visibility: "private",
 	})
 	if err != nil {
@@ -717,7 +759,7 @@ func TestGetURLPrivateHiddenFromStranger(t *testing.T) {
 func TestUpdateURLNoBearerToken(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://example.com/x"})
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://caslink.test/x"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -762,7 +804,7 @@ func TestUpdateURLNotFound(t *testing.T) {
 func TestUpdateURLNotOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -790,7 +832,7 @@ func TestUpdateURLNotOwner(t *testing.T) {
 func TestUpdateURLSuccessByOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -814,7 +856,7 @@ func TestUpdateURLSuccessByOwner(t *testing.T) {
 func TestUpdateURLByAdminTokenAlwaysAllowed(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -833,7 +875,7 @@ func TestUpdateURLByAdminTokenAlwaysAllowed(t *testing.T) {
 func TestUpdateURLOrgOwnershipScoping(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForOrg(context.Background(), 5, &model.CreateURLRequest{LongURL: "https://example.com/org-link"})
+	u, err := urlService.CreateURLForOrg(context.Background(), 5, &model.CreateURLRequest{LongURL: "https://caslink.test/org-link"})
 	if err != nil {
 		t.Fatalf("CreateURLForOrg failed: %v", err)
 	}
@@ -862,7 +904,7 @@ func TestUpdateURLOrgOwnershipScoping(t *testing.T) {
 func TestUpdateURLInvalidBody(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -883,7 +925,7 @@ func TestUpdateURLInvalidBody(t *testing.T) {
 func TestDeleteURLNoBearerToken(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://example.com/x"})
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://caslink.test/x"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -930,7 +972,7 @@ func TestDeleteURLNotFound(t *testing.T) {
 func TestDeleteURLNotOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -953,7 +995,7 @@ func TestDeleteURLNotOwner(t *testing.T) {
 func TestDeleteURLSuccessByOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -978,7 +1020,7 @@ func TestDeleteURLSuccessByOwner(t *testing.T) {
 func TestDeleteURLIdempotency(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/mine"})
+	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/mine"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -1035,7 +1077,7 @@ func TestStatsNotFound(t *testing.T) {
 func TestStatsPublicVisibleToAnyone(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://example.com/stats"})
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://caslink.test/stats"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -1056,7 +1098,7 @@ func TestStatsPrivateHiddenFromNonOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	u, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{
-		LongURL:    "https://example.com/private-stats",
+		LongURL:    "https://caslink.test/private-stats",
 		Visibility: "private",
 	})
 	if err != nil {
@@ -1092,7 +1134,7 @@ func TestWebCreateURLMissingURL(t *testing.T) {
 func TestWebCreateURLAnonymousSuccess(t *testing.T) {
 	h, _, _ := newURLTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/urls", strings.NewReader("long_url=https%3A%2F%2Fexample.com%2Fweb"))
+	r := httptest.NewRequest(http.MethodPost, "/urls", strings.NewReader("long_url=https%3A%2F%2Fcaslink.test%2Fweb"))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	h.WebCreateURL(w, r)
@@ -1100,8 +1142,20 @@ func TestWebCreateURLAnonymousSuccess(t *testing.T) {
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303, got %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/users/dashboard?created=") {
-		t.Errorf("expected PRG redirect to dashboard, got %q", loc)
+	if loc := w.Header().Get("Location"); !strings.HasPrefix(loc, "/?created=") {
+		t.Errorf("expected PRG redirect to homepage result, got %q", loc)
+	}
+}
+
+func TestWebCreateURLRejectsAnonymousWhenDisabled(t *testing.T) {
+	h, _, _ := newURLTestHandler(t)
+	h.cfg.Caslink.URL.AllowAnonymousCreation = false
+	r := httptest.NewRequest(http.MethodPost, "/urls", strings.NewReader("long_url=https%3A%2F%2Fcaslink.test%2Fweb"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.WebCreateURL(w, r)
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/server/auth/login" {
+		t.Fatalf("disabled anonymous creation response = %d, location = %q", w.Code, w.Header().Get("Location"))
 	}
 }
 
@@ -1111,7 +1165,7 @@ func TestWebCreateURLOwnedBySessionUser(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	user := &service.User{ID: 3, Username: "carol"}
-	r := httptest.NewRequest(http.MethodPost, "/urls", strings.NewReader("long_url=https%3A%2F%2Fexample.com%2Fmine"))
+	r := httptest.NewRequest(http.MethodPost, "/urls", strings.NewReader("long_url=https%3A%2F%2Fcaslink.test%2Fmine"))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
@@ -1149,7 +1203,7 @@ func TestWebCreateURLInvalidFormData(t *testing.T) {
 func TestWebURLManageRequiresLogin(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://example.com/x"})
+	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{LongURL: "https://caslink.test/x"})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
@@ -1188,7 +1242,7 @@ func TestWebURLManageEmptyCode(t *testing.T) {
 func TestWebURLManagePostDeleteNotOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
-	owned, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://example.com/owned"})
+	owned, err := urlService.CreateURLForUser(context.Background(), 1, &model.CreateURLRequest{LongURL: "https://caslink.test/owned"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -1217,7 +1271,7 @@ func TestWebURLManagePostDeleteByOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	user := &service.User{ID: 1, Username: "alice"}
-	owned, err := urlService.CreateURLForUser(context.Background(), user.ID, &model.CreateURLRequest{LongURL: "https://example.com/owned"})
+	owned, err := urlService.CreateURLForUser(context.Background(), user.ID, &model.CreateURLRequest{LongURL: "https://caslink.test/owned"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
@@ -1244,7 +1298,7 @@ func TestWebURLManagePostUpdateByOwner(t *testing.T) {
 	h, urlService, _ := newURLTestHandler(t)
 
 	user := &service.User{ID: 1, Username: "alice"}
-	owned, err := urlService.CreateURLForUser(context.Background(), user.ID, &model.CreateURLRequest{LongURL: "https://example.com/owned"})
+	owned, err := urlService.CreateURLForUser(context.Background(), user.ID, &model.CreateURLRequest{LongURL: "https://caslink.test/owned"})
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}

@@ -44,9 +44,11 @@ type Metrics struct {
 	// ---- Database ----
 	DBQueriesTotal     *prometheus.CounterVec
 	DBQueryDuration    *prometheus.HistogramVec
-	DBConnectionsOpen  prometheus.Gauge
-	DBConnectionsInUse prometheus.Gauge
+	DBConnectionsOpen  prometheus.GaugeFunc
+	DBConnectionsInUse prometheus.GaugeFunc
 	DBErrorsTotal      *prometheus.CounterVec
+	DBBusyTotal        prometheus.Counter
+	DBWriteWaitSeconds prometheus.Histogram
 
 	// ---- Auth ----
 	AuthAttemptsTotal  *prometheus.CounterVec
@@ -66,6 +68,9 @@ type Metrics struct {
 	// ---- Rate limiting ----
 	RatelimitRequestsTotal *prometheus.CounterVec
 	RatelimitBlockedTotal  *prometheus.CounterVec
+
+	// ---- Public report forms ----
+	ContactBlockedTotal *prometheus.CounterVec
 }
 
 // schedulerDurationBuckets are the spec-canonical buckets for scheduler task
@@ -79,8 +84,20 @@ var startTime = time.Now()
 // and the HTTP handler for the /metrics endpoint.
 // When includeRuntime is true the default Go runtime collectors are also registered,
 // plus the spec-mandated custom-named go_* gauges/counters.
-// When includeSystem is true, system disk usage metrics are registered for dataDir.
+// When includeSystem is true, host CPU/memory and data-directory disk metrics
+// are registered.
 func New(version, commit, buildDate string, includeRuntime, includeSystem bool, dataDir string) (*Metrics, http.Handler) {
+	return newMetrics(version, commit, buildDate, includeRuntime, includeSystem, dataDir, Options{})
+}
+
+// NewWithOptions creates metrics and a handler that dispatches the configured
+// Prometheus, Grafana, and Loki services with independent authentication.
+func NewWithOptions(version, commit, buildDate string, includeRuntime, includeSystem bool, dataDir string, options Options) (*Metrics, http.Handler) {
+	m, _ := newMetrics(version, commit, buildDate, includeRuntime, includeSystem, dataDir, options)
+	return m, m.ServiceHandler(options)
+}
+
+func newMetrics(version, commit, buildDate string, includeRuntime, includeSystem bool, dataDir string, options Options) (*Metrics, http.Handler) {
 	reg := prometheus.NewRegistry()
 
 	m := &Metrics{registry: reg}
@@ -112,19 +129,19 @@ func New(version, commit, buildDate string, includeRuntime, includeSystem bool, 
 	m.HTTPRequestDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "caslink_http_request_duration_seconds",
 		Help:    "HTTP request latency in seconds.",
-		Buckets: durationBuckets,
+		Buckets: validBuckets(options.DurationBuckets, durationBuckets),
 	}, []string{"method", "path"})
 
 	m.HTTPRequestSizeBytes = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "caslink_http_request_size_bytes",
 		Help:    "HTTP request body size in bytes.",
-		Buckets: sizeBuckets,
+		Buckets: validBuckets(options.SizeBuckets, sizeBuckets),
 	}, []string{"method", "path"})
 
 	m.HTTPResponseSizeBytes = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "caslink_http_response_size_bytes",
 		Help:    "HTTP response body size in bytes.",
-		Buckets: sizeBuckets,
+		Buckets: validBuckets(options.SizeBuckets, sizeBuckets),
 	}, []string{"method", "path"})
 
 	m.HTTPActiveRequests = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -144,20 +161,41 @@ func New(version, commit, buildDate string, includeRuntime, includeSystem bool, 
 		Buckets: dbDurationBuckets,
 	}, []string{"operation", "table"})
 
-	m.DBConnectionsOpen = prometheus.NewGauge(prometheus.GaugeOpts{
+	m.DBConnectionsOpen = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "caslink_db_connections_open",
 		Help: "Number of open database connections in the pool.",
+	}, func() float64 {
+		if options.DatabaseStats == nil {
+			return 0
+		}
+		return float64(options.DatabaseStats().OpenConnections)
 	})
 
-	m.DBConnectionsInUse = prometheus.NewGauge(prometheus.GaugeOpts{
+	m.DBConnectionsInUse = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "caslink_db_connections_in_use",
 		Help: "Number of database connections currently in use.",
+	}, func() float64 {
+		if options.DatabaseStats == nil {
+			return 0
+		}
+		return float64(options.DatabaseStats().InUse)
 	})
 
 	m.DBErrorsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "caslink_db_errors_total",
 		Help: "Total database errors, partitioned by operation and error type.",
 	}, []string{"operation", "error_type"})
+
+	m.DBBusyTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "caslink_db_busy_total",
+		Help: "SQLite writes that hit a busy or locked error and were retried.",
+	})
+
+	m.DBWriteWaitSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "caslink_db_write_wait_seconds",
+		Help:    "Time a SQLite write waited for the single write handle and file lock.",
+		Buckets: dbDurationBuckets,
+	})
 
 	// ---- Auth ----
 	m.AuthAttemptsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -221,6 +259,11 @@ func New(version, commit, buildDate string, includeRuntime, includeSystem bool, 
 		Help: "Total requests blocked by rate limiting, partitioned by limit rule.",
 	}, []string{"limit"})
 
+	m.ContactBlockedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "caslink_contact_blocked_total",
+		Help: "Total public contact submissions rejected or silently dropped, partitioned by reason.",
+	}, []string{"reason"})
+
 	// Register all metrics.
 	reg.MustRegister(
 		m.AppInfo,
@@ -236,6 +279,8 @@ func New(version, commit, buildDate string, includeRuntime, includeSystem bool, 
 		m.DBConnectionsOpen,
 		m.DBConnectionsInUse,
 		m.DBErrorsTotal,
+		m.DBBusyTotal,
+		m.DBWriteWaitSeconds,
 		m.AuthAttemptsTotal,
 		m.AuthSessionsActive,
 		m.SchedulerTasksTotal,
@@ -247,6 +292,7 @@ func New(version, commit, buildDate string, includeRuntime, includeSystem bool, 
 		m.CacheEvictionsTotal,
 		m.RatelimitRequestsTotal,
 		m.RatelimitBlockedTotal,
+		m.ContactBlockedTotal,
 	)
 
 	if includeRuntime {
@@ -257,14 +303,30 @@ func New(version, commit, buildDate string, includeRuntime, includeSystem bool, 
 		)
 	}
 
-	if includeSystem && dataDir != "" {
-		reg.MustRegister(newDiskCollector(dataDir))
+	if includeSystem {
+		reg.MustRegister(newSystemCollector())
+		if dataDir != "" {
+			reg.MustRegister(newDiskCollector(dataDir))
+		}
 	}
 
 	handler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{
 		Registry: reg,
 	})
 	return m, handler
+}
+
+func validBuckets(configured, fallback []float64) []float64 {
+	if len(configured) == 0 {
+		return fallback
+	}
+	buckets := append([]float64(nil), configured...)
+	for i, bucket := range buckets {
+		if bucket <= 0 || (i > 0 && bucket <= buckets[i-1]) {
+			return fallback
+		}
+	}
+	return buckets
 }
 
 // idPattern matches path segments that look like numeric IDs or UUIDs so

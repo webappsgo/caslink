@@ -1,0 +1,9 @@
+{{define "content"}}
+<header class="page-header"><h1 class="page-title">{{t .Lang "admin.dashboard.title"}}</h1></header>
+<div class="stats-grid">
+  <section class="section-card" aria-labelledby="dashboard-status-title"><h2 class="info-label" id="dashboard-status-title">{{t .Lang "admin.dashboard.status"}}</h2><p class="info-value">{{t .Lang "status_values.online"}}</p></section>
+  <section class="section-card" aria-labelledby="dashboard-mode-title"><h2 class="info-label" id="dashboard-mode-title">{{t .Lang "health.mode"}}</h2><p class="info-value">{{.Mode}}</p></section>
+  <section class="section-card" aria-labelledby="dashboard-version-title"><h2 class="info-label" id="dashboard-version-title">{{t .Lang "health.version"}}</h2><p class="info-value">{{.Version}}</p></section>
+</div>
+<section class="section-card" aria-labelledby="quick-actions-title"><h2 id="quick-actions-title">{{t .Lang "admin.dashboard.quick_actions"}}</h2><nav aria-label="{{t .Lang "nav.main_navigation"}}"><ul><li><a href="{{path .BasePath "/settings"}}">{{t .Lang "admin.nav.settings"}}</a></li><li><a href="{{path .BasePath "/backup"}}">{{t .Lang "admin.nav.backup"}}</a></li><li><a href="{{path .BasePath "/logs"}}">{{t .Lang "admin.nav.logs"}}</a></li></ul></nav></section>
+{{end}}

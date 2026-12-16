@@ -1,0 +1,187 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_NAME: caslink
+  INTERNAL_NAME: caslink
+
+concurrency:
+  group: ${{ forgejo.workflow }}-${{ forgejo.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    if: forgejo.event_name != 'schedule'
+    runs-on: ubuntu-26.04
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run Go and shell lint checks
+        run: |
+          go vet ./...
+          staticcheck ./...
+          shellcheck tests/*.sh
+          shfmt -d -i 2 -ci tests/*.sh
+
+  test:
+    if: forgejo.event_name != 'schedule'
+    runs-on: ubuntu-26.04
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run tests with coverage
+        run: |
+          umask 077
+          PROJECT_TMP_DIR="${TMPDIR:-$HOME/.local/tmp}/${{ forgejo.repository_owner }}/$INTERNAL_NAME"
+          mkdir -p "$PROJECT_TMP_DIR/runs"
+          COVDIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/$INTERNAL_NAME-XXXXXX")
+          echo "COVDIR=$COVDIR" >> "$FORGEJO_ENV"
+          mkdir -p "$COVDIR/data"
+          TMPDIR="$COVDIR" go test -cover ./... -args -test.gocoverdir="$COVDIR/data"
+          go tool covdata textfmt -i="$COVDIR/data" -o="$COVDIR/coverage.out"
+      - name: Enforce coverage threshold
+        run: |
+          THRESHOLD=60
+          PCT=$(go tool cover -func="$COVDIR/coverage.out" | awk '/^total:/ {gsub("%","",$3); print int($3)}')
+          if [ "$PCT" -lt "$THRESHOLD" ]; then
+            echo "::error::coverage $PCT% < threshold $THRESHOLD%"
+            exit 1
+          fi
+      - name: Remove temporary coverage files
+        if: always()
+        run: |
+          if [ -n "${COVDIR:-}" ]; then
+            rm -rf -- "$COVDIR"
+          fi
+
+  build:
+    needs: [lint, test]
+    if: forgejo.event_name != 'schedule'
+    runs-on: ubuntu-26.04
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: go build -buildvcs=false ./...
+
+  vuln-scan:
+    runs-on: ubuntu-26.04
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: govulncheck ./...
+
+  secret-scan:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Pick the scan scope
+        id: scope
+        run: |
+          ZERO=0000000000000000000000000000000000000000
+          if [ "${{ forgejo.event_name }}" = "pull_request" ]; then
+            {
+              echo "base=${{ forgejo.event.pull_request.base.sha }}"
+              echo "head=${{ forgejo.event.pull_request.head.sha }}"
+              echo "results=verified,unknown"
+            } >> "$FORGEJO_OUTPUT"
+          elif [ "${{ forgejo.event_name }}" = "push" ] && [ "${{ forgejo.event.before }}" != "$ZERO" ]; then
+            {
+              echo "base=${{ forgejo.event.before }}"
+              echo "head=${{ forgejo.event.after }}"
+              echo "results=verified,unknown"
+            } >> "$FORGEJO_OUTPUT"
+          else
+            echo "results=verified" >> "$FORGEJO_OUTPUT"
+          fi
+      - name: TruffleHog secret scan
+        uses: trufflesecurity/trufflehog@b2b0a92070f206ab7b5a1105d82a7f2f48d92341 # v3.99.0
+        with:
+          base: ${{ steps.scope.outputs.base }}
+          head: ${{ steps.scope.outputs.head }}
+          extra_args: --results=${{ steps.scope.outputs.results }} --exclude-paths=.github/trufflehog-exclude.txt
+
+  workflow-policy:
+    runs-on: ubuntu-26.04
+    container:
+      image: casjaysdev/go:latest
+      options: "--user 0:0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify third-party Actions are SHA-pinned
+        run: |
+          set -e
+          fail=0
+          while IFS= read -r line; do
+            ref=$(printf '%s' "$line" | sed -E 's/.*uses:[[:space:]]*([^[:space:]#]+).*/\1/')
+            case "$ref" in
+              ./*) continue ;;
+              */*@*)
+                sha=${ref#*@}
+                if ! printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
+                  echo "::error::UNPINNED: $line"
+                  fail=1
+                fi
+                ;;
+              *)
+                echo "::error::UNPINNED: $line"
+                fail=1
+                ;;
+            esac
+          done < <(grep -rhnE '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null)
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::All third-party actions must be pinned to a 40-character commit SHA"
+            exit 1
+          fi
+          echo "OK: all third-party actions pinned to full SHA"
+      - name: Block pull_request_target trigger
+        run: |
+          if grep -rlE '^[[:space:]]*pull_request_target[[:space:]]*:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null; then
+            echo "::error::pull_request_target is forbidden for untrusted code workflows"
+            exit 1
+          fi
+
+  image-scan:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build image for scanning
+        run: docker build -f docker/Dockerfile -t caslink:ci-scan .
+      - name: Scan image with Trivy
+        run: |
+          docker run --rm --no-healthcheck \
+            --name "caslink-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.70.0 image --exit-code 1 --severity CRITICAL,HIGH caslink:ci-scan

@@ -1,0 +1,16 @@
+Subject: Invitation to {organization} on {app_name}
+---
+Hello,
+
+You were invited to join {organization} as {role}.
+
+Accept the invitation:
+{invite_url}
+
+This link expires at {expires_at}.
+
+If you were not expecting this invitation, you can ignore this email.
+
+--
+{app_name}
+{app_url}

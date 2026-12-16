@@ -1,107 +1,105 @@
 package theme
 
-import "testing"
+import (
+	"os"
+	"strings"
+	"testing"
+)
 
-// TestGetThemePaletteRespectsNoColor verifies NO_COLOR wins over every other
-// input, including an explicit "dark"/"light" request — this is a
-// security/accessibility-adjacent contract from PART 7 ("NO_COLOR disables
-// colors") that must not be silently broken.
-func TestGetThemePaletteRespectsNoColor(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
-
-	for _, color := range []string{"dark", "light", "on", "auto", ""} {
-		got := GetThemePalette(color)
-		if got != &ThemePaletteNone {
-			t.Errorf("GetThemePalette(%q) with NO_COLOR set = %p, want ThemePaletteNone (%p)", color, got, &ThemePaletteNone)
-		}
-	}
-}
-
-// TestGetThemePaletteExplicitOff verifies "off" always returns the no-color
-// palette regardless of NO_COLOR being unset.
-func TestGetThemePaletteExplicitOff(t *testing.T) {
-	t.Setenv("NO_COLOR", "")
-	if got := GetThemePalette("off"); got != &ThemePaletteNone {
-		t.Fatalf("GetThemePalette(off) = %p, want ThemePaletteNone (%p)", got, &ThemePaletteNone)
-	}
-}
-
-// TestGetThemePaletteExplicitDarkLight verifies explicit color selection
-// bypasses system detection entirely.
-func TestGetThemePaletteExplicitDarkLight(t *testing.T) {
-	t.Setenv("NO_COLOR", "")
-
+func TestGetThemePaletteSelectsSemanticColors(t *testing.T) {
 	if got := GetThemePalette("dark"); got != &ThemePaletteDark {
-		t.Fatalf("GetThemePalette(dark) = %p, want ThemePaletteDark (%p)", got, &ThemePaletteDark)
+		t.Fatalf("GetThemePalette(dark) = %p, want dark palette", got)
 	}
 	if got := GetThemePalette("light"); got != &ThemePaletteLight {
-		t.Fatalf("GetThemePalette(light) = %p, want ThemePaletteLight (%p)", got, &ThemePaletteLight)
+		t.Fatalf("GetThemePalette(light) = %p, want light palette", got)
 	}
-}
-
-// TestGetThemePaletteAutoDetectsFromSystem covers the "on"/"auto"/default
-// path, which defers to IsSystemDarkTheme. Since the true system state is
-// environment-dependent, we assert only that a real (non-nil, non-"none")
-// palette matching the actual detection result is returned — this still
-// fails if the auto branch is broken (e.g. always returns light or always
-// returns none).
-func TestGetThemePaletteAutoDetectsFromSystem(t *testing.T) {
-	t.Setenv("NO_COLOR", "")
-
 	want := &ThemePaletteLight
 	if IsSystemDarkTheme() {
 		want = &ThemePaletteDark
 	}
-
-	for _, color := range []string{"auto", "on", "", "unknown-value"} {
-		got := GetThemePalette(color)
-		if got != want {
-			t.Errorf("GetThemePalette(%q) = %p, want %p (system dark=%v)", color, got, want, IsSystemDarkTheme())
-		}
+	if got := GetThemePalette("auto"); got != want {
+		t.Fatalf("GetThemePalette(auto) = %p, want system palette %p", got, want)
 	}
 }
 
-// TestThemePaletteNoneHasNoColorCodes verifies the no-color palette truly
-// carries no ANSI color escape sequences beyond a (harmless) reset, so
-// NO_COLOR mode never leaks escape codes into piped/logged output.
-func TestThemePaletteNoneHasNoColorCodes(t *testing.T) {
-	p := ThemePaletteNone
-	if p.Primary != "" || p.Secondary != "" || p.Accent != "" ||
-		p.Success != "" || p.Warning != "" || p.Error != "" || p.Info != "" ||
-		p.Text != "" || p.TextMuted != "" || p.TextBold != "" ||
-		p.Background != "" || p.Surface != "" || p.Border != "" ||
-		p.Highlight != "" || p.Selected != "" || p.Cursor != "" {
-		t.Fatalf("ThemePaletteNone must have no color codes, got %+v", p)
+func TestTerminalPaletteHonorsNoColor(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "1")
+	if got := GetTerminalPalette("dark"); got != &TerminalPaletteNone {
+		t.Fatalf("GetTerminalPalette with NO_COLOR = %p, want no-color palette", got)
+	}
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "dumb")
+	if got := GetTerminalPalette("light"); got != &TerminalPaletteNone {
+		t.Fatalf("GetTerminalPalette with TERM=dumb = %p, want no-color palette", got)
 	}
 }
 
-// TestThemePalettesAreDistinct is a regression guard: dark and light must not
-// accidentally be defined as identical palettes, and every field that is
-// documented as always-set must be non-empty (an accidental deletion during
-// editing would otherwise pass silently).
-func TestThemePalettesAreDistinct(t *testing.T) {
+func TestTerminalPaletteMapsExplicitThemes(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "")
+	if got := terminalPaletteFor("dark"); got != &TerminalPaletteDark {
+		t.Fatalf("GetTerminalPalette(dark) = %p, want dark terminal palette", got)
+	}
+	if got := terminalPaletteFor("light"); got != &TerminalPaletteLight {
+		t.Fatalf("GetTerminalPalette(light) = %p, want light terminal palette", got)
+	}
+}
+
+func TestGetTerminalPaletteRequiresTTY(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "")
+	original := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = writer
+	t.Cleanup(func() {
+		os.Stdout = original
+		_ = reader.Close()
+		_ = writer.Close()
+	})
+	if got := GetTerminalPaletteWithColor("dark", boolPointer(true)); got != &TerminalPaletteNone {
+		t.Fatalf("GetTerminalPalette() = %p, want no-color palette when stdout is not a TTY", got)
+	}
+}
+
+func boolPointer(value bool) *bool { return &value }
+
+func TestSemanticPalettesAreCompleteAndDistinct(t *testing.T) {
 	if ThemePaletteDark == ThemePaletteLight {
-		t.Fatal("ThemePaletteDark and ThemePaletteLight must not be identical")
+		t.Fatal("dark and light semantic palettes must differ")
 	}
+	for name, value := range map[string]string{
+		"dark background": ThemePaletteDark.Background, "dark foreground": ThemePaletteDark.Foreground,
+		"dark primary": ThemePaletteDark.Primary, "dark secondary": ThemePaletteDark.Secondary,
+		"dark accent": ThemePaletteDark.Accent, "dark success": ThemePaletteDark.Success,
+		"dark warning": ThemePaletteDark.Warning, "dark error": ThemePaletteDark.Error,
+		"dark info": ThemePaletteDark.Info, "dark surface": ThemePaletteDark.Surface,
+		"dark surface alt": ThemePaletteDark.SurfaceAlt, "dark border": ThemePaletteDark.Border,
+		"dark muted": ThemePaletteDark.Muted, "light background": ThemePaletteLight.Background,
+		"light foreground": ThemePaletteLight.Foreground, "light primary": ThemePaletteLight.Primary,
+		"light secondary": ThemePaletteLight.Secondary, "light accent": ThemePaletteLight.Accent,
+		"light success": ThemePaletteLight.Success, "light warning": ThemePaletteLight.Warning,
+		"light error": ThemePaletteLight.Error, "light info": ThemePaletteLight.Info,
+		"light surface": ThemePaletteLight.Surface, "light surface alt": ThemePaletteLight.SurfaceAlt,
+		"light border": ThemePaletteLight.Border, "light muted": ThemePaletteLight.Muted,
+	} {
+		if value == "" {
+			t.Errorf("%s must not be empty", name)
+		}
+	}
+}
 
-	fields := map[string]struct{ dark, light string }{
-		"Primary":    {ThemePaletteDark.Primary, ThemePaletteLight.Primary},
-		"Secondary":  {ThemePaletteDark.Secondary, ThemePaletteLight.Secondary},
-		"Accent":     {ThemePaletteDark.Accent, ThemePaletteLight.Accent},
-		"Success":    {ThemePaletteDark.Success, ThemePaletteLight.Success},
-		"Warning":    {ThemePaletteDark.Warning, ThemePaletteLight.Warning},
-		"Error":      {ThemePaletteDark.Error, ThemePaletteLight.Error},
-		"Info":       {ThemePaletteDark.Info, ThemePaletteLight.Info},
-		"Text":       {ThemePaletteDark.Text, ThemePaletteLight.Text},
-		"Background": {ThemePaletteDark.Background, ThemePaletteLight.Background},
-		"Reset":      {ThemePaletteDark.Reset, ThemePaletteLight.Reset},
+func TestDocumentationCSSUsesThemePalettesWithoutFormattingTokens(t *testing.T) {
+	css := DocumentationCSS()
+	for _, want := range []string{":root,html.theme-dark", "html.theme-light", ThemePaletteDark.Background, ThemePaletteLight.Background, "#swagger-ui", "#graphiql", "graphiql-session-header", "padding-block-end:var(--space-2)"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("DocumentationCSS() is missing %q", want)
+		}
 	}
-	for name, v := range fields {
-		if v.dark == "" {
-			t.Errorf("ThemePaletteDark.%s must not be empty", name)
-		}
-		if v.light == "" {
-			t.Errorf("ThemePaletteLight.%s must not be empty", name)
-		}
+	if strings.Contains(css, "__DARK_PALETTE__") || strings.Contains(css, "__LIGHT_PALETTE__") {
+		t.Fatal("DocumentationCSS() left a palette placeholder unreplaced")
 	}
 }

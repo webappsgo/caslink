@@ -2,10 +2,16 @@ package swagger
 
 import (
 	"embed"
-	"encoding/json"
 	"html/template"
 	"io/fs"
 	"net/http"
+	"sort"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
+	"github.com/webappsgo/caslink/src/config"
 )
 
 //go:embed static
@@ -25,6 +31,7 @@ func StaticHandler() http.Handler {
 // "/api/v1", PART 14) used to locate the OpenAPI spec JSON.
 func Handler(version, apiBasePath string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		lang := i18n.LangFromContext(r.Context())
 		// Detect theme from query param or default to dark
 		theme := r.URL.Query().Get("theme")
 		if theme == "" {
@@ -38,7 +45,10 @@ func Handler(version, apiBasePath string) http.HandlerFunc {
 		data := map[string]interface{}{
 			"Version": version,
 			"Theme":   theme,
-			"SpecURL": apiBasePath + "/server/swagger",
+			"Lang":    lang,
+			"Dir":     i18n.T(lang, "meta.direction"),
+			"Title":   i18n.Tf(lang, "swagger.title", "app_name", "Caslink"),
+			"SpecURL": apiBasePath + "/server/swagger?lang=" + lang,
 		}
 		_ = tmpl.Execute(w, data)
 	}
@@ -46,12 +56,230 @@ func Handler(version, apiBasePath string) http.HandlerFunc {
 
 // SpecHandler serves the OpenAPI specification JSON. apiBasePath is the
 // config-driven API mount prefix used as the OpenAPI servers URL (PART 14).
-func SpecHandler(version, apiBasePath string) http.HandlerFunc {
+func SpecHandler(version, apiBasePath string, routers ...chi.Routes) http.HandlerFunc {
+	var routes chi.Routes
+	if len(routers) > 0 {
+		routes = routers[0]
+	}
+	return SpecHandlerWithRoutes(version, apiBasePath, "administration", routes)
+}
+
+// SpecHandlerWithRoutes serves the OpenAPI document and uses the same
+// operation registry and configured operator path as MCP.
+func SpecHandlerWithRoutes(version, apiBasePath, adminPath string, routes chi.Routes, configs ...*config.ServerConfig) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		lang := i18n.LangFromContext(r.Context())
 		spec := generateOpenAPISpec(version, apiBasePath)
+		if len(configs) > 0 && configs[0] != nil {
+			if serverURL := config.BuildURL(r, "", configs[0]); serverURL != "" {
+				spec["servers"] = []map[string]interface{}{{
+					"url":         serverURL,
+					"description": "Versioned API",
+				}}
+			} else {
+				delete(spec, "servers")
+			}
+		}
+		if routes != nil {
+			operations := MountedOpenAPIOperations(routes, apiBasePath, adminPath)
+			if len(configs) > 0 && configs[0] != nil && !hasBackchannelLogoutProvider(configs[0]) {
+				filtered := operations[:0]
+				for _, operation := range operations {
+					if !strings.HasSuffix(operation.Path, "/backchannel-logout") {
+						filtered = append(filtered, operation)
+					}
+				}
+				operations = filtered
+			}
+			AddOperations(spec, operations)
+		}
+		localizeOpenAPISpec(spec, lang)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(spec)
+		_ = jsonutil.Write(w, spec)
+	}
+}
+
+func hasBackchannelLogoutProvider(cfg *config.ServerConfig) bool {
+	if cfg == nil || !cfg.Server.Auth.OIDC.Enabled {
+		return false
+	}
+	for _, provider := range cfg.Server.Auth.OIDC.Providers {
+		if provider.IsEnabled() && provider.BackchannelLogout {
+			return true
+		}
+	}
+	return false
+}
+
+func localizeOpenAPISpec(spec map[string]interface{}, lang string) {
+	if info, ok := spec["info"].(map[string]interface{}); ok {
+		info["title"] = i18n.T(lang, "swagger.openapi_title")
+		info["description"] = i18n.T(lang, "swagger.openapi_description")
+	}
+	if servers, ok := spec["servers"].([]map[string]interface{}); ok {
+		for _, server := range servers {
+			server["description"] = i18n.T(lang, "swagger.versioned_api")
+		}
+	}
+	paths, _ := spec["paths"].(map[string]interface{})
+	for path, rawPath := range paths {
+		methods, _ := rawPath.(map[string]interface{})
+		for method, rawOperation := range methods {
+			operation, ok := rawOperation.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			action := i18n.T(lang, "swagger.operation_actions."+strings.ToLower(method))
+			summary := i18n.Tf(lang, "swagger.operation_summary", "action", action, "path", path)
+			description := i18n.Tf(lang, "swagger.operation_description", "action", action, "path", path)
+			if path == "/server/mcp" || path == "/api/mcp" || path == "/mcp" {
+				description = i18n.T(lang, "swagger.mcp_description")
+			}
+			operation["summary"] = summary
+			operation["description"] = description
+			operation["x-description"] = description
+			if parameters, ok := operation["parameters"].([]map[string]interface{}); ok {
+				for _, parameter := range parameters {
+					name, _ := parameter["name"].(string)
+					parameter["description"] = i18n.Tf(lang, "swagger.parameter_description", "name", name)
+					if schema, ok := parameter["schema"].(map[string]interface{}); ok {
+						localizeSchema(lang, schema, name)
+					}
+				}
+			}
+			if schema, ok := operation["x-caslink-input-schema"].(map[string]interface{}); ok {
+				localizeSchema(lang, schema, "request")
+			}
+			if requestBody, ok := operation["requestBody"].(map[string]interface{}); ok {
+				if content, ok := requestBody["content"].(map[string]interface{}); ok {
+					if media, ok := content["application/json"].(map[string]interface{}); ok {
+						if schema, ok := media["schema"].(map[string]interface{}); ok {
+							localizeSchema(lang, schema, "request")
+						}
+					}
+				}
+			}
+			responses, _ := operation["responses"].(map[string]interface{})
+			for _, rawResponse := range responses {
+				response, _ := rawResponse.(map[string]interface{})
+				if _, exists := response["description"]; exists {
+					response["description"] = i18n.T(lang, "swagger.response_description")
+				}
+				if content, ok := response["content"].(map[string]interface{}); ok {
+					if media, ok := content["application/json"].(map[string]interface{}); ok {
+						if schema, ok := media["schema"].(map[string]interface{}); ok {
+							localizeSchema(lang, schema, "response")
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func localizeSchema(lang string, schema map[string]interface{}, field string) {
+	schema["description"] = i18n.Tf(lang, "swagger.schema_field_description", "field", field)
+	if properties, ok := schema["properties"].(map[string]interface{}); ok {
+		for name, rawProperty := range properties {
+			if property, ok := rawProperty.(map[string]interface{}); ok {
+				localizeSchema(lang, property, name)
+			}
+		}
+	}
+	if items, ok := schema["items"].(map[string]interface{}); ok {
+		localizeSchema(lang, items, field+" item")
+	}
+}
+
+// AddOperations publishes the exact registry used by MCP as OpenAPI paths.
+func AddOperations(spec map[string]interface{}, operations []Operation) {
+	paths, ok := spec["paths"].(map[string]interface{})
+	if !ok {
+		paths = map[string]interface{}{}
+		spec["paths"] = paths
+	}
+	for _, op := range operations {
+		pathItem, _ := paths[op.Path].(map[string]interface{})
+		if pathItem == nil {
+			pathItem = map[string]interface{}{}
+			paths[op.Path] = pathItem
+		}
+		method := strings.ToLower(op.Method)
+		definition, _ := pathItem[method].(map[string]interface{})
+		if definition == nil {
+			definition = map[string]interface{}{}
+			pathItem[method] = definition
+		}
+		definition["operationId"] = op.ID
+		definition["x-caslink-admin-only"] = op.AdminOnly
+		definition["summary"] = op.Summary
+		definition["description"] = op.Description
+		definition["x-caslink-input-schema"] = op.InputSchema
+		if op.MountedWhen != "" {
+			definition["x-mounted-when"] = op.MountedWhen
+		}
+		if op.Primary != "" {
+			definition["x-caslink-primary"] = op.Primary
+		}
+		if op.Message != "" {
+			definition["x-caslink-message"] = op.Message
+		}
+		if op.Binary != "" {
+			definition["x-caslink-binary"] = op.Binary
+		}
+		if op.Response != nil {
+			responseSchema := schemaForModel(op.Response)
+			definition["responses"] = map[string]interface{}{
+				"200": map[string]interface{}{
+					"description": "Successful response",
+					"content": map[string]interface{}{
+						"application/json": map[string]interface{}{"schema": responseSchema},
+					},
+				},
+			}
+		}
+		if op.Auth != "" {
+			definition["x-caslink-auth"] = op.Auth
+		}
+		if len(op.Servers) > 0 {
+			definition["servers"] = op.Servers
+		}
+		if _, exists := definition["requestBody"]; !exists && op.Method != http.MethodGet {
+			definition["requestBody"] = map[string]interface{}{
+				"required": false,
+				"content":  map[string]interface{}{"application/json": map[string]interface{}{"schema": op.InputSchema}},
+			}
+		}
+		if _, exists := definition["parameters"]; !exists {
+			parameters := make([]map[string]interface{}, 0)
+			properties, _ := op.InputSchema["properties"].(map[string]interface{})
+			names := make([]string, 0, len(properties))
+			for name := range properties {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			required := make(map[string]bool)
+			if keys, ok := op.InputSchema["required"].([]string); ok {
+				for _, key := range keys {
+					required[key] = true
+				}
+			}
+			for _, name := range names {
+				schema := properties[name]
+				if strings.Contains(op.Path, "{"+name+"}") {
+					parameters = append(parameters, map[string]interface{}{"name": name, "in": "path", "required": true, "schema": schema})
+				} else if op.Method == http.MethodGet || op.Method == http.MethodDelete {
+					parameters = append(parameters, map[string]interface{}{"name": name, "in": "query", "required": required[name], "schema": schema})
+				}
+			}
+			if len(parameters) > 0 {
+				definition["parameters"] = parameters
+			}
+		}
+		if _, exists := definition["responses"]; !exists {
+			definition["responses"] = map[string]interface{}{"200": map[string]interface{}{"description": "API response"}}
+		}
 	}
 }
 
@@ -72,191 +300,20 @@ func generateOpenAPISpec(version, apiBasePath string) map[string]interface{} {
 				"url":  "https://github.com/webappsgo/caslink/blob/main/LICENSE.md",
 			},
 		},
-		"servers": []map[string]interface{}{
-			{
-				"url":         apiBasePath,
-				"description": "Versioned API",
-			},
-		},
-		"paths": map[string]interface{}{
-			"/healthz": map[string]interface{}{
-				"get": map[string]interface{}{
-					"summary":     "Health check",
-					"description": "Returns the health status of the server",
-					"responses": map[string]interface{}{
-						"200": map[string]interface{}{
-							"description": "Server is healthy",
-						},
-					},
-				},
-			},
-			"/version": map[string]interface{}{
-				"get": map[string]interface{}{
-					"summary":     "Version information",
-					"description": "Returns server version and build information",
-					"responses": map[string]interface{}{
-						"200": map[string]interface{}{
-							"description": "Version information",
-						},
-					},
-				},
-			},
-			"/urls": map[string]interface{}{
-				"get": map[string]interface{}{
-					"summary":     "List my URLs",
-					"description": "Lists the authenticated Bearer user's own shortened URLs, newest first",
-					"parameters": []map[string]interface{}{
-						{
-							"name":        "page",
-							"in":          "query",
-							"required":    false,
-							"description": "Page number (default 1)",
-							"schema": map[string]interface{}{
-								"type": "integer",
-							},
-						},
-						{
-							"name":        "limit",
-							"in":          "query",
-							"required":    false,
-							"description": "Results per page (default 50, max 200)",
-							"schema": map[string]interface{}{
-								"type": "integer",
-							},
-						},
-					},
-					"responses": map[string]interface{}{
-						"200": map[string]interface{}{
-							"description": "Paginated list of URLs",
-						},
-						"401": map[string]interface{}{
-							"description": "Bearer user token required",
-						},
-					},
-				},
-				"post": map[string]interface{}{
-					"summary":     "Create short URL",
-					"description": "Creates a new shortened URL",
-					"requestBody": map[string]interface{}{
-						"required": true,
-						"content": map[string]interface{}{
-							"application/json": map[string]interface{}{
-								"schema": map[string]interface{}{
-									"type": "object",
-									"properties": map[string]interface{}{
-										"url": map[string]interface{}{
-											"type":        "string",
-											"description": "Long URL to shorten",
-											"example":     "https://example.com",
-										},
-										"custom_code": map[string]interface{}{
-											"type":        "string",
-											"description": "Custom short code (optional, 3-50 chars)",
-											"example":     "mylink",
-										},
-									},
-									"required": []string{"url"},
-								},
-							},
-						},
-					},
-					"responses": map[string]interface{}{
-						"201": map[string]interface{}{
-							"description": "URL created successfully",
-						},
-						"400": map[string]interface{}{
-							"description": "Invalid request",
-						},
-						"409": map[string]interface{}{
-							"description": "Short code already exists",
-						},
-					},
-				},
-			},
-			"/urls/{code}": map[string]interface{}{
-				"get": map[string]interface{}{
-					"summary":     "Get URL details",
-					"description": "Retrieves details for a shortened URL",
-					"parameters": []map[string]interface{}{
-						{
-							"name":        "code",
-							"in":          "path",
-							"required":    true,
-							"description": "Short code",
-							"schema": map[string]interface{}{
-								"type": "string",
-							},
-						},
-					},
-					"responses": map[string]interface{}{
-						"200": map[string]interface{}{
-							"description": "URL details",
-						},
-						"404": map[string]interface{}{
-							"description": "URL not found",
-						},
-						"410": map[string]interface{}{
-							"description": "URL has expired",
-						},
-					},
-				},
-				"patch": map[string]interface{}{
-					"summary":     "Update a URL",
-					"description": "Partially updates a shortened URL owned by the Bearer-authenticated caller",
-					"parameters": []map[string]interface{}{
-						{
-							"name":        "code",
-							"in":          "path",
-							"required":    true,
-							"description": "Short code",
-							"schema": map[string]interface{}{
-								"type": "string",
-							},
-						},
-					},
-					"responses": map[string]interface{}{
-						"200": map[string]interface{}{
-							"description": "URL updated successfully",
-						},
-						"404": map[string]interface{}{
-							"description": "URL not found",
-						},
-					},
-				},
-				"delete": map[string]interface{}{
-					"summary":     "Delete a URL",
-					"description": "Deletes a shortened URL owned by the Bearer-authenticated caller",
-					"parameters": []map[string]interface{}{
-						{
-							"name":        "code",
-							"in":          "path",
-							"required":    true,
-							"description": "Short code",
-							"schema": map[string]interface{}{
-								"type": "string",
-							},
-						},
-					},
-					"responses": map[string]interface{}{
-						"204": map[string]interface{}{
-							"description": "URL deleted successfully",
-						},
-						"404": map[string]interface{}{
-							"description": "URL not found",
-						},
-					},
-				},
-			},
-		},
+		"servers": []map[string]interface{}{{
+			"url":         apiBasePath,
+			"description": "Versioned API",
+		}},
+		"paths": map[string]interface{}{},
 	}
 }
 
 const swaggerUITemplate = `<!DOCTYPE html>
-<html lang="en">
+<html lang="{{.Lang}}" dir="{{.Dir}}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Caslink API Documentation</title>
+    <title>{{.Title}}</title>
     <link rel="stylesheet" href="/server/docs/swagger/static/swagger-ui.css">
     <style>
         html { box-sizing: border-box; overflow: -moz-scrollbars-vertical; overflow-y: scroll; }

@@ -1,0 +1,35 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "preferences.cookie_categories"}}</h1></header>
+  {{if .Flash}}<div class="alert {{if eq .Flash.Type "success"}}alert-success{{else}}alert-error{{end}}" role="status">{{.Flash.Message}}</div>{{end}}
+  <section class="section-card" aria-labelledby="consent-choices">
+    <h2 id="consent-choices">{{t .Lang "cookie_consent.title"}}</h2>
+    <p><a href="{{path "/server/privacy"}}">{{t .Lang "privacy.title"}}</a></p>
+    <form method="POST" action="{{path "/users/consents"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group"><label class="check"><input type="checkbox" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "cookie_consent.essential_description"}}</span></label></div>
+      {{if .PreferencesEnabled}}<div class="form-group"><label class="check"><input type="checkbox" id="preferences" name="preferences"{{if .Preferences}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.preference_cookies"}}</span></label></div>{{end}}
+      {{if .AnalyticsEnabled}}<div class="form-group"><label class="check"><input type="checkbox" id="analytics" name="analytics"{{if .Analytics}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.analytics_cookies"}}</span></label></div>{{end}}
+      <button class="btn btn-primary" type="submit">{{t .Lang "preferences.save"}}</button>
+    </form>
+  </section>
+  <section class="section-card" aria-labelledby="consent-history">
+    <h2 id="consent-history">{{t .Lang "preferences.cookie_categories"}}</h2>
+    <div class="table-wrapper"><table class="data-table">
+      <thead><tr><th scope="col">{{t .Lang "preferences.cookie_categories"}}</th><th scope="col">{{t .Lang "admin.user_list.status"}}</th><th scope="col">{{t .Lang "admin.user_list.created"}}</th></tr></thead>
+      <tbody>
+        {{range .History}}
+        <tr>
+          <th scope="row">{{if eq .Category "essential"}}{{t $.Lang "cookie_consent.essential_description"}}{{else if eq .Category "preferences"}}{{t $.Lang "preferences.preference_cookies"}}{{else}}{{t $.Lang "preferences.analytics_cookies"}}{{end}}</th>
+          <td>{{if .Value}}{{t $.Lang "common.enabled"}}{{else}}{{t $.Lang "common.disabled"}}{{end}}</td>
+          <td><time datetime="{{.CreatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</time></td>
+        </tr>
+        {{else}}
+        <tr><td colspan="3">{{t .Lang "preferences.description"}}</td></tr>
+        {{end}}
+      </tbody>
+    </table></div>
+  </section>
+</div>
+{{end}}

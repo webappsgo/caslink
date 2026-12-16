@@ -32,9 +32,9 @@ func TestGenerateQRCodePNGDefaults(t *testing.T) {
 	qrSvc := NewQRService(st)
 	ctx := context.Background()
 
-	urlID := seedURL(t, ctx, urlSvc, "https://example.com/a")
+	urlID := seedURL(t, ctx, urlSvc, "https://caslink.test/a")
 
-	data, contentType, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/a", nil)
+	data, contentType, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/a", nil)
 	if err != nil {
 		t.Fatalf("GenerateQRCode failed: %v", err)
 	}
@@ -63,9 +63,9 @@ func TestGenerateQRCodeSVG(t *testing.T) {
 	qrSvc := NewQRService(st)
 	ctx := context.Background()
 
-	urlID := seedURL(t, ctx, urlSvc, "https://example.com/svg")
+	urlID := seedURL(t, ctx, urlSvc, "https://caslink.test/svg")
 
-	data, contentType, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/svg", &QRCodeOptions{
+	data, contentType, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/svg", &QRCodeOptions{
 		Format: "svg",
 		Size:   150,
 		Style:  "square",
@@ -111,9 +111,9 @@ func TestGenerateQRCodeSizeBoundaries(t *testing.T) {
 			qrSvc := NewQRService(st)
 			ctx := context.Background()
 
-			urlID := seedURL(t, ctx, urlSvc, "https://example.com/size")
+			urlID := seedURL(t, ctx, urlSvc, "https://caslink.test/size")
 
-			data, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/size", &QRCodeOptions{
+			data, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/size", &QRCodeOptions{
 				Format: "png",
 				Size:   tt.size,
 				Style:  "square",
@@ -143,15 +143,15 @@ func TestGenerateQRCodeCachesResult(t *testing.T) {
 	qrSvc := NewQRService(st)
 	ctx := context.Background()
 
-	urlID := seedURL(t, ctx, urlSvc, "https://example.com/cache")
+	urlID := seedURL(t, ctx, urlSvc, "https://caslink.test/cache")
 	opts := &QRCodeOptions{Format: "png", Size: 300, Style: "square"}
 
-	first, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/cache", opts)
+	first, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/cache", opts)
 	if err != nil {
 		t.Fatalf("first GenerateQRCode failed: %v", err)
 	}
 
-	second, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/cache", opts)
+	second, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/cache", opts)
 	if err != nil {
 		t.Fatalf("second GenerateQRCode failed: %v", err)
 	}
@@ -161,7 +161,7 @@ func TestGenerateQRCodeCachesResult(t *testing.T) {
 	}
 
 	var count int
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
 		t.Fatalf("failed to count qr_codes rows: %v", err)
 	}
 	if count != 1 {
@@ -178,13 +178,13 @@ func TestGenerateQRCodeDifferentOptionsNotSharedCache(t *testing.T) {
 	qrSvc := NewQRService(st)
 	ctx := context.Background()
 
-	urlID := seedURL(t, ctx, urlSvc, "https://example.com/multi")
+	urlID := seedURL(t, ctx, urlSvc, "https://caslink.test/multi")
 
-	small, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/multi", &QRCodeOptions{Format: "png", Size: 100, Style: "square"})
+	small, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/multi", &QRCodeOptions{Format: "png", Size: 100, Style: "square"})
 	if err != nil {
 		t.Fatalf("GenerateQRCode (100px) failed: %v", err)
 	}
-	large, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/multi", &QRCodeOptions{Format: "png", Size: 400, Style: "square"})
+	large, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/multi", &QRCodeOptions{Format: "png", Size: 400, Style: "square"})
 	if err != nil {
 		t.Fatalf("GenerateQRCode (400px) failed: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestGenerateQRCodeDifferentOptionsNotSharedCache(t *testing.T) {
 	}
 
 	var count int
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
 		t.Fatalf("failed to count qr_codes rows: %v", err)
 	}
 	if count != 2 {
@@ -211,10 +211,10 @@ func TestClearCache(t *testing.T) {
 	qrSvc := NewQRService(st)
 	ctx := context.Background()
 
-	urlID := seedURL(t, ctx, urlSvc, "https://example.com/clear")
+	urlID := seedURL(t, ctx, urlSvc, "https://caslink.test/clear")
 	opts := &QRCodeOptions{Format: "png", Size: 200, Style: "square"}
 
-	if _, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/clear", opts); err != nil {
+	if _, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/clear", opts); err != nil {
 		t.Fatalf("GenerateQRCode failed: %v", err)
 	}
 
@@ -223,7 +223,7 @@ func TestClearCache(t *testing.T) {
 	}
 
 	var count int
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
 		t.Fatalf("failed to count qr_codes rows: %v", err)
 	}
 	if count != 0 {
@@ -231,10 +231,10 @@ func TestClearCache(t *testing.T) {
 	}
 
 	// Regeneration after a clear must succeed and repopulate the cache.
-	if _, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://example.com/clear", opts); err != nil {
+	if _, _, err := qrSvc.GenerateQRCode(ctx, urlID, "https://caslink.test/clear", opts); err != nil {
 		t.Fatalf("GenerateQRCode after ClearCache failed: %v", err)
 	}
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM qr_codes WHERE url_id = ?`, urlID).Scan(&count); err != nil {
 		t.Fatalf("failed to count qr_codes rows: %v", err)
 	}
 	if count != 1 {
@@ -264,7 +264,7 @@ func TestGenerateQRCodeDoesNotRequirePersistedURL(t *testing.T) {
 	qrSvc := NewQRService(st)
 	ctx := context.Background()
 
-	data, contentType, err := qrSvc.GenerateQRCode(ctx, 424242, "https://example.com/unpersisted", nil)
+	data, contentType, err := qrSvc.GenerateQRCode(ctx, 424242, "https://caslink.test/unpersisted", nil)
 	if err != nil {
 		t.Fatalf("GenerateQRCode with unknown urlID failed: %v", err)
 	}
@@ -288,7 +288,7 @@ func TestGenerateQRCodeForText(t *testing.T) {
 		size     int
 		wantSize int
 	}{
-		{"happy path otpauth URI", "otpauth://totp/Caslink:user@example.com?secret=ABC123&issuer=Caslink", 250, 250},
+		{"happy path otpauth URI", "otpauth://totp/Caslink:user@caslink.test?secret=ABC123&issuer=Caslink", 250, 250},
 		{"zero size defaults to 200", "otpauth://totp/x", 0, 200},
 		{"negative size defaults to 200", "otpauth://totp/x", -1, 200},
 		{"size above max clamped to 1000", "otpauth://totp/x", 4000, 1000},

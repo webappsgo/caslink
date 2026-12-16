@@ -1,0 +1,62 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.update_page.title"}}</h1></header>
+<section class="section-card" aria-labelledby="updates-version-title">
+  <h2 id="updates-version-title">{{t .Lang "admin.update_page.current_version"}}</h2>
+  <dl class="info-list">
+    <div><dt class="info-label">{{t .Lang "admin.update_page.installed_version"}}</dt><dd class="info-value">{{.Version}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.update_page.update_channel"}}</dt><dd class="info-value">{{.Branch}}</dd></div>
+  </dl>
+</section>
+<section class="section-card" aria-labelledby="updates-check-title">
+  <h2 id="updates-check-title">{{t .Lang "admin.update_page.check_heading"}}</h2>
+  <p>{{t .Lang "admin.update_page.cli_hint"}} <code>caslink --update check</code></p>
+  <form method="post" action="{{path .BasePath "/updates/check"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="check">
+    <button type="submit" class="btn btn-primary">{{t .Lang "admin.update_page.check_now"}}</button>
+  </form>
+</section>
+{{if .AvailableVersion}}<section class="section-card" aria-labelledby="updates-available-title">
+  <h2 id="updates-available-title">{{tf .Lang "admin.update_page.update_available" "version" .AvailableVersion}}</h2>
+  <form method="post" action="{{path .BasePath "/updates/apply"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="action" value="apply">
+    <label for="update-confirm">{{t .Lang "admin.update_page.confirm_update"}}</label><input id="update-confirm" name="confirm" required pattern="UPDATE">
+    <button type="submit" class="btn btn-primary">{{t .Lang "admin.update_page.apply"}}</button>
+  </form>
+  <form method="post" action="{{path .BasePath "/updates/dismiss"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="action" value="dismiss"><input type="hidden" name="version" value="{{.AvailableVersion}}">
+    <button type="submit" class="btn btn-secondary">{{t .Lang "admin.update_page.dismiss"}}</button>
+  </form>
+</section>{{end}}
+<section class="section-card" aria-labelledby="updates-policy-title">
+  <h2 id="updates-policy-title">{{t .Lang "admin.update_page.channel_heading"}}</h2>
+  <form method="post" action="{{path .BasePath "/updates"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="channel">
+    <div class="form-group">
+      <label for="update-channel">{{t .Lang "admin.update_page.channel"}}</label>
+    <select id="update-channel" name="update.branch" class="input">
+        <option value="stable"{{if eq .Branch "stable"}} selected{{end}}>{{t .Lang "admin.update_page.stable"}}</option>
+        <option value="beta"{{if eq .Branch "beta"}} selected{{end}}>{{t .Lang "admin.update_page.beta"}}</option>
+        <option value="devel"{{if eq .Branch "devel"}} selected{{end}}>{{t .Lang "admin.update_page.devel"}}</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label class="check"><input type="checkbox" name="update.auto_install"{{if .AutoInstall}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "admin.update_page.auto_install"}}</span></label>
+    </div>
+    <div class="form-group">
+      <label for="update-defer-days">{{t .Lang "admin.update_page.defer_days"}}</label>
+      <input id="update-defer-days" type="number" name="update.defer_days" min="0" max="365" value="{{.DeferDays}}" class="input">
+    </div>
+    <div class="form-group">
+      <label for="update-cli-min-version">{{t .Lang "admin.update_page.cli_min_version"}}</label>
+      <input id="update-cli-min-version" name="update.cli_min_version" value="{{.CLIMinVersion}}" class="input">
+    </div>
+    <div class="form-group">
+      <label for="update-agent-min-version">{{t .Lang "admin.update_page.agent_min_version"}}</label>
+      <input id="update-agent-min-version" name="update.agent_min_version" value="{{.AgentMinVersion}}" class="input">
+    </div>
+    <button type="submit" class="btn btn-secondary">{{t .Lang "admin.update_page.save"}}</button>
+  </form>
+</section>
+{{end}}

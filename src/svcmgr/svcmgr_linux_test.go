@@ -4,19 +4,167 @@ package svcmgr
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 // TestDetectInitSystem_ReturnsKnownValue asserts detectInitSystem() always
-// resolves to one of the four recognized init systems or "unknown" — the
+// resolves to one of the recognized init systems or "unknown" — the
 // actual value depends on the host, which we do not control in CI/Docker,
 // so we only assert the return stays within the documented enum.
 func TestDetectInitSystem_ReturnsKnownValue(t *testing.T) {
 	got := detectInitSystem()
-	valid := map[string]bool{"systemd": true, "openrc": true, "runit": true, "sysvinit": true, "unknown": true}
+	valid := map[string]bool{"systemd": true, "openrc": true, "runit": true, "s6": true, "sysvinit-update-rc.d": true, "sysvinit-chkconfig": true, "unknown": true}
 	if !valid[got] {
-		t.Errorf("detectInitSystem() = %q, want one of systemd/openrc/runit/sysvinit/unknown", got)
+		t.Errorf("detectInitSystem() = %q, want one of systemd/openrc/runit/sysvinit-update-rc.d/sysvinit-chkconfig/unknown", got)
+	}
+}
+
+func TestS6ScriptsSuperviseForegroundServerAndLogs(t *testing.T) {
+	if s6ServiceRun != "#!/bin/sh\nexec /usr/local/bin/caslink 2>&1\n" {
+		t.Fatalf("s6 run script does not exec the foreground server: %q", s6ServiceRun)
+	}
+	if s6LogRun != "#!/bin/sh\nexec s6-log n10 s1000000 /var/log/webappsgo/caslink\n" {
+		t.Fatalf("s6 log script has unexpected content: %q", s6LogRun)
+	}
+	for _, script := range []string{s6ServiceRun, s6LogRun} {
+		command := exec.Command("sh", "-n")
+		command.Stdin = strings.NewReader(script)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("s6 script failed shell syntax validation: %v: %s", err, output)
+		}
+	}
+}
+
+func TestS6ScanDirectoryReadsRunningScannerArgument(t *testing.T) {
+	procRoot := t.TempDir()
+	scanDir := filepath.Join(t.TempDir(), "service")
+	processDir := filepath.Join(procRoot, "321")
+	if err := os.Mkdir(processDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(processDir, "cmdline"), []byte("s6-svscan\x00"+scanDir+"\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldProcRoot, oldFallback := s6ProcRoot, s6FallbackScanDir
+	s6ProcRoot, s6FallbackScanDir = procRoot, "/run/service"
+	t.Cleanup(func() { s6ProcRoot, s6FallbackScanDir = oldProcRoot, oldFallback })
+	if got := s6ScanDirectory(); got != scanDir {
+		t.Fatalf("s6ScanDirectory() = %q, want %q", got, scanDir)
+	}
+	if err := os.Remove(filepath.Join(processDir, "cmdline")); err != nil {
+		t.Fatal(err)
+	}
+	if got := s6ScanDirectory(); got != "/run/service" {
+		t.Fatalf("s6ScanDirectory() fallback = %q, want /run/service", got)
+	}
+}
+
+func TestSystemdUnitStartsPrivilegedForRuntimePrivilegeDrop(t *testing.T) {
+	for _, required := range []string{
+		"ExecStartPre=+/usr/bin/install -d -m 0755 /etc/webappsgo/caslink",
+		"ExecStartPre=+/usr/bin/install -d -o caslink -g caslink -m 0755 /var/run/webappsgo/caslink",
+		"ProtectSystem=true",
+		"ReadWritePaths=-/etc/webappsgo/caslink",
+		"ReadWritePaths=-/var/lib/webappsgo/caslink",
+		"ReadWritePaths=-/var/cache/webappsgo/caslink",
+		"ReadWritePaths=-/var/log/webappsgo/caslink",
+		"ReadWritePaths=-/var/run/webappsgo/caslink",
+		"ReadWritePaths=-/mnt/Backups/webappsgo/caslink",
+		"ReadWritePaths=-/usr/local/bin",
+	} {
+		if !strings.Contains(systemdUnit, required) {
+			t.Errorf("systemd unit is missing %q", required)
+		}
+	}
+	if strings.Contains(systemdUnit, "install -d -m 0755 /etc/webappsgo/caslink /var/lib/webappsgo/caslink /var/cache/webappsgo/caslink /var/log/webappsgo/caslink /var/run/webappsgo/caslink") {
+		t.Fatal("PID directory must be owned by the caslink service account")
+	}
+	if strings.Contains(systemdUnit, "User=") || strings.Contains(systemdUnit, "Group=") {
+		t.Fatal("systemd unit drops privileges before binary initialization")
+	}
+}
+
+func TestOpenRCServiceBackgroundsWithSeparateSupervisorPID(t *testing.T) {
+	for _, required := range []string{
+		"#!/sbin/openrc-run",
+		"command=\"/usr/local/bin/caslink\"",
+		"pidfile=\"/var/run/webappsgo-caslink.pid\"",
+		"command_background=true",
+		"checkpath -d -m 0755 -o caslink:caslink /var/run/webappsgo/caslink",
+		"checkpath -d -m 0755 -o caslink:caslink /var/log/webappsgo/caslink",
+	} {
+		if !strings.Contains(openRCService, required) {
+			t.Errorf("OpenRC script is missing %q", required)
+		}
+	}
+	if strings.Contains(openRCService, "pidfile=\"/var/run/webappsgo/caslink/caslink.pid\"") {
+		t.Fatal("OpenRC supervisor must use a separate PID file from the server")
+	}
+}
+
+func TestSysVInitServiceUsesSeparateSupervisorPID(t *testing.T) {
+	for _, required := range []string{
+		"#!/bin/sh",
+		"DAEMON=/usr/local/bin/caslink",
+		"DAEMON_USER=caslink",
+		"PIDFILE=/var/run/webappsgo-caslink.pid",
+		"start-stop-daemon --start --quiet --background --make-pidfile",
+		"start-stop-daemon --stop --quiet --pidfile \"$PIDFILE\" --retry 30",
+	} {
+		if !strings.Contains(sysVInitService, required) {
+			t.Errorf("SysVinit script is missing %q", required)
+		}
+	}
+	if strings.Contains(sysVInitService, "PIDFILE=/var/run/webappsgo/caslink/caslink.pid") {
+		t.Fatal("SysVinit supervisor must use a separate PID file from the server")
+	}
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(sysVInitService)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("SysVinit script failed shell syntax validation: %v: %s", err, output)
+	}
+}
+
+func TestRunitScriptsUseSupervisedForegroundServerAndLogs(t *testing.T) {
+	if runitServiceRun != "#!/bin/sh\nexec /usr/local/bin/caslink 2>&1\n" {
+		t.Fatalf("runit run script does not exec the foreground server: %q", runitServiceRun)
+	}
+	if runitLogRun != "#!/bin/sh\nexec svlogd -tt /var/log/webappsgo/caslink\n" {
+		t.Fatalf("runit log script does not write to the project log directory: %q", runitLogRun)
+	}
+	for _, script := range []string{runitServiceRun, runitLogRun} {
+		cmd := exec.Command("sh", "-n")
+		cmd.Stdin = strings.NewReader(script)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("runit script failed shell syntax validation: %v: %s", err, output)
+		}
+	}
+}
+
+func TestWriteExecutableRepairsPermissionsOnExistingFiles(t *testing.T) {
+	path := t.TempDir() + "/service"
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeExecutable(path, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("service script mode = %04o, want 0755", got)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "new" {
+		t.Fatalf("service script content = %q, want %q", content, "new")
 	}
 }
 

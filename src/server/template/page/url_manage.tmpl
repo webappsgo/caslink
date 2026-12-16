@@ -1,0 +1,157 @@
+{{define "content"}}
+<div class="container container-lg">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header cluster mb-4">
+    <h1 class="page-title">{{tf .Lang "pages.manage_link" "code" .URL.ShortCode}}</h1>
+    <a href="{{path "/users/dashboard"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.back_dashboard"}}</a>
+  </header>
+
+  <section class="section-card mb-4" aria-labelledby="managed-link-title">
+    <h2 id="managed-link-title">{{t .Lang "pages.link"}}</h2>
+    <p><a href="{{path "/" .URL.ShortCode}}" target="_blank" class="break-anywhere">/{{.URL.ShortCode}}</a></p>
+    <p class="text-muted break-anywhere">{{t .Lang "pages.destination_label"}} {{.URL.LongURL}}</p>
+    <p class="text-muted">
+      {{t .Lang "pages.created_at_label"}} {{timestamp .Lang .Timezone .DateFormat .TimeFormat .URL.CreatedAt}}
+      {{if .URL.ExpiresAt}} &middot; {{t .Lang "pages.expires_label"}} {{timestamp .Lang .Timezone .DateFormat .TimeFormat .URL.ExpiresAt}}{{end}}
+      {{if .URL.PasswordHash}} &middot; {{t .Lang "pages.password_protected"}}{{end}}
+    </p>
+  </section>
+
+  {{if .FederationEnabled}}
+  <section class="section-card mb-4" aria-labelledby="federation-publish-title">
+    <h2 id="federation-publish-title">{{t .Lang "pages.federation_title"}}</h2>
+    <p>{{t .Lang "pages.federation_description"}}</p>
+    {{if .FederationPublished}}<p>{{t .Lang "pages.federation_published"}}</p>{{end}}
+    <form method="post" action="{{path "/users/urls/" .URL.ShortCode "/federation"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button class="btn btn-primary" type="submit" name="action" value="{{if .FederationPublished}}unpublish{{else}}publish{{end}}">{{if .FederationPublished}}{{t .Lang "pages.federation_unpublish"}}{{else}}{{t .Lang "pages.federation_publish"}}{{end}}</button>
+    </form>
+  </section>
+  {{else}}
+  <section class="section-card mb-4" aria-labelledby="federation-publish-title">
+    <h2 id="federation-publish-title">{{t .Lang "pages.federation_title"}}</h2>
+    <p>{{t .Lang "pages.federation_disabled"}}</p>
+  </section>
+  {{end}}
+
+  <section class="section-card mb-4" aria-labelledby="link-stats-title">
+    <h2 id="link-stats-title">{{t .Lang "pages.stats"}}</h2>
+    {{if .Stats}}
+    <div class="table-wrapper">
+      <table class="data-table">
+        <tbody>
+          <tr><th scope="row">{{t .Lang "pages.total_clicks"}}</th><td>{{count .Lang .Stats.TotalClicks}}</td></tr>
+          <tr><th scope="row">{{t .Lang "pages.unique_visitors"}}</th><td>{{.Stats.UniqueIPs}}</td></tr>
+          <tr><th scope="row">{{t .Lang "pages.last_24h"}}</th><td>{{.Stats.Last24h}}</td></tr>
+          <tr><th scope="row">{{t .Lang "pages.last_7d"}}</th><td>{{.Stats.Last7d}}</td></tr>
+          <tr><th scope="row">{{t .Lang "pages.last_30d"}}</th><td>{{.Stats.Last30d}}</td></tr>
+        </tbody>
+      </table>
+    </div>
+    {{if .Stats.TopReferers}}
+    <h3>{{t .Lang "pages.top_referrers"}}</h3>
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead><tr><th scope="col">{{t .Lang "pages.referrer"}}</th><th scope="col">{{t .Lang "pages.clicks"}}</th></tr></thead>
+        <tbody>
+          {{range .Stats.TopReferers}}
+          <tr><td class="break-anywhere">{{if .Referer}}{{.Referer}}{{else}}{{t $.Lang "pages.direct_referrer"}}{{end}}</td><td>{{.Clicks}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{end}}
+    {{else}}
+    <p class="text-muted">{{t .Lang "pages.no_stats"}}</p>
+    {{end}}
+  </section>
+
+  <section class="section-card mb-4" aria-labelledby="qr-code-title">
+    <h2 id="qr-code-title">{{t .Lang "pages.qr_code"}}</h2>
+    <p><img src="{{path .APIBase "/qr/" .URL.ShortCode "?format=svg&size=200"}}" alt="{{t .Lang "pages.qr_code"}} /{{.URL.ShortCode}}" width="200" height="200"></p>
+    <p>
+      <a href="{{path .APIBase "/qr/" .URL.ShortCode "?format=svg"}}">{{t .Lang "pages.download_svg"}}</a>
+      &middot;
+      <a href="{{path .APIBase "/qr/" .URL.ShortCode "?format=png&size=400"}}">{{t .Lang "pages.download_png"}}</a>
+    </p>
+  </section>
+
+  <section class="section-card mb-4" aria-labelledby="edit-link-title">
+    <h2 id="edit-link-title">{{t .Lang "pages.edit_link"}}</h2>
+    <form method="POST" action="{{path "/users/urls/" .URL.ShortCode}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="update">
+      <div class="form-group">
+        <label for="long_url">{{t .Lang "pages.destination_url"}}</label>
+        <input class="input" type="url" id="long_url" name="long_url" value="{{.URL.LongURL}}" required>
+      </div>
+      <div class="form-group">
+        <label for="title">{{t .Lang "pages.title"}} <span class="text-muted">({{t .Lang "pages.optional"}})</span></label>
+        <input class="input" type="text" id="title" name="title" maxlength="255" value="{{if .URL.Title}}{{.URL.Title}}{{end}}">
+      </div>
+      <div class="form-group">
+        <label for="description">{{t .Lang "pages.description"}} <span class="text-muted">({{t .Lang "pages.optional"}})</span></label>
+        <textarea class="input" id="description" name="description" maxlength="500">{{if .URL.Description}}{{.URL.Description}}{{end}}</textarea>
+      </div>
+      <div class="form-group">
+        <label for="tags">{{t .Lang "pages.tags"}} <span class="text-muted">({{t .Lang "pages.comma_separated"}})</span></label>
+        <input class="input" type="text" id="tags" name="tags" value="{{if .URL.Tags}}{{join .URL.Tags}}{{end}}">
+      </div>
+      <div class="form-group">
+        <label for="visibility">{{t .Lang "pages.visibility"}}</label>
+        <select class="input" id="visibility" name="visibility">
+          <option value="public" {{if ne .URL.Visibility "private"}}selected{{end}}>{{t .Lang "pages.public"}}</option>
+          <option value="private" {{if eq .URL.Visibility "private"}}selected{{end}}>{{t .Lang "pages.private_stats"}}</option>
+        </select>
+      </div>
+      <fieldset class="form-group">
+        <legend>{{t .Lang "pages.utm_passthrough"}} <span class="text-muted">({{t .Lang "pages.appended_missing"}})</span></legend>
+        <input class="input mb-2" type="text" name="utm_source" placeholder="utm_source" value="{{if .URL.UTMSource}}{{.URL.UTMSource}}{{end}}">
+        <input class="input mb-2" type="text" name="utm_medium" placeholder="utm_medium" value="{{if .URL.UTMMedium}}{{.URL.UTMMedium}}{{end}}">
+        <input class="input mb-2" type="text" name="utm_campaign" placeholder="utm_campaign" value="{{if .URL.UTMCampaign}}{{.URL.UTMCampaign}}{{end}}">
+        <input class="input mb-2" type="text" name="utm_term" placeholder="utm_term" value="{{if .URL.UTMTerm}}{{.URL.UTMTerm}}{{end}}">
+        <input class="input" type="text" name="utm_content" placeholder="utm_content" value="{{if .URL.UTMContent}}{{.URL.UTMContent}}{{end}}">
+      </fieldset>
+      <fieldset class="form-group">
+        <legend>{{t .Lang "pages.geo_restriction"}} <span class="text-muted">({{t .Lang "pages.iso_codes"}})</span></legend>
+        <select class="input mb-2" name="geo_mode">
+          <option value="none" {{if or (not .URL.GeoMode) (eq .URL.GeoMode "none")}}selected{{end}}>{{t .Lang "pages.no_restriction"}}</option>
+          <option value="allow" {{if eq .URL.GeoMode "allow"}}selected{{end}}>{{t .Lang "pages.allow_only"}}</option>
+          <option value="deny" {{if eq .URL.GeoMode "deny"}}selected{{end}}>{{t .Lang "pages.deny_listed"}}</option>
+        </select>
+        <input class="input" type="text" name="geo_countries" placeholder="US, CA, GB" value="{{if .URL.GeoCountries}}{{join .URL.GeoCountries}}{{end}}">
+      </fieldset>
+      <fieldset class="form-group">
+        <legend>{{t .Lang "pages.device_targeting"}} <span class="text-muted">({{t .Lang "pages.device_override"}}; {{t .Lang "pages.leave_blank_default"}})</span></legend>
+        <input class="input mb-2" type="url" name="mobile_url" placeholder="{{t .Lang "pages.mobile_destination"}}" value="{{if .URL.MobileURL}}{{.URL.MobileURL}}{{end}}">
+        <input class="input mb-2" type="url" name="tablet_url" placeholder="{{t .Lang "pages.tablet_destination"}}" value="{{if .URL.TabletURL}}{{.URL.TabletURL}}{{end}}">
+        <input class="input" type="url" name="desktop_url" placeholder="{{t .Lang "pages.desktop_destination"}}" value="{{if .URL.DesktopURL}}{{.URL.DesktopURL}}{{end}}">
+      </fieldset>
+      <div class="form-group">
+        <label for="password">{{t .Lang "pages.new_password"}} <span class="text-muted">({{t .Lang "pages.leave_blank_keep"}})</span></label>
+        <input class="input" type="password" id="password" name="password">
+      </div>
+      <div class="form-group">
+        <label class="check"><input type="checkbox" name="clear_password" value="1"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.remove_password"}}</span></label>
+      </div>
+      <div class="form-group">
+        <label for="expires_at">{{t .Lang "pages.new_expiration"}} <span class="text-muted">({{t .Lang "pages.leave_blank_keep"}})</span></label>
+        <input class="input" type="datetime-local" id="expires_at" name="expires_at">
+      </div>
+      <div class="form-group">
+        <label class="check"><input type="checkbox" name="clear_expiry" value="1"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.remove_expiration"}}</span></label>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.save_changes"}}</button>
+    </form>
+  </section>
+
+  <section class="section-card" aria-labelledby="danger-zone-title">
+    <h2 id="danger-zone-title">{{t .Lang "pages.danger_zone"}}</h2>
+    <form method="POST" action="{{path "/users/urls/" .URL.ShortCode}}" data-confirm="{{t .Lang "pages.delete_link_confirm"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="delete">
+      <button type="submit" class="btn btn-danger">{{t .Lang "pages.delete_link"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

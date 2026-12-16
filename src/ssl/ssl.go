@@ -7,8 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+var appCertificateFilesMu sync.RWMutex
 
 // Config holds SSL/TLS configuration
 type Config struct {
@@ -30,7 +33,7 @@ const (
 	// The app uses it but NEVER renews it — the system (certbot) owns renewal.
 	SourceSystem
 	// SourceApp is an app-managed Let's Encrypt cert under
-	// {config_dir}/ssl/letsencrypt/{fqdn}/. The app auto-renews it 7 days
+	// {config_dir}/ssl/letsencrypt/{fqdn}/. The app auto-renews it 30 days
 	// before expiry.
 	SourceApp
 	// SourceLocal is a user-provided or self-signed cert under
@@ -108,6 +111,27 @@ func candidatePaths(fqdn, configDir string) []candidate {
 	}
 }
 
+// CertificateLookupPaths returns the certificate and key paths probed for a
+// host, in lookup order, for startup diagnostics.
+func CertificateLookupPaths(fqdn, configDir string) []string {
+	host := normalizeHost(fqdn)
+	if host == "" {
+		return nil
+	}
+	paths := make([]string, 0, 2*len(candidatePaths(host, configDir))+2)
+	for _, item := range candidatePaths(host, configDir) {
+		paths = append(paths, item.certPath, item.keyPath)
+	}
+	if strings.HasPrefix(host, "*.") {
+		base := strings.TrimPrefix(host, "*.")
+		paths = append(paths,
+			filepath.Join(configDir, "ssl", "letsencrypt", base, "fullchain.pem"),
+			filepath.Join(configDir, "ssl", "letsencrypt", base, "privkey.pem"),
+		)
+	}
+	return paths
+}
+
 // DiscoverCertificate probes the PART 15 certificate lookup order for the given
 // host and returns the first certificate that (a) has both cert and key files
 // readable, (b) is not expired, and (c) matches the host via CN or SAN. It
@@ -119,6 +143,8 @@ func candidatePaths(fqdn, configDir string) []candidate {
 // hostname mismatch) is skipped in favour of the next lower-priority path,
 // never returned.
 func DiscoverCertificate(fqdn, configDir string) (DiscoveredCert, bool) {
+	appCertificateFilesMu.RLock()
+	defer appCertificateFilesMu.RUnlock()
 	host := normalizeHost(fqdn)
 	if host == "" {
 		return DiscoveredCert{}, false
@@ -136,6 +162,12 @@ func DiscoverCertificate(fqdn, configDir string) (DiscoveredCert, bool) {
 		}, true
 	}
 	return DiscoveredCert{}, false
+}
+
+func LoadCertificatePair(certPath, keyPath string) (tls.Certificate, error) {
+	appCertificateFilesMu.RLock()
+	defer appCertificateFilesMu.RUnlock()
+	return tls.LoadX509KeyPair(certPath, keyPath)
 }
 
 // loadValidated loads a keypair and validates it against the host. It returns
@@ -194,6 +226,9 @@ func normalizeHost(host string) string {
 
 // LoadCertificate loads SSL/TLS certificate and key
 func LoadCertificate(certPath, keyPath string) (tls.Certificate, error) {
+	appCertificateFilesMu.RLock()
+	defer appCertificateFilesMu.RUnlock()
+
 	// Check if files exist
 	if _, err := os.Stat(certPath); os.IsNotExist(err) {
 		return tls.Certificate{}, fmt.Errorf("certificate not found: %s", certPath)
@@ -238,6 +273,5 @@ func CreateTLSConfig(cert tls.Certificate, minVersion uint16) *tls.Config {
 			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
 			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 		},
-		PreferServerCipherSuites: true,
 	}
 }

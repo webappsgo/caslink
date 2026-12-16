@@ -1,0 +1,86 @@
+{{define "content"}}
+<div class="container container-md">
+  <article>
+    <header class="page-header mb-4">
+      <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/server/help"}}">← {{t .Lang "help.title"}}</a></nav>
+      <h1 class="page-title">{{t .Lang "help.mcp.page_title"}}</h1>
+      <p class="page-lead">{{t .Lang "help.mcp.page_intro"}}</p>
+    </header>
+
+    <section class="section-card" id="overview" aria-labelledby="overview-title">
+      <h2 id="overview-title">{{t .Lang "help.mcp.overview_title"}}</h2>
+      <p>{{t .Lang "help.mcp.overview_body"}}</p>
+    </section>
+
+    <section class="section-card" id="endpoint" aria-labelledby="endpoint-title">
+      <h2 id="endpoint-title">{{t .Lang "help.mcp.endpoint_title"}}</h2>
+      <p>{{t .Lang "help.mcp.endpoint_intro"}}</p>
+      <ul>
+        <li><code>{{.URL}}</code></li>
+        <li><code>{{.APIURL}}</code></li>
+        <li><code>{{.RootURL}}</code></li>
+      </ul>
+      <div class="code-block break-anywhere"><pre tabindex="0"><code>{{.URL}}</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="{{.URL}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "help.mcp.copy_endpoint"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+    </section>
+
+    <section class="section-card" id="authentication" aria-labelledby="authentication-title">
+      <h2 id="authentication-title">{{t .Lang "help.mcp.authentication_title"}}</h2>
+      <p>{{t .Lang "help.mcp.authentication_body"}}</p>
+    </section>
+
+    <section class="section-card" id="connect" aria-labelledby="connect-title">
+      <h2 id="connect-title">{{t .Lang "help.mcp.connect_title"}}</h2>
+      <h3>{{t .Lang "help.mcp.claude_code"}}</h3>
+      <div class="code-block break-anywhere"><pre tabindex="0"><code>claude mcp add --transport http caslink {{.URL}} --header "Authorization: Bearer $MCP_TOKEN"</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="claude mcp add --transport http caslink {{.URL}} --header &quot;Authorization: Bearer $MCP_TOKEN&quot;" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "help.mcp.copy_claude_command"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <h3>{{t .Lang "help.mcp.generic_client"}}</h3>
+      <div class="code-block break-anywhere"><pre tabindex="0"><code>{
+  "mcpServers": {
+    "caslink": {
+      "type": "http",
+      "url": "{{.URL}}",
+      "headers": { "Authorization": "Bearer $MCP_TOKEN" }
+    }
+  }
+}</code></pre></div>
+      <h3>{{t .Lang "help.mcp.verify_curl"}}</h3>
+      <div class="code-block break-anywhere"><pre tabindex="0"><code>curl -X POST '{{.URL}}' \
+  -H "Authorization: Bearer $MCP_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'MCP-Protocol-Version: {{.Protocol}}' \
+  -H 'Mcp-Method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","_meta":{"io.modelcontextprotocol/protocolVersion":"{{.Protocol}}"}}'</code></pre></div>
+    </section>
+
+    <section class="section-card" id="tools" aria-labelledby="tools-title">
+      <h2 id="tools-title">{{t .Lang "help.mcp.tools_title"}}</h2>
+      <p>{{t .Lang "help.mcp.read_tools_intro"}}</p>
+      {{if .Tools}}
+      <div class="table-wrapper"><table class="data-table"><thead><tr><th>{{t $.Lang "help.mcp.tool"}}</th><th>{{t $.Lang "help.mcp.description"}}</th></tr></thead><tbody>{{range .Tools}}<tr><td><code>{{.name}}</code></td><td>{{.description}}</td></tr>{{end}}</tbody></table></div>
+      {{else}}
+      <p>{{t .Lang "help.mcp.empty_tools"}}</p>
+      {{end}}
+      <p>{{t .Lang "help.mcp.operator_tools"}}</p>
+    </section>
+
+    <section class="section-card" id="limits" aria-labelledby="limits-title">
+      <h2 id="limits-title">{{t .Lang "help.mcp.limits_title"}}</h2>
+      <ul><li>{{t .Lang "help.mcp.limit_post"}}</li><li>{{t .Lang "help.mcp.limit_stateless"}}</li><li>{{t .Lang "help.mcp.limit_origin"}}</li><li>{{tf .Lang "help.mcp.limit_protocol" "version" .Protocol}}</li><li>{{t .Lang "help.mcp.limit_api_checks"}}</li></ul>
+    </section>
+
+    <section class="section-card" id="troubleshooting" aria-labelledby="troubleshooting-title">
+      <h2 id="troubleshooting-title">{{t .Lang "help.mcp.troubleshooting_title"}}</h2>
+      <div class="table-wrapper"><table class="data-table"><thead><tr><th>{{t .Lang "help.mcp.status"}}</th><th>{{t .Lang "help.mcp.cause"}}</th><th>{{t .Lang "help.mcp.fix"}}</th></tr></thead><tbody>
+        <tr><td>400</td><td>{{t .Lang "help.mcp.error_400"}}</td><td>{{t .Lang "help.mcp.fix_400"}}</td></tr>
+        <tr><td>401</td><td>{{t .Lang "help.mcp.error_401"}}</td><td>{{t .Lang "help.mcp.fix_401"}}</td></tr>
+        <tr><td>403</td><td>{{t .Lang "help.mcp.error_403"}}</td><td>{{t .Lang "help.mcp.fix_403"}}</td></tr>
+        <tr><td>405</td><td>{{t .Lang "help.mcp.error_405"}}</td><td>{{t .Lang "help.mcp.fix_405"}}</td></tr>
+      </tbody></table></div>
+    </section>
+
+    <section class="section-card" id="project" aria-labelledby="project-title">
+      <h2 id="project-title">{{t .Lang "help.mcp.project_title"}}</h2>
+      {{.ProjectHTML}}
+    </section>
+  </article>
+</div>
+{{end}}

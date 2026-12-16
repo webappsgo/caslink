@@ -1,0 +1,11 @@
+Subject: Update Failed - {app_name}
+---
+The {app_name} update could not be installed.
+
+Version: {version}
+Reason: {error}
+The existing server binary remains in service.
+
+--
+{app_name}
+{app_url}

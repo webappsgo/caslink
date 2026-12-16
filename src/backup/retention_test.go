@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// touchBackup creates an empty dated backup file (+ manifest sidecar) named
+// touchBackup creates an empty dated backup file named
 // as createArchive would, so ApplyRetention can be tested without going
 // through a full RunBackup.
 func touchBackup(t *testing.T, dir string, date time.Time, size int) string {
@@ -17,9 +17,6 @@ func touchBackup(t *testing.T, dir string, date time.Time, size int) string {
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, make([]byte, size), 0o640); err != nil {
 		t.Fatalf("write %q: %v", path, err)
-	}
-	if err := os.WriteFile(manifestPath(path), []byte("{}"), 0o640); err != nil {
-		t.Fatalf("write manifest for %q: %v", path, err)
 	}
 	return path
 }
@@ -44,9 +41,9 @@ func TestApplyRetentionMaxBackups(t *testing.T) {
 		if exists != shouldExist {
 			t.Errorf("backup %d (%q): exists=%v, want %v", i, p, exists, shouldExist)
 		}
-		_, mErr := os.Stat(manifestPath(p))
-		if (mErr == nil) != shouldExist {
-			t.Errorf("manifest for backup %d: exists=%v, want %v", i, mErr == nil, shouldExist)
+		_, mErr := os.Stat(p + ".manifest.json")
+		if mErr == nil {
+			t.Errorf("unexpected sidecar manifest for backup %d", i)
 		}
 	}
 }

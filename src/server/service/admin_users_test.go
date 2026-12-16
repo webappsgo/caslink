@@ -24,9 +24,9 @@ func TestListUsers(t *testing.T) {
 
 	hash := mustHashPassword(t, "correct-horse-battery-staple")
 	for _, u := range []struct{ username, email string }{
-		{"alice", "alice@example.com"},
-		{"bob", "bob@example.com"},
-		{"carol", "carol@example.com"},
+		{"alice", "alice@caslink.test"},
+		{"bob", "bob@caslink.test"},
+		{"carol", "carol@caslink.test"},
 	} {
 		if _, err := st.UsersDB.ExecContext(ctx,
 			`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
@@ -63,7 +63,7 @@ func TestListUsers(t *testing.T) {
 	})
 
 	t.Run("search filters by email substring", func(t *testing.T) {
-		users, total, err := svc.ListUsers(ctx, 1, 50, "bob@example.com")
+		users, total, err := svc.ListUsers(ctx, 1, 50, "bob@caslink.test")
 		if err != nil {
 			t.Fatalf("ListUsers failed: %v", err)
 		}
@@ -127,6 +127,43 @@ func TestListUsers(t *testing.T) {
 	})
 }
 
+func TestModeratedUserSessionsAndRole(t *testing.T) {
+	st := newFullSchemaStore(t)
+	auth := NewAuthService(st)
+	user, err := auth.RegisterUser(t.Context(), "moderated-role", "moderated-role@example.test", "correct-horse-battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.CreateUserSession(t.Context(), user.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO server_roles (id,name,permissions_json,builtin) VALUES ('reviewer','reviewer','["read"]',0)`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewUserAdminService(st)
+	oldRole, err := svc.AssignUserRole(t.Context(), user.ID, "reviewer")
+	if err != nil || oldRole != "user" {
+		t.Fatalf("AssignUserRole old=%q err=%v", oldRole, err)
+	}
+	var roleID, role string
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT role_id, role FROM users WHERE id=?`, user.ID).Scan(&roleID, &role); err != nil {
+		t.Fatal(err)
+	}
+	if roleID != "reviewer" || role != "reviewer" {
+		t.Fatalf("stored role_id=%q role=%q", roleID, role)
+	}
+	revoked, err := svc.RevokeUserSessions(t.Context(), user.ID)
+	if err != nil || revoked != 1 {
+		t.Fatalf("RevokeUserSessions() = (%d, %v), want (1, nil)", revoked, err)
+	}
+	if _, err := svc.AssignUserRole(t.Context(), user.ID, "missing"); err != ErrRoleNotFound {
+		t.Fatalf("AssignUserRole missing role error=%v, want ErrRoleNotFound", err)
+	}
+	if _, err := svc.RevokeUserSessions(t.Context(), user.ID+9999); err != ErrAdminUserNotFound {
+		t.Fatalf("RevokeUserSessions missing user error=%v, want ErrAdminUserNotFound", err)
+	}
+}
+
 func TestListUsersEmpty(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewUserAdminService(st)
@@ -151,7 +188,7 @@ func TestGetUser(t *testing.T) {
 	hash := mustHashPassword(t, "another-strong-password")
 	res, err := st.UsersDB.ExecContext(ctx,
 		`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
-		"dave", "dave@example.com", hash,
+		"dave", "dave@caslink.test", hash,
 	)
 	if err != nil {
 		t.Fatalf("failed to insert user: %v", err)
@@ -169,8 +206,8 @@ func TestGetUser(t *testing.T) {
 		if u.Username != "dave" {
 			t.Errorf("username = %q, want dave", u.Username)
 		}
-		if u.Email != "dave@example.com" {
-			t.Errorf("email = %q, want dave@example.com", u.Email)
+		if u.Email != "d***e@c***.test" {
+			t.Errorf("email = %q, want d***e@c***.test", u.Email)
 		}
 		if u.Suspended {
 			t.Error("expected new user to not be suspended")
@@ -192,7 +229,7 @@ func TestSuspendAndActivateUser(t *testing.T) {
 	hash := mustHashPassword(t, "suspend-me-password")
 	res, err := st.UsersDB.ExecContext(ctx,
 		`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
-		"erin", "erin@example.com", hash,
+		"erin", "erin@caslink.test", hash,
 	)
 	if err != nil {
 		t.Fatalf("failed to insert user: %v", err)
@@ -256,7 +293,7 @@ func TestUsersTableEnforcesUniqueUsernameAndEmail(t *testing.T) {
 
 	if _, err := st.UsersDB.ExecContext(ctx,
 		`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
-		"frank", "frank@example.com", hash,
+		"frank", "frank@caslink.test", hash,
 	); err != nil {
 		t.Fatalf("failed to insert first user: %v", err)
 	}
@@ -264,7 +301,7 @@ func TestUsersTableEnforcesUniqueUsernameAndEmail(t *testing.T) {
 	t.Run("duplicate username rejected", func(t *testing.T) {
 		_, err := st.UsersDB.ExecContext(ctx,
 			`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
-			"frank", "different@example.com", hash,
+			"frank", "different@caslink.test", hash,
 		)
 		if err == nil {
 			t.Error("expected duplicate username insert to fail")
@@ -274,7 +311,7 @@ func TestUsersTableEnforcesUniqueUsernameAndEmail(t *testing.T) {
 	t.Run("duplicate email rejected", func(t *testing.T) {
 		_, err := st.UsersDB.ExecContext(ctx,
 			`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
-			"franklin", "frank@example.com", hash,
+			"franklin", "frank@caslink.test", hash,
 		)
 		if err == nil {
 			t.Error("expected duplicate email insert to fail")
@@ -290,7 +327,7 @@ func TestForceRegenerateRecoveryKeys(t *testing.T) {
 	hash := mustHashPassword(t, "recovery-owner-password")
 	res, err := st.UsersDB.ExecContext(ctx,
 		`INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)`,
-		"grace", "grace@example.com", hash,
+		"grace", "grace@caslink.test", hash,
 	)
 	if err != nil {
 		t.Fatalf("failed to insert user: %v", err)
@@ -384,5 +421,60 @@ func TestEscapeLikePattern(t *testing.T) {
 				t.Errorf("escapeLikePattern(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDisableUserMFARemovesTOTPRecoveryAndSessionsButKeepsPasskeys(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	auth := NewAuthService(st)
+	user, err := auth.RegisterUser(ctx, "mfa-user", "mfa-user@caslink.test", "correct-horse-battery-staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'encrypted-secret',1,'[]',1,0)`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO recovery_keys(id,user_id,key_hash) VALUES('recovery-id',?,'sha256-hash')`, fmt.Sprintf("%d", user.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkey_credentials(id,user_id,credential_id,public_key) VALUES('passkey-id',?,'credential-id',?)`, fmt.Sprintf("%d", user.ID), []byte("public-key")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.CreateUserSession(ctx, user.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	username, email, revoked, err := NewUserAdminService(st).DisableUserMFA(ctx, user.ID)
+	if err != nil {
+		t.Fatalf("DisableUserMFA: %v", err)
+	}
+	if username != user.Username || email != user.Email || revoked != 1 {
+		t.Fatalf("DisableUserMFA = (%q, %q, %d), want (%q, %q, 1)", username, email, revoked, user.Username, user.Email)
+	}
+	for table, id := range map[string]string{
+		"totp_secrets":  fmt.Sprintf("%d", user.ID),
+		"recovery_keys": fmt.Sprintf("%d", user.ID),
+		"user_sessions": fmt.Sprintf("%d", user.ID),
+	} {
+		var count int
+		query := `SELECT COUNT(*) FROM ` + table + ` WHERE `
+		if table == "totp_secrets" {
+			query += `user_type='user' AND user_id=?`
+		} else {
+			query += `user_id=?`
+		}
+		if err := st.UsersDB.QueryRowContext(ctx, query, id).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Errorf("%s count=%d after MFA disable, want 0", table, count)
+		}
+	}
+	var passkeys int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkey_credentials WHERE user_id=?`, fmt.Sprintf("%d", user.ID)).Scan(&passkeys); err != nil {
+		t.Fatal(err)
+	}
+	if passkeys != 1 {
+		t.Fatalf("passkey count=%d after MFA disable, want 1", passkeys)
 	}
 }

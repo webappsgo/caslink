@@ -1,0 +1,17 @@
+Subject: Your username for {app_name}
+---
+USERNAME REMINDER
+
+This email was sent to: {recipient_email}
+From: {app_name} ({fqdn})
+Sent at: {timestamp}
+
+The username for your {app_name} account is:
+
+{recipient_username}
+
+If you did not request this reminder, you can ignore this email.
+
+--
+{app_name}
+{app_url}

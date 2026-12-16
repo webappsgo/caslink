@@ -1,0 +1,13 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/orgs/" .Org.Slug "/"}}">{{t .Lang "pages.back_to_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "users.profile.security"}} — {{.Org.Name}}</h1></header>
+  <section class="section-card" aria-labelledby="org-security-actions">
+    <h2 id="org-security-actions">{{t .Lang "users.profile.security"}}</h2>
+    <ul>
+      <li><a href="{{path "/orgs/" .Org.Slug "/security/sessions"}}">{{t .Lang "pages.active_sessions"}}</a></li>
+      <li><a href="{{path "/orgs/" .Org.Slug "/security/audit"}}">{{t .Lang "org_audit.title"}}</a></li>
+    </ul>
+  </section>
+</div>
+{{end}}

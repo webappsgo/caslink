@@ -1,0 +1,101 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BackPath}}">{{.BackLabel}}</a></nav>
+  <header class="page-header cluster mb-4">
+    <h1 class="page-title">{{t .Lang "pages.api_tokens"}}</h1>
+  </header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+  <section class="section-card mb-4" aria-labelledby="create-token-title">
+    <h2 id="create-token-title">{{t .Lang "pages.create_new_token"}}</h2>
+    <form method="POST" action="{{path .TokenPath}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="create">
+      <div class="form-group">
+        <label for="token_name">{{t .Lang "pages.token_name"}}</label>
+        <input class="input" type="text" id="token_name" name="token_name"
+               required maxlength="100" placeholder="{{t .Lang "swagger.example_value"}}">
+      </div>
+      <div class="form-group">
+        <label for="token_scope">{{t .Lang "users.org_tokens.scope"}}</label>
+        <select class="input" id="token_scope" name="scope" required>
+          <option value="global"{{if eq .Scope "global"}} selected{{end}}>{{t .Lang "users.org_tokens.scope_global_label"}}</option>
+          <option value="read-write"{{if eq .Scope "read-write"}} selected{{end}}>{{t .Lang "users.org_tokens.scope_read_write"}}</option>
+          <option value="read"{{if eq .Scope "read"}} selected{{end}}>{{t .Lang "users.org_tokens.scope_read"}}</option>
+        </select>
+        <p class="text-muted">{{t .Lang "users.org_tokens.scope_help"}}</p>
+      </div>
+      <div class="form-group">
+        <label for="expires_in">{{t .Lang "pages.expiration"}}</label>
+        <select class="input" id="expires_in" name="expires_in">
+          <option value="default" selected>{{t .Lang "pages.configured_default"}}</option>
+          <option value="0">{{t .Lang "pages.no_expiration"}}</option>
+          <option value="30">{{t .Lang "pages.days_30"}}</option>
+          <option value="90">{{t .Lang "pages.days_90"}}</option>
+          <option value="365">{{t .Lang "pages.year_1"}}</option>
+        </select>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.create_token"}}</button>
+    </form>
+  </section>
+
+  {{if .NewToken}}
+  <section class="section-card mb-4" aria-labelledby="new-token-title">
+    <h2 id="new-token-title">{{t .Lang "pages.api_tokens"}}</h2>
+    <div class="alert alert-warning">
+      <strong>{{t .Lang "pages.save_token_warning"}}</strong>
+    </div>
+    <code class="copy-value break-anywhere" id="new-token">{{.NewToken}}</code>
+    <button class="btn copy-btn mt-2" type="button" data-js-copy aria-controls="new-token" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+  </section>
+  {{end}}
+
+  <section class="section-card" aria-labelledby="active-tokens-title">
+    <h2 id="active-tokens-title">{{t .Lang "pages.active_tokens"}}</h2>
+    {{if .Tokens}}
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.name"}}</th>
+            <th scope="col">{{t .Lang "users.org_tokens.scope"}}</th>
+            <th scope="col">{{t .Lang "pages.created"}}</th>
+            <th scope="col">{{t .Lang "pages.last_used"}}</th>
+            <th scope="col">{{t .Lang "pages.expires"}}</th>
+            <th scope="col">{{t .Lang "common.actions"}}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{$root := .}}
+          {{range .Tokens}}
+          <tr>
+            <td>{{.Name}}<br><code class="break-anywhere">{{.MaskedToken}}</code></td>
+            <td>{{if eq .Scope "read"}}{{t $.Lang "users.org_tokens.scope_read"}}{{else if eq .Scope "read-write"}}{{t $.Lang "users.org_tokens.scope_read_write"}}{{else}}{{t $.Lang "users.org_tokens.scope_global_label"}}{{end}}</td>
+            <td class="text-muted">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</td>
+            <td class="text-muted">{{if .LastUsedAt}}{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .LastUsedAt}}{{else}}{{t $.Lang "pages.never"}}{{end}}</td>
+            <td class="text-muted">{{if .ExpiresAt}}{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .ExpiresAt}}{{else}}{{t $.Lang "pages.never"}}{{end}}</td>
+            <td>
+              <details class="mb-2">
+                <summary class="btn btn-secondary btn-sm">{{t $.Lang "pages.rotate_token"}}</summary>
+                <form method="POST" action="{{path $root.TokenPath "/" .ID "/rotate"}}" class="mt-2">
+                  <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                  <button type="submit" class="btn btn-secondary btn-sm">{{t $.Lang "pages.rotate_token"}}</button>
+                </form>
+              </details>
+              <form method="POST" action="{{path $root.TokenPath "/" .ID "/delete"}}" data-confirm="{{t $.Lang "admin_config.ui.revoke_token_confirm"}}">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <button type="submit" class="btn btn-danger btn-sm">{{t $.Lang "pages.revoke"}}</button>
+              </form>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted">{{t .Lang "pages.no_active_tokens"}}</p>
+    {{end}}
+  </section>
+</div>
+{{end}}

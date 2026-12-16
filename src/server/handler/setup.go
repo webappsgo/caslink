@@ -1,22 +1,33 @@
 package handler
 
 import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
 	"html/template"
+	"io"
+	"math/big"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"unicode"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
+	"github.com/webappsgo/caslink/src/server/tmpl"
 )
 
 // Parsed once at package init instead of per-request.
-var setupPageTmpl = template.Must(template.New("setup").Parse(`<!DOCTYPE html>
-<html lang="en">
+var setupPageTmpl = template.Must(template.New("setup").Funcs(template.FuncMap{"path": func(parts ...any) string { return tmpl.TemplatePath("", parts...) }}).Parse(`<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Direction}}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Setup - Caslink</title>
+    <title>{{.PageTitle}}</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
@@ -91,122 +102,50 @@ var setupPageTmpl = template.Must(template.New("setup").Parse(`<!DOCTYPE html>
 </head>
 <body>
     <div class="setup-card">
-        <h1>Welcome to Caslink</h1>
-        <div class="subtitle">First-Time Setup</div>
+        <h1>{{.Welcome}}</h1>
+        <div class="subtitle">{{.Subtitle}}</div>
 
         <div class="step-info">
-            Let's create your admin account. This account will have full control over the server.
+            {{.Intro}}
         </div>
 
         {{if .Error}}
         <div class="error">{{.Error}}</div>
         {{end}}
 
-        <form method="POST" action="/setup">
-            <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
+        <form method="POST" action="{{path .BasePath "/setup"}}">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
             <div class="form-group">
-                <label for="username">Username</label>
+                <label for="setup_token">{{.TokenLabel}}</label>
+                <input type="password" id="setup_token" name="setup_token" autocomplete="off" required>
+            </div>
+            <div class="form-group">
+                <label for="username">{{.UsernameLabel}}</label>
                 <input type="text" id="username" name="username" value="{{.Username}}" required autofocus>
-                <div class="help-text">At least 3 characters</div>
+                <div class="help-text">{{.UsernameHint}}</div>
             </div>
 
             <div class="form-group">
-                <label for="email">Email</label>
+                <label for="email">{{.EmailLabel}}</label>
                 <input type="email" id="email" name="email" required>
-                <div class="help-text">Used for notifications and password recovery</div>
+                <div class="help-text">{{.EmailHint}}</div>
             </div>
 
             <div class="form-group">
-                <label for="password">Password</label>
+                <label for="password">{{.PasswordLabel}}</label>
                 <input type="password" id="password" name="password" required>
                 <div class="help-text">{{.PasswordHint}}</div>
             </div>
 
             <div class="form-group">
-                <label for="confirm_password">Confirm Password</label>
+                <label for="confirm_password">{{.ConfirmPasswordLabel}}</label>
                 <input type="password" id="confirm_password" name="confirm_password" required>
             </div>
 
-            <button type="submit">Create Admin Account</button>
+            <button type="submit">{{.CreateAccount}}</button>
         </form>
 
-        <div class="version">Version {{.Version}}</div>
-    </div>
-</body>
-</html>`))
-var setupCompleteTmpl = template.Must(template.New("complete").Parse(`<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Setup Complete - Caslink</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            background: #0d1117;
-            color: #c9d1d9;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            min-height: 100vh;
-        }
-        .complete-card {
-            background: #161b22;
-            border: 1px solid #30363d;
-            border-radius: 8px;
-            padding: 40px;
-            width: 100%%;
-            max-width: 500px;
-            box-shadow: 0 8px 24px rgba(0,0,0,0.3);
-            text-align: center;
-        }
-        .success-icon {
-            font-size: 64px;
-            color: #3fb950;
-            margin-bottom: 20px;
-        }
-        h1 { color: #3fb950; margin-bottom: 16px; }
-        .message {
-            color: #8b949e;
-            margin-bottom: 30px;
-            line-height: 1.6;
-        }
-        .info-box {
-            background: #0d1117;
-            border: 1px solid #30363d;
-            border-radius: 6px;
-            padding: 20px;
-            margin-bottom: 30px;
-            text-align: left;
-        }
-        .info-box strong { color: #58a6ff; }
-        a {
-            display: inline-block;
-            padding: 12px 24px;
-            background: #238636;
-            color: white;
-            text-decoration: none;
-            border-radius: 6px;
-            font-weight: 600;
-        }
-        a:hover { background: #2ea043; }
-    </style>
-</head>
-<body>
-    <div class="complete-card">
-        <div class="success-icon">✓</div>
-        <h1>Setup Complete!</h1>
-        <div class="message">
-            Your admin account has been created successfully.
-        </div>
-        <div class="info-box">
-            <p><strong>Username:</strong> {{.Username}}</p>
-            <p style="margin-top: 12px; color: #8b949e; font-size: 14px;">
-                You can now log in to the admin panel to configure your server.
-            </p>
-        </div>
-        <a href="/server/admin">Go to Admin Login</a>
+        <div class="version">{{.VersionLabel}} {{.Version}}</div>
     </div>
 </body>
 </html>`))
@@ -214,28 +153,551 @@ var setupCompleteTmpl = template.Must(template.New("complete").Parse(`<!DOCTYPE 
 // SetupHandler handles first-run setup wizard
 type SetupHandler struct {
 	authService *service.AuthService
-	cfg         *config.Config
+	cfg         *config.ServerConfig
 	version     string
+	configDir   string
+	renderer    *tmpl.Renderer
+	setupAPI    *SetupAPIHandler
 }
 
+type setupPageData struct {
+	tmpl.Data
+	APISetupPath      string
+	AdminPath         string
+	PasswordHint      string
+	PasswordMin       int
+	Password          string
+	ConfirmPassword   string
+	Username          string
+	Email             string
+	Error             string
+	Step              string
+	Stage             string
+	APIToken          string
+	TOTPSecret        string
+	QRPayload         string
+	RecoveryKeys      []string
+	AcknowledgementID string
+	SetupToken        string
+	TokenAckRequired  bool
+	Complete          bool
+	AdminURL          string
+	FQDN              string
+}
+
+// SetConfigDir sets the directory containing the one-time setup token hash.
+func (h *SetupHandler) SetConfigDir(path string) { h.configDir = path }
+
+// SetSetupAPI installs the ordered API workflow used by JavaScript and no-JS setup.
+func (h *SetupHandler) SetSetupAPI(api *SetupAPIHandler) { h.setupAPI = api }
+
 // NewSetupHandler creates a new setup handler
-func NewSetupHandler(authService *service.AuthService, cfg *config.Config, version string) *SetupHandler {
+func NewSetupHandler(authService *service.AuthService, cfg *config.ServerConfig, version string) *SetupHandler {
+	renderer, _ := tmpl.New()
 	return &SetupHandler{
 		authService: authService,
 		cfg:         cfg,
 		version:     version,
+		renderer:    renderer,
 	}
 }
 
 // SetupPage handles GET /setup - shows setup wizard if needed
 func (h *SetupHandler) SetupPage(w http.ResponseWriter, r *http.Request) {
+	adminPath := h.cfg.Server.AdminPath
+	if adminPath == "" {
+		adminPath = "administration"
+	}
+	data := setupPageData{
+		Data:         newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
+		APISetupPath: h.cfg.Server.APIBasePath() + "/server/" + adminPath + "/setup",
+		AdminPath:    "/server/" + adminPath,
+		PasswordHint: h.passwordHint(i18n.LangFromContext(r.Context())),
+		PasswordMin:  config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
+		Username:     "steward",
+	}
+	data.Version = h.version
+	if h.setupAPI != nil && (isTextBrowser(r) || r.URL.Query().Get("nojs") == "1") {
+		data.Step = strings.TrimSpace(r.URL.Query().Get("step"))
+		if data.Step == "" || data.Step == "token" {
+			data.Step = h.setupPageStep(r)
+		}
+		data.FQDN = h.cfg.Server.FQDN
+		if state := h.noJSState(r); state != nil {
+			data.SetupToken = r.FormValue("setup_token")
+		}
+		if data.Step == "account" {
+			password, err := generateSetupPassword(data.PasswordMin)
+			if err != nil {
+				http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed"), http.StatusInternalServerError)
+				return
+			}
+			data.Password, data.ConfirmPassword = password, password
+		}
+		if h.renderer != nil {
+			h.renderer.Render(w, "template/page/server/setup_nojs.tmpl", data)
+			return
+		}
+	}
+	if h.renderer != nil {
+		h.renderer.Render(w, "template/page/server/setup.tmpl", data)
+		return
+	}
 	h.renderSetupForm(w, r, "", "")
 }
 
-// Setup handles POST /setup - creates primary admin
-func (h *SetupHandler) Setup(w http.ResponseWriter, r *http.Request) {
+func (h *SetupHandler) setupPageStep(r *http.Request) string {
+	if h.setupAPI == nil {
+		return "verify"
+	}
+	if !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+		return "verify"
+	}
+	h.setupAPI.mu.Lock()
+	state := h.setupAPI.state
+	step := "verify"
+	if state != nil {
+		step = setupStateStep(state)
+	}
+	h.setupAPI.mu.Unlock()
+	return step
+}
+
+func (h *SetupHandler) noJSState(r *http.Request) *setupAPIState {
+	if h.setupAPI == nil || !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+		return nil
+	}
+	state, err := h.setupAPI.loadSetupState(r.Context())
+	if err != nil {
+		return nil
+	}
+	h.setupAPI.mu.Lock()
+	defer h.setupAPI.mu.Unlock()
+	if h.setupAPI.state == nil {
+		h.setupAPI.state = state
+	}
+	return h.setupAPI.state
+}
+
+func (h *SetupHandler) setupAPIRequest(r *http.Request, handler http.HandlerFunc, payload any) (*httptest.ResponseRecorder, json.RawMessage, string) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+	}
+	request := r.Clone(r.Context())
+	request.Method = http.MethodPost
+	request.URL = &url.URL{Path: h.cfg.Server.APIBasePath() + "/server/" + h.adminPath() + "/setup"}
+	request.Header = r.Header.Clone()
+	request.Header.Set("Content-Type", "application/json")
+	if setupToken := r.FormValue("setup_token"); setupToken != "" {
+		request.Header.Set("Authorization", "Bearer "+setupToken)
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	request.ContentLength = int64(len(body))
+	recorder := httptest.NewRecorder()
+	handler(recorder, request)
+	var envelope struct {
+		Data    json.RawMessage `json:"data"`
+		Error   string          `json:"error"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(recorder.Body.Bytes(), &envelope) != nil {
+		if recorder.Code < http.StatusOK || recorder.Code >= http.StatusMultipleChoices {
+			return recorder, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+		}
+		return recorder, nil, ""
+	}
+	if recorder.Code < http.StatusOK || recorder.Code >= http.StatusMultipleChoices {
+		message := envelope.Message
+		if message == "" {
+			message = envelope.Error
+		}
+		if message == "" {
+			message = i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+		}
+		return recorder, nil, message
+	}
+	return recorder, envelope.Data, ""
+}
+
+func (h *SetupHandler) setupAPIAdminTOTP(r *http.Request, endpoint string, payload map[string]any) (*httptest.ResponseRecorder, json.RawMessage, string) {
+	if h.setupAPI == nil || h.setupAPI.adminHandler == nil || h.setupAPI.tokens == nil {
+		return nil, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+	}
+	state := h.noJSState(r)
+	if state == nil || !state.tokenCreated {
+		return nil, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.invalid_or_expired_token")
+	}
+	admin, err := h.setupAPI.auth.GetAdminByID(r.Context(), state.adminID)
+	if err != nil {
+		return nil, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+	}
+	adminPath := h.adminPath()
+	var handler http.HandlerFunc
+	switch endpoint {
+	case "totp/setup":
+		handler = h.setupAPI.adminHandler.AdminTOTPSetup
+	case "totp/verify":
+		handler = h.setupAPI.adminHandler.AdminTOTPVerify
+	case "recovery-keys/ack":
+		handler = h.setupAPI.adminHandler.AdminAcknowledgeRecoveryKeys
+	default:
+		return nil, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+	}
+	request := r.Clone(r.Context())
+	request.Method = http.MethodPost
+	request.URL = &url.URL{Path: h.cfg.Server.APIBasePath() + "/server/" + adminPath + "/" + url.PathEscape(admin.Username) + "/profile/security/" + endpoint}
+	request.Header = r.Header.Clone()
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer setup-token")
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	request.ContentLength = int64(len(body))
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("admin_username", admin.Username)
+	requestContext := context.WithValue(request.Context(), chi.RouteCtxKey, routeCtx)
+	requestContext = context.WithValue(requestContext, BearerContextKey, &service.TokenRecord{OwnerType: "admin", OwnerID: state.adminID})
+	requestContext = context.WithValue(requestContext, setupTOTPContextKey{}, true)
+	request = request.WithContext(requestContext)
+	recorder := httptest.NewRecorder()
+	handler(recorder, request)
+	var envelope struct {
+		Data    json.RawMessage `json:"data"`
+		Error   string          `json:"error"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(recorder.Body.Bytes(), &envelope) != nil {
+		return recorder, nil, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+	}
+	if recorder.Code < http.StatusOK || recorder.Code >= http.StatusMultipleChoices {
+		message := envelope.Message
+		if message == "" {
+			message = envelope.Error
+		}
+		if message == "" {
+			message = i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")
+		}
+		return recorder, nil, message
+	}
+	return recorder, envelope.Data, ""
+}
+
+func (h *SetupHandler) adminPath() string {
+	if h.cfg.Server.AdminPath != "" {
+		return h.cfg.Server.AdminPath
+	}
+	return "administration"
+}
+
+func (h *SetupHandler) renderNoJSSetup(w http.ResponseWriter, r *http.Request, data setupPageData) {
+	if h.renderer == nil {
+		h.renderSetupForm(w, r, data.Username, data.Error)
+		return
+	}
+	data.DisableScripts = true
+	data.Version = h.version
+	data.FQDN = h.cfg.Server.FQDN
+	h.renderer.Render(w, "template/page/server/setup_nojs.tmpl", data)
+}
+
+func (h *SetupHandler) noJSFormData(r *http.Request, step, stage, errorMessage string) setupPageData {
+	data := setupPageData{
+		Data:            newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
+		APISetupPath:    h.cfg.Server.APIBasePath() + "/server/" + h.adminPath() + "/setup",
+		AdminPath:       "/server/" + h.adminPath(),
+		PasswordHint:    h.passwordHint(i18n.LangFromContext(r.Context())),
+		PasswordMin:     config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
+		Step:            step,
+		Stage:           stage,
+		Error:           errorMessage,
+		FQDN:            h.cfg.Server.FQDN,
+		Password:        r.FormValue("password"),
+		ConfirmPassword: r.FormValue("password_confirm"),
+		Email:           r.FormValue("email"),
+		Username:        strings.TrimSpace(r.FormValue("username")),
+	}
+	if data.ConfirmPassword == "" {
+		data.ConfirmPassword = r.FormValue("confirm_password")
+	}
+	if step == "account" && data.Password == "" {
+		if password, err := generateSetupPassword(data.PasswordMin); err == nil {
+			data.Password, data.ConfirmPassword = password, password
+		}
+	}
+	if state := h.noJSState(r); state != nil {
+		data.SetupToken = r.FormValue("setup_token")
+		if admin, err := h.setupAPI.auth.GetAdminByID(r.Context(), state.adminID); err == nil {
+			data.Username = admin.Username
+		}
+		data.RecoveryKeys = append([]string(nil), state.totpRecoveryKeys...)
+		data.AcknowledgementID = state.totpAcknowledgementID
+	}
+	if data.Username == "" {
+		data.Username = "steward"
+	}
+	return data
+}
+
+func generateSetupPassword(minLength int) (string, error) {
+	length := minLength
+	if length < 32 {
+		length = 32
+	}
+	const uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	const lowercase = "abcdefghijklmnopqrstuvwxyz"
+	const digits = "0123456789"
+	const symbols = "!@#$%^&*()-_=+[]{}:,.?"
+	const alphabet = uppercase + lowercase + digits + symbols
+	password := make([]byte, 0, length)
+	for _, charset := range []string{uppercase, lowercase, digits, symbols} {
+		index, err := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		if err != nil {
+			return "", err
+		}
+		password = append(password, charset[index.Int64()])
+	}
+	for len(password) < length {
+		index, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
+		if err != nil {
+			return "", err
+		}
+		password = append(password, alphabet[index.Int64()])
+	}
+	for index := len(password) - 1; index > 0; index-- {
+		swap, err := rand.Int(rand.Reader, big.NewInt(int64(index+1)))
+		if err != nil {
+			return "", err
+		}
+		password[index], password[swap.Int64()] = password[swap.Int64()], password[index]
+	}
+	return string(password), nil
+}
+
+func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		h.renderSetupForm(w, r, "", "Invalid form data")
+		h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_invalid_form")))
+		return
+	}
+	step := strings.TrimSpace(r.FormValue("step"))
+	stage := strings.TrimSpace(r.FormValue("stage"))
+	if pattern := chi.RouteContext(r.Context()).RoutePattern(); pattern != "" {
+		action := strings.TrimPrefix(pattern, "/server/"+h.adminPath()+"/setup/")
+		if action != pattern {
+			switch action {
+			case "totp/setup":
+				step, stage = "security", "start_totp"
+			case "totp/verify":
+				step, stage = "security", "verify_totp"
+			case "totp/recovery-keys/ack":
+				step, stage = "security", "confirm_recovery"
+			default:
+				step = action
+			}
+		}
+	}
+	if step == "" {
+		step = "verify"
+	}
+	if step != "verify" && !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+		h.renderNoJSSetup(w, r, h.noJSFormData(r, step, r.FormValue("stage"), i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.invalid_or_expired_token")))
+		return
+	}
+	call := func(handler http.HandlerFunc, payload any) (json.RawMessage, bool) {
+		_, data, message := h.setupAPIRequest(r, handler, payload)
+		if message != "" {
+			h.renderNoJSSetup(w, r, h.noJSFormData(r, step, stage, message))
+			return nil, false
+		}
+		return data, true
+	}
+	showStep := func(next string) {
+		h.renderNoJSSetup(w, r, h.noJSFormData(r, next, "", ""))
+	}
+	switch step {
+	case "verify":
+		_, _, message := h.setupAPIRequest(r, h.setupAPI.Verify, map[string]string{})
+		if message != "" {
+			h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", message))
+			return
+		}
+		showStep("account")
+	case "account":
+		confirmation := r.FormValue("password_confirm")
+		if confirmation == "" {
+			confirmation = r.FormValue("confirm_password")
+		}
+		payload := map[string]string{"username": r.FormValue("username"), "email": r.FormValue("email"), "password": r.FormValue("password"), "confirm_password": confirmation}
+		if _, ok := call(h.setupAPI.Account, payload); !ok {
+			return
+		}
+		showStep("token")
+	case "token":
+		data, ok := call(h.setupAPI.Token, map[string]string{})
+		if !ok {
+			return
+		}
+		var token struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(data, &token)
+		page := h.noJSFormData(r, "token", "", "")
+		page.APIToken = token.Token
+		h.renderNoJSSetup(w, r, page)
+	case "config":
+		if r.FormValue("token_ack") != "1" {
+			data, ok := call(h.setupAPI.Token, map[string]string{})
+			if !ok {
+				return
+			}
+			var token struct {
+				Token string `json:"token"`
+			}
+			_ = json.Unmarshal(data, &token)
+			page := h.noJSFormData(r, "token", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.token_once"))
+			page.APIToken = token.Token
+			page.TokenAckRequired = true
+			h.renderNoJSSetup(w, r, page)
+			return
+		}
+		payload := map[string]string{"app_name": r.FormValue("app_name"), "domain": r.FormValue("domain"), "mode": r.FormValue("mode")}
+		if _, ok := call(h.setupAPI.SaveConfig, payload); !ok {
+			return
+		}
+		showStep("security")
+	case "security":
+		switch stage {
+		case "start_totp":
+			_, data, message := h.setupAPIAdminTOTP(r, "totp/setup", map[string]any{})
+			if message != "" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "", message))
+				return
+			}
+			var result struct {
+				Secret    string `json:"secret"`
+				QRPayload string `json:"qr_payload"`
+			}
+			if json.Unmarshal(data, &result) != nil || result.Secret == "" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")))
+				return
+			}
+			page := h.noJSFormData(r, "security", "totp", "")
+			page.TOTPSecret, page.QRPayload = result.Secret, result.QRPayload
+			h.renderNoJSSetup(w, r, page)
+		case "verify_totp":
+			_, data, message := h.setupAPIAdminTOTP(r, "totp/verify", map[string]any{"code": r.FormValue("code")})
+			if message != "" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "totp", message))
+				return
+			}
+			var result struct {
+				RecoveryKeys      []string `json:"recovery_keys"`
+				AcknowledgementID string   `json:"acknowledgement_id"`
+			}
+			if json.Unmarshal(data, &result) != nil || len(result.RecoveryKeys) == 0 || result.AcknowledgementID == "" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "totp", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")))
+				return
+			}
+			if state := h.noJSState(r); state != nil {
+				h.setupAPI.mu.Lock()
+				state.totpRecoveryKeys = append([]string(nil), result.RecoveryKeys...)
+				state.totpAcknowledgementID = result.AcknowledgementID
+				h.setupAPI.mu.Unlock()
+			}
+			page := h.noJSFormData(r, "security", "recovery", "")
+			page.RecoveryKeys = result.RecoveryKeys
+			page.AcknowledgementID = result.AcknowledgementID
+			h.renderNoJSSetup(w, r, page)
+		case "confirm_recovery":
+			if r.FormValue("recovery_keys_saved") != "true" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.recovery_keys_acknowledged")))
+				return
+			}
+			acknowledgementID := strings.TrimSpace(r.FormValue("acknowledgement_id"))
+			if acknowledgementID == "" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.recovery_keys_acknowledged")))
+				return
+			}
+			if _, _, message := h.setupAPIAdminTOTP(r, "recovery-keys/ack", map[string]any{"acknowledged": true, "acknowledgement_id": acknowledgementID}); message != "" {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", message))
+				return
+			}
+			if r.FormValue("backup_encryption_password") != r.FormValue("backup_encryption_password_confirm") {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch")))
+				return
+			}
+			if _, ok := call(h.setupAPI.Security, map[string]any{"backup_encryption_password": r.FormValue("backup_encryption_password"), "enable_2fa": true}); !ok {
+				return
+			}
+			showStep("services")
+		default:
+			if r.FormValue("backup_encryption_password") != r.FormValue("backup_encryption_password_confirm") {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch")))
+				return
+			}
+			enable2FA := r.FormValue("two_factor") == "true" || r.FormValue("enable_2fa") == "true"
+			if enable2FA {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "start_totp", ""))
+				return
+			}
+			if _, ok := call(h.setupAPI.Security, map[string]any{"backup_encryption_password": r.FormValue("backup_encryption_password"), "enable_2fa": false}); !ok {
+				return
+			}
+			showStep("services")
+		}
+	case "services":
+		payload := map[string]any{
+			"multi_user":            r.FormValue("multi_user") == "true" || r.FormValue("multi_user") == "on",
+			"https_enabled":         r.FormValue("https_enabled") == "true",
+			"certificate_source":    r.FormValue("certificate_source"),
+			"certificate_email":     r.FormValue("certificate_email"),
+			"certificate_challenge": r.FormValue("certificate_challenge"),
+			"certificate_staging":   r.FormValue("certificate_staging") == "true" || r.FormValue("certificate_staging") == "on",
+			"certificate_path":      r.FormValue("certificate_path"),
+			"private_key_path":      r.FormValue("private_key_path"),
+		}
+		if _, ok := call(h.setupAPI.Services, payload); !ok {
+			return
+		}
+		showStep("complete")
+	case "complete":
+		recorder, data, message := h.setupAPIRequest(r, h.setupAPI.Complete, map[string]string{})
+		if message != "" {
+			h.renderNoJSSetup(w, r, h.noJSFormData(r, "complete", "", message))
+			return
+		}
+		for _, cookie := range recorder.Result().Cookies() {
+			http.SetCookie(w, cookie)
+		}
+		var result struct {
+			AdminPath string `json:"admin_path"`
+		}
+		if json.Unmarshal(data, &result) != nil || result.AdminPath == "" {
+			h.renderNoJSSetup(w, r, h.noJSFormData(r, "complete", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")))
+			return
+		}
+		page := h.noJSFormData(r, "complete", "", "")
+		page.Complete, page.AdminURL = true, result.AdminPath
+		h.renderNoJSSetup(w, r, page)
+	default:
+		h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_invalid_step")))
+	}
+}
+
+// Setup handles POST /setup and routes no-JS submissions through the same ordered API steps.
+func (h *SetupHandler) Setup(w http.ResponseWriter, r *http.Request) {
+	if h.setupAPI != nil {
+		h.setupNoJSPost(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.renderSetupForm(w, r, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_invalid_form"))
+		return
+	}
+	if h.configDir == "" || !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+		h.renderSetupForm(w, r, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.invalid_or_expired_token"))
 		return
 	}
 
@@ -246,53 +708,56 @@ func (h *SetupHandler) Setup(w http.ResponseWriter, r *http.Request) {
 
 	// Required fields
 	if username == "" || password == "" || email == "" {
-		h.renderSetupForm(w, r, username, "All fields are required")
+		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_required_fields"))
 		return
 	}
 
 	if len(username) < 3 {
-		h.renderSetupForm(w, r, username, "Username must be at least 3 characters")
+		h.renderSetupForm(w, r, username, i18n.Tf(i18n.LangFromContext(r.Context()), "admin.setup.error_username_min_length", "min", "3"))
 		return
 	}
 
 	// Validate password against policy from config
-	if errMsg := h.validatePassword(password); errMsg != "" {
+	if errMsg := h.validatePassword(password, i18n.LangFromContext(r.Context())); errMsg != "" {
 		h.renderSetupForm(w, r, username, errMsg)
 		return
 	}
 
 	if password != confirmPassword {
-		h.renderSetupForm(w, r, username, "Passwords do not match")
+		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch"))
 		return
 	}
 
 	// Create primary admin
 	err := h.authService.CreatePrimaryAdmin(r.Context(), username, password, email)
 	if err != nil {
-		h.renderSetupForm(w, r, username, "Failed to create admin account")
+		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_admin_create_failed"))
+		return
+	}
+	if _, err := config.EnsureSetupToken(h.configDir, false); err != nil {
+		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_finalization_failed"))
 		return
 	}
 
-	// Redirect to admin login
-	h.renderSetupComplete(w, username)
+	http.Redirect(w, r, "/server/auth/login", http.StatusSeeOther)
 }
 
 // validatePassword checks the submitted password against the configured
 // password policy (AI.md PART 17 — Password Policy Sane Defaults).
 // Returns an empty string on success, or a human-readable error message.
-func (h *SetupHandler) validatePassword(pw string) string {
-	policy := h.cfg.Server.Security.Password
+func (h *SetupHandler) validatePassword(pw string, languages ...string) string {
+	lang := "en"
+	if len(languages) > 0 && strings.TrimSpace(languages[0]) != "" {
+		lang = languages[0]
+	}
+	policy := config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance)
 	minLen := policy.MinLength
 	if minLen <= 0 {
 		minLen = 8
 	}
 
 	if len(pw) < minLen {
-		return strings.Join([]string{
-			"Password must be at least",
-			itoa(minLen),
-			"characters",
-		}, " ")
+		return i18n.Tf(lang, "admin.setup.error_password_min_length", "min", itoa(minLen))
 	}
 
 	if policy.RequireUppercase {
@@ -304,7 +769,7 @@ func (h *SetupHandler) validatePassword(pw string) string {
 			}
 		}
 		if !ok {
-			return "Password must contain at least one uppercase letter"
+			return i18n.T(lang, "admin.setup.error_password_uppercase")
 		}
 	}
 
@@ -317,7 +782,7 @@ func (h *SetupHandler) validatePassword(pw string) string {
 			}
 		}
 		if !ok {
-			return "Password must contain at least one lowercase letter"
+			return i18n.T(lang, "admin.setup.error_password_lowercase")
 		}
 	}
 
@@ -330,7 +795,7 @@ func (h *SetupHandler) validatePassword(pw string) string {
 			}
 		}
 		if !ok {
-			return "Password must contain at least one number"
+			return i18n.T(lang, "admin.setup.error_password_number")
 		}
 	}
 
@@ -343,7 +808,7 @@ func (h *SetupHandler) validatePassword(pw string) string {
 			}
 		}
 		if !ok {
-			return "Password must contain at least one special character"
+			return i18n.T(lang, "admin.setup.error_password_special")
 		}
 	}
 
@@ -376,51 +841,111 @@ func csrfTokenFromRequest(r *http.Request) string {
 
 // renderSetupForm renders the setup wizard form
 func (h *SetupHandler) renderSetupForm(w http.ResponseWriter, r *http.Request, prefillUsername, errorMsg string) {
+	if h.renderer != nil {
+		adminPath := h.cfg.Server.AdminPath
+		if adminPath == "" {
+			adminPath = "administration"
+		}
+		data := setupPageData{
+			Data:         newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
+			APISetupPath: h.cfg.Server.APIBasePath() + "/server/" + adminPath + "/setup",
+			AdminPath:    "/server/" + adminPath,
+			PasswordHint: h.passwordHint(i18n.LangFromContext(r.Context())),
+			PasswordMin:  config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
+			Username:     prefillUsername,
+			Error:        errorMsg,
+		}
+		data.Version = h.version
+		h.renderer.Render(w, "template/page/server/setup.tmpl", data)
+		return
+	}
 	csrfToken := csrfTokenFromRequest(r)
 
-	t := setupPageTmpl
+	t, err := setupPageTmpl.Clone()
+	if err != nil {
+		http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	baseURL := config.RequestBaseURL(r, h.cfg.Server.BaseURL)
+	t.Funcs(template.FuncMap{"path": func(parts ...any) string { return tmpl.TemplatePath(baseURL, parts...) }})
+	lang := i18n.LangFromContext(r.Context())
 	data := map[string]interface{}{
-		"Username":     prefillUsername,
-		"Error":        errorMsg,
-		"Version":      h.version,
-		"CSRFToken":    csrfToken,
-		"PasswordHint": h.passwordHint(),
+		"Username":             prefillUsername,
+		"Error":                errorMsg,
+		"Version":              h.version,
+		"CSRFToken":            csrfToken,
+		"PasswordHint":         h.passwordHint(lang),
+		"BaseURL":              baseURL,
+		"BasePath":             "/server/" + h.cfg.Server.AdminPath,
+		"Lang":                 lang,
+		"Direction":            setupLanguageDirection(lang),
+		"PageTitle":            i18n.Tf(lang, "admin.setup.legacy_page_title", "app_name", h.setupAppName()),
+		"Welcome":              i18n.Tf(lang, "admin.setup.legacy_welcome", "app_name", h.setupAppName()),
+		"Subtitle":             i18n.T(lang, "admin.setup.legacy_subtitle"),
+		"Intro":                i18n.Tf(lang, "admin.setup.legacy_intro", "app_name", h.setupAppName()),
+		"TokenLabel":           i18n.T(lang, "admin.setup.legacy_token_label"),
+		"UsernameLabel":        i18n.T(lang, "auth.username"),
+		"UsernameHint":         i18n.T(lang, "admin.setup.legacy_username_hint"),
+		"EmailLabel":           i18n.T(lang, "auth.email"),
+		"EmailHint":            i18n.T(lang, "admin.setup.legacy_email_hint"),
+		"PasswordLabel":        i18n.T(lang, "auth.password"),
+		"ConfirmPasswordLabel": i18n.T(lang, "admin.setup.legacy_confirm_password"),
+		"CreateAccount":        i18n.T(lang, "admin.setup.legacy_create_account"),
+		"VersionLabel":         i18n.T(lang, "admin.setup.legacy_version"),
+	}
+	if h.cfg.Server.AdminPath == "" {
+		data["BasePath"] = "/server/administration"
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = t.Execute(w, data)
+	var output bytes.Buffer
+	if err := t.Execute(&output, data); err != nil {
+		http.Error(w, i18n.T(lang, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	_, _ = output.WriteTo(w)
 }
 
 // passwordHint builds a human-readable description of the active password
 // policy to show below the password field.
-func (h *SetupHandler) passwordHint() string {
-	p := h.cfg.Server.Security.Password
+func (h *SetupHandler) passwordHint(languages ...string) string {
+	lang := "en"
+	if len(languages) > 0 && strings.TrimSpace(languages[0]) != "" {
+		lang = languages[0]
+	}
+	p := config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance)
 	minLen := p.MinLength
 	if minLen <= 0 {
 		minLen = 8
 	}
 
-	parts := []string{"At least " + itoa(minLen) + " characters"}
+	parts := []string{i18n.Tf(lang, "admin.setup.password_hint_min_length", "min", itoa(minLen))}
 	if p.RequireUppercase {
-		parts = append(parts, "one uppercase letter")
+		parts = append(parts, i18n.T(lang, "admin.setup.password_hint_uppercase"))
 	}
 	if p.RequireLowercase {
-		parts = append(parts, "one lowercase letter")
+		parts = append(parts, i18n.T(lang, "admin.setup.password_hint_lowercase"))
 	}
 	if p.RequireNumber {
-		parts = append(parts, "one number")
+		parts = append(parts, i18n.T(lang, "admin.setup.password_hint_number"))
 	}
 	if p.RequireSpecial {
-		parts = append(parts, "one special character")
+		parts = append(parts, i18n.T(lang, "admin.setup.password_hint_special"))
 	}
-	return strings.Join(parts, ", ")
+	return strings.Join(parts, "; ")
 }
 
-// renderSetupComplete renders the setup completion page
-func (h *SetupHandler) renderSetupComplete(w http.ResponseWriter, username string) {
-	t := setupCompleteTmpl
-	data := map[string]interface{}{
-		"Username": username,
+func (h *SetupHandler) setupAppName() string {
+	if name := strings.TrimSpace(h.cfg.Server.Branding.Title); name != "" {
+		return name
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = t.Execute(w, data)
+	return "Caslink"
+}
+
+func setupLanguageDirection(lang string) string {
+	for _, language := range i18n.Languages() {
+		if language.Code == lang {
+			return language.Direction
+		}
+	}
+	return "ltr"
 }

@@ -1,108 +1,107 @@
-// Package theme provides color palettes for caslink TUI and CLI output.
+// Package theme provides shared semantic colors and terminal color mappings.
 package theme
 
-import "os"
+import "github.com/webappsgo/caslink/src/common/display"
 
-// ThemePalette holds the ANSI color codes for a single theme variant.
+// ThemePalette defines semantic theme roles as web-compatible hexadecimal colors.
 type ThemePalette struct {
-	// Primary colors
-	Primary   string
-	Secondary string
-	Accent    string
-
-	// Status colors
-	Success string
-	Warning string
-	Error   string
-	Info    string
-
-	// Text colors
-	Text      string
-	TextMuted string
-	TextBold  string
-
-	// Background / surface colors
-	Background string
-	Surface    string
-	Border     string
-
-	// Interactive element colors
-	Highlight string
-	Selected  string
-	Cursor    string
-
-	// Reset sequence
-	Reset string
+	Background string `json:"background"`
+	Foreground string `json:"foreground"`
+	Primary    string `json:"primary"`
+	Secondary  string `json:"secondary"`
+	Accent     string `json:"accent"`
+	Success    string `json:"success"`
+	Warning    string `json:"warning"`
+	Error      string `json:"error"`
+	Info       string `json:"info"`
+	Surface    string `json:"surface"`
+	SurfaceAlt string `json:"surface_alt"`
+	Border     string `json:"border"`
+	Muted      string `json:"muted"`
 }
 
-// ThemePaletteDark is the default dark-mode palette.
+// ThemePaletteDark is the shared dark semantic palette and the CSS token source.
 var ThemePaletteDark = ThemePalette{
-	Primary:    "\033[38;5;75m",
-	Secondary:  "\033[38;5;111m",
-	Accent:     "\033[38;5;213m",
-	Success:    "\033[38;5;82m",
-	Warning:    "\033[38;5;214m",
-	Error:      "\033[38;5;196m",
-	Info:       "\033[38;5;45m",
-	Text:       "\033[38;5;252m",
-	TextMuted:  "\033[38;5;244m",
-	TextBold:   "\033[1;38;5;255m",
-	Background: "\033[48;5;235m",
-	Surface:    "\033[48;5;237m",
-	Border:     "\033[38;5;240m",
-	Highlight:  "\033[48;5;24m",
-	Selected:   "\033[48;5;25m\033[38;5;255m",
-	Cursor:     "\033[48;5;75m\033[38;5;235m",
-	Reset:      "\033[0m",
+	Background: "#282a36", Foreground: "#f8f8f2",
+	Primary: "#bd93f9", Secondary: "#50fa7b", Accent: "#ff79c6",
+	Success: "#50fa7b", Warning: "#ffb86c", Error: "#ff5555", Info: "#8be9fd",
+	Surface: "#2b2d3a", SurfaceAlt: "#21222c", Border: "#44475a", Muted: "#939fcc",
 }
 
-// ThemePaletteLight is the light-mode palette.
+// ThemePaletteLight is the shared light semantic palette and the CSS token source.
 var ThemePaletteLight = ThemePalette{
-	Primary:    "\033[38;5;26m",
-	Secondary:  "\033[38;5;33m",
-	Accent:     "\033[38;5;165m",
-	Success:    "\033[38;5;28m",
-	Warning:    "\033[38;5;130m",
-	Error:      "\033[38;5;160m",
-	Info:       "\033[38;5;31m",
-	Text:       "\033[38;5;235m",
-	TextMuted:  "\033[38;5;244m",
-	TextBold:   "\033[1;38;5;232m",
-	Background: "\033[48;5;255m",
-	Surface:    "\033[48;5;253m",
-	Border:     "\033[38;5;248m",
-	Highlight:  "\033[48;5;153m",
-	Selected:   "\033[48;5;111m\033[38;5;232m",
-	Cursor:     "\033[48;5;26m\033[38;5;255m",
-	Reset:      "\033[0m",
+	Background: "#ffffff", Foreground: "#1f2328",
+	Primary: "#0969da", Secondary: "#1a7f37", Accent: "#8250df",
+	Success: "#1a7f37", Warning: "#9a6700", Error: "#d1242f", Info: "#0969da",
+	Surface: "#ffffff", SurfaceAlt: "#f6f8fa", Border: "#d1d9e0", Muted: "#59636e",
 }
 
-// ThemePaletteNone is a no-color palette for dumb terminals / NO_COLOR.
-var ThemePaletteNone = ThemePalette{
-	Reset: "",
+// TerminalPalette maps semantic roles to ANSI sequences for terminal output.
+type TerminalPalette struct {
+	Primary, Secondary, Accent    string
+	Success, Warning, Error, Info string
+	Foreground, Muted             string
+	Background, Surface, Border   string
+	Reset                         string
 }
 
-// GetThemePalette returns the appropriate palette based on the environment.
-// When NO_COLOR is set or the terminal is dumb, ThemePaletteNone is returned.
-// Otherwise dark or light is chosen by IsSystemDarkTheme.
-func GetThemePalette(color string) *ThemePalette {
-	// Respect NO_COLOR env
-	if os.Getenv("NO_COLOR") != "" {
-		return &ThemePaletteNone
-	}
+// TerminalPaletteDark is the dark theme's required ANSI baseline.
+var TerminalPaletteDark = TerminalPalette{
+	Primary: "\033[95m", Secondary: "\033[92m", Accent: "\033[95m",
+	Success: "\033[92m", Warning: "\033[93m", Error: "\033[91m", Info: "\033[94m",
+	Foreground: "\033[97m", Muted: "\033[37m", Background: "\033[40m", Surface: "\033[40m", Border: "\033[90m", Reset: "\033[0m",
+}
 
-	switch color {
-	case "off":
-		return &ThemePaletteNone
+// TerminalPaletteLight is the light theme's required ANSI baseline.
+var TerminalPaletteLight = TerminalPalette{
+	Primary: "\033[34m", Secondary: "\033[32m", Accent: "\033[34m",
+	Success: "\033[32m", Warning: "\033[33m", Error: "\033[31m", Info: "\033[34m",
+	Foreground: "\033[30m", Muted: "\033[90m", Background: "\033[47m", Surface: "\033[47m", Border: "\033[90m", Reset: "\033[0m",
+}
+
+// TerminalPaletteNone contains no ANSI sequences.
+var TerminalPaletteNone = TerminalPalette{}
+
+// GetThemePalette returns the semantic palette for a theme selection.
+func GetThemePalette(theme string) *ThemePalette {
+	switch theme {
 	case "light":
 		return &ThemePaletteLight
 	case "dark":
 		return &ThemePaletteDark
 	default:
-		// "on" or "auto" — detect from system
 		if IsSystemDarkTheme() {
 			return &ThemePaletteDark
 		}
 		return &ThemePaletteLight
 	}
+}
+
+// GetTerminalPalette maps the selected theme to terminal colors while honoring
+// explicit no-color signals.
+func GetTerminalPalette(theme string) *TerminalPalette {
+	return GetTerminalPaletteWithColor(theme, nil)
+}
+
+// GetTerminalPaletteWithColor maps a theme to ANSI colors when shared output
+// policy allows them. forceColor is the CLI-only override for NO_COLOR and
+// TERM=dumb, and is still subject to the stdout TTY gate.
+func GetTerminalPaletteWithColor(theme string, forceColor *bool) *TerminalPalette {
+	if !display.ColorEnabled(forceColor) {
+		return &TerminalPaletteNone
+	}
+	return terminalPaletteFor(theme)
+}
+
+func terminalPaletteFor(theme string) *TerminalPalette {
+	if theme == "light" {
+		return &TerminalPaletteLight
+	}
+	if theme == "dark" {
+		return &TerminalPaletteDark
+	}
+	if IsSystemDarkTheme() {
+		return &TerminalPaletteDark
+	}
+	return &TerminalPaletteLight
 }

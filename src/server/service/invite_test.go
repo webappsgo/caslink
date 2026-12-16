@@ -49,6 +49,62 @@ func TestCreateAndValidateInvite(t *testing.T) {
 	}
 }
 
+func TestCreateOrganizationInviteRejectsDuplicateActiveRecipient(t *testing.T) {
+	st := newFullSchemaStore(t)
+	ctx := context.Background()
+	auth := NewAuthService(st)
+	owner, err := auth.RegisterUser(ctx, "invite-owner", "invite-owner@example.test", "correct-horse-battery-staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orgService := NewOrgService(st)
+	org1, err := orgService.CreateOrganization(ctx, owner.ID, "Invite One", "invite-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	org2, err := orgService.CreateOrganization(ctx, owner.ID, "Invite Two", "invite-two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewInviteService(st)
+	params := CreateInviteParams{Kind: InviteKindOrgMembership, Email: "Member@Example.test", OrgID: org1.ID, Role: "member"}
+	if _, first, err := svc.CreateInvite(ctx, params); err != nil {
+		t.Fatalf("create first organization invite: %v", err)
+	} else if first.ID == 0 {
+		t.Fatal("first organization invite has no ID")
+	} else {
+		if _, _, duplicateErr := svc.CreateInvite(ctx, CreateInviteParams{Kind: InviteKindOrgMembership, Email: "member@example.test", OrgID: org1.ID, Role: "member"}); !errors.Is(duplicateErr, ErrInviteAlreadyActive) {
+			t.Fatalf("duplicate organization invite error = %v, want ErrInviteAlreadyActive", duplicateErr)
+		}
+		if err := svc.RevokeInvite(ctx, first.ID); err != nil {
+			t.Fatalf("revoke first organization invite: %v", err)
+		}
+	}
+	if _, _, err := svc.CreateInvite(ctx, CreateInviteParams{Kind: InviteKindOrgMembership, Email: params.Email, OrgID: org2.ID, Role: "member"}); err != nil {
+		t.Fatalf("same recipient in a different organization should be allowed: %v", err)
+	}
+	if _, _, err := svc.CreateInvite(ctx, params); err != nil {
+		t.Fatalf("revoked invitation should allow reissue: %v", err)
+	}
+}
+
+func TestUserInviteIsUsernameBoundAndAlwaysSingleUse(t *testing.T) {
+	svc, ctx := newInviteService(t)
+	plaintext, inv, err := svc.CreateInvite(ctx, CreateInviteParams{
+		Kind: InviteKindUserRegistration, Username: "  NewUser ", MaxUses: -1,
+	})
+	if err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	if inv.Username != "newuser" || inv.MaxUses != 1 {
+		t.Fatalf("user invite = username %q, max uses %d; want newuser, 1", inv.Username, inv.MaxUses)
+	}
+	loaded, err := svc.ValidateInvite(ctx, plaintext, InviteKindUserRegistration)
+	if err != nil || loaded.Username != "newuser" {
+		t.Fatalf("loaded invite = %#v, err %v", loaded, err)
+	}
+}
+
 func TestValidateInviteUnknownToken(t *testing.T) {
 	svc, ctx := newInviteService(t)
 	if _, err := svc.ValidateInvite(ctx, "does-not-exist", ""); !errors.Is(err, ErrInviteInvalid) {
@@ -108,7 +164,7 @@ func TestConsumeInviteSingleUse(t *testing.T) {
 func TestConsumeInviteMultiUse(t *testing.T) {
 	svc, ctx := newInviteService(t)
 	plaintext, _, err := svc.CreateInvite(ctx, CreateInviteParams{
-		Kind:    InviteKindUserRegistration,
+		Kind:    InviteKindAdminRegistration,
 		MaxUses: 3,
 	})
 	if err != nil {
@@ -127,7 +183,7 @@ func TestConsumeInviteMultiUse(t *testing.T) {
 func TestConsumeInviteUnlimited(t *testing.T) {
 	svc, ctx := newInviteService(t)
 	plaintext, inv, err := svc.CreateInvite(ctx, CreateInviteParams{
-		Kind:    InviteKindUserRegistration,
+		Kind:    InviteKindAdminRegistration,
 		MaxUses: -1,
 	})
 	if err != nil {
@@ -247,5 +303,62 @@ func TestListInvitesByKind(t *testing.T) {
 	}
 	if len(list) != 2 {
 		t.Fatalf("listed %d admin invites, want 2", len(list))
+	}
+}
+
+func TestAdminInviteHistoryAndRevocationAreCreatorScoped(t *testing.T) {
+	svc, ctx := newInviteService(t)
+	_, ownInvite, err := svc.CreateInvite(ctx, CreateInviteParams{Kind: InviteKindAdminRegistration, CreatedBy: 11})
+	if err != nil {
+		t.Fatalf("create caller invite: %v", err)
+	}
+	_, otherInvite, err := svc.CreateInvite(ctx, CreateInviteParams{Kind: InviteKindAdminRegistration, CreatedBy: 22})
+	if err != nil {
+		t.Fatalf("create other invite: %v", err)
+	}
+	if _, _, err := svc.CreateInvite(ctx, CreateInviteParams{Kind: InviteKindUserRegistration, CreatedBy: 11}); err != nil {
+		t.Fatalf("create different-kind invite: %v", err)
+	}
+	list, err := svc.ListInviteHistoryByCreator(ctx, InviteKindAdminRegistration, 11)
+	if err != nil {
+		t.Fatalf("ListInviteHistoryByCreator(): %v", err)
+	}
+	if len(list) != 1 || list[0].ID != ownInvite.ID {
+		t.Fatalf("owned admin invite list = %+v, want only invite %d", list, ownInvite.ID)
+	}
+	if err := svc.RevokeInviteByCreator(ctx, otherInvite.ID, InviteKindAdminRegistration, 11); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("foreign invite revoke = %v, want ErrInviteInvalid", err)
+	}
+	if err := svc.RevokeInviteByCreator(ctx, ownInvite.ID, InviteKindAdminRegistration, 11); err != nil {
+		t.Fatalf("revoke caller invite: %v", err)
+	}
+	if err := svc.RevokeInviteByCreator(ctx, ownInvite.ID, InviteKindAdminRegistration, 11); err != nil {
+		t.Fatalf("repeat caller invite revoke: %v", err)
+	}
+}
+
+func TestGetInviteByIDIncludesRevokedInviteState(t *testing.T) {
+	svc, ctx := newInviteService(t)
+	_, created, err := svc.CreateInvite(ctx, CreateInviteParams{Kind: InviteKindUserRegistration})
+	if err != nil {
+		t.Fatalf("CreateInvite: %v", err)
+	}
+	if err := svc.RevokeInvite(ctx, created.ID); err != nil {
+		t.Fatalf("RevokeInvite: %v", err)
+	}
+
+	got, err := svc.GetInviteByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetInviteByID: %v", err)
+	}
+	if got.ID != created.ID || !got.Revoked {
+		t.Fatalf("GetInviteByID = %#v, want id %d and revoked", got, created.ID)
+	}
+}
+
+func TestGetInviteByIDMissing(t *testing.T) {
+	svc, ctx := newInviteService(t)
+	if _, err := svc.GetInviteByID(ctx, 9999); !errors.Is(err, ErrInviteInvalid) {
+		t.Fatalf("GetInviteByID error = %v, want ErrInviteInvalid", err)
 	}
 }

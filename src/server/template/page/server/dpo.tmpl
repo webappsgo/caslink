@@ -1,0 +1,11 @@
+{{define "content"}}
+<div class="container container-sm"><article>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "security.dpo_title"}}</h1><p class="page-lead">{{t .Lang "security.dpo_intro"}}</p></header>
+  <section class="section-card" aria-labelledby="dpo-contact-heading">
+    <h2 id="dpo-contact-heading">{{t .Lang "common.contact"}}</h2>
+    {{if .Name}}<p>{{.Name}}</p>{{end}}
+    {{if .Email}}<p><a href="mailto:{{.Email}}">{{.Email}}</a></p>{{else}}<p>{{t .Lang "security.not_configured"}} <a href="{{path "/server/security"}}">{{t .Lang "security.title"}}</a></p>{{end}}
+    <p><a href="{{path "/server/privacy"}}">{{t .Lang "security.privacy_policy"}}</a></p>
+  </section>
+</article></div>
+{{end}}

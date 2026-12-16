@@ -1,0 +1,40 @@
+{{define "content"}}
+<div class="container container-lg stack page-home">
+  <header class="page-header page-header--hero text-center stack">
+    <h1 class="page-title">{{.AppName}}</h1>
+    <p class="page-lead">{{.Tagline}}</p>
+    {{if or .User .AllowAnonymousCreation}}
+    <form class="url-shortener-form" method="post" action="{{path "/urls"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <label class="form-group" for="home-long-url">
+        <span>{{t .Lang "pages.destination_url"}}</span>
+        <input class="input input-lg" id="home-long-url" name="long_url" type="url" required>
+      </label>
+      <label class="form-group" for="home-custom-code">
+        <span>{{t .Lang "pages.custom_code_optional"}}</span>
+        <input class="input input-lg" id="home-custom-code" name="custom_code" type="text" maxlength="50" pattern="[a-zA-Z0-9_\-]+" title="{{t .Lang "pages.custom_code_hint"}}">
+      </label>
+      <button type="submit" class="btn btn-primary btn-lg url-shortener-submit">{{t .Lang "pages.shorten"}}</button>
+    </form>
+    {{else}}
+    <div class="cluster">
+      <a class="btn btn-primary btn-lg" href="{{path "/server/auth/login"}}">{{t .Lang "auth.login"}}</a>
+      {{if .RegistrationOpen}}<a class="btn btn-secondary btn-lg" href="{{path "/server/auth/register"}}">{{t .Lang "auth.register"}}</a>{{end}}
+    </div>
+    {{end}}
+  </header>
+
+  {{if .CreationError}}
+  <p class="alert alert-error" role="alert">{{t .Lang "pages.short_link_failed"}}</p>
+  {{end}}
+  {{if .CreatedShortCode}}
+  <ol class="result-list" aria-label="{{t .Lang "pages.short_url"}}">
+    <li class="result-item" role="status" aria-live="polite">
+      <span class="result-title">{{t .Lang "pages.short_url"}}</span>
+      <a class="long-string copy-value" href="{{path "/" .CreatedShortCode}}">{{path "/" .CreatedShortCode}}</a>
+      <button type="button" class="copy-btn" data-js-copy data-copy="{{path "/" .CreatedShortCode}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    </li>
+  </ol>
+  {{end}}
+</div>
+{{end}}

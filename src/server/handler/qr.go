@@ -8,6 +8,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -15,28 +17,33 @@ import (
 type QRHandler struct {
 	qrService  *service.QRService
 	urlService *service.URLService
+	config     *config.ServerConfig
 }
 
 // NewQRHandler creates a new QR handler
-func NewQRHandler(qrService *service.QRService, urlService *service.URLService) *QRHandler {
-	return &QRHandler{
+func NewQRHandler(qrService *service.QRService, urlService *service.URLService, configs ...*config.ServerConfig) *QRHandler {
+	handler := &QRHandler{
 		qrService:  qrService,
 		urlService: urlService,
 	}
+	if len(configs) > 0 {
+		handler.config = configs[0]
+	}
+	return handler
 }
 
 // GenerateQR handles GET /api/v1/qr/{code}
 func (h *QRHandler) GenerateQR(w http.ResponseWriter, r *http.Request) {
 	code := chi.URLParam(r, "code")
 	if code == "" {
-		respondError(w, http.StatusBadRequest, "Short code required")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "qr.short_code_required"))
 		return
 	}
 
 	// Get URL by code
 	url, err := h.urlService.GetURLByCode(r.Context(), code)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "URL not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "qr.url_not_found"))
 		return
 	}
 
@@ -78,16 +85,16 @@ func (h *QRHandler) GenerateQR(w http.ResponseWriter, r *http.Request) {
 		Style:  style,
 	}
 
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
+	baseURL := requestBaseURL(r, h.config)
+	if baseURL == "" {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "qr.public_url_unavailable"))
+		return
 	}
-	host := r.Host
-	fullURL := fmt.Sprintf("%s://%s/%s", scheme, host, code)
+	fullURL := fmt.Sprintf("%s/%s", baseURL, code)
 
 	data, contentType, err := h.qrService.GenerateQRCode(r.Context(), url.ID, fullURL, opts)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to generate QR code")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "qr.generation_failed"))
 		return
 	}
 

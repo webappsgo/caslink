@@ -1,0 +1,19 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.notifications.title"}}</h1></header>
+<section class="section-card" aria-labelledby="admin-notification-preferences-title">
+<h2 id="admin-notification-preferences-title">{{t .Lang "admin.notifications.preferences_title"}}</h2>
+<form method="post" action="{{path .BasePath "/" .Username "/notifications"}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <p>{{t .Lang "notifications.preferences.security_cannot_disable"}}: {{t .Lang "notifications.login_new_location"}}, {{t .Lang "notifications.password_changed"}}, {{t .Lang "notifications.2fa_enabled"}}, {{t .Lang "notifications.api_token_regenerated"}}</p>
+  {{if not .SMTPConfigured}}<p role="status">{{t .Lang "admin.notifications.smtp_unavailable"}}</p>{{end}}
+  <div class="table-wrapper"><table class="data-table">
+    <caption>{{t .Lang "admin.notifications.title"}}</caption>
+    <thead><tr><th scope="col">{{t .Lang "admin.notifications.category"}}</th><th scope="col">{{t .Lang "notifications.preferences.webui"}}</th><th scope="col">{{t .Lang "notifications.preferences.email"}}</th></tr></thead>
+    <tbody>
+      {{range .Rows}}<tr><th scope="row">{{t $.Lang .LabelKey}}</th><td><label class="check"><input type="checkbox" name="webui.{{.Key}}"{{if .WebUI}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t $.Lang "notifications.preferences.webui"}}</span></label></td><td><label class="check"><input type="checkbox" name="email.{{.Key}}"{{if .Email}} checked{{end}}{{if not $.SMTPConfigured}} disabled{{end}}><span class="check-box"></span><span class="check-label">{{t $.Lang "notifications.preferences.email"}}</span></label></td></tr>{{end}}
+    </tbody>
+  </table></div>
+  <div class="form-actions"><button class="btn btn-primary" type="submit">{{t .Lang "admin.notifications.save_settings"}}</button></div>
+</form>
+</section>
+{{end}}

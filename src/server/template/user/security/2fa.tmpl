@@ -1,0 +1,90 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/security"}}">{{t .Lang "pages.back_security"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.two_factor_authentication"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+
+  {{if .TOTPEnabled}}
+  <section class="section-card mb-4" aria-labelledby="totp-status-title">
+    <div class="cluster">
+      <div>
+        <h2 id="totp-status-title">{{t .Lang "pages.status"}} — TOTP</h2>
+        <p class="text-muted mt-1">
+          <span class="status status-ok">{{t .Lang "common.enabled"}}</span>
+          Your account is protected with an authenticator app.
+        </p>
+        {{if .RecoveryKeysRemaining}}
+        <p class="text-muted">{{.RecoveryKeysRemaining}} recovery keys remaining.</p>
+        {{end}}
+      </div>
+    </div>
+  </section>
+  <section class="section-card" aria-labelledby="disable-totp-title">
+    <h2 id="disable-totp-title">{{t .Lang "pages.disable_2fa"}}</h2>
+    <p class="text-muted">{{t .Lang "pages.disable_2fa_explain"}}</p>
+    <form method="POST" action="{{path "/users/security/2fa"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="disable">
+      <div class="form-group">
+        <label for="password">{{t .Lang "pages.confirm_password"}}</label>
+        <input class="input" type="password" id="password" name="password"
+               required autocomplete="current-password">
+      </div>
+      <button type="submit" class="btn btn-danger">{{t .Lang "pages.disable_2fa"}}</button>
+    </form>
+  </section>
+
+  {{else if .QRDataURL}}
+  <section class="section-card mb-4" aria-labelledby="scan-totp-title">
+    <h2 id="scan-totp-title">{{t .Lang "pages.step_scan"}}</h2>
+    <p class="text-muted mb-3">{{t .Lang "pages.scan_qr_help"}}</p>
+    <div class="text-center mb-3">
+      <img src="{{.QRDataURL}}" alt="{{t .Lang "pages.totp_setup_qr_alt"}}">
+    </div>
+    {{if .TOTPSecret}}
+    <div class="form-group">
+      <label class="text-muted">{{t .Lang "pages.manual_entry_key"}}</label>
+      <div class="cluster">
+        <code id="totp-secret" class="copy-value break-anywhere">{{.TOTPSecret}}</code>
+        <button type="button" class="btn btn-secondary btn-sm copy-btn" data-js-copy aria-controls="totp-secret" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+      </div>
+    </div>
+    {{end}}
+  </section>
+  <section class="section-card" aria-labelledby="verify-totp-title">
+    <h2 id="verify-totp-title">{{t .Lang "pages.step_verify"}}</h2>
+    <form method="POST" action="{{path "/users/security/2fa"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="verify">
+      <div class="form-group">
+        <label for="code">{{t .Lang "pages.six_digit_code"}}</label>
+        <input class="input" type="text" id="code" name="code"
+               required maxlength="6" pattern="[0-9]{6}"
+               placeholder="000000" autocomplete="one-time-code" autofocus>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.verify_enable"}}</button>
+      <a href="{{path "/users/security/2fa"}}" class="btn btn-secondary">{{t .Lang "pages.cancel"}}</a>
+    </form>
+  </section>
+
+  {{else}}
+  <section class="section-card" aria-labelledby="enable-totp-title">
+    <h2 id="enable-totp-title">{{t .Lang "pages.enable_two_factor"}}</h2>
+    <p class="text-muted mb-3">{{t .Lang "pages.totp_description"}}</p>
+    <h3 class="mb-2">{{t .Lang "pages.step_password"}}</h3>
+    <form method="POST" action="{{path "/users/security/2fa"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="enable">
+      <div class="form-group">
+        <label for="password">{{t .Lang "pages.current_password"}}</label>
+        <input class="input" type="password" id="password" name="password"
+               required autocomplete="current-password">
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.continue"}}</button>
+    </form>
+  </section>
+  {{end}}
+</div>
+{{end}}

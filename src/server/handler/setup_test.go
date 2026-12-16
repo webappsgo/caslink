@@ -2,11 +2,20 @@ package handler
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/binary"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
@@ -20,8 +29,18 @@ func newSetupTestHandler(t *testing.T) (*SetupHandler, *service.AuthService) {
 	st := newSchemaTestStore(t)
 	authService := service.NewAuthService(st)
 	cfg := config.DefaultConfig()
+	h := NewSetupHandler(authService, cfg, "1.2.3")
+	h.SetConfigDir(t.TempDir())
+	return h, authService
+}
 
-	return NewSetupHandler(authService, cfg, "1.2.3"), authService
+func setupFormToken(t *testing.T, h *SetupHandler) string {
+	t.Helper()
+	token, err := config.EnsureSetupToken(h.configDir, true)
+	if err != nil {
+		t.Fatalf("create setup token: %v", err)
+	}
+	return token
 }
 
 // ---- itoa ----
@@ -89,8 +108,8 @@ func TestValidatePasswordCustomMinLength(t *testing.T) {
 	h, _ := newSetupTestHandler(t)
 	h.cfg.Server.Security.Password.MinLength = 12
 
-	if msg := h.validatePassword("elevenchars!"); len(msg) == 0 {
-		// "elevenchars!" is 12 chars, should pass.
+	if msg := h.validatePassword("elevenchars!"); msg != "" {
+		t.Errorf("12-character password rejected under a 12-character policy: %q", msg)
 	}
 	if msg := h.validatePassword("short12char"); msg == "" {
 		t.Error("expected a min-length error for an 11-char password under a 12-char policy")
@@ -229,9 +248,269 @@ func TestSetupPageRenders(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "Create Admin Account") {
-		t.Error("expected the setup form to be rendered")
+	body := w.Body.String()
+	adminPath := h.cfg.Server.AdminPath
+	if adminPath == "" {
+		adminPath = "administration"
 	}
+	for _, want := range []string{"data-setup-wizard", `data-api-base="` + h.cfg.Server.APIBasePath() + `/server/` + adminPath + `/setup"`, `data-setup-step="6"`, `src="/static/js/app.js`, `aria-labelledby="setup-nojs-title"`, `<h2 id="setup-nojs-title">`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("setup wizard page is missing %q", want)
+		}
+	}
+}
+
+func TestSetupWizardUsesOnlyDeclaredAPITargetSuffixes(t *testing.T) {
+	script, err := os.ReadFile("../tmpl/static/js/app.js")
+	if err != nil {
+		t.Fatalf("read browser script: %v", err)
+	}
+	for _, suffix := range []string{"'/verify'", "'/account'", "'/token'", "'/config'", "'/security'", "'/services'", "'/complete'"} {
+		if !strings.Contains(string(script), suffix) {
+			t.Errorf("setup wizard does not target API suffix %s", suffix)
+		}
+	}
+}
+
+func TestGenerateSetupPasswordMeetsDefaultPolicy(t *testing.T) {
+	password, err := generateSetupPassword(0)
+	if err != nil {
+		t.Fatalf("generate setup password: %v", err)
+	}
+	if len(password) < 32 {
+		t.Fatalf("generated password length = %d, want at least 32", len(password))
+	}
+	for label, chars := range map[string]string{
+		"uppercase": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+		"lowercase": "abcdefghijklmnopqrstuvwxyz",
+		"digit":     "0123456789",
+		"symbol":    "!@#$%^&*()-_=+[]{}:,.?",
+	} {
+		if !strings.ContainsAny(password, chars) {
+			t.Errorf("generated password %q has no %s character", password, label)
+		}
+	}
+	longPassword, err := generateSetupPassword(48)
+	if err != nil {
+		t.Fatalf("generate password for configured minimum: %v", err)
+	}
+	if len(longPassword) < 48 {
+		t.Errorf("generated password length = %d, want at least configured minimum 48", len(longPassword))
+	}
+}
+
+func TestSetupNoJSCompletesOrderedWizard(t *testing.T) {
+	api, _, _, cfg, configDir := newSetupAPITestHandler(t)
+	setup, _ := newSetupTestHandler(t)
+	setup.cfg = cfg
+	setup.configDir = configDir
+	setup.SetSetupAPI(api)
+
+	setupToken, err := config.EnsureSetupToken(configDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(form url.Values, cookie *http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		if cookie != nil && form.Get("setup_token") == "" {
+			form.Set("setup_token", cookie.Value)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/server/admin/setup?nojs=1", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		setup.Setup(w, r)
+		return w
+	}
+
+	verified := post(url.Values{"step": {"verify"}, "setup_token": {setupToken}}, nil)
+	if verified.Code != http.StatusOK || !strings.Contains(verified.Body.String(), `id="setup-nojs-account-title"`) {
+		t.Fatalf("verify status = %d, want account page: %s", verified.Code, verified.Body.String())
+	}
+	for _, cookie := range verified.Result().Cookies() {
+		if cookie.Name == "setup_session" {
+			t.Fatalf("setup verification issued a forbidden session cookie: %+v", cookie)
+		}
+	}
+	session := &http.Cookie{Value: setupToken}
+	pageBody := verified.Body.String()
+	passwordPattern := regexp.MustCompile(`id="setup-nojs-password"[^>]*value="([^"]+)"`)
+	confirmPattern := regexp.MustCompile(`id="setup-nojs-confirm"[^>]*value="([^"]+)"`)
+	generatedPassword := passwordPattern.FindStringSubmatch(pageBody)
+	confirmedPassword := confirmPattern.FindStringSubmatch(pageBody)
+	if verified.Code != http.StatusOK || strings.Contains(pageBody, "<script") || len(generatedPassword) != 2 || len(confirmedPassword) != 2 || generatedPassword[1] == "" || generatedPassword[1] != confirmedPassword[1] {
+		start := strings.Index(pageBody, `id="setup-nojs-account-title"`)
+		if start < 0 {
+			start = 0
+		}
+		end := min(len(pageBody), start+1200)
+		t.Fatalf("no-JS account page must show matching generated password fields without scripts: status=%d password=%q confirmation=%q account_html=%q", verified.Code, generatedPassword, confirmedPassword, pageBody[start:end])
+	}
+
+	account := post(url.Values{"step": {"account"}, "username": {"steward"}, "email": {"steward@example.test"}, "password": {"strong-password-123"}, "password_confirm": {"strong-password-123"}}, session)
+	if account.Code != http.StatusOK || !strings.Contains(account.Body.String(), `id="setup-nojs-token-title"`) {
+		t.Fatalf("account step did not render the one-time token step: status=%d body=%s", account.Code, account.Body.String())
+	}
+	if !strings.Contains(account.Body.String(), "nojs_base") && strings.Contains(account.Body.String(), "<script") {
+		t.Fatal("no-JS setup page rendered a script element")
+	}
+	backupMismatch := post(url.Values{"step": {"security"}, "enable_2fa": {"false"}, "backup_encryption_password": {"first-password"}, "backup_encryption_password_confirm": {"different-password"}}, session)
+	if backupMismatch.Code != http.StatusOK || !strings.Contains(backupMismatch.Body.String(), "Passwords do not match") {
+		t.Fatalf("backup password mismatch was not rejected: status=%d body=%s", backupMismatch.Code, backupMismatch.Body.String())
+	}
+
+	tokenPage := post(url.Values{"step": {"token"}}, session)
+	if tokenPage.Code != http.StatusOK || !strings.Contains(tokenPage.Body.String(), `class="api-token"`) {
+		t.Fatalf("token step did not disclose generated token once: status=%d body=%s", tokenPage.Code, tokenPage.Body.String())
+	}
+	setup.setupAPI.mu.Lock()
+	firstToken := setup.setupAPI.state.token
+	setup.setupAPI.mu.Unlock()
+	tokenRejected := post(url.Values{"step": {"config"}}, session)
+	if tokenRejected.Code != http.StatusOK || !strings.Contains(tokenRejected.Body.String(), `name="token_ack"`) || !strings.Contains(tokenRejected.Body.String(), `class="api-token"`) {
+		t.Fatalf("missing token acknowledgment must disclose a replacement token with an acknowledgment form: status=%d body=%s", tokenRejected.Code, tokenRejected.Body.String())
+	}
+	setup.setupAPI.mu.Lock()
+	replacementToken := setup.setupAPI.state.token
+	setup.setupAPI.mu.Unlock()
+	if replacementToken == "" || replacementToken == firstToken || strings.Contains(tokenRejected.Body.String(), firstToken) {
+		t.Fatal("missing token acknowledgment reused or redisclosed the previous token")
+	}
+	acknowledged := post(url.Values{"step": {"config"}, "token_ack": {"1"}}, session)
+	if acknowledged.Code != http.StatusOK || !strings.Contains(acknowledged.Body.String(), `id="setup-nojs-security-title"`) {
+		t.Fatalf("token acknowledgment did not save config and render the next step: status=%d body=%s", acknowledged.Code, acknowledged.Body.String())
+	}
+	for _, step := range []struct {
+		name string
+		form url.Values
+		want int
+	}{
+		{"config", url.Values{"step": {"config"}, "token_ack": {"1"}, "app_name": {"Caslink Test"}, "domain": {"caslink.example.test"}, "mode": {"development"}}, http.StatusOK},
+		{"security", url.Values{"step": {"security"}, "enable_2fa": {"false"}}, http.StatusOK},
+		{"services", url.Values{"step": {"services"}, "https_enabled": {"false"}}, http.StatusOK},
+		{"complete", url.Values{"step": {"complete"}}, http.StatusOK},
+	} {
+		w := post(step.form, session)
+		if w.Code != step.want {
+			t.Fatalf("%s step status = %d, want %d: %s", step.name, w.Code, step.want, w.Body.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "setup_token.txt")); !os.IsNotExist(err) {
+		t.Fatalf("setup token remains after completion, stat err=%v", err)
+	}
+}
+
+func TestSetupNoJSTOTPRequiresVerifiedCodeAndRecoveryAcknowledgement(t *testing.T) {
+	adminHandler, auth, st := newAdminTestHandler(t)
+	cfg := config.DefaultConfig()
+	cfg.Server.AdminPath = "admin"
+	configDir := securityFeatureTempDir(t)
+	tokens := service.NewTokenService(st)
+	api := NewSetupAPIHandler(auth, tokens, cfg, configDir)
+	api.SetAdminHandler(adminHandler)
+	totpService := service.NewTOTPService(st, nil, 0)
+	adminHandler.SetAdminTOTPServices(totpService, nil)
+	setup := NewSetupHandler(auth, cfg, "1.2.3")
+	setup.SetConfigDir(configDir)
+	setup.SetSetupAPI(api)
+	setupToken, err := config.EnsureSetupToken(configDir, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(form url.Values, cookie *http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		if cookie != nil && form.Get("setup_token") == "" {
+			form.Set("setup_token", cookie.Value)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/server/admin/setup?nojs=1", strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		setup.Setup(w, r)
+		return w
+	}
+	verified := post(url.Values{"step": {"verify"}, "setup_token": {setupToken}}, nil)
+	if verified.Code != http.StatusOK {
+		t.Fatalf("verify = %d: %s", verified.Code, verified.Body.String())
+	}
+	for _, cookie := range verified.Result().Cookies() {
+		if cookie.Name == "setup_session" {
+			t.Fatalf("setup verification issued a forbidden session cookie: %+v", cookie)
+		}
+	}
+	session := &http.Cookie{Value: setupToken}
+	if w := post(url.Values{"step": {"account"}, "username": {"steward"}, "email": {"steward@example.test"}, "password": {"Strong-password-123!"}, "password_confirm": {"Strong-password-123!"}}, session); w.Code != http.StatusOK {
+		t.Fatalf("account = %d: %s", w.Code, w.Body.String())
+	}
+	if w := post(url.Values{"step": {"token"}}, session); w.Code != http.StatusOK {
+		t.Fatalf("token = %d: %s", w.Code, w.Body.String())
+	}
+	if w := post(url.Values{"step": {"config"}, "token_ack": {"1"}}, session); w.Code != http.StatusOK {
+		t.Fatalf("token acknowledgment = %d: %s", w.Code, w.Body.String())
+	}
+	if w := post(url.Values{"step": {"config"}, "token_ack": {"1"}, "app_name": {"Caslink"}, "domain": {"caslink.example.test"}, "mode": {"development"}}, session); w.Code != http.StatusOK {
+		t.Fatalf("config = %d: %s", w.Code, w.Body.String())
+	}
+	security := post(url.Values{"step": {"security"}, "enable_2fa": {"true"}, "current_password": {"Strong-password-123!"}}, session)
+	if security.Code != http.StatusOK || !strings.Contains(security.Body.String(), `name="setup_token"`) {
+		t.Fatalf("security step did not render TOTP setup action: status=%d body=%s", security.Code, security.Body.String())
+	}
+	if start := post(url.Values{"step": {"security"}, "stage": {"start_totp"}}, session); start.Code != http.StatusOK || !strings.Contains(start.Body.String(), `id="setup-nojs-totp-code"`) {
+		t.Fatalf("TOTP setup did not render code verification: status=%d body=%s", start.Code, start.Body.String())
+	}
+	api.mu.Lock()
+	state := api.state
+	api.mu.Unlock()
+	if state == nil {
+		t.Fatal("verified setup session was lost")
+	}
+	secret, err := totpService.GetPendingTOTPFor("admin", state.adminID)
+	if err != nil {
+		t.Fatalf("read pending TOTP secret: %v", err)
+	}
+	code, err := setupTOTPCode(secret, time.Now())
+	if err != nil {
+		t.Fatalf("generate verification code: %v", err)
+	}
+	recovery := post(url.Values{"step": {"security"}, "stage": {"verify_totp"}, "code": {code}}, session)
+	if recovery.Code != http.StatusOK || !strings.Contains(recovery.Body.String(), `/setup/totp/recovery-keys/ack`) || len(state.totpRecoveryKeys) == 0 {
+		t.Fatalf("TOTP verification did not show recovery keys: status=%d body=%s", recovery.Code, recovery.Body.String())
+	}
+	unacknowledged := post(url.Values{"step": {"security"}, "stage": {"confirm_recovery"}}, session)
+	if unacknowledged.Code != http.StatusOK || !strings.Contains(unacknowledged.Body.String(), "recovery") {
+		t.Fatalf("missing recovery-key acknowledgment did not keep the recovery step: status=%d body=%s", unacknowledged.Code, unacknowledged.Body.String())
+	}
+	if state.totpAcknowledgementID == "" {
+		t.Fatal("TOTP verification did not create an acknowledgement ID")
+	}
+	confirmed := post(url.Values{"step": {"security"}, "stage": {"confirm_recovery"}, "recovery_keys_saved": {"true"}, "acknowledgement_id": {state.totpAcknowledgementID}}, session)
+	if confirmed.Code != http.StatusOK || !strings.Contains(confirmed.Body.String(), `id="setup-nojs-services-title"`) {
+		t.Fatalf("recovery confirmation = %d: %s", confirmed.Code, confirmed.Body.String())
+	}
+	if w := post(url.Values{"step": {"services"}, "https_enabled": {"false"}}, session); w.Code != http.StatusOK {
+		t.Fatalf("services = %d: %s", w.Code, w.Body.String())
+	}
+	if w := post(url.Values{"step": {"complete"}}, session); w.Code != http.StatusOK {
+		t.Fatalf("complete = %d: %s", w.Code, w.Body.String())
+	}
+	admin, err := auth.GetAdminByID(t.Context(), state.adminID)
+	if err != nil || !admin.TOTPEnabled {
+		t.Fatalf("primary admin TOTP state = %#v, err=%v; want enabled", admin, err)
+	}
+}
+
+func setupTOTPCode(secret string, timestamp time.Time) (string, error) {
+	key, err := base32.StdEncoding.DecodeString(secret)
+	if err != nil {
+		return "", err
+	}
+	var counter [8]byte
+	binary.BigEndian.PutUint64(counter[:], uint64(timestamp.Unix()/30))
+	mac := hmac.New(sha1.New, key)
+	_, _ = mac.Write(counter[:])
+	digest := mac.Sum(nil)
+	offset := digest[len(digest)-1] & 0x0f
+	code := binary.BigEndian.Uint32(digest[offset:offset+4]) & 0x7fffffff
+	return fmt.Sprintf("%06d", code%1000000), nil
 }
 
 // ---- Setup (POST) ----
@@ -257,7 +536,7 @@ func TestSetupInvalidFormData(t *testing.T) {
 func TestSetupMissingFields(t *testing.T) {
 	h, _ := newSetupTestHandler(t)
 
-	form := url.Values{"username": {"admin"}}
+	form := url.Values{"username": {"steward"}, "setup_token": {setupFormToken(t, h)}}
 	r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -273,9 +552,10 @@ func TestSetupUsernameTooShort(t *testing.T) {
 
 	form := url.Values{
 		"username":         {"ab"},
-		"email":            {"admin@example.com"},
+		"email":            {"admin@caslink.test"},
 		"password":         {"longenoughpw"},
 		"confirm_password": {"longenoughpw"},
+		"setup_token":      {setupFormToken(t, h)},
 	}
 	r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -291,10 +571,11 @@ func TestSetupPasswordFailsPolicy(t *testing.T) {
 	h, _ := newSetupTestHandler(t)
 
 	form := url.Values{
-		"username":         {"admin"},
-		"email":            {"admin@example.com"},
+		"username":         {"steward"},
+		"email":            {"admin@caslink.test"},
 		"password":         {"short"},
 		"confirm_password": {"short"},
+		"setup_token":      {setupFormToken(t, h)},
 	}
 	r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -310,10 +591,11 @@ func TestSetupPasswordMismatch(t *testing.T) {
 	h, _ := newSetupTestHandler(t)
 
 	form := url.Values{
-		"username":         {"admin"},
-		"email":            {"admin@example.com"},
+		"username":         {"steward"},
+		"email":            {"admin@caslink.test"},
 		"password":         {"longenoughpw"},
 		"confirm_password": {"different-password"},
+		"setup_token":      {setupFormToken(t, h)},
 	}
 	r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -325,52 +607,51 @@ func TestSetupPasswordMismatch(t *testing.T) {
 	}
 }
 
-func TestSetupSuccessCreatesAdminAndRendersComplete(t *testing.T) {
+func TestSetupSuccessCreatesAdminAndRedirectsToLogin(t *testing.T) {
 	h, authService := newSetupTestHandler(t)
 
 	form := url.Values{
-		"username":         {"admin"},
-		"email":            {"admin@example.com"},
+		"username":         {"steward"},
+		"email":            {"admin@caslink.test"},
 		"password":         {"longenoughpw"},
 		"confirm_password": {"longenoughpw"},
+		"setup_token":      {setupFormToken(t, h)},
 	}
 	r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	h.Setup(w, r)
 
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "Setup Complete") {
-		t.Error("expected the setup-complete page to be rendered")
-	}
-	if !strings.Contains(w.Body.String(), "admin") {
-		t.Error("expected the created username to appear on the completion page")
+	if got := w.Header().Get("Location"); got != "/server/auth/login" {
+		t.Errorf("expected redirect to admin login, got %q", got)
 	}
 
 	// Verify a real admin account was created and can authenticate.
-	admin, err := authService.AuthenticateAdmin(context.Background(), "admin", "longenoughpw")
+	admin, err := authService.AuthenticateAdmin(context.Background(), "steward", "longenoughpw")
 	if err != nil {
 		t.Fatalf("expected the created admin to authenticate, got error: %v", err)
 	}
-	if admin.Username != "admin" {
-		t.Errorf("expected username %q, got %q", "admin", admin.Username)
+	if admin.Username != "steward" {
+		t.Errorf("expected username %q, got %q", "steward", admin.Username)
 	}
 }
 
 func TestSetupDuplicateUsernameFails(t *testing.T) {
 	h, authService := newSetupTestHandler(t)
 
-	if err := authService.CreatePrimaryAdmin(context.Background(), "admin", "longenoughpw", "admin@example.com"); err != nil {
+	if err := authService.CreatePrimaryAdmin(context.Background(), "steward", "longenoughpw", "admin@caslink.test"); err != nil {
 		t.Fatalf("seed CreatePrimaryAdmin failed: %v", err)
 	}
 
 	form := url.Values{
-		"username":         {"admin"},
-		"email":            {"admin2@example.com"},
+		"username":         {"steward"},
+		"email":            {"admin2@caslink.test"},
 		"password":         {"longenoughpw"},
 		"confirm_password": {"longenoughpw"},
+		"setup_token":      {setupFormToken(t, h)},
 	}
 	r := httptest.NewRequest(http.MethodPost, "/setup", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")

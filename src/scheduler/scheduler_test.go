@@ -2,19 +2,24 @@ package scheduler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
+	"github.com/webappsgo/caslink/src/updater"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,41 +28,43 @@ import (
 // addTasks() registers the full built-in task set from AI.md PART 19.
 func testConfig() config.SchedulerConfig {
 	return config.SchedulerConfig{
-		Timezone:                  "UTC",
-		CatchUpWindow:             "1h",
-		MaxRetries:                3,
-		RetryDelay:                "5m",
-		SessionCleanupCron:        "@every 15m",
-		SessionCleanupEnabled:     true,
-		TokenCleanupCron:          "@every 15m",
-		TokenCleanupEnabled:       true,
-		ExpireURLsCron:            "30 2 * * *",
-		ExpireURLsEnabled:         true,
-		LogRotationCron:           "0 0 * * *",
-		LogRotationEnabled:        true,
-		BackupCron:                "0 2 * * *",
-		BackupEnabled:             true,
-		BackupHourlyCron:          "@hourly",
-		BackupHourlyEnabled:       false,
-		SSLRenewalCron:            "0 3 * * *",
-		SSLRenewalEnabled:         true,
-		GeoIPUpdateCron:           "0 3 * * 0",
-		GeoIPUpdateEnabled:        true,
-		BlocklistUpdateCron:       "0 4 * * *",
-		BlocklistUpdateEnabled:    true,
-		CVEUpdateCron:             "0 5 * * *",
-		CVEUpdateEnabled:          true,
-		UpdateCheckCron:           "0 6 * * *",
-		UpdateCheckEnabled:        true,
-		UpdateBranch:              "stable",
-		HealthcheckCron:           "@every 5m",
-		HealthcheckEnabled:        true,
-		TorHealthCron:             "@every 10m",
-		TorHealthEnabled:          true,
-		ClusterHeartbeatCron:      "@every 30s",
-		ClusterHeartbeatEnabled:   true,
-		DomainVerificationCron:    "@every 30m",
-		DomainVerificationEnabled: true,
+		Timezone:                      "UTC",
+		CatchUpWindow:                 "1h",
+		MaxRetries:                    3,
+		RetryDelay:                    "5m",
+		SessionCleanupCron:            "@every 15m",
+		SessionCleanupEnabled:         true,
+		TokenCleanupCron:              "@every 15m",
+		TokenCleanupEnabled:           true,
+		ExpireURLsCron:                "30 2 * * *",
+		ExpireURLsEnabled:             true,
+		LogRotationCron:               "0 0 * * *",
+		LogRotationEnabled:            true,
+		BackupCron:                    "0 2 * * *",
+		BackupEnabled:                 true,
+		BackupHourlyCron:              "@hourly",
+		BackupHourlyEnabled:           false,
+		SSLRenewalCron:                "0 3 * * *",
+		SSLRenewalEnabled:             true,
+		GeoIPUpdateCron:               "0 3 * * 0",
+		GeoIPUpdateEnabled:            true,
+		BlocklistUpdateCron:           "0 4 * * *",
+		BlocklistUpdateEnabled:        true,
+		CVEUpdateCron:                 "0 5 * * *",
+		CVEUpdateEnabled:              true,
+		UpdateCheckCron:               "0 6 * * *",
+		UpdateCheckEnabled:            true,
+		UpdateBranch:                  "stable",
+		HealthcheckCron:               "@every 5m",
+		HealthcheckEnabled:            true,
+		TorHealthCron:                 "@every 10m",
+		TorHealthEnabled:              true,
+		ClusterHeartbeatCron:          "@every 30s",
+		ClusterHeartbeatEnabled:       true,
+		DomainVerificationCron:        "@every 30m",
+		DomainVerificationEnabled:     true,
+		CustomDomainSSLRenewalCron:    "0 4 * * *",
+		CustomDomainSSLRenewalEnabled: true,
 	}
 }
 
@@ -87,6 +94,57 @@ func newTestScheduler(t *testing.T) *Scheduler {
 	return New(st, "", "", "", "", "1.0.0", nil, config.SecurityConfig{}, false, config.BackupRetentionConfig{}, testConfig())
 }
 
+func TestMissingNVDDataQueuesInitialUpdateAtStartup(t *testing.T) {
+	s := newTestScheduler(t)
+	s.dataDir = t.TempDir()
+	s.SetDataConfig(config.DefaultConfig().Data)
+	s.addTasks()
+
+	var cveTask *task
+	for _, candidate := range s.tasks {
+		if candidate.id == "cve_update" {
+			cveTask = candidate
+			break
+		}
+	}
+	if cveTask == nil {
+		t.Fatal("cve_update task was not registered")
+	}
+
+	now := time.Now().UTC()
+	s.loadOrInitTaskState(cveTask, now)
+	if cveTask.nextRun.After(now) {
+		t.Fatalf("first CVE update scheduled for %s, want immediate startup run at or before %s", cveTask.nextRun, now)
+	}
+	var persisted int64
+	if err := s.store.ServerDB.QueryRow(`SELECT next_run FROM scheduler_tasks WHERE id='cve_update'`).Scan(&persisted); err != nil {
+		t.Fatalf("read persisted CVE task time: %v", err)
+	}
+	if time.Unix(persisted, 0).After(now) {
+		t.Fatalf("persisted first CVE update scheduled for %s, want immediate startup run", time.Unix(persisted, 0))
+	}
+}
+
+func TestPersistScheduledUpdateCheck(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	if err := persistScheduledUpdateCheck(ctx, st, "beta", "20261201060000-beta", nil); err != nil {
+		t.Fatalf("persist current release: %v", err)
+	}
+	if err := persistScheduledUpdateCheck(ctx, st, "beta", "20261201060000-beta", &updater.Release{TagName: "20261202120000-beta"}); err != nil {
+		t.Fatalf("persist available release: %v", err)
+	}
+	var channel, current, latest string
+	var available bool
+	var checkedAt int64
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT channel,current_version,latest_version,available,checked_at FROM update_check_state WHERE id='server'`).Scan(&channel, &current, &latest, &available, &checkedAt); err != nil {
+		t.Fatalf("read persisted update result: %v", err)
+	}
+	if channel != "beta" || current != "20261201060000-beta" || latest != "20261202120000-beta" || !available || checkedAt <= 0 {
+		t.Fatalf("persisted update check = %q %q %q %t %d", channel, current, latest, available, checkedAt)
+	}
+}
+
 func TestNewFallsBackToUTCAndDefaultCatchUpWindow(t *testing.T) {
 	st := newTestStore(t)
 	s := New(st, "", "", "", "", "1.0.0", nil, config.SecurityConfig{}, false, config.BackupRetentionConfig{}, config.SchedulerConfig{
@@ -101,24 +159,53 @@ func TestNewFallsBackToUTCAndDefaultCatchUpWindow(t *testing.T) {
 	}
 }
 
+func TestIPBlockCleanupTaskMarksExpiredBlocksReleased(t *testing.T) {
+	s := newTestScheduler(t)
+	now := time.Now().UTC()
+	if _, err := s.store.UsersDB.Exec(`INSERT INTO security_ip_blocks(ip,cidr,type,reason,blocked_at,expires_at,offense_count,auto_blocked) VALUES(?,'','temporary','test',?,?,0,1)`, "203.0.113.90", now.Add(-time.Hour).Unix(), now.Add(-time.Minute).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanupExpiredIPBlocks(context.Background()); err != nil {
+		t.Fatalf("cleanupExpiredIPBlocks: %v", err)
+	}
+	var released sql.NullInt64
+	if err := s.store.UsersDB.QueryRow(`SELECT released_at FROM security_ip_blocks WHERE ip=?`, "203.0.113.90").Scan(&released); err != nil {
+		t.Fatal(err)
+	}
+	if !released.Valid || released.Int64 != now.Add(-time.Minute).Unix() {
+		t.Fatalf("released_at = %+v, want expiry timestamp %d", released, now.Add(-time.Minute).Unix())
+	}
+}
+
 func TestAddTasksRegistersAllBuiltinTasks(t *testing.T) {
 	s := newTestScheduler(t)
 	s.addTasks()
 
-	// AI.md PART 19 "Built-in Tasks (Required)" plus the PART 36 custom-domain
-	// verification maintenance task — 15 tasks total.
-	if len(s.tasks) != 15 {
-		t.Fatalf("len(tasks) = %d, want 15", len(s.tasks))
+	// AI.md PART 19 built-ins, PART 35/36 retention tasks, and optional
+	// Standalone tasks include federation, billing, privacy and public-IP hooks;
+	// cluster-only tasks are registered only with a shared remote database.
+	if len(s.tasks) != 35 {
+		t.Fatalf("len(tasks) = %d, want 35", len(s.tasks))
 	}
 
 	critical := map[string]bool{
-		"session_cleanup":   true,
-		"token_cleanup":     true,
-		"log_rotation":      true,
-		"healthcheck_self":  true,
-		"tor_health":        true,
-		"cluster_heartbeat": true,
-		"ssl_renewal":       true,
+		"session_cleanup":                true,
+		"token_cleanup":                  true,
+		"log_rotation":                   true,
+		"healthcheck_self":               true,
+		"health_probe":                   true,
+		"database_check":                 true,
+		"tor_health":                     true,
+		"ssl_renewal":                    true,
+		"security_cleanup":               true,
+		"cookie_key_rotation":            true,
+		"ip_block_cleanup":               true,
+		"privacy_request_cleanup":        true,
+		"organization_retention_cleanup": true,
+		"privacy_request_worker":         true,
+		"public_ip_refresh":              true,
+		"csrf_secret_rotation":           true,
+		"custom_domain_ssl_renewal":      true,
 	}
 	byID := map[string]*task{}
 	for _, tk := range s.tasks {
@@ -129,12 +216,38 @@ func TestAddTasksRegistersAllBuiltinTasks(t *testing.T) {
 			t.Errorf("critical task %q was not registered", id)
 		}
 	}
+	if task := byID["cookie_key_rotation"]; task.taskType != "global" || task.schedule != "20 3 * * *" || !task.enabled {
+		t.Fatalf("cookie_key_rotation = type %q schedule %q enabled %t, want global at 20 3 daily and enabled", task.taskType, task.schedule, task.enabled)
+	}
+	if databaseCheck := byID["database_check"]; databaseCheck != nil {
+		if databaseCheck.schedule != "@every 1m" || databaseCheck.taskType != "local" || !databaseCheck.enabled {
+			t.Errorf("database_check = schedule %q, type %q, enabled %t; want @every 1m, local, enabled", databaseCheck.schedule, databaseCheck.taskType, databaseCheck.enabled)
+		}
+	}
+	for _, id := range []string{"cluster_heartbeat", "cluster_prune"} {
+		if _, ok := byID[id]; ok {
+			t.Errorf("cluster-only task %q registered in standalone mode", id)
+		}
+	}
 
 	// Global vs local classification per "Cluster Mode Task Distribution".
 	wantGlobal := map[string]bool{
 		"backup_daily": true, "backup_hourly": true, "ssl_renewal": true,
 		"geoip_update": true, "blocklist_update": true, "cve_update": true,
-		"update_check": true, "domain_verification": true,
+		"update_check": true, "domain_verification": true, "custom_domain_ssl_renewal": true,
+		"public_ip_refresh":              true,
+		"keyserver_retry":                true,
+		"privacy_request_cleanup":        true,
+		"organization_retention_cleanup": true,
+		"privacy_request_worker":         true,
+		"federation_sync":                true, "billing_reconciliation": true, "billing_renewals": true,
+		"billing_webhook_retry":   true,
+		"billing_provider_health": true, "billing_usage_hourly": true,
+		"billing_manual_renewal_notices": true, "billing_subscription_notices": true,
+		"billing_usage_periods": true,
+		"csrf_secret_rotation":  true,
+		"security_cleanup":      true,
+		"cookie_key_rotation":   true,
 	}
 	for id, tk := range byID {
 		if wantGlobal[id] && tk.taskType != "global" {
@@ -144,6 +257,212 @@ func TestAddTasksRegistersAllBuiltinTasks(t *testing.T) {
 			t.Errorf("task %q taskType = %q, want local", id, tk.taskType)
 		}
 	}
+}
+
+func TestSAMLRotationTaskIsGlobalDailyAndNonSkippable(t *testing.T) {
+	s := newTestScheduler(t)
+	s.SetSAMLRotation(func(context.Context) error { return nil })
+	s.addTasks()
+
+	var rotation *task
+	for _, scheduled := range s.tasks {
+		if scheduled.id == "saml_cert_rotation" {
+			rotation = scheduled
+			break
+		}
+	}
+	if rotation == nil {
+		t.Fatal("saml_cert_rotation task was not registered")
+	}
+	if rotation.taskType != "global" || rotation.schedule != "30 3 * * *" || !rotation.enabled {
+		t.Fatalf("SAML rotation task = type %q schedule %q enabled %t; want global daily at 03:30 and enabled", rotation.taskType, rotation.schedule, rotation.enabled)
+	}
+	if !nonSkippableTasks[rotation.id] {
+		t.Fatal("SAML rotation task can be disabled")
+	}
+}
+
+func TestClusterTasksRegisterOnlyWithSharedDatabase(t *testing.T) {
+	s := newTestScheduler(t)
+	cache := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	t.Cleanup(func() { _ = cache.Close() })
+	clusterStore := store.NewTestClusterStoreFromStore(s.store, "postgres", "redis", cache)
+	s.store = clusterStore
+	s.clusterService = service.NewClusterService(clusterStore)
+	s.cfg.Tasks = config.SchedulerTasksConfig{}
+	s.cfg.Tasks["cluster_prune"] = config.SchedulerTaskConfig{Schedule: "@every 10m", Enabled: false}
+	s.addTasks()
+	byID := make(map[string]*task, len(s.tasks))
+	for _, task := range s.tasks {
+		byID[task.id] = task
+	}
+	for id, schedule := range map[string]string{"cluster_heartbeat": "@every 30s", "cluster_prune": "@every 1m"} {
+		task, ok := byID[id]
+		if !ok {
+			t.Fatalf("cluster task %q was not registered", id)
+		}
+		if task.schedule != schedule || !task.enabled {
+			t.Errorf("cluster task %q = schedule %q enabled %t", id, task.schedule, task.enabled)
+		}
+	}
+	if byID["cluster_prune"].taskType != "global" {
+		t.Errorf("cluster_prune type = %q, want global", byID["cluster_prune"].taskType)
+	}
+}
+
+func TestPrivacyRequestCleanupTaskUsesScheduledHandler(t *testing.T) {
+	s := newTestScheduler(t)
+	var calls atomic.Int32
+	s.SetPrivacyRequestCleanup(func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	s.addTasks()
+	for _, task := range s.tasks {
+		if task.id != "privacy_request_cleanup" {
+			continue
+		}
+		if task.schedule != "45 3 * * *" || task.taskType != "global" || !task.enabled {
+			t.Fatalf("privacy cleanup task = schedule %q, type %q, enabled %t", task.schedule, task.taskType, task.enabled)
+		}
+		if err := task.fn(context.Background()); err != nil {
+			t.Fatalf("privacy cleanup task: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("cleanup handler called %d times, want 1", calls.Load())
+		}
+		return
+	}
+	t.Fatal("privacy_request_cleanup task not registered")
+}
+
+func TestHealthProbeTaskRefreshesCachedHealth(t *testing.T) {
+	s := newTestScheduler(t)
+	var calls atomic.Int32
+	s.SetHealthProbe(func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	s.addTasks()
+	for _, task := range s.tasks {
+		if task.id != "health_probe" {
+			continue
+		}
+		if task.schedule != "@every 30s" || task.taskType != "local" || !task.enabled {
+			t.Fatalf("health probe task = schedule %q, type %q, enabled %t", task.schedule, task.taskType, task.enabled)
+		}
+		if err := task.fn(context.Background()); err != nil {
+			t.Fatalf("health probe task: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("health probe called %d times, want 1", calls.Load())
+		}
+		return
+	}
+	t.Fatal("health_probe task not registered")
+}
+
+func TestDatabaseCheckTaskProbesAndReportsHandleFailures(t *testing.T) {
+	s := newTestScheduler(t)
+	s.addTasks()
+	for _, scheduled := range s.tasks {
+		if scheduled.id != "database_check" {
+			continue
+		}
+		if err := scheduled.fn(context.Background()); err != nil {
+			t.Fatalf("database_check on healthy store: %v", err)
+		}
+		if err := s.store.ServerDB.Close(); err != nil {
+			t.Fatalf("close database handle: %v", err)
+		}
+		if err := scheduled.fn(context.Background()); err == nil {
+			t.Fatal("database_check succeeded after its handle was closed")
+		}
+		return
+	}
+	t.Fatal("database_check task not registered")
+}
+
+func TestCookieKeyRotationTaskRotatesSigningKey(t *testing.T) {
+	s := newTestScheduler(t)
+	s.addTasks()
+	ctx := context.Background()
+	if err := s.store.EnsureGeneratedAppSecrets(ctx); err != nil {
+		t.Fatal(err)
+	}
+	initial, _, err := s.store.CookieSigningSecrets(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.store.ServerDB.ExecContext(ctx, `UPDATE app_secrets SET updated_at=? WHERE name='cookie_signing_key'`, time.Now().UTC().Add(-91*24*time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	var rotate *task
+	for _, candidate := range s.tasks {
+		if candidate.id == "cookie_key_rotation" {
+			rotate = candidate
+			break
+		}
+	}
+	if rotate == nil {
+		t.Fatal("cookie_key_rotation task not registered")
+	}
+	if err := rotate.fn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	current, previous, err := s.store.CookieSigningSecrets(ctx)
+	if err != nil || len(previous) != len(initial) || string(current) == string(initial) {
+		t.Fatalf("security cleanup cookie key rotation currentChanged=%v previousRetained=%v err=%v", string(current) != string(initial), len(previous) == len(initial), err)
+	}
+}
+
+func TestPrivacyRequestWorkerTaskUsesScheduledHandler(t *testing.T) {
+	s := newTestScheduler(t)
+	var calls atomic.Int32
+	s.SetPrivacyRequestWorker(func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	s.addTasks()
+	for _, task := range s.tasks {
+		if task.id != "privacy_request_worker" {
+			continue
+		}
+		if task.schedule != "@every 1m" || task.taskType != "global" || !task.enabled || task.maxRetryDelay != 24*time.Hour {
+			t.Fatalf("privacy worker task = schedule %q, type %q, enabled %t, max retry delay %s", task.schedule, task.taskType, task.enabled, task.maxRetryDelay)
+		}
+		if err := task.fn(context.Background()); err != nil {
+			t.Fatalf("privacy worker task: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("worker handler called %d times, want 1", calls.Load())
+		}
+		return
+	}
+	t.Fatal("privacy_request_worker task not registered")
+}
+
+func TestTaskConfigControlsRetryTimeoutAndSchedule(t *testing.T) {
+	s := newTestScheduler(t)
+	s.cfg.Tasks = config.DefaultConfig().Server.Scheduler.Tasks
+	s.cfg.Tasks["blocklist_update"] = config.SchedulerTaskConfig{
+		Schedule:    "@every 7m",
+		Enabled:     true,
+		RetryOnFail: true,
+		RetryDelay:  "1h",
+		Timeout:     "2h",
+	}
+	s.addTasks()
+	for _, task := range s.tasks {
+		if task.id != "blocklist_update" {
+			continue
+		}
+		if task.schedule != "@every 7m" || !task.enabled || task.maxRetries != 3 || task.retryDelay != time.Hour || task.timeout != 2*time.Hour {
+			t.Fatalf("configured task = schedule %q enabled %t retries %d delay %s timeout %s", task.schedule, task.enabled, task.maxRetries, task.retryDelay, task.timeout)
+		}
+		return
+	}
+	t.Fatal("blocklist_update task not registered")
 }
 
 func TestVerifyDomainsNoopWhenServiceUnset(t *testing.T) {
@@ -165,7 +484,7 @@ func TestVerifyDomainsCleansExpiredPending(t *testing.T) {
 	old := time.Now().Add(-2 * time.Hour)
 	if _, err := st.UsersDB.ExecContext(ctx,
 		`INSERT INTO custom_domains (owner_type, owner_id, domain, verification_status, verification_token, status, created_at, updated_at)
-		 VALUES ('user', 1, 'stale.example', 'pending', 'tok', 'pending', ?, ?)`,
+		 VALUES ('user', 1, 'stale.invalid', 'pending', 'tok', 'pending', ?, ?)`,
 		old, old,
 	); err != nil {
 		t.Fatalf("insert stale domain: %v", err)
@@ -176,7 +495,7 @@ func TestVerifyDomainsCleansExpiredPending(t *testing.T) {
 	}
 
 	var n int
-	if err := st.UsersDB.QueryRow("SELECT COUNT(*) FROM custom_domains WHERE domain = 'stale.example'").Scan(&n); err != nil {
+	if err := st.UsersDB.QueryRow("SELECT COUNT(*) FROM custom_domains WHERE domain = 'stale.invalid'").Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
 	if n != 0 {
@@ -184,9 +503,9 @@ func TestVerifyDomainsCleansExpiredPending(t *testing.T) {
 	}
 }
 
-func TestAddTasksSkipsInvalidScheduleZeroTasksRegistered(t *testing.T) {
-	// Boundary: every task has an invalid cron schedule, so addTasks must
-	// register zero tasks rather than error out or panic.
+func TestAddTasksKeepsCriticalTasksWithInvalidConfiguredSchedules(t *testing.T) {
+	// Critical tasks remain registered with their default schedules when
+	// configured schedules are invalid; invalid optional tasks are skipped.
 	s := newTestScheduler(t)
 	cfg := testConfig()
 	cfg.SessionCleanupCron = "garbage"
@@ -207,8 +526,19 @@ func TestAddTasksSkipsInvalidScheduleZeroTasksRegistered(t *testing.T) {
 	s.cfg = cfg
 
 	s.addTasks()
-	if len(s.tasks) != 0 {
-		t.Fatalf("len(tasks) = %d, want 0 when every schedule is invalid", len(s.tasks))
+	got := make(map[string]bool, len(s.tasks))
+	for _, task := range s.tasks {
+		got[task.id] = true
+	}
+	for _, id := range []string{"session_cleanup", "token_cleanup", "security_cleanup", "ip_block_cleanup", "log_rotation", "ssl_renewal", "healthcheck_self", "health_probe", "database_check", "tor_health", "custom_domain_ssl_renewal"} {
+		if !got[id] {
+			t.Errorf("critical task %q was skipped", id)
+		}
+	}
+	for _, id := range []string{"expire_urls", "backup_daily", "geoip_update", "blocklist_update", "cve_update", "update_check", "domain_verification"} {
+		if got[id] {
+			t.Errorf("optional task %q was registered with an invalid schedule", id)
+		}
 	}
 }
 
@@ -588,13 +918,13 @@ func TestAcquireLockFailsWhenHeldByAnotherLiveNode(t *testing.T) {
 }
 
 func TestAcquireLockReclaimsStaleLockAfterCrash(t *testing.T) {
-	// Crash-recovery: a lock older than the 5-minute timeout must be
-	// reclaimable by another node per AI.md PART 19 "Task Locking".
+	// The default 1-hour task timeout yields a 2-hour lease; a task without
+	// explicit configuration still uses the 10-minute minimum lease.
 	s := newTestScheduler(t)
 	tk := newRegisteredTask(t, s, "lock-task3", "global", "0 3 * * *", func(context.Context) error { return nil })
 	s.loadOrInitTaskState(tk, time.Now())
 
-	staleAt := time.Now().Add(-6 * time.Minute).Unix()
+	staleAt := time.Now().Add(-11 * time.Minute).Unix()
 	_, err := s.store.ServerDB.Exec(`UPDATE scheduler_tasks SET locked_by=?, locked_at=? WHERE id=?`,
 		"dead-node", staleAt, tk.id)
 	if err != nil {
@@ -602,7 +932,7 @@ func TestAcquireLockReclaimsStaleLockAfterCrash(t *testing.T) {
 	}
 
 	if !s.acquireLock(tk) {
-		t.Fatal("acquireLock() = false, want true — a >5m-old lock must be reclaimable")
+		t.Fatal("acquireLock() = false, want true — a lock older than the minimum lease must be reclaimable")
 	}
 	var lockedBy string
 	if err := s.store.ServerDB.QueryRow(`SELECT locked_by FROM scheduler_tasks WHERE id=?`, tk.id).Scan(&lockedBy); err != nil {
@@ -682,8 +1012,10 @@ func TestConcurrentGlobalTaskLockOnlyOneNodeWins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseCronSchedule: %v", err)
 	}
-	nodeA.store.ServerDB.Exec(`INSERT INTO scheduler_tasks (id, name, task_type, enabled, schedule, next_run, run_count, fail_count) VALUES (?,?,?,?,?,?,0,0)`,
-		"shared-global-task", "Shared", "global", 1, "0 3 * * *", time.Now().Unix())
+	if _, err := nodeA.store.ServerDB.Exec(`INSERT INTO scheduler_tasks (id, name, task_type, enabled, schedule, next_run, run_count, fail_count) VALUES (?,?,?,?,?,?,0,0)`,
+		"shared-global-task", "Shared", "global", 1, "0 3 * * *", time.Now().Unix()); err != nil {
+		t.Fatalf("insert shared scheduler task: %v", err)
+	}
 
 	tkA := &task{id: "shared-global-task", name: "Shared", taskType: "global", schedule: "0 3 * * *", cron: cs, enabled: true, fn: func(context.Context) error { return nil }}
 	tkB := &task{id: "shared-global-task", name: "Shared", taskType: "global", schedule: "0 3 * * *", cron: cs, enabled: true, fn: func(context.Context) error { return nil }}
@@ -773,16 +1105,16 @@ func TestExpireURLsRemovesOnlyExpired(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	if _, err := s.store.ServerDB.ExecContext(ctx,
-		`INSERT INTO urls (short_code, long_url, expires_at) VALUES ('exp','https://a.example',?)`, now.Add(-time.Hour)); err != nil {
+	if _, err := s.store.UsersDB.ExecContext(ctx,
+		`INSERT INTO urls (short_code, long_url, expires_at) VALUES ('exp','https://a.invalid',?)`, now.Add(-time.Hour)); err != nil {
 		t.Fatalf("seed expired url: %v", err)
 	}
-	if _, err := s.store.ServerDB.ExecContext(ctx,
-		`INSERT INTO urls (short_code, long_url, expires_at) VALUES ('ok','https://b.example',?)`, now.Add(time.Hour)); err != nil {
+	if _, err := s.store.UsersDB.ExecContext(ctx,
+		`INSERT INTO urls (short_code, long_url, expires_at) VALUES ('ok','https://b.invalid',?)`, now.Add(time.Hour)); err != nil {
 		t.Fatalf("seed valid url: %v", err)
 	}
-	if _, err := s.store.ServerDB.ExecContext(ctx,
-		`INSERT INTO urls (short_code, long_url) VALUES ('perm','https://c.example')`); err != nil {
+	if _, err := s.store.UsersDB.ExecContext(ctx,
+		`INSERT INTO urls (short_code, long_url) VALUES ('perm','https://c.invalid')`); err != nil {
 		t.Fatalf("seed permanent url: %v", err)
 	}
 
@@ -791,7 +1123,7 @@ func TestExpireURLsRemovesOnlyExpired(t *testing.T) {
 	}
 
 	var remaining int
-	if err := s.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM urls`).Scan(&remaining); err != nil {
+	if err := s.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM urls`).Scan(&remaining); err != nil {
 		t.Fatalf("query: %v", err)
 	}
 	if remaining != 2 {
@@ -844,11 +1176,11 @@ func TestUpdateBlocklistNoSourcesIsANoop(t *testing.T) {
 	}
 }
 
-func TestUpdateCVENoSourcesIsANoop(t *testing.T) {
+func TestUpdateCVEDoesNothingBeforeDataConfigIsWired(t *testing.T) {
 	s := newTestScheduler(t)
-	s.cveSources = nil
+	s.securityData = nil
 	if err := s.updateCVE(context.Background()); err != nil {
-		t.Errorf("updateCVE() = %v, want nil with no sources configured", err)
+		t.Errorf("updateCVE() = %v, want nil before data config is wired", err)
 	}
 }
 
@@ -864,9 +1196,9 @@ func TestRunDailyBackupComplianceRequiredWithoutPasswordSkips(t *testing.T) {
 	// AI.md PART 22: scheduled backups must never run unencrypted under
 	// compliance mode — the run must be skipped (not failed) when no
 	// backup password is available.
-	t.Setenv("CASLINK_BACKUP_PASSWORD", "")
 	s := newTestScheduler(t)
 	s.backupDir = t.TempDir()
+	s.configDir = t.TempDir()
 	s.complianceRequired = true
 
 	if err := s.runDailyBackup(context.Background()); err != nil {
@@ -928,7 +1260,9 @@ func TestCheckTorHealthDownRestartFails(t *testing.T) {
 
 func TestDownloadToFileSuccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "payload")
+		if _, err := fmt.Fprint(w, "payload"); err != nil {
+			t.Errorf("write download payload: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -954,7 +1288,9 @@ func TestDownloadToFileNon200ReturnsError(t *testing.T) {
 
 func TestUpdateBlocklistDownloadsEnabledSourcesOnly(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, "1.2.3.4")
+		if _, err := fmt.Fprint(w, "1.2.3.4"); err != nil {
+			t.Errorf("write blocklist payload: %v", err)
+		}
 	}))
 	defer srv.Close()
 
@@ -1008,6 +1344,50 @@ func TestBoolToInt(t *testing.T) {
 	}
 }
 
+func TestStopCancelsAndMarksRunningTasksInterrupted(t *testing.T) {
+	s := newTestScheduler(t)
+	s.stopWait = 20 * time.Millisecond
+	if _, err := s.store.ServerDB.Exec(`INSERT INTO scheduler_tasks (id,name,task_type,schedule,last_status) VALUES ('blocking','Blocking task','local','@every 1h','running')`); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	finished := make(chan struct{})
+	taskItem := &task{id: "blocking", name: "Blocking task", taskType: "local", running: true, cron: &cronSchedule{every: time.Hour}, fn: func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return ctx.Err()
+	}}
+	s.tasks = []*task{taskItem}
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runTask(taskItem)
+		close(finished)
+	}()
+	<-started
+	s.Stop()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not cancel the running task context")
+	}
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("running task did not stop after cancellation")
+	}
+	var status string
+	var detail sql.NullString
+	if err := s.store.ServerDB.QueryRow(`SELECT last_status,last_error FROM scheduler_tasks WHERE id='blocking'`).Scan(&status, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if status != "interrupted" || !detail.Valid || detail.String != "interrupted by scheduler shutdown" {
+		t.Fatalf("task shutdown state = %q, %v; want interrupted status", status, detail)
+	}
+}
+
 func TestStartStopLifecycle(t *testing.T) {
 	// End-to-end: Start() must initialize every task's DB row and Stop()
 	// must release this node's locks and return promptly (loop's ticker is
@@ -1021,8 +1401,8 @@ func TestStartStopLifecycle(t *testing.T) {
 	if err := s.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM scheduler_tasks`).Scan(&count); err != nil {
 		t.Fatalf("query: %v", err)
 	}
-	if count != 15 {
-		t.Errorf("scheduler_tasks rows after Start = %d, want 15", count)
+	if count != 35 {
+		t.Errorf("scheduler_tasks rows after Start = %d, want 35", count)
 	}
 	var locked int
 	if err := s.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM scheduler_tasks WHERE locked_by IS NOT NULL`).Scan(&locked); err != nil {
@@ -1040,4 +1420,85 @@ func TestSetAuditServiceAndMetricsAreOptional(t *testing.T) {
 	tk := newRegisteredTask(t, s, "no-observability-task", "local", "@every 15m", func(context.Context) error { return nil })
 	s.loadOrInitTaskState(tk, time.Now())
 	s.runTask(tk) // must not panic with auditSvc == nil and metrics == nil
+}
+
+func TestRunDailyBackupAuditsCreationAndIncrementalChanges(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.EnsureGeneratedAppSecrets(context.Background()); err != nil {
+		t.Fatalf("initialize required application secrets: %v", err)
+	}
+	configDir, dataDir, backupDir := t.TempDir(), t.TempDir(), t.TempDir()
+	configPath := filepath.Join(configDir, "server.yml")
+	if err := os.WriteFile(configPath, []byte("server: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(st, "", configDir, dataDir, backupDir, "1.0.0", nil, config.SecurityConfig{}, false, config.BackupRetentionConfig{MaxBackups: 5}, testConfig())
+	s.SetBackupDiskThreshold(100)
+	s.SetAuditService(service.NewAuditService(st))
+	if err := s.runDailyBackup(context.Background()); err != nil {
+		t.Fatalf("first daily backup: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte("server: {changed: true}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runDailyBackup(context.Background()); err != nil {
+		t.Fatalf("second daily backup: %v", err)
+	}
+	var created, updated int
+	if err := st.ServerDB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='backup.created'`).Scan(&created); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ServerDB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='backup.daily_updated'`).Scan(&updated); err != nil {
+		t.Fatal(err)
+	}
+	if created != 2 || updated != 1 {
+		t.Fatalf("backup audit event counts: created=%d daily_updated=%d, want 2 and 1", created, updated)
+	}
+	var details string
+	if err := st.ServerDB.QueryRow(`SELECT details FROM audit_log WHERE action='backup.daily_updated' ORDER BY id DESC LIMIT 1`).Scan(&details); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(details, "filename=caslink-daily.tar.gz") || !strings.Contains(details, "files_changed=1") || !strings.Contains(details, "verified=true") {
+		t.Fatalf("daily incremental audit details are incomplete: %q", details)
+	}
+}
+
+func TestLogRotationDelegatesAuditLogToChainAwareRotator(t *testing.T) {
+	called := false
+	s := &Scheduler{logDir: t.TempDir()}
+	s.SetAuditLogRotator(func() error {
+		called = true
+		return nil
+	})
+	if err := s.rotateLogs(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("log rotation did not invoke the audit-chain rotator")
+	}
+}
+
+func TestLogRotationUsesConfiguredRetentionAndKeepsAuditArchives(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	rotatedPath := filepath.Join(dir, "server.log.2026-11-23.gz")
+	auditPath := filepath.Join(dir, "audit.log.2026-11-23.gz")
+	for _, path := range []string{rotatedPath, auditPath} {
+		if err := os.WriteFile(path, []byte("archive"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Scheduler{logDir: dir, logRetentionDays: 7}
+	if err := s.rotateLogs(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rotatedPath); !os.IsNotExist(err) {
+		t.Fatalf("old rotated log still exists or could not be checked: %v", err)
+	}
+	if _, err := os.Stat(auditPath); err != nil {
+		t.Fatalf("audit archive was affected by log retention: %v", err)
+	}
 }

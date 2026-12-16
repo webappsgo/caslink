@@ -1,0 +1,111 @@
+{{define "content"}}
+<div class="container container-sm">
+  <article>
+    <header class="page-header">
+      <h1 class="page-title">{{t .Lang "privacy.title"}}</h1>
+      <p class="page-lead">{{t .Lang "privacy.intro"}}</p>
+      <p>{{t .Lang "privacy.last_updated"}} {{.BuildDateTime}}</p>
+      {{if .GPCNotice}}<p role="status">{{t .Lang "privacy.gpc_notice"}}</p>{{end}}
+      {{if .DNTNotice}}<p role="status">{{t .Lang "privacy.dnt_notice"}}</p>{{end}}
+    </header>
+    <section class="section-card" aria-labelledby="privacy-summary">
+      <h2 id="privacy-summary">{{t .Lang "privacy.summary"}}</h2>
+      {{if .Privacy.Data.StoredOnServer}}<p>{{t .Lang "privacy.data_stored"}}</p>{{else}}<p>{{t .Lang "privacy.external_storage"}}</p>{{end}}
+      {{if .DataSold}}<p>{{t .Lang "privacy.may_sell"}}</p>{{else}}<p>{{t .Lang "privacy.never_sell"}}</p>{{end}}
+      <p>{{t .Lang "privacy.you_control"}} <a href="{{path "/server/preferences"}}">{{t .Lang "privacy.manage_cookies"}}</a></p>
+    </section>
+    <section class="section-card" id="cookies" aria-labelledby="privacy-cookies">
+      <h2 id="privacy-cookies">{{t .Lang "privacy.manage_cookies"}}</h2>
+      <p>{{t .Lang "privacy.cookie_intro"}}</p>
+      <h3>{{t .Lang "privacy.essential_cookies"}}</h3>
+      <p>{{if .Privacy.Cookies.Essential.Description}}{{.Privacy.Cookies.Essential.Description}}{{else}}{{t .Lang "cookie_consent.essential_description"}}{{end}}</p>
+      <h3>{{t .Lang "privacy.preference_cookies"}}</h3>
+      <p>{{if .Privacy.Cookies.Preferences.Description}}{{.Privacy.Cookies.Preferences.Description}}{{else}}{{t .Lang "cookie_consent.preference_description"}}{{end}}</p>
+      <h3>{{t .Lang "privacy.analytics_cookies"}}</h3>
+      {{if .AnalyticsEnabled}}
+      <p>{{if .Privacy.GetAnalyticsDescription}}{{.Privacy.GetAnalyticsDescription}}{{else}}{{t .Lang "privacy.analytics_enabled"}}{{end}}</p>
+      <p>{{t .Lang "privacy.analytics_provider"}}: <strong>{{.AnalyticsType}}</strong></p>
+      {{if .GeoIPEnabled}}<p>{{t .Lang "privacy.geoip_detail"}}</p>{{end}}
+      {{if .AnonymizeIPs}}<p>{{t .Lang "privacy.ip_anonymization_enabled"}}</p>{{else}}<p>{{t .Lang "privacy.ip_anonymization_disabled"}}</p>{{end}}
+      {{else}}
+      <p>{{t .Lang "privacy.analytics_disabled"}}</p>
+      {{end}}
+      <a class="btn btn-secondary" href="{{path "/server/preferences"}}">{{t .Lang "privacy.manage_cookies"}}</a>
+      <div id="cookie-preferences">
+        <form method="post" action="{{path "/server/consent"}}">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="choice" value="save">
+          <input type="hidden" name="redirect" value="{{.CurrentPath}}">
+          <div class="form-group"><label class="check"><input type="checkbox" id="privacy-essential" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "privacy.essential_always_on"}}</span></label></div>
+          {{if .Privacy.Cookies.Preferences.Enabled}}
+          <div class="form-group"><label class="check"><input type="checkbox" id="privacy-preferences" name="preferences"{{if .PreferenceCookies}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.preference_cookies"}}</span></label></div>
+          {{end}}
+          {{if .Privacy.Cookies.Analytics.Enabled}}
+          <div class="form-group"><label class="check"><input type="checkbox" id="privacy-analytics" name="analytics"{{if .AnalyticsCookies}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.analytics_cookies"}}</span></label></div>
+          {{end}}
+          <button type="submit" class="btn btn-primary">{{t .Lang "privacy.save_cookie_preferences"}}</button>
+        </form>
+      </div>
+    </section>
+    <section class="section-card" aria-labelledby="privacy-collection">
+      <h2 id="privacy-collection">{{t .Lang "privacy.data_we_collect"}}</h2>
+      <div>{{.DataCollectionHTML}}</div>
+    </section>
+    <section class="section-card" aria-labelledby="privacy-usage">
+      <h2 id="privacy-usage">{{t .Lang "privacy.how_we_use"}}</h2>
+      <div>{{.DataUsageHTML}}</div>
+    </section>
+    <section class="section-card" aria-labelledby="privacy-security">
+      <h2 id="privacy-security">{{t .Lang "privacy.data_security"}}</h2>
+      <div>{{.DataSecurityHTML}}</div>
+      {{if not .TLSActive}}<p>{{t .Lang "privacy.tls_inactive"}}</p>{{end}}
+    </section>
+    <section class="section-card" aria-labelledby="privacy-retention">
+      <h2 id="privacy-retention">{{t .Lang "privacy.data_retention"}}</h2>
+      {{if .Privacy.Retention.Period}}<p>{{.Privacy.Retention.Period}}</p>{{else if .AnalyticsEnabled}}<p>{{tf .Lang "privacy.analytics_retention" "days" (count .Lang .RetentionDays)}}</p>{{else}}<p>{{t .Lang "privacy.retention_unspecified"}}</p>{{end}}
+      <h3>{{t .Lang "privacy.your_rights"}}</h3>
+      <ul>
+        <li>{{t .Lang "privacy.right_access"}}</li>
+        {{if .Privacy.Retention.ExportAvailable}}<li>{{t .Lang "privacy.right_export"}}</li>{{end}}
+        {{if .Privacy.Retention.DeletionAvailable}}<li>{{t .Lang "privacy.right_deletion"}}</li>{{end}}
+        <li>{{t .Lang "privacy.right_correction"}}</li>
+        <li><a href="{{path "/server/preferences"}}">{{t .Lang "privacy.right_cookie_control"}}</a></li>
+      </ul>
+    </section>
+    <section class="section-card" aria-labelledby="privacy-storage">
+      <h2 id="privacy-storage">{{t .Lang "privacy.data_storage"}}</h2>
+      {{if .Privacy.Data.StoredOnServer}}<p>{{t .Lang "privacy.all_data_stored"}}</p>{{else}}<p>{{t .Lang "privacy.external_storage"}}</p>{{end}}
+      {{if .Privacy.Data.Sharing}}<ul>{{range .Privacy.Data.Sharing}}<li>{{.Condition}}: {{.When}} — {{.Data}}</li>{{end}}</ul>{{else}}<p>{{t .Lang "privacy.no_sharing"}}</p>{{end}}
+    </section>
+    <section class="section-card" aria-labelledby="privacy-third-party">
+      <h2 id="privacy-third-party">{{t .Lang "privacy.third_party_services"}}</h2>
+      {{if .Privacy.ThirdParty.Services}}
+      <div class="table-wrapper"><table class="data-table">
+        <thead><tr><th scope="col">{{t $.Lang "privacy.service"}}</th><th scope="col">{{t $.Lang "privacy.purpose"}}</th><th scope="col">{{t $.Lang "privacy.data_sent"}}</th><th scope="col">{{t $.Lang "privacy.view_policy"}}</th></tr></thead>
+        <tbody>{{range .Privacy.ThirdParty.Services}}<tr><td>{{.Name}}</td><td>{{.Purpose}}</td><td>{{.DataSent}}</td><td>{{if .PolicyURL}}{{if $.OnOverlay}}{{.PolicyURL}}{{else}}<a href="{{.PolicyURL}}" target="_blank" rel="noopener noreferrer">{{t $.Lang "privacy.view_policy"}}</a>{{end}}{{else}}—{{end}}</td></tr>{{end}}</tbody>
+      </table></div>
+      {{else}}<p>{{t .Lang "privacy.no_third_party"}}</p>{{end}}
+    </section>
+    {{if .DataSold}}
+    <section class="section-card" id="ccpa-opt-out" aria-labelledby="privacy-ccpa">
+      <h2 id="privacy-ccpa">{{t .Lang "privacy.ccpa_title"}}</h2>
+      {{if .CCPAOptedOut}}<p role="status">{{t .Lang "privacy.ccpa_opted_out"}}</p>{{end}}
+      <form method="post" action="{{path "/server/ccpa"}}">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        {{if .CCPAOptedOut}}<input type="hidden" name="choice" value="opt-in"><button class="btn btn-secondary" type="submit">{{t .Lang "privacy.ccpa_opt_back_in"}}</button>{{else}}<input type="hidden" name="choice" value="opt-out"><button class="btn btn-secondary" type="submit">{{t .Lang "privacy.ccpa_do_not_sell"}}</button>{{end}}
+      </form>
+    </section>
+    {{else}}
+    <section class="section-card" id="ccpa-notice" aria-labelledby="privacy-ccpa">
+      <h2 id="privacy-ccpa">{{t .Lang "privacy.ccpa_title"}}</h2>
+      <p>{{t .Lang "privacy.never_sell"}}</p>
+    </section>
+    {{end}}
+    {{if call .OperatorContent "privacy"}}<section class="section-card" aria-labelledby="privacy-operator-content"><h2 id="privacy-operator-content">{{t .Lang "common.details"}}</h2>{{call .OperatorContent "privacy"}}</section>{{end}}
+    <section class="section-card" aria-labelledby="privacy-contact">
+      <h2 id="privacy-contact">{{t .Lang "privacy.contact_us"}}</h2>
+      {{if .DPOEmail}}<p><a href="mailto:{{.DPOEmail}}">{{.DPOEmail}}</a></p>{{else}}<p><a href="{{path "/server/security"}}">{{t .Lang "security.title"}}</a></p>{{end}}
+    </section>
+  </article>
+</div>
+{{end}}

@@ -1,0 +1,203 @@
+package server
+
+import (
+	"reflect"
+	"sort"
+	"strings"
+
+	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/logger"
+)
+
+func (s *Server) applyReloadableSettings(updated *config.ServerConfig) error {
+	if s.log != nil {
+		if err := s.log.ConfigureDebug(updated.Logs.Debug.Enabled); err != nil {
+			return err
+		}
+		if err := s.log.ConfigureLevel(updated.Logs.Level); err != nil {
+			return err
+		}
+		audit := updated.Logs.Audit
+		s.log.ConfigureAudit(logger.AuditConfig{
+			Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
+			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.Compress,
+		})
+	}
+	if s.rateLimiter != nil {
+		s.rateLimiter.SetPolicy(updated.Server.RateLimit)
+	}
+	config.ConfigureURLDetection(updated.Server.URLDetection, updated.Server.Domains...)
+	return nil
+}
+
+func unappliedReloadConfigKeys(current, updated *config.ServerConfig) []string {
+	if current == nil || updated == nil {
+		return []string{"configuration"}
+	}
+	before, after := *current, *updated
+	for _, candidate := range []*config.ServerConfig{&before, &after} {
+		candidate.Server.Port = 0
+		candidate.Server.Address = ""
+		candidate.Server.Daemonize = false
+		candidate.Server.PIDFile = false
+		candidate.Server.SSL.Enabled = false
+		candidate.Server.SSL.Cert = ""
+		candidate.Server.SSL.Key = ""
+		candidate.Server.SSL.MinVersion = ""
+		candidate.Server.Database = config.DatabaseConfig{}
+		candidate.Database = config.DatabaseConfig{}
+		candidate.Server.RateLimit = config.RateLimitConfig{}
+		candidate.Server.URLDetection = config.URLDetectionConfig{}
+		candidate.Logs.Level = ""
+		candidate.Logs.Debug = config.DebugLogConfig{}
+		candidate.Logs.Audit.Enabled = false
+		candidate.Logs.Audit.Events = nil
+		candidate.Logs.Audit.MaskUsernames = false
+		candidate.Logs.Audit.IncludeUserAgent = false
+		candidate.Logs.Audit.Rotate = ""
+		candidate.Logs.Audit.Keep = ""
+		candidate.Logs.Audit.Compress = false
+		candidate.Logs.Audit.Group = ""
+		candidate.Logs.Audit.Filename = ""
+		candidate.Paths = config.ServerPaths{}
+	}
+	beforeValues := flattenRestartConfig("", reflect.ValueOf(before))
+	afterValues := flattenRestartConfig("", reflect.ValueOf(after))
+	changes := make([]string, 0)
+	for key, value := range afterValues {
+		if !reflect.DeepEqual(beforeValues[key], value) {
+			changes = append(changes, strings.TrimPrefix(key, "."))
+		}
+	}
+	sort.Strings(changes)
+	return changes
+}
+
+func changedConfigKeys(current, updated *config.ServerConfig) []string {
+	if current == nil || updated == nil {
+		return []string{"configuration"}
+	}
+	before := flattenRestartConfig("", reflect.ValueOf(*current))
+	after := flattenRestartConfig("", reflect.ValueOf(*updated))
+	changes := make([]string, 0)
+	for key, value := range after {
+		if previous, exists := before[key]; !exists || !reflect.DeepEqual(previous, value) {
+			changes = append(changes, strings.TrimPrefix(key, "."))
+		}
+	}
+	for key := range before {
+		if _, exists := after[key]; !exists {
+			changes = append(changes, strings.TrimPrefix(key, "."))
+		}
+	}
+	if current.Server.HTTPSPort != updated.Server.HTTPSPort && !containsConfigKey(changes, "server.port") {
+		changes = append(changes, "server.port")
+	}
+	sort.Strings(changes)
+	return changes
+}
+
+func containsConfigKey(keys []string, key string) bool {
+	for _, candidate := range keys {
+		if candidate == key {
+			return true
+		}
+	}
+	return false
+}
+
+func restartRequiredConfigChanges(initial, updated *config.ServerConfig) []string {
+	if initial == nil || updated == nil {
+		return nil
+	}
+	changes := make([]string, 0)
+	if initial.Server.Port != updated.Server.Port || initial.Server.HTTPSPort != updated.Server.HTTPSPort {
+		changes = append(changes, "server.port")
+	}
+	if initial.Server.Address != updated.Server.Address {
+		changes = append(changes, "server.address")
+	}
+	if initial.Server.Daemonize != updated.Server.Daemonize {
+		changes = append(changes, "server.daemonize")
+	}
+	if initial.Server.PIDFile != updated.Server.PIDFile {
+		changes = append(changes, "server.pid")
+	}
+	if initial.Server.SSL.Enabled != updated.Server.SSL.Enabled {
+		changes = append(changes, "ssl.enabled")
+	}
+	if initial.Server.SSL.Cert != updated.Server.SSL.Cert {
+		changes = append(changes, "ssl.cert")
+	}
+	if initial.Server.SSL.Key != updated.Server.SSL.Key {
+		changes = append(changes, "ssl.key")
+	}
+	if initial.Server.SSL.MinVersion != updated.Server.SSL.MinVersion {
+		changes = append(changes, "ssl.min_version")
+	}
+	initialDB := flattenRestartConfig("db", reflect.ValueOf(initial.Server.Database))
+	updatedDB := flattenRestartConfig("db", reflect.ValueOf(updated.Server.Database))
+	for key, value := range updatedDB {
+		if !reflect.DeepEqual(initialDB[key], value) {
+			changes = append(changes, key)
+		}
+	}
+	if initial.Logs.Audit.Group != updated.Logs.Audit.Group {
+		changes = append(changes, "log.audit.group")
+	}
+	if initial.Logs.Audit.Filename != updated.Logs.Audit.Filename {
+		changes = append(changes, "log.audit.file")
+	}
+	for _, path := range []struct {
+		key         string
+		initialPath string
+		updatedPath string
+	}{
+		{key: "config.dir", initialPath: initial.Paths.Config, updatedPath: updated.Paths.Config},
+		{key: "data.dir", initialPath: initial.Paths.Data, updatedPath: updated.Paths.Data},
+		{key: "cache.dir", initialPath: initial.Paths.Cache, updatedPath: updated.Paths.Cache},
+		{key: "log.dir", initialPath: initial.Paths.Log, updatedPath: updated.Paths.Log},
+		{key: "backup.dir", initialPath: initial.Paths.Backup, updatedPath: updated.Paths.Backup},
+	} {
+		if path.initialPath != path.updatedPath {
+			changes = append(changes, path.key)
+		}
+	}
+	sort.Strings(changes)
+	return changes
+}
+
+func flattenRestartConfig(prefix string, value reflect.Value) map[string]any {
+	result := make(map[string]any)
+	flattenRestartConfigInto(result, prefix, value)
+	return result
+}
+
+func flattenRestartConfigInto(result map[string]any, prefix string, value reflect.Value) {
+	if value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			result[prefix] = nil
+			return
+		}
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct {
+		result[prefix] = value.Interface()
+		return
+	}
+	typeOf := value.Type()
+	for index := 0; index < value.NumField(); index++ {
+		field := typeOf.Field(index)
+		if !field.IsExported() {
+			continue
+		}
+		name := strings.Split(field.Tag.Get("yaml"), ",")[0]
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = strings.ToLower(field.Name)
+		}
+		flattenRestartConfigInto(result, prefix+"."+name, value.Field(index))
+	}
+}

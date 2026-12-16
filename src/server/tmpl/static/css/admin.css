@@ -1,0 +1,18 @@
+@layer pages {
+  body.page-admin { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; grid-template-areas: "topbar" "sidebar" "main" "footer"; align-content: start; }
+  body.page-admin > .topbar { grid-area: topbar; }
+  body.page-admin > .sidebar { display: none; grid-area: sidebar; }
+  body.page-admin > .nav-checkbox:checked ~ .sidebar { position: fixed; z-index: var(--z-drawer); inset-block: 0; inset-inline-end: 0; display: block; inline-size: min(var(--drawer-width), 85vw); block-size: 100dvh; overflow-y: auto; padding-block-end: calc(var(--space-4) + env(safe-area-inset-bottom)); clip-path: inset(0 0 0 100%); visibility: hidden; transition: clip-path var(--duration-drawer) ease, visibility 0s linear var(--duration-drawer); }
+  body.page-admin > .nav-checkbox:checked ~ .nav-overlay { display: block; }
+  [dir="rtl"] body.page-admin > .nav-checkbox:checked ~ .sidebar { inset-inline-end: auto; inset-inline-start: 0; clip-path: inset(0 100% 0 0); }
+  body.page-admin > .nav-checkbox:checked ~ .sidebar { clip-path: inset(0); visibility: visible; transition: clip-path var(--duration-drawer) ease; }
+  body.page-admin > .site-main { grid-area: main; min-inline-size: 0; padding: var(--space-4); }
+  body.page-admin > .admin-footer { grid-area: footer; }
+  .page-admin-settings { --stack-gap: var(--space-6); }
+  /* md */
+  @media (min-width: 768px) {
+    body.page-admin { grid-template-columns: var(--drawer-width) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "topbar topbar" "sidebar main" "footer footer"; }
+    body.page-admin > .sidebar { position: static; z-index: auto; inline-size: auto; block-size: auto; overflow: visible; padding-block-end: var(--space-4); clip-path: none; visibility: visible; transition: none; }
+    body.page-admin > .site-main { padding: var(--space-6); }
+  }
+}

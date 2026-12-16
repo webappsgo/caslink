@@ -2,27 +2,35 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/webappsgo/caslink/src/client/config"
+	commonformat "github.com/webappsgo/caslink/src/common/format"
 )
 
-// autodiscoverResponse mirrors the /api/autodiscover JSON shape (AI.md PART 14/33).
-type autodiscoverResponse struct {
-	Primary    string   `json:"primary"`
-	Cluster    []string `json:"cluster"`
-	APIVersion string   `json:"api_version"`
+type clusterHealthResponse struct {
+	OK   bool `json:"ok"`
+	Data struct {
+		Cluster struct {
+			Primary string   `json:"primary"`
+			Nodes   []string `json:"nodes"`
+		} `json:"cluster"`
+	} `json:"data"`
 }
 
 // GlobalFlags holds values parsed from persistent root flags.
@@ -30,6 +38,8 @@ type autodiscoverResponse struct {
 type GlobalFlags struct {
 	Server string
 	Token  string
+	User   string
+	Prompt bool
 	Output string
 	Debug  bool
 }
@@ -44,22 +54,24 @@ type apiResponse struct {
 
 // linkRecord is a single link as returned by the API.
 type linkRecord struct {
-	Code      string     `json:"code"`
-	URL       string     `json:"url"`
+	Code      string     `json:"short_code"`
+	URL       string     `json:"long_url"`
 	ShortURL  string     `json:"short_url"`
-	Clicks    int64      `json:"clicks"`
 	CreatedAt time.Time  `json:"created_at"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
-	Active    bool       `json:"active"`
+}
+
+type urlListResponse struct {
+	URLs []*linkRecord `json:"urls"`
 }
 
 // statsRecord holds per-link analytics.
 type statsRecord struct {
-	Code         string          `json:"code"`
+	Code         string          `json:"short_code"`
 	TotalClicks  int64           `json:"total_clicks"`
-	UniqueClicks int64           `json:"unique_clicks"`
+	UniqueClicks int64           `json:"unique_ips"`
 	Countries    []countryCount  `json:"countries,omitempty"`
-	Referrers    []referrerCount `json:"referrers,omitempty"`
+	Referrers    []referrerCount `json:"top_referers,omitempty"`
 }
 
 type countryCount struct {
@@ -68,7 +80,7 @@ type countryCount struct {
 }
 
 type referrerCount struct {
-	Referrer string `json:"referrer"`
+	Referrer string `json:"referer"`
 	Count    int64  `json:"count"`
 }
 
@@ -82,6 +94,9 @@ type client struct {
 	http       *http.Client
 	output     string
 	debug      bool
+	user       string
+	retry      int
+	retryDelay time.Duration
 	cfg        *config.CLIConfig // kept for cluster persistence
 }
 
@@ -95,6 +110,11 @@ func (c *client) apiBasePath() string {
 	return "/api/" + v
 }
 
+func validClusterURL(value string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != ""
+}
+
 func newClient(cfg *config.CLIConfig, gf GlobalFlags) *client {
 	base := cfg.Server
 	if gf.Server != "" {
@@ -104,28 +124,177 @@ func newClient(cfg *config.CLIConfig, gf GlobalFlags) *client {
 	if gf.Token != "" {
 		tok = gf.Token
 	}
-	out := cfg.Color
+	out := cfg.OutputFormat
 	if gf.Output != "" {
 		out = gf.Output
 	}
-	_ = out
 	ver := cfg.APIVersion
 	if ver == "" {
 		ver = "v1"
+	}
+	timeout, err := time.ParseDuration(cfg.Timeout)
+	if err != nil || timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	retries := cfg.Retry
+	if retries < 1 {
+		retries = 3
+	}
+	retryDelay, err := time.ParseDuration(cfg.RetryDelay)
+	if err != nil || retryDelay < 0 {
+		retryDelay = time.Second
 	}
 	return &client{
 		base:       strings.TrimRight(base, "/"),
 		cluster:    cfg.Cluster,
 		token:      tok,
 		apiVersion: ver,
-		http:       &http.Client{Timeout: 30 * time.Second},
-		output:     gf.Output,
+		http:       &http.Client{Timeout: timeout},
+		output:     out,
 		debug:      gf.Debug,
+		user:       gf.User,
+		retry:      retries,
+		retryDelay: retryDelay,
 		cfg:        cfg,
 	}
 }
 
-// refreshCluster calls /api/autodiscover against the primary URL and updates
+// urlResourcePath selects the user's or organization's URL API context.
+// With no --user flag, the server's token-scoped /urls route is used.
+func (c *client) urlResourcePath(code string) (string, error) {
+	base := "/urls"
+	name := strings.TrimSpace(c.user)
+	if name != "" {
+		kind := ""
+		switch name[0] {
+		case '@':
+			kind, name = "user", strings.TrimSpace(name[1:])
+		case '+':
+			kind, name = "org", strings.TrimSpace(name[1:])
+		}
+		if name == "" {
+			return "", fmt.Errorf("--user requires a user or organization name")
+		}
+		if kind == "" {
+			var resolved struct {
+				Type string `json:"type"`
+				Name string `json:"name"`
+			}
+			ar, err := c.doWithFailover(http.MethodGet, "/users/resolve/"+url.PathEscape(name), nil)
+			if err != nil {
+				return "", fmt.Errorf("resolve --user %q: %w", name, err)
+			}
+			if err := json.Unmarshal(ar.Data, &resolved); err != nil {
+				return "", fmt.Errorf("parse user context: %w", err)
+			}
+			kind, name = resolved.Type, resolved.Name
+		}
+		switch kind {
+		case "user":
+			base = "/users/" + url.PathEscape(name) + "/urls"
+		case "org":
+			base = "/orgs/" + url.PathEscape(name) + "/urls"
+		default:
+			return "", fmt.Errorf("server returned unknown --user context type %q", kind)
+		}
+	}
+	if code != "" {
+		base += "/" + url.PathEscape(code)
+	}
+	return base, nil
+}
+
+// getBytesWithFailover fetches a binary response such as the QR image.
+func (c *client) getBytesWithFailover(path string) ([]byte, error) {
+	base := c.base
+	bases := append([]string{base}, c.cluster...)
+	var lastErr error
+	for _, candidate := range bases {
+		c.base = strings.TrimRight(candidate, "/")
+		requestURL := c.base + c.apiBasePath() + path
+		req, err := http.NewRequest(http.MethodGet, requestURL, nil)
+		if err != nil {
+			c.base = base
+			return nil, fmt.Errorf("build request: %w", err)
+		}
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+		if readErr == nil {
+			readErr = closeErr
+		}
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			c.base = strings.TrimRight(candidate, "/")
+			if c.base != base && c.cfg != nil {
+				c.cfg.Server = c.base
+				_ = config.SaveCLIConfig(c.cfg)
+			}
+			return data, nil
+		}
+		var apiErr apiResponse
+		if json.Unmarshal(data, &apiErr) == nil && !apiErr.OK {
+			c.base = base
+			if apiErr.Message != "" {
+				return nil, fmt.Errorf("[%s] %s", apiErr.Error, apiErr.Message)
+			}
+			return nil, fmt.Errorf("server error: %s", apiErr.Error)
+		}
+		lastErr = fmt.Errorf("server returned HTTP %d", resp.StatusCode)
+	}
+	c.base = base
+	return nil, fmt.Errorf("QR request failed: %w", lastErr)
+}
+
+// renderQR converts the server's PNG response into a monochrome terminal QR.
+func renderQR(w io.Writer, data []byte) error {
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("decode QR image: %w", err)
+	}
+	bounds := img.Bounds()
+	black := func(x, y int) bool {
+		if x >= bounds.Max.X || y >= bounds.Max.Y {
+			return false
+		}
+		r, g, b, _ := img.At(x, y).RGBA()
+		return (299*r+587*g+114*b)/1000 < 0x8000
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y += 2 {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			top, bottom := black(x, y), black(x, y+1)
+			switch {
+			case top && bottom:
+				_, err = io.WriteString(w, "█")
+			case top:
+				_, err = io.WriteString(w, "▀")
+			case bottom:
+				_, err = io.WriteString(w, "▄")
+			default:
+				_, err = io.WriteString(w, " ")
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if _, err = io.WriteString(w, "\n"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refreshCluster calls the health endpoint against the primary URL and updates
 // the cluster list in the config when the cached data is stale (>30 minutes).
 // Errors are non-fatal — the existing cluster list is kept.
 func (c *client) refreshCluster() {
@@ -137,23 +306,40 @@ func (c *client) refreshCluster() {
 		time.Now().Unix()-c.cfg.ClusterRefreshedAt < 30*60 {
 		return
 	}
-	resp, err := c.http.Get(c.base + "/api/autodiscover")
+	requestURL := c.base + c.apiBasePath() + "/server/healthz"
+	req, err := http.NewRequest(http.MethodGet, requestURL, nil)
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
-	var disc autodiscoverResponse
-	if json.NewDecoder(resp.Body).Decode(&disc) != nil {
+	req.Header.Set("Accept", "application/json")
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
 		return
 	}
-	if len(disc.Cluster) > 0 {
-		c.cluster = disc.Cluster
-		c.cfg.Cluster = disc.Cluster
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return
 	}
-	if disc.APIVersion != "" {
-		c.apiVersion = disc.APIVersion
-		c.cfg.APIVersion = disc.APIVersion
+	var health clusterHealthResponse
+	if json.NewDecoder(resp.Body).Decode(&health) != nil || !health.OK {
+		return
 	}
+	primary := strings.TrimRight(health.Data.Cluster.Primary, "/")
+	if primary != "" && validClusterURL(primary) {
+		c.base = primary
+		c.cfg.Server = primary
+	}
+	c.cluster = c.cluster[:0]
+	for _, node := range health.Data.Cluster.Nodes {
+		node = strings.TrimRight(node, "/")
+		if node != "" && validClusterURL(node) && node != strings.TrimRight(c.cfg.Server, "/") {
+			c.cluster = append(c.cluster, node)
+		}
+	}
+	c.cfg.Cluster = append([]string(nil), c.cluster...)
 	c.cfg.ClusterRefreshedAt = time.Now().Unix()
 	_ = config.SaveCLIConfig(c.cfg) // non-fatal if save fails
 }
@@ -164,25 +350,129 @@ func (c *client) refreshCluster() {
 // never retry a businessError against other cluster members — the primary
 // was reached and legitimately rejected the request.
 type businessError struct {
-	err error
+	err    error
+	status int
+	code   string
 }
 
 func (e *businessError) Error() string { return e.err.Error() }
 func (e *businessError) Unwrap() error { return e.err }
+func (e *businessError) ExitCode() int {
+	switch e.status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return 77
+	case http.StatusNotFound:
+		return 66
+	case http.StatusUnprocessableEntity:
+		if e.code == "VALIDATION_FAILED" {
+			return 65
+		}
+	}
+	return 1
+}
+
+// RevokedTokenError signals a token rejected after its server-side revocation or expiry.
+type RevokedTokenError struct{ cleanupErr error }
+
+func (e RevokedTokenError) Error() string {
+	message := "Error: your API token has been revoked or has expired. Run 'caslink-cli login' to re-authenticate."
+	if e.cleanupErr != nil {
+		message += "\nWarning: could not clear cached credentials: " + e.cleanupErr.Error()
+	}
+	return message
+}
+func (RevokedTokenError) ExitCode() int { return 77 }
+
+// UsageError identifies invalid command-line syntax for the shared exit code.
+type UsageError struct{ err error }
+
+func (e UsageError) Error() string { return e.err.Error() }
+func (e UsageError) Unwrap() error { return e.err }
+func (UsageError) ExitCode() int   { return 2 }
+
+// ConnectionError identifies transport failures when the server cannot be reached.
+type ConnectionError struct{ err error }
+
+func (e ConnectionError) Error() string { return e.err.Error() }
+func (e ConnectionError) Unwrap() error { return e.err }
+func (ConnectionError) ExitCode() int   { return 69 }
+
+// ConfigError identifies malformed or missing client configuration.
+type ConfigError struct{ err error }
+
+func (e ConfigError) Error() string { return e.err.Error() }
+func (e ConfigError) Unwrap() error { return e.err }
+func (ConfigError) ExitCode() int   { return 78 }
+
+func usageArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		if err := validate(cmd, args); err != nil {
+			return UsageError{err: err}
+		}
+		return nil
+	}
+}
 
 // doWithFailover wraps do() with cluster failover per AI.md PART 33.
 // On a connection-level error to the primary, each cluster URL is tried in
 // order. The first success promotes that URL for the rest of the session.
-// 4xx/5xx business errors (including 401) are never retried — they are
-// legitimate responses from a reachable primary, not connection failures.
+// 4xx business errors (including 401) are never retried or failed over.
 func (c *client) doWithFailover(method, path string, body io.Reader) (*apiResponse, error) {
-	ar, err := c.do(method, path, body)
+	var payload []byte
+	if body != nil {
+		var readErr error
+		payload, readErr = io.ReadAll(body)
+		if readErr != nil {
+			return nil, readErr
+		}
+	}
+	request := func(base string) (*apiResponse, error) {
+		previous := c.base
+		c.base = base
+		defer func() { c.base = previous }()
+		attempts := c.retry
+		if attempts < 1 {
+			attempts = 1
+		}
+		var last error
+		for i := 0; i < attempts; i++ {
+			var reader io.Reader
+			if body != nil {
+				reader = bytes.NewReader(payload)
+			}
+			response, err := c.do(method, path, reader)
+			if err == nil {
+				return response, nil
+			}
+			var business *businessError
+			if errors.As(err, &business) {
+				if business.status < http.StatusInternalServerError {
+					return nil, err
+				}
+				last = err
+				if i+1 < attempts && c.retryDelay > 0 {
+					time.Sleep(c.retryDelay)
+				}
+				continue
+			}
+			var connection ConnectionError
+			if !errors.As(err, &connection) {
+				return nil, err
+			}
+			last = err
+			if i+1 < attempts && c.retryDelay > 0 {
+				time.Sleep(c.retryDelay)
+			}
+		}
+		return nil, last
+	}
+	ar, err := request(c.base)
 	if err == nil {
 		return ar, nil
 	}
-	// Only fail-over on connection errors, not on HTTP 4xx/5xx from the server.
+	// Fail over only after connection failures or exhausted 5xx retries.
 	var bizErr *businessError
-	if errors.As(err, &bizErr) {
+	if errors.As(err, &bizErr) && bizErr.status < http.StatusInternalServerError {
 		return nil, err
 	}
 	if len(c.cluster) == 0 {
@@ -195,9 +485,9 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 			continue
 		}
 		saved := c.base
-		c.base = altBase
-		ar2, err2 := c.do(method, path, body)
+		ar2, err2 := request(altBase)
 		if err2 == nil {
+			c.base = altBase
 			if c.debug {
 				fmt.Fprintf(os.Stderr, "cluster failover: promoted %s (was %s)\n", altBase, saved)
 			}
@@ -207,8 +497,7 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 			}
 			return ar2, nil
 		}
-		c.base = saved
-		if errors.As(err2, &bizErr) {
+		if errors.As(err2, &bizErr) && bizErr.status < http.StatusInternalServerError {
 			return nil, err2
 		}
 		lastErr = err2
@@ -218,10 +507,13 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 }
 
 func (c *client) do(method, path string, body io.Reader) (*apiResponse, error) {
+	if c.base == "" {
+		return nil, ConfigError{err: fmt.Errorf("no server is configured; use --server or run login")}
+	}
 	url := c.base + c.apiBasePath() + path
 	req, err := http.NewRequest(method, url, body)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, ConfigError{err: fmt.Errorf("invalid server URL: %w", err)}
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
@@ -230,16 +522,22 @@ func (c *client) do(method, path string, body io.Reader) (*apiResponse, error) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if c.debug {
-		fmt.Fprintf(os.Stderr, ">> %s %s\n", method, url)
+		_, _ = fmt.Fprintf(os.Stderr, ">> %s %s\n", method, url)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, ConnectionError{err: fmt.Errorf("request failed: %w", err)}
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNoContent {
+		return &apiResponse{OK: true}, nil
+	}
 
 	var ar apiResponse
 	if err := json.NewDecoder(resp.Body).Decode(&ar); err != nil {
+		if resp.StatusCode >= http.StatusInternalServerError {
+			return nil, &businessError{err: fmt.Errorf("server returned HTTP %d", resp.StatusCode), status: resp.StatusCode}
+		}
 		return nil, fmt.Errorf("decode response (HTTP %d): %w", resp.StatusCode, err)
 	}
 
@@ -248,20 +546,28 @@ func (c *client) do(method, path string, body io.Reader) (*apiResponse, error) {
 	// so the next invocation prompts for fresh credentials.
 	if resp.StatusCode == http.StatusUnauthorized &&
 		(ar.Error == "TOKEN_REVOKED" || ar.Error == "TOKEN_EXPIRED") {
-		// Clear the cached token from the in-memory config (callers must
-		// persist via config.SaveCLIConfig if needed).
-		if c.token != "" {
-			c.token = ""
+		rejectedToken := c.token
+		c.token = ""
+		var cleanupErr error
+		if c.cfg != nil && c.cfg.Token == rejectedToken {
+			c.cfg.Token = ""
+			cleanupErr = config.SaveCLIConfig(c.cfg)
 		}
-		fmt.Fprintln(os.Stderr, "error: your API token has been revoked or has expired. Run 'caslink-cli login' to re-authenticate.")
-		os.Exit(4)
+		if tokenFile, err := config.GetTokenFile(); err == nil {
+			if contents, readErr := os.ReadFile(tokenFile); readErr == nil && strings.TrimSpace(string(contents)) == rejectedToken {
+				if removeErr := os.Remove(tokenFile); removeErr != nil {
+					cleanupErr = errors.Join(cleanupErr, removeErr)
+				}
+			}
+		}
+		return nil, RevokedTokenError{cleanupErr: cleanupErr}
 	}
 
 	if !ar.OK {
 		if ar.Message != "" {
-			return nil, &businessError{err: fmt.Errorf("[%s] %s", ar.Error, ar.Message)}
+			return nil, &businessError{err: fmt.Errorf("[%s] %s", ar.Error, ar.Message), status: resp.StatusCode, code: ar.Error}
 		}
-		return nil, &businessError{err: fmt.Errorf("server error: %s", ar.Error)}
+		return nil, &businessError{err: fmt.Errorf("server error: %s", ar.Error), status: resp.StatusCode, code: ar.Error}
 	}
 	return &ar, nil
 }
@@ -274,11 +580,19 @@ func BuildRootCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		return UsageError{err: err}
+	})
 
-	root.PersistentFlags().StringVar(&gf.Server, "server", "", "caslink server URL (overrides config)")
-	root.PersistentFlags().StringVar(&gf.Token, "token", "", "API bearer token (overrides config)")
-	root.PersistentFlags().StringVar(&gf.Output, "output", "table", "output format: table|json|csv")
-	root.PersistentFlags().BoolVar(&gf.Debug, "debug", false, "enable debug output")
+	root.PersistentFlags().StringVar(&gf.Server, "server", gf.Server, "caslink server URL (overrides config)")
+	root.PersistentFlags().StringVar(&gf.Token, "token", gf.Token, "API bearer token (overrides config)")
+	root.PersistentFlags().StringVar(&gf.User, "user", gf.User, "user or organization context (@user or +org)")
+	root.PersistentFlags().BoolVar(&gf.Prompt, "prompt", gf.Prompt, "prompt for a fresh API token")
+	root.PersistentFlags().StringVar(&gf.Output, "output", gf.Output, "output format: table|json|csv")
+	root.PersistentFlags().BoolVar(&gf.Debug, "debug", gf.Debug, "enable debug output")
+	for _, name := range []string{"server", "token", "user", "output"} {
+		root.PersistentFlags().Lookup(name).DefValue = ""
+	}
 
 	root.AddCommand(
 		loginCmd(cfg, gf),
@@ -299,22 +613,49 @@ func loginCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "login",
 		Short: "Authenticate with the caslink server",
+		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tok := gf.Token
+			if gf.Prompt {
+				tok = ""
+			}
 			if tok == "" {
-				fmt.Print("Token: ")
-				if _, err := fmt.Scan(&tok); err != nil {
+				if _, err := fmt.Fprint(cmd.OutOrStdout(), "Token: "); err != nil {
+					return fmt.Errorf("write token prompt: %w", err)
+				}
+				if term.IsTerminal(int(os.Stdin.Fd())) {
+					data, err := term.ReadPassword(int(os.Stdin.Fd()))
+					if _, writeErr := fmt.Fprintln(cmd.OutOrStdout()); writeErr != nil {
+						return fmt.Errorf("write token prompt newline: %w", writeErr)
+					}
+					if err != nil {
+						return fmt.Errorf("read token: %w", err)
+					}
+					tok = string(data)
+				} else if _, err := fmt.Fscan(cmd.InOrStdin(), &tok); err != nil {
 					return fmt.Errorf("read token: %w", err)
 				}
 			}
-			cfg.Token = strings.TrimSpace(tok)
-			// Refresh autodiscover to populate cluster list (PART 33).
-			c := newClient(cfg, *gf)
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				return fmt.Errorf("token cannot be empty")
+			}
+			// Verify the supplied credential before changing the saved login.
+			loginFlags := *gf
+			loginFlags.Token = tok
+			c := newClient(cfg, loginFlags)
+			if _, err := c.doWithFailover(http.MethodGet, "/server/auth/check", nil); err != nil {
+				return fmt.Errorf("authenticate: %w", err)
+			}
+			cfg.Token = tok
+			// Refresh the health response to populate the cluster list (PART 33).
 			c.refreshCluster()
 			if err := config.SaveCLIConfig(cfg); err != nil {
 				return fmt.Errorf("save config: %w", err)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Logged in. Token saved to config.")
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Logged in. Token saved to config."); err != nil {
+				return fmt.Errorf("write login confirmation: %w", err)
+			}
 			return nil
 		},
 	}
@@ -325,6 +666,7 @@ func logoutCmd(cfg *config.CLIConfig) *cobra.Command {
 	return &cobra.Command{
 		Use:   "logout",
 		Short: "Clear saved credentials",
+		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg.Token = ""
 			if err := config.SaveCLIConfig(cfg); err != nil {
@@ -335,7 +677,9 @@ func logoutCmd(cfg *config.CLIConfig) *cobra.Command {
 			if err == nil {
 				_ = os.Remove(tf)
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), "Logged out.")
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Logged out."); err != nil {
+				return fmt.Errorf("write logout confirmation: %w", err)
+			}
 			return nil
 		},
 	}
@@ -346,17 +690,29 @@ func listCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List all links",
+		Args:  usageArgs(cobra.NoArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient(cfg, *gf)
-			ar, err := c.doWithFailover(http.MethodGet, "/links", nil)
+			path, err := c.urlResourcePath("")
 			if err != nil {
 				return err
 			}
-			var links []linkRecord
-			if err := json.Unmarshal(ar.Data, &links); err != nil {
+			ar, err := c.doWithFailover(http.MethodGet, path, nil)
+			if err != nil {
+				return err
+			}
+			var page urlListResponse
+			if err := json.Unmarshal(ar.Data, &page); err != nil {
 				return fmt.Errorf("parse links: %w", err)
 			}
-			return renderLinks(cmd.OutOrStdout(), links, c.output)
+			links := make([]linkRecord, 0, len(page.URLs))
+			for _, link := range page.URLs {
+				if link != nil {
+					link.ShortURL = c.base + "/" + link.Code
+					links = append(links, *link)
+				}
+			}
+			return renderLinks(cmd.OutOrStdout(), links, c.output, c.cfg.Lang)
 		},
 	}
 }
@@ -367,15 +723,19 @@ func createCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "create <url>",
 		Short: "Create a new short link",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient(cfg, *gf)
 			payload := fmt.Sprintf(`{"url":%q`, args[0])
 			if code != "" {
-				payload += fmt.Sprintf(`,"code":%q`, code)
+				payload += fmt.Sprintf(`,"custom_code":%q`, code)
 			}
 			payload += "}"
-			ar, err := c.doWithFailover(http.MethodPost, "/links", strings.NewReader(payload))
+			path, err := c.urlResourcePath("")
+			if err != nil {
+				return err
+			}
+			ar, err := c.doWithFailover(http.MethodPost, path, strings.NewReader(payload))
 			if err != nil {
 				return err
 			}
@@ -383,7 +743,8 @@ func createCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 			if err := json.Unmarshal(ar.Data, &link); err != nil {
 				return fmt.Errorf("parse link: %w", err)
 			}
-			return renderLinks(cmd.OutOrStdout(), []linkRecord{link}, c.output)
+			link.ShortURL = c.base + "/" + link.Code
+			return renderLinks(cmd.OutOrStdout(), []linkRecord{link}, c.output, c.cfg.Lang)
 		},
 	}
 	cmd.Flags().StringVar(&code, "code", "", "custom short code (auto-generated if empty)")
@@ -395,10 +756,14 @@ func getCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <code>",
 		Short: "Get link details",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient(cfg, *gf)
-			ar, err := c.doWithFailover(http.MethodGet, "/links/"+args[0], nil)
+			path, err := c.urlResourcePath(args[0])
+			if err != nil {
+				return err
+			}
+			ar, err := c.doWithFailover(http.MethodGet, path, nil)
 			if err != nil {
 				return err
 			}
@@ -406,7 +771,8 @@ func getCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 			if err := json.Unmarshal(ar.Data, &link); err != nil {
 				return fmt.Errorf("parse link: %w", err)
 			}
-			return renderLinks(cmd.OutOrStdout(), []linkRecord{link}, c.output)
+			link.ShortURL = c.base + "/" + link.Code
+			return renderLinks(cmd.OutOrStdout(), []linkRecord{link}, c.output, c.cfg.Lang)
 		},
 	}
 }
@@ -416,14 +782,20 @@ func deleteCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "delete <code>",
 		Short: "Delete a link",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient(cfg, *gf)
-			_, err := c.doWithFailover(http.MethodDelete, "/links/"+args[0], nil)
+			path, err := c.urlResourcePath(args[0])
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Deleted link %s\n", args[0])
+			_, err = c.doWithFailover(http.MethodDelete, path, nil)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Deleted link %s\n", args[0]); err != nil {
+				return fmt.Errorf("write link deletion confirmation: %w", err)
+			}
 			return nil
 		},
 	}
@@ -434,26 +806,14 @@ func qrCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "qr <code>",
 		Short: "Display QR code in terminal",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient(cfg, *gf)
-			ar, err := c.doWithFailover(http.MethodGet, "/links/"+args[0]+"/qr", nil)
+			data, err := c.getBytesWithFailover("/qr/" + url.PathEscape(args[0]))
 			if err != nil {
 				return err
 			}
-			var result struct {
-				ASCII string `json:"ascii"`
-				URL   string `json:"url"`
-			}
-			if err := json.Unmarshal(ar.Data, &result); err != nil {
-				return fmt.Errorf("parse qr: %w", err)
-			}
-			if result.ASCII != "" {
-				fmt.Fprintln(cmd.OutOrStdout(), result.ASCII)
-			} else if result.URL != "" {
-				fmt.Fprintf(cmd.OutOrStdout(), "QR URL: %s\n", result.URL)
-			}
-			return nil
+			return renderQR(cmd.OutOrStdout(), data)
 		},
 	}
 }
@@ -463,10 +823,14 @@ func statsCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "stats <code>",
 		Short: "Show analytics for a link",
-		Args:  cobra.ExactArgs(1),
+		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c := newClient(cfg, *gf)
-			ar, err := c.doWithFailover(http.MethodGet, "/links/"+args[0]+"/stats", nil)
+			path, err := c.urlResourcePath(args[0])
+			if err != nil {
+				return err
+			}
+			ar, err := c.doWithFailover(http.MethodGet, path+"/stats", nil)
 			if err != nil {
 				return err
 			}
@@ -474,7 +838,7 @@ func statsCmd(cfg *config.CLIConfig, gf *GlobalFlags) *cobra.Command {
 			if err := json.Unmarshal(ar.Data, &s); err != nil {
 				return fmt.Errorf("parse stats: %w", err)
 			}
-			return renderStats(cmd.OutOrStdout(), s, c.output)
+			return renderStats(cmd.OutOrStdout(), s, c.output, c.cfg.Lang)
 		},
 	}
 }
@@ -484,8 +848,12 @@ func versionCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Show version information",
-		Run: func(cmd *cobra.Command, args []string) {
-			fmt.Fprintln(cmd.OutOrStdout(), versionString())
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), versionString()); err != nil {
+				return fmt.Errorf("write version: %w", err)
+			}
+			return nil
 		},
 	}
 }
@@ -497,7 +865,7 @@ var versionString = func() string { return "caslink-cli dev" }
 func SetVersionString(fn func() string) { versionString = fn }
 
 // renderLinks writes link records in the requested format.
-func renderLinks(w io.Writer, links []linkRecord, format string) error {
+func renderLinks(w io.Writer, links []linkRecord, format, lang string) error {
 	switch format {
 	case "json":
 		enc := json.NewEncoder(w)
@@ -505,34 +873,36 @@ func renderLinks(w io.Writer, links []linkRecord, format string) error {
 		return enc.Encode(links)
 	case "csv":
 		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{"code", "url", "short_url", "clicks", "active", "created_at"})
+		if err := cw.Write([]string{"code", "url", "short_url", "created_at"}); err != nil {
+			return err
+		}
 		for _, l := range links {
-			_ = cw.Write([]string{
+			if err := cw.Write([]string{
 				l.Code, l.URL, l.ShortURL,
-				fmt.Sprintf("%d", l.Clicks),
-				fmt.Sprintf("%v", l.Active),
 				l.CreatedAt.Format(time.RFC3339),
-			})
+			}); err != nil {
+				return err
+			}
 		}
 		cw.Flush()
 		return cw.Error()
 	default: // table
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "CODE\tURL\tCLICKS\tACTIVE\tCREATED")
+		if _, err := fmt.Fprintln(tw, "CODE\tURL\tCREATED"); err != nil {
+			return err
+		}
 		for _, l := range links {
-			active := "yes"
-			if !l.Active {
-				active = "no"
+			if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\n",
+				l.Code, l.URL, commonformat.TimestampLocale(lang, l.CreatedAt)); err != nil {
+				return err
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n",
-				l.Code, l.URL, l.Clicks, active, l.CreatedAt.Format("2006-01-02 15:04"))
 		}
 		return tw.Flush()
 	}
 }
 
 // renderStats writes analytics in the requested format.
-func renderStats(w io.Writer, s statsRecord, format string) error {
+func renderStats(w io.Writer, s statsRecord, format, lang string) error {
 	switch format {
 	case "json":
 		enc := json.NewEncoder(w)
@@ -540,27 +910,49 @@ func renderStats(w io.Writer, s statsRecord, format string) error {
 		return enc.Encode(s)
 	case "csv":
 		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{"code", "total_clicks", "unique_clicks"})
-		_ = cw.Write([]string{s.Code, fmt.Sprintf("%d", s.TotalClicks), fmt.Sprintf("%d", s.UniqueClicks)})
+		if err := cw.Write([]string{"short_code", "total_clicks", "unique_ips"}); err != nil {
+			return err
+		}
+		if err := cw.Write([]string{s.Code, fmt.Sprintf("%d", s.TotalClicks), fmt.Sprintf("%d", s.UniqueClicks)}); err != nil {
+			return err
+		}
 		cw.Flush()
 		return cw.Error()
 	default: // table
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-		fmt.Fprintf(tw, "Code:\t%s\n", s.Code)
-		fmt.Fprintf(tw, "Total clicks:\t%d\n", s.TotalClicks)
-		fmt.Fprintf(tw, "Unique clicks:\t%d\n", s.UniqueClicks)
+		if _, err := fmt.Fprintf(tw, "Code:\t%s\n", s.Code); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(tw, "Total clicks:\t%s\n", commonformat.Count(lang, s.TotalClicks)); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(tw, "Unique IPs:\t%s\n", commonformat.Count(lang, s.UniqueClicks)); err != nil {
+			return err
+		}
 		if len(s.Countries) > 0 {
-			fmt.Fprintln(tw, "")
-			fmt.Fprintln(tw, "COUNTRY\tCLICKS")
+			if _, err := fmt.Fprintln(tw, ""); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(tw, "COUNTRY\tCLICKS"); err != nil {
+				return err
+			}
 			for _, c := range s.Countries {
-				fmt.Fprintf(tw, "%s\t%d\n", c.Country, c.Count)
+				if _, err := fmt.Fprintf(tw, "%s\t%s\n", c.Country, commonformat.Count(lang, c.Count)); err != nil {
+					return err
+				}
 			}
 		}
 		if len(s.Referrers) > 0 {
-			fmt.Fprintln(tw, "")
-			fmt.Fprintln(tw, "REFERRER\tCLICKS")
+			if _, err := fmt.Fprintln(tw, ""); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintln(tw, "REFERRER\tCLICKS"); err != nil {
+				return err
+			}
 			for _, r := range s.Referrers {
-				fmt.Fprintf(tw, "%s\t%d\n", r.Referrer, r.Count)
+				if _, err := fmt.Fprintf(tw, "%s\t%s\n", r.Referrer, commonformat.Count(lang, r.Count)); err != nil {
+					return err
+				}
 			}
 		}
 		return tw.Flush()

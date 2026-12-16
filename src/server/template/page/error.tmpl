@@ -1,0 +1,30 @@
+{{define "content"}}
+<div class="container container-sm">
+  <article>
+    <header class="page-header">
+      <h1 class="page-title"><span>{{.Code}}</span> {{.Title}}</h1>
+      <p>{{.Message}}</p>
+    </header>
+    {{if .Maintenance}}
+    <section class="section-card" aria-labelledby="maintenance-diagnostics-title">
+      <h2 id="maintenance-diagnostics-title">{{t .Lang "errors.maintenance_diagnostics"}}</h2>
+      <dl class="info-list">
+        <dt>{{t .Lang "errors.maintenance_reason"}}</dt>
+        <dd>{{.Maintenance.Reason}}</dd>
+        <dt>{{t .Lang "errors.maintenance_since"}}</dt>
+        <dd>{{.Maintenance.Since}}</dd>
+        <dt>{{t .Lang "errors.maintenance_recovery"}}</dt>
+        <dd>{{if .Maintenance.Exhausted}}{{t .Lang "errors.maintenance_recovery_exhausted"}}{{else}}{{t .Lang "errors.maintenance_recovery_retrying"}}{{end}}</dd>
+        <dt>{{t .Lang "errors.maintenance_attempts"}}</dt>
+        <dd>{{.Maintenance.Attempts}}</dd>
+      </dl>
+      {{if .MissingMaintenanceContact}}<p role="alert">{{t .Lang "errors.maintenance_admin_email_missing"}}</p>{{end}}
+    </section>
+    {{end}}
+    <section class="section-card" aria-labelledby="error-actions-title">
+      <h2 id="error-actions-title">{{t .Lang "errors.home"}}</h2>
+      <a href="{{path "/"}}" class="btn btn-primary">{{t .Lang "errors.home"}}</a>
+    </section>
+  </article>
+</div>
+{{end}}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -23,7 +24,7 @@ func NewBulkHandler(bulkService *service.BulkService) *BulkHandler {
 func (h *BulkHandler) Export(w http.ResponseWriter, r *http.Request) {
 	user, ok := getUserFromRequest(r)
 	if !ok || user == nil {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	userID := user.ID
@@ -37,7 +38,7 @@ func (h *BulkHandler) Export(w http.ResponseWriter, r *http.Request) {
 	case "csv":
 		data, err := h.bulkService.ExportCSV(r.Context(), userID)
 		if err != nil {
-			respondError(w, http.StatusInternalServerError, "Export failed")
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 			return
 		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
@@ -48,7 +49,7 @@ func (h *BulkHandler) Export(w http.ResponseWriter, r *http.Request) {
 	case "json":
 		data, err := h.bulkService.ExportJSON(r.Context(), userID)
 		if err != nil {
-			respondError(w, http.StatusInternalServerError, "Export failed")
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -56,7 +57,7 @@ func (h *BulkHandler) Export(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(data)
 
 	default:
-		respondError(w, http.StatusBadRequest, "Invalid format: use csv or json")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.invalid_format"))
 	}
 }
 
@@ -65,7 +66,7 @@ func (h *BulkHandler) Export(w http.ResponseWriter, r *http.Request) {
 func (h *BulkHandler) Import(w http.ResponseWriter, r *http.Request) {
 	user, ok := getUserFromRequest(r)
 	if !ok || user == nil {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	userID := user.ID
@@ -90,24 +91,24 @@ func (h *BulkHandler) Import(w http.ResponseWriter, r *http.Request) {
 
 	if isForm {
 		if err := r.ParseMultipartForm(maxBodyBytes); err != nil {
-			fail(http.StatusBadRequest, "Failed to parse multipart form")
+			fail(http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		file, fh, err := r.FormFile("file")
 		if err != nil {
-			fail(http.StatusBadRequest, "Missing file field")
+			fail(http.StatusBadRequest, i18n.Tr(r, "errors.required"))
 			return
 		}
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 
 		limited := io.LimitReader(file, maxBodyBytes+1)
 		rawData, err = io.ReadAll(limited)
 		if err != nil {
-			fail(http.StatusBadRequest, "Failed to read file")
+			fail(http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		if len(rawData) > maxBodyBytes {
-			fail(http.StatusRequestEntityTooLarge, "File exceeds 5 MB limit")
+			fail(http.StatusRequestEntityTooLarge, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 
@@ -122,11 +123,11 @@ func (h *BulkHandler) Import(w http.ResponseWriter, r *http.Request) {
 		var err error
 		rawData, err = io.ReadAll(limited)
 		if err != nil {
-			fail(http.StatusBadRequest, "Failed to read body")
+			fail(http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		if len(rawData) > maxBodyBytes {
-			fail(http.StatusRequestEntityTooLarge, "Body exceeds 5 MB limit")
+			fail(http.StatusRequestEntityTooLarge, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		if contentType == "text/csv" || contentType == "application/csv" {
@@ -153,7 +154,7 @@ func (h *BulkHandler) Import(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
-		fail(http.StatusBadRequest, err.Error())
+		fail(http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 

@@ -1,0 +1,23 @@
+Subject: Recovery Keys Running Low - {app_name}
+---
+RECOVERY KEYS RUNNING LOW
+
+This email was sent to: {recipient_email}
+From: {app_name} ({fqdn})
+
+A recovery key was used to sign in to your account on {app_name}.
+
+Recovery keys remaining: {remaining_keys}
+
+Generate a new recovery key set from your account security page:
+{security_url}
+
+Keep the new keys private. Never include them in an email or support request.
+
+If you did not use a recovery key, change your password and review your
+active sessions:
+{security_url}
+
+--
+{app_name}
+{app_url}

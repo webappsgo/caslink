@@ -1,0 +1,33 @@
+{{define "content"}}
+<header class="page-header">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/security"}}">← {{t .Lang "admin.nav.security"}}</a></nav>
+  <h1 class="page-title">{{t .Lang "security.policy_title"}}</h1>
+  <p class="page-lead">{{t .Lang "admin.operator_pages.description"}}</p>
+</header>
+<section class="section-card" aria-labelledby="security-policy-editor-heading">
+  <h2 id="security-policy-editor-heading">{{t .Lang "security.policy"}}</h2>
+  {{if .Saved}}<p role="status">{{t .Lang "admin.operator_pages.saved"}}</p>{{end}}
+  {{if .Reset}}<p role="status">{{t .Lang "admin.operator_pages.reset"}}</p>{{end}}
+  <form method="post" action="{{path .BasePath "/security/policy"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group">
+      <label for="security-policy-content">{{t .Lang "security.policy"}}</label>
+      <textarea class="input" id="security-policy-content" name="policy" rows="24" maxlength="65536">{{.Policy}}</textarea>
+    </div>
+    <div class="form-actions">
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.save"}}</button>
+      <button class="btn btn-secondary" type="button" popovertarget="security-policy-reset">{{t .Lang "admin.operator_pages.reset"}}</button>
+    </div>
+  </form>
+</section>
+<div id="security-policy-reset" popover>
+  <p>{{t .Lang "admin.operator_pages.description"}}</p>
+  <form method="post" action="{{path .BasePath "/security/policy/reset"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-actions">
+      <button class="btn btn-danger" type="submit">{{t .Lang "admin.operator_pages.reset"}}</button>
+      <button class="btn btn-secondary" type="button" popovertarget="security-policy-reset" popovertargetaction="hide">{{t .Lang "common.cancel"}}</button>
+    </div>
+  </form>
+</div>
+{{end}}

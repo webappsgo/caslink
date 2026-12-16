@@ -1,0 +1,51 @@
+{{define "content"}}
+<div class="container container-md">
+  <article>
+    <header class="page-header mb-4">
+      <h1 class="page-title">{{t .Lang "about.title"}} {{.AppName}}</h1>
+      <p class="page-lead">{{t .Lang "about.tagline"}}</p>
+    </header>
+
+    <section class="section-card" aria-labelledby="about-description">
+      <h2 id="about-description">{{tf .Lang "pages.what_is_app" "app_name" .AppName}}</h2>
+      <p>{{t .Lang "about.description"}}</p>
+      <div class="mt-3">
+        <span class="badge">v{{.AppVersion}}</span>
+        {{if .BuildDate}}<span class="text-muted">{{t .Lang "pages.built"}} {{.BuildDate}}</span>{{end}}
+      </div>
+    </section>
+
+    <section class="section-card" aria-labelledby="about-features">
+      <h2 id="about-features">{{t .Lang "about.features_title"}}</h2>
+      <ul class="feature-list">
+        {{range $index, $feature := .Features}}
+        <li>{{tf $.Lang (printf "about.features.%d" $index) "feature" $feature}}</li>
+        {{end}}
+      </ul>
+      <p><a href="https://db-ip.com/">IP Geolocation by DB-IP</a></p>
+    </section>
+
+    <section class="section-card" aria-labelledby="about-resources">
+      <h2 id="about-resources">{{t .Lang "pages.about_resources"}}</h2>
+      <div class="cluster">
+        <a href="{{.OfficialSite}}" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">{{t .Lang "pages.official_site"}}</a>
+        <a href="{{.GitHubURL}}" class="btn btn-secondary" target="_blank" rel="noopener noreferrer">{{t .Lang "pages.source_code"}}</a>
+        <a href="{{path "/server/docs/swagger"}}" class="btn btn-secondary">{{t .Lang "pages.api_docs"}}</a>
+        <a href="{{path "/server/help"}}" class="btn btn-secondary">{{t .Lang "nav.help"}}</a>
+      </div>
+    </section>
+
+    <section class="section-card" aria-labelledby="about-legal">
+      <h2 id="about-legal">{{t .Lang "pages.legal"}}</h2>
+      <div class="nav-links">
+        <a href="{{path "/server/privacy"}}">{{t .Lang "pages.privacy_policy"}}</a>
+        &mdash;
+        <a href="{{path "/server/terms"}}">{{t .Lang "pages.terms_service"}}</a>
+        &mdash;
+        <a href="{{path "/server/security"}}">{{t .Lang "security.title"}}</a>
+      </div>
+    </section>
+    {{if call .OperatorContent "about"}}<section class="section-card operator-content" aria-labelledby="about-resources-heading"><h2 id="about-resources-heading">{{t .Lang "pages.about_resources"}}</h2>{{call .OperatorContent "about"}}</section>{{end}}
+  </article>
+</div>
+{{end}}

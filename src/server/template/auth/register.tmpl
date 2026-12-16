@@ -1,0 +1,40 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "users.registration.title"}}</h1>
+    <p class="page-lead">{{t .Lang "pages.register_hint"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="auth-form-title">
+    <h2 id="auth-form-title">{{t .Lang "common.details"}}</h2>
+    {{if .Error}}
+    <div class="alert alert-error">{{.Error}}</div>
+    {{end}}
+    <form method="POST" action="{{path "/server/auth/register"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      {{if .Invite}}<input type="hidden" name="invite" value="{{.Invite}}">{{end}}
+      <div class="form-group">
+        <label for="username">{{t .Lang "users.registration.username"}}</label>
+        <input class="input" type="text" id="username" name="username"
+               value="{{.Username}}" required autocomplete="username"
+               pattern="[a-z0-9][a-z0-9\-]*[a-z0-9]" minlength="2" maxlength="39" autofocus>
+        <div class="form-group-help">{{t .Lang "pages.username_rules"}}</div>
+      </div>
+      <div class="form-group">
+        <label for="email">{{t .Lang "users.registration.email"}}</label>
+        <input class="input" type="email" id="email" name="email"
+               value="{{.Email}}" required autocomplete="email">
+      </div>
+      <div class="form-group">
+        <label for="password">{{t .Lang "users.registration.password"}}</label>
+        <input class="input" type="password" id="password" name="password"
+               required autocomplete="new-password" minlength="8">
+        <div class="form-group-help">{{t .Lang "pages.password_minimum"}}</div>
+      </div>
+      <button type="submit" class="btn btn-primary btn--block">{{t .Lang "users.registration.register_button"}}</button>
+    </form>
+    <div>
+      {{t .Lang "users.registration.already_have_account"}} <a href="{{path "/server/auth/login"}}">{{t .Lang "auth.login"}}</a>
+    </div>
+  </section>
+</div>
+{{end}}

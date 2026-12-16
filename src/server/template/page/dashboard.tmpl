@@ -1,0 +1,70 @@
+{{define "content"}}
+<div class="container container-lg">
+  <header class="page-header cluster mb-4">
+    <h1 class="page-title">{{t .Lang "pages.dashboard"}}</h1>
+    <span class="text-muted">{{tf .Lang "pages.logged_in_as" "username" .User.Username}}</span>
+  </header>
+
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="4000">{{.Flash.Message}}</div>
+  {{end}}
+
+  <section class="section-card mb-4" aria-labelledby="create-short-link-title">
+    <h2 id="create-short-link-title">{{t .Lang "pages.create_short_link"}}</h2>
+    <form method="POST" action="{{path "/urls"}}" id="create-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="long_url">{{t .Lang "pages.destination_url"}}</label>
+        <input class="input" type="url" id="long_url" name="long_url"
+               placeholder="https://caslink.test/very/long/url" required>
+      </div>
+      <div class="form-group">
+        <label for="custom_code">{{t .Lang "pages.custom_code"}} <span class="text-muted">({{t .Lang "pages.optional"}})</span></label>
+        <input class="input" type="text" id="custom_code" name="custom_code"
+               placeholder="my-link" maxlength="50"
+               pattern="[a-zA-Z0-9_\-]+" title="{{t .Lang "pages.custom_code_hint"}}">
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.shorten"}}</button>
+    </form>
+  </section>
+
+  {{if .URLs}}
+  <section class="section-card" aria-labelledby="your-links-title">
+    <div class="cluster">
+      <h2 id="your-links-title">{{t .Lang "pages.your_links"}}</h2>
+      <a href="{{path "/users/urls/bulk"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.bulk_import_export"}}</a>
+    </div>
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.short_code"}}</th>
+            <th scope="col">{{t .Lang "pages.destination"}}</th>
+            <th scope="col">{{t .Lang "pages.created"}}</th>
+            <th scope="col" aria-label="{{t .Lang "pages.manage"}}"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .URLs}}
+          <tr>
+            <td>
+              <a href="{{path "/" .ShortCode}}" target="_blank" class="break-anywhere copy-value">{{path "/" .ShortCode}}</a>
+              <button type="button" class="btn copy-btn" data-js-copy data-copy="{{path "/" .ShortCode}}" data-copied-label="{{t $.Lang "common.copied"}}" aria-label="{{t $.Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t $.Lang "common.copy"}}</span></button>
+            </td>
+            <td class="break-anywhere text-muted">{{.LongURL}}</td>
+            <td class="text-muted">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</td>
+            <td><a href="{{path "/users/urls/" .ShortCode}}" class="btn btn-secondary btn-sm">{{t $.Lang "pages.manage"}}</a></td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{else}}
+  <section class="section-card text-muted" aria-labelledby="no-links-title">
+    <h2 id="no-links-title">{{t .Lang "pages.no_links"}}</h2>
+    <p><a href="{{path "/users/urls/bulk"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.bulk_import_export"}}</a></p>
+  </section>
+  {{end}}
+</div>
+{{end}}

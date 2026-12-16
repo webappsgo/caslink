@@ -1,5 +1,12 @@
 package graphql
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+
+	"github.com/webappsgo/caslink/src/common/theme"
+)
+
 // Theme constants for GraphiQL
 const (
 	ThemeDark  = "dark"
@@ -26,4 +33,11 @@ func GetTheme(requestedTheme string, configTheme string) string {
 
 	// Default to dark theme
 	return ThemeDark
+}
+
+// GeneratedThemeCSS returns theme variables derived from the shared palette.
+func GeneratedThemeCSS() ([]byte, string) {
+	body := []byte(theme.DocumentationCSS())
+	stamp := sha256.Sum256(body)
+	return body, hex.EncodeToString(stamp[:])
 }

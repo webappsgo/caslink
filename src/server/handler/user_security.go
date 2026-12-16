@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"log"
 	"net/http"
@@ -11,6 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/tmpl"
@@ -18,17 +22,43 @@ import (
 
 // UserSecurityHandler handles user security-related routes.
 type UserSecurityHandler struct {
-	authService     *service.AuthService
-	totpService     *service.TOTPService
-	qrService       *service.QRService
-	emailService    *service.EmailService
-	webauthnService *service.WebAuthnService
-	renderer        *tmpl.Renderer
-	config          *config.Config
+	authService         *service.AuthService
+	totpService         *service.TOTPService
+	qrService           *service.QRService
+	emailService        *service.EmailService
+	webauthnService     *service.WebAuthnService
+	auditService        *service.AuditService
+	notificationService *service.NotificationService
+	renderer            *tmpl.Renderer
+	config              *config.ServerConfig
+}
+
+func (h *UserSecurityHandler) SetAuditService(auditService *service.AuditService) {
+	h.auditService = auditService
+}
+
+func (h *UserSecurityHandler) SetNotificationService(notifications *service.NotificationService) {
+	h.notificationService = notifications
+}
+
+func (h *UserSecurityHandler) pageData(r *http.Request, title string, user *service.User) tmpl.Data {
+	return notificationPageData(h.config, r, title, user, h.notificationService)
+}
+
+func (h *UserSecurityHandler) apiUser(r *http.Request) (*service.User, bool) {
+	if user, ok := getUserFromRequest(r); ok {
+		return user, true
+	}
+	record, ok := getBearerFromRequest(r)
+	if !ok || !strings.EqualFold(record.OwnerType, "user") {
+		return nil, false
+	}
+	user, err := h.authService.GetUserByID(r.Context(), record.OwnerID)
+	return user, err == nil
 }
 
 // NewUserSecurityHandler creates a new user security handler.
-func NewUserSecurityHandler(authService *service.AuthService, totpService *service.TOTPService, qrService *service.QRService, emailService *service.EmailService, webauthnSvc *service.WebAuthnService, renderer *tmpl.Renderer, cfg *config.Config) *UserSecurityHandler {
+func NewUserSecurityHandler(authService *service.AuthService, totpService *service.TOTPService, qrService *service.QRService, emailService *service.EmailService, webauthnSvc *service.WebAuthnService, renderer *tmpl.Renderer, cfg *config.ServerConfig) *UserSecurityHandler {
 	return &UserSecurityHandler{
 		authService:     authService,
 		totpService:     totpService,
@@ -44,7 +74,7 @@ func NewUserSecurityHandler(authService *service.AuthService, totpService *servi
 func (h *UserSecurityHandler) Password(w http.ResponseWriter, r *http.Request) {
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "notifications.unauthorized"), http.StatusUnauthorized)
 		return
 	}
 
@@ -54,20 +84,20 @@ func (h *UserSecurityHandler) Password(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		h.handlePasswordChange(w, r, user)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
 	}
 }
 
 // renderPasswordPage renders the password change form.
 func (h *UserSecurityHandler) renderPasswordPage(w http.ResponseWriter, r *http.Request, user *service.User) {
-	data := newPageData(h.config, r, "Change Password", user)
-	h.renderer.Render(w, "template/page/users/security/password.html", data)
+	data := h.pageData(r, i18n.Tr(r, "pages.change_password"), user)
+	h.renderer.Render(w, "template/user/security/password.tmpl", data)
 }
 
 // handlePasswordChange processes password change requests
 func (h *UserSecurityHandler) handlePasswordChange(w http.ResponseWriter, r *http.Request, user *service.User) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "auth.invalid_form"), http.StatusBadRequest)
 		return
 	}
 
@@ -77,31 +107,43 @@ func (h *UserSecurityHandler) handlePasswordChange(w http.ResponseWriter, r *htt
 
 	// Validate input
 	if currentPassword == "" || newPassword == "" || confirmPassword == "" {
-		http.Error(w, "All fields are required", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "user_security.all_fields_required"), http.StatusBadRequest)
 		return
 	}
 
 	if newPassword != confirmPassword {
-		http.Error(w, "New passwords do not match", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "auth.password_mismatch"), http.StatusBadRequest)
 		return
 	}
 
-	if len(newPassword) < 8 {
-		http.Error(w, "Password must be at least 8 characters", http.StatusBadRequest)
+	if message := (&SetupHandler{cfg: h.config}).validatePassword(newPassword, i18n.LangFromContext(r.Context())); message != "" {
+		http.Error(w, message, http.StatusBadRequest)
 		return
 	}
 
 	// Verify current password
 	if err := h.authService.VerifyPassword(user.ID, currentPassword); err != nil {
-		http.Error(w, "Current password is incorrect", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "auth.invalid_credentials"), http.StatusUnauthorized)
 		return
 	}
 
 	// Change password
 	if err := h.authService.ChangePassword(user.ID, newPassword); err != nil {
+		if errors.Is(err, service.ErrPasswordRecentlyUsed) {
+			http.Error(w, i18n.Tr(r, "user_security.password_recently_used"), http.StatusBadRequest)
+			return
+		}
 		log.Printf("[user_security] change password failed for user %d: %v", user.ID, err)
-		http.Error(w, "Failed to change password", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.password_change_failed"), http.StatusInternalServerError)
 		return
+	}
+	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	h.notifyRequiredUserEvent(r, user.ID, "password_changed")
+	recordUserEvent(r, h.auditService, user.ID, "user.password_changed", "user:"+strconv.FormatInt(user.ID, 10), "method=direct")
+	if h.emailService != nil {
+		sendVerifiedUserAccountEmail(r, h.authService, user.ID, func(address string) error {
+			return h.emailService.SendPasswordChanged(address, user.Username, realClientIP(r), "direct", requestTimestamp(r, time.Now()))
+		})
 	}
 
 	// Success - redirect back to security page
@@ -112,7 +154,7 @@ func (h *UserSecurityHandler) handlePasswordChange(w http.ResponseWriter, r *htt
 func (h *UserSecurityHandler) Sessions(w http.ResponseWriter, r *http.Request) {
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "notifications.unauthorized"), http.StatusUnauthorized)
 		return
 	}
 
@@ -122,7 +164,7 @@ func (h *UserSecurityHandler) Sessions(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		h.handleSessionRevocation(w, r, user)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
 	}
 }
 
@@ -144,11 +186,11 @@ func (h *UserSecurityHandler) renderSessionsPage(w http.ResponseWriter, r *http.
 
 	sessions, err := h.authService.GetUserSessions(ctx, user.ID, "user")
 	if err != nil {
-		http.Error(w, "Failed to load sessions", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.sessions_load_failed"), http.StatusInternalServerError)
 		return
 	}
 
-	currentSessionCookie, _ := r.Cookie("user_session")
+	currentSessionCookie, _ := r.Cookie(h.authService.SessionCookieName("user"))
 	currentSessionID := ""
 	if currentSessionCookie != nil {
 		currentSessionID = currentSessionCookie.Value
@@ -160,16 +202,18 @@ func (h *UserSecurityHandler) renderSessionsPage(w http.ResponseWriter, r *http.
 		if len(shortID) > 8 {
 			shortID = shortID[len(shortID)-8:]
 		}
-		lastActive := s.LastActive.Format("2006-01-02 15:04")
+		lang := i18n.LangFromContext(r.Context())
+		location := requestTimeLocation(r, user)
+		lastActive := commonformat.FormatTimeWithPreferences(s.LastActive, lang, location, user.DateFormat, user.TimeFormat)
 		if s.LastActive.IsZero() {
-			lastActive = s.CreatedAt.Format("2006-01-02 15:04")
+			lastActive = commonformat.FormatTimeWithPreferences(s.CreatedAt, lang, location, user.DateFormat, user.TimeFormat)
 		}
 		views = append(views, sessionView{
 			ID:         s.ID,
 			ShortID:    shortID,
 			IPAddress:  s.IPAddress,
 			UserAgent:  s.UserAgent,
-			CreatedAt:  s.CreatedAt.Format("2006-01-02 15:04"),
+			CreatedAt:  commonformat.FormatTimeWithPreferences(s.CreatedAt, lang, location, user.DateFormat, user.TimeFormat),
 			LastActive: lastActive,
 			IsCurrent:  s.ID == currentSessionID,
 		})
@@ -179,22 +223,22 @@ func (h *UserSecurityHandler) renderSessionsPage(w http.ResponseWriter, r *http.
 		tmpl.Data
 		Sessions []sessionView
 	}{
-		Data:     newPageData(h.config, r, "Active Sessions", user),
+		Data:     h.pageData(r, i18n.Tr(r, "pages.active_sessions"), user),
 		Sessions: views,
 	}
-	h.renderer.Render(w, "template/page/users/security/sessions.html", data)
+	h.renderer.Render(w, "template/user/security/sessions.tmpl", data)
 }
 
 // handleSessionRevocation revokes a specific session
 func (h *UserSecurityHandler) handleSessionRevocation(w http.ResponseWriter, r *http.Request, user *service.User) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "auth.invalid_form"), http.StatusBadRequest)
 		return
 	}
 
 	sessionID := strings.TrimSpace(r.FormValue("session_id"))
 	if sessionID == "" {
-		http.Error(w, "Session ID is required", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "user_security.session_id_required"), http.StatusBadRequest)
 		return
 	}
 
@@ -204,7 +248,7 @@ func (h *UserSecurityHandler) handleSessionRevocation(w http.ResponseWriter, r *
 	// by knowing or guessing its ID.
 	sessions, err := h.authService.GetUserSessions(r.Context(), user.ID, "user")
 	if err != nil {
-		http.Error(w, "Failed to load sessions", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.sessions_load_failed"), http.StatusInternalServerError)
 		return
 	}
 	owned := false
@@ -215,15 +259,16 @@ func (h *UserSecurityHandler) handleSessionRevocation(w http.ResponseWriter, r *
 		}
 	}
 	if !owned {
-		http.Error(w, "Session not found", http.StatusForbidden)
+		http.Error(w, i18n.Tr(r, "user_security.session_not_found"), http.StatusForbidden)
 		return
 	}
 
 	// Revoke the session
 	if err := h.authService.RevokeSession(r.Context(), sessionID); err != nil {
-		http.Error(w, "Failed to revoke session", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.session_revoke_failed"), http.StatusInternalServerError)
 		return
 	}
+	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
 
 	// Success - redirect back
 	http.Redirect(w, r, "/users/security/sessions?msg=session_revoked", http.StatusSeeOther)
@@ -233,7 +278,7 @@ func (h *UserSecurityHandler) handleSessionRevocation(w http.ResponseWriter, r *
 func (h *UserSecurityHandler) TwoFactor(w http.ResponseWriter, r *http.Request) {
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "notifications.unauthorized"), http.StatusUnauthorized)
 		return
 	}
 
@@ -243,8 +288,415 @@ func (h *UserSecurityHandler) TwoFactor(w http.ResponseWriter, r *http.Request) 
 	case http.MethodPost:
 		h.handleTwoFactorAction(w, r, user)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
 	}
+}
+
+// APITOTPStart begins a password-confirmed TOTP setup for the authenticated user.
+func (h *UserSecurityHandler) APITOTPStart(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	if h.totpService == nil || h.qrService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.totp_unavailable"))
+		return
+	}
+	if h.totpService.HasTOTP(user.ID) {
+		respondError(w, http.StatusConflict, i18n.Tr(r, "user_security.totp_already_enabled"))
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "auth.invalid_request_body"))
+		return
+	}
+	if err := h.authService.VerifyPassword(user.ID, body.Password); err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "auth.invalid_credentials"))
+		return
+	}
+	if h.webauthnService != nil {
+		if err := h.webauthnService.DiscardPendingEnrollment(strconv.FormatInt(user.ID, 10)); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_setup_save_failed"))
+			return
+		}
+	}
+	if err := h.totpService.DiscardPendingTOTPFor("user", user.ID); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_setup_save_failed"))
+		return
+	}
+	secret, err := h.totpService.GenerateTOTPSecret()
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_setup_start_failed"))
+		return
+	}
+	if err = h.totpService.StorePendingTOTPFor("user", user.ID, secret); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_setup_save_failed"))
+		return
+	}
+	otpauth := h.totpService.GenerateQRCodeURL(secret, "Caslink", user.Username)
+	qr, err := h.qrService.GenerateQRCodeForText(otpauth, 200)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_qr_failed"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]string{
+		"secret":  secret,
+		"qr_code": base64.StdEncoding.EncodeToString(qr),
+	})
+}
+
+// APITOTPVerify stages TOTP and one-time recovery keys after code verification.
+func (h *UserSecurityHandler) APITOTPVerify(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	if h.totpService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.totp_unavailable"))
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "auth.invalid_request_body"))
+		return
+	}
+	secret, err := h.totpService.GetPendingTOTPFor("user", user.ID)
+	if err != nil || !h.totpService.VerifyTOTPCode(secret, strings.TrimSpace(body.Code)) {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "user_security.totp_code_invalid"))
+		return
+	}
+	keys, err := h.totpService.PrepareTOTPActivationFor("user", user.ID, secret)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_activation_failed"))
+		return
+	}
+	acknowledgementID, err := h.totpService.CreateTOTPActivationAcknowledgement("user", user.ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_activation_failed"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"totp_enabled":       false,
+		"recovery_keys":      keys,
+		"acknowledgement_id": acknowledgementID,
+		"status":             "pending_ack",
+	})
+}
+
+// APIChangePassword changes the authenticated user's password.
+func (h *UserSecurityHandler) APIChangePassword(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+		ConfirmPassword string `json:"confirm_password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "auth.invalid_request_body"))
+		return
+	}
+	if strings.TrimSpace(body.CurrentPassword) == "" || strings.TrimSpace(body.NewPassword) == "" || strings.TrimSpace(body.ConfirmPassword) == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.all_fields_required"))
+		return
+	}
+	if body.NewPassword != body.ConfirmPassword {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "auth.password_mismatch"))
+		return
+	}
+	if message := (&SetupHandler{cfg: h.config}).validatePassword(body.NewPassword, i18n.LangFromContext(r.Context())); message != "" {
+		respondError(w, http.StatusUnprocessableEntity, message)
+		return
+	}
+	if err := h.authService.VerifyPassword(user.ID, body.CurrentPassword); err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "auth.invalid_credentials"))
+		return
+	}
+	if err := h.authService.ChangePassword(user.ID, body.NewPassword); err != nil {
+		if errors.Is(err, service.ErrPasswordRecentlyUsed) {
+			respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "user_security.password_recently_used"))
+			return
+		}
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.password_change_failed"))
+		return
+	}
+	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	h.notifyRequiredUserEvent(r, user.ID, "password_changed")
+	recordUserEvent(r, h.auditService, user.ID, "user.password_changed", "user:"+strconv.FormatInt(user.ID, 10), "method=direct")
+	if h.emailService != nil {
+		sendVerifiedUserAccountEmail(r, h.authService, user.ID, func(address string) error {
+			return h.emailService.SendPasswordChanged(address, user.Username, realClientIP(r), "direct", requestTimestamp(r, time.Now()))
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]any{})
+}
+
+// APISessions lists only the authenticated user's active sessions.
+func (h *UserSecurityHandler) APISessions(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	sessions, err := h.authService.GetUserSessions(r.Context(), user.ID, "user")
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.sessions_load_failed"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+// APIRevokeSession revokes a session only after confirming it belongs to the
+// authenticated user.
+func (h *UserSecurityHandler) APIRevokeSession(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodDelete {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	sessionID := strings.TrimSpace(chi.URLParam(r, "session_id"))
+	if sessionID == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.session_id_required"))
+		return
+	}
+	sessions, err := h.authService.GetUserSessions(r.Context(), user.ID, "user")
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.sessions_load_failed"))
+		return
+	}
+	owned := false
+	for _, session := range sessions {
+		if session.ID == sessionID {
+			owned = true
+			break
+		}
+	}
+	if !owned {
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "user_security.session_not_found"))
+		return
+	}
+	if err := h.authService.RevokeSession(r.Context(), sessionID); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.session_revoke_failed"))
+		return
+	}
+	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	respondJSON(w, http.StatusOK, map[string]any{})
+}
+
+// API2FAStatus returns the user's TOTP status and remaining recovery-key count.
+func (h *UserSecurityHandler) API2FAStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	enabled := h.totpService != nil && h.totpService.HasTOTP(user.ID)
+	remaining := 0
+	if enabled {
+		var err error
+		remaining, err = h.totpService.GetRemainingRecoveryKeyCountFor("user", user.ID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.internal_error"))
+			return
+		}
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "recovery_keys_remaining": remaining})
+}
+
+// APITOTPDisable disables TOTP after confirming the user's current password.
+func (h *UserSecurityHandler) APITOTPDisable(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	if h.totpService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.totp_unavailable"))
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Password) == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.password_required_disable_totp"))
+		return
+	}
+	if err := h.authService.VerifyPassword(user.ID, body.Password); err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "auth.invalid_credentials"))
+		return
+	}
+	if err := h.totpService.DisableTOTP(user.ID); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_disable_failed"))
+		return
+	}
+	h.notifyRequiredUserEvent(r, user.ID, "2fa_disabled")
+	recordUserEvent(r, h.auditService, user.ID, "user.mfa_disabled", "user:"+strconv.FormatInt(user.ID, 10), "method=totp;disabled_by=self")
+	if h.emailService != nil {
+		sendVerifiedUserAccountEmail(r, h.authService, user.ID, func(address string) error {
+			return h.emailService.SendTwoFactorDisabled(address, user.Username, "password", realClientIP(r), requestTimestamp(r, time.Now()))
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]any{})
+}
+
+// APIRecoveryStatus returns recovery-key counts without exposing stored hashes.
+func (h *UserSecurityHandler) APIRecoveryStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	enabled := h.totpService != nil && h.totpService.HasTOTP(user.ID)
+	remaining := 0
+	if enabled {
+		var err error
+		remaining, err = h.totpService.GetRemainingRecoveryKeyCountFor("user", user.ID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.internal_error"))
+			return
+		}
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"enabled": enabled, "remaining": remaining})
+}
+
+// APIRecoveryRegenerate replaces recovery keys after password confirmation.
+func (h *UserSecurityHandler) APIRecoveryRegenerate(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	if h.totpService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.totp_unavailable"))
+		return
+	}
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Password) == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.password_required_regenerate_keys"))
+		return
+	}
+	if err := h.authService.VerifyPassword(user.ID, body.Password); err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "auth.invalid_credentials"))
+		return
+	}
+	if !h.totpService.HasTOTP(user.ID) {
+		respondError(w, http.StatusConflict, i18n.Tr(r, "user_security.totp_required_regenerate_keys"))
+		return
+	}
+	keys, err := h.totpService.RegenerateRecoveryKeysFor("user", user.ID)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.recovery_keys_regenerate_failed"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"recovery_keys": keys, "remaining": len(keys)})
+}
+
+// APIPasskeys handles the canonical user passkey collection endpoint.
+func (h *UserSecurityHandler) APIPasskeys(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if h.webauthnService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.webauthn_unavailable"))
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		credentials, err := h.webauthnService.GetCredentials(strconv.FormatInt(user.ID, 10))
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.passkeys_load_failed"))
+			return
+		}
+		passkeys := make([]map[string]any, 0, len(credentials))
+		for _, credential := range credentials {
+			passkeys = append(passkeys, map[string]any{
+				"id":         credential.ID,
+				"name":       credential.Name,
+				"created_at": credential.CreatedAt,
+				"last_used":  credential.LastUsed,
+			})
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"passkeys": passkeys})
+	default:
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+	}
+}
+
+// APIRevokePasskey removes a passkey belonging to the authenticated user.
+func (h *UserSecurityHandler) APIRevokePasskey(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.apiUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if r.Method != http.MethodDelete {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
+		return
+	}
+	if h.webauthnService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.webauthn_unavailable"))
+		return
+	}
+	passkeyID := strings.TrimSpace(chi.URLParam(r, "passkey_id"))
+	if passkeyID == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.passkey_operation_failed"))
+		return
+	}
+	if err := h.webauthnService.DeleteCredential(strconv.FormatInt(user.ID, 10), passkeyID); err != nil {
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "user_security.passkey_operation_failed"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{})
 }
 
 // renderTwoFactorPage renders the 2FA setup/management page.
@@ -262,17 +714,17 @@ func (h *UserSecurityHandler) renderTwoFactorPage(w http.ResponseWriter, r *http
 		TOTPSecret            string
 		RecoveryKeysRemaining int
 	}{
-		Data:                  newPageData(h.config, r, "Two-Factor Authentication", user),
+		Data:                  h.pageData(r, i18n.Tr(r, "pages.two_factor_authentication"), user),
 		TOTPEnabled:           has2FA,
 		RecoveryKeysRemaining: recoveryKeysRemaining,
 	}
-	h.renderer.Render(w, "template/page/users/security/2fa.html", data)
+	h.renderer.Render(w, "template/user/security/2fa.tmpl", data)
 }
 
 // handleTwoFactorAction handles 2FA enable/disable/verify actions
 func (h *UserSecurityHandler) handleTwoFactorAction(w http.ResponseWriter, r *http.Request, user *service.User) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "auth.invalid_form"), http.StatusBadRequest)
 		return
 	}
 
@@ -286,7 +738,7 @@ func (h *UserSecurityHandler) handleTwoFactorAction(w http.ResponseWriter, r *ht
 	case "verify":
 		h.handleTOTPVerify(w, r, user)
 	default:
-		http.Error(w, "Invalid action", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "notifications.invalid_action"), http.StatusBadRequest)
 	}
 }
 
@@ -302,14 +754,28 @@ func (h *UserSecurityHandler) handleTOTPEnable(w http.ResponseWriter, r *http.Re
 
 	// Verify password
 	if err := h.authService.VerifyPassword(user.ID, password); err != nil {
-		http.Error(w, "Incorrect password", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "auth.invalid_credentials"), http.StatusUnauthorized)
+		return
+	}
+	if h.webauthnService != nil {
+		if err := h.webauthnService.DiscardPendingEnrollment(strconv.FormatInt(user.ID, 10)); err != nil {
+			http.Error(w, i18n.Tr(r, "user_security.totp_setup_failed"), http.StatusInternalServerError)
+			return
+		}
+	}
+	if err := h.totpService.DiscardPendingTOTPFor("user", user.ID); err != nil {
+		http.Error(w, i18n.Tr(r, "user_security.totp_setup_failed"), http.StatusInternalServerError)
 		return
 	}
 
 	// Step 2: Generate TOTP secret per PART 23 line 20094-20106
 	secret, err := h.totpService.GenerateTOTPSecret()
 	if err != nil {
-		http.Error(w, "Failed to generate TOTP secret", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.totp_secret_failed"), http.StatusInternalServerError)
+		return
+	}
+	if err := h.totpService.StorePendingTOTPFor("user", user.ID, secret); err != nil {
+		http.Error(w, i18n.Tr(r, "user_security.totp_setup_failed"), http.StatusInternalServerError)
 		return
 	}
 
@@ -331,16 +797,16 @@ func (h *UserSecurityHandler) renderTOTPPasswordConfirm(w http.ResponseWriter, r
 		TOTPSecret            string
 		RecoveryKeysRemaining int
 	}{
-		Data: newPageData(h.config, r, "Enable Two-Factor Authentication", user),
+		Data: h.pageData(r, i18n.Tr(r, "pages.enable_two_factor"), user),
 	}
-	h.renderer.Render(w, "template/page/users/security/2fa.html", data)
+	h.renderer.Render(w, "template/user/security/2fa.tmpl", data)
 }
 
 // renderTOTPSetup renders the QR code and code-entry step.
 func (h *UserSecurityHandler) renderTOTPSetup(w http.ResponseWriter, r *http.Request, user *service.User, secret, qrURL string) {
 	qrImage, err := h.qrService.GenerateQRCodeForText(qrURL, 200)
 	if err != nil {
-		http.Error(w, "Failed to generate QR code", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.totp_qr_failed"), http.StatusInternalServerError)
 		return
 	}
 
@@ -356,100 +822,101 @@ func (h *UserSecurityHandler) renderTOTPSetup(w http.ResponseWriter, r *http.Req
 		TOTPSecret            string
 		RecoveryKeysRemaining int
 	}{
-		Data:       newPageData(h.config, r, "Enable Two-Factor Authentication", user),
+		Data:       h.pageData(r, i18n.Tr(r, "pages.enable_two_factor"), user),
 		QRDataURL:  qrDataURL,
 		TOTPSecret: secret,
 	}
-	h.renderer.Render(w, "template/page/users/security/2fa.html", data)
+	h.renderer.Render(w, "template/user/security/2fa.tmpl", data)
 }
 
 // handleTOTPVerify verifies TOTP code and enables 2FA per PART 23 line 20140-20147
 func (h *UserSecurityHandler) handleTOTPVerify(w http.ResponseWriter, r *http.Request, user *service.User) {
-	secret := strings.TrimSpace(r.FormValue("secret"))
 	code := strings.TrimSpace(r.FormValue("code"))
 
-	if secret == "" || code == "" {
-		http.Error(w, "Missing secret or code", http.StatusBadRequest)
+	if code == "" {
+		http.Error(w, i18n.Tr(r, "user_security.verification_code_required"), http.StatusBadRequest)
+		return
+	}
+	secret, err := h.totpService.GetPendingTOTPFor("user", user.ID)
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "user_security.totp_setup_unavailable"), http.StatusConflict)
 		return
 	}
 
 	// Verify TOTP code
 	if !h.totpService.VerifyTOTPCode(secret, code) {
-		http.Error(w, "Invalid verification code. Please try again.", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "user_security.verification_code_invalid"), http.StatusBadRequest)
 		return
 	}
 
-	// Enable TOTP and generate recovery keys per PART 23 line 20145-20147
-	recoveryKeys, err := h.totpService.EnableTOTP(user.ID, secret)
+	// Keep TOTP disabled until the user acknowledges saving the recovery keys.
+	recoveryKeys, err := h.totpService.PrepareTOTPActivationFor("user", user.ID, secret)
 	if err != nil {
 		log.Printf("[user_security] enable 2FA failed for user %d: %v", user.ID, err)
-		http.Error(w, "Failed to enable 2FA", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.totp_enable_failed"), http.StatusInternalServerError)
 		return
 	}
-
-	// Show recovery keys per PART 23 line 20032-20055
-	h.renderRecoveryKeys(w, r, user, recoveryKeys)
+	acknowledgementID, err := h.totpService.CreateTOTPActivationAcknowledgement("user", user.ID)
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "user_security.totp_enable_failed"), http.StatusInternalServerError)
+		return
+	}
+	// Show recovery keys once before activation, as required by the acknowledgment flow.
+	h.renderRecoveryKeys(w, r, user, recoveryKeys, acknowledgementID)
 }
 
 // renderRecoveryKeys displays recovery keys per PART 23 line 20032-20055.
 // Keys are shown exactly once; the page must not be re-rendered from a bookmark.
-func (h *UserSecurityHandler) renderRecoveryKeys(w http.ResponseWriter, r *http.Request, user *service.User, keys []string) {
-	keysJSON, err := json.Marshal(keys)
-	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		return
-	}
+func (h *UserSecurityHandler) renderRecoveryKeys(w http.ResponseWriter, r *http.Request, user *service.User, keys []string, acknowledgementID string) {
 	type recoveryKeysData struct {
 		tmpl.Data
-		Keys     []string
-		KeysJSON template.JS
+		Keys              []string
+		AcknowledgementID string
 	}
 	data := recoveryKeysData{
-		Data:     newPageData(h.config, r, "Save Recovery Keys", user),
-		Keys:     keys,
-		KeysJSON: template.JS(keysJSON),
+		Data:              h.pageData(r, i18n.Tr(r, "pages.save_recovery_keys"), user),
+		Keys:              keys,
+		AcknowledgementID: acknowledgementID,
 	}
-	h.renderer.Render(w, "template/page/users/security/recovery-keys.html", data)
+	h.renderer.Render(w, "template/user/security/recovery-keys.tmpl", data)
 }
 
 // handleTOTPDisable disables 2FA (requires password confirmation)
 func (h *UserSecurityHandler) handleTOTPDisable(w http.ResponseWriter, r *http.Request, user *service.User) {
 	password := strings.TrimSpace(r.FormValue("password"))
 	if password == "" {
-		http.Error(w, "Password required to disable 2FA", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "user_security.password_required_disable_totp"), http.StatusBadRequest)
 		return
 	}
 
 	// Verify password
 	if err := h.authService.VerifyPassword(user.ID, password); err != nil {
-		http.Error(w, "Incorrect password", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "auth.invalid_credentials"), http.StatusUnauthorized)
 		return
 	}
 
 	// Disable TOTP
 	if err := h.totpService.DisableTOTP(user.ID); err != nil {
-		http.Error(w, "Failed to disable 2FA", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "user_security.totp_disable_failed"), http.StatusInternalServerError)
 		return
 	}
+	h.notifyRequiredUserEvent(r, user.ID, "2fa_disabled")
+	recordUserEvent(r, h.auditService, user.ID, "user.mfa_disabled", "user:"+strconv.FormatInt(user.ID, 10), "method=totp;disabled_by=self")
 
-	// Send 2FA disabled email notification per PART 26
-	clientIP := r.RemoteAddr
-	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-		clientIP = strings.Split(forwarded, ",")[0]
+	if h.emailService != nil {
+		sendVerifiedUserAccountEmail(r, h.authService, user.ID, func(address string) error {
+			return h.emailService.SendTwoFactorDisabled(address, user.Username, "password", realClientIP(r), requestTimestamp(r, time.Now()))
+		})
 	}
-
-	// Note: Password changed template used for 2FA changes per PART 26
-	// In production, would use a dedicated 2fa_disabled template
-	_ = h.emailService.SendPasswordChanged(user.Email, user.Username, clientIP, "2FA disabled")
 
 	http.Redirect(w, r, "/users/security?msg=2fa_disabled", http.StatusSeeOther)
 }
 
 // Passkeys renders the passkey/WebAuthn management page
 func (h *UserSecurityHandler) Passkeys(w http.ResponseWriter, r *http.Request) {
-	user, ok := getUserFromRequest(r)
+	user, ok := h.apiUser(r)
 	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "notifications.unauthorized"), http.StatusUnauthorized)
 		return
 	}
 
@@ -459,7 +926,7 @@ func (h *UserSecurityHandler) Passkeys(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		h.handlePasskeyAction(w, r, user)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
 	}
 }
 
@@ -476,28 +943,28 @@ func (h *UserSecurityHandler) renderPasskeysPage(w http.ResponseWriter, r *http.
 		var err error
 		creds, err = h.webauthnService.GetCredentials(strconv.FormatInt(user.ID, 10))
 		if err != nil {
-			http.Error(w, "Failed to load passkey credentials", http.StatusInternalServerError)
+			http.Error(w, i18n.Tr(r, "user_security.passkeys_load_failed"), http.StatusInternalServerError)
 			return
 		}
 	}
 
 	data := passkeysPageData{
-		Data:        newPageData(h.config, r, "Passkeys", user),
+		Data:        h.pageData(r, i18n.Tr(r, "pages.passkeys"), user),
 		Credentials: creds,
 	}
-	h.renderer.Render(w, "template/page/users/security/passkeys.html", data)
+	h.renderer.Render(w, "template/user/security/passkeys.tmpl", data)
 }
 
 // handlePasskeyAction handles passkey deletion from the management page.
 // Registration is handled by the dedicated API endpoints below.
 func (h *UserSecurityHandler) handlePasskeyAction(w http.ResponseWriter, r *http.Request, user *service.User) {
 	if h.webauthnService == nil {
-		respondError(w, http.StatusServiceUnavailable, "WebAuthn is not configured on this server.")
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.webauthn_unavailable"))
 		return
 	}
 
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "auth.invalid_form"), http.StatusBadRequest)
 		return
 	}
 
@@ -507,16 +974,16 @@ func (h *UserSecurityHandler) handlePasskeyAction(w http.ResponseWriter, r *http
 	case "delete":
 		credID := strings.TrimSpace(r.FormValue("credential_id"))
 		if credID == "" {
-			respondError(w, http.StatusBadRequest, "MISSING_CREDENTIAL_ID")
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		if err := h.webauthnService.DeleteCredential(strconv.FormatInt(user.ID, 10), credID); err != nil {
-			respondError(w, http.StatusBadRequest, err.Error())
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.passkey_operation_failed"))
 			return
 		}
 		http.Redirect(w, r, "/users/security/passkeys", http.StatusSeeOther)
 	default:
-		http.Error(w, "Invalid action", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "notifications.invalid_action"), http.StatusBadRequest)
 	}
 }
 
@@ -525,26 +992,48 @@ func (h *UserSecurityHandler) handlePasskeyAction(w http.ResponseWriter, r *http
 // a short-lived ceremony cookie.
 func (h *UserSecurityHandler) PasskeyBeginRegister(w http.ResponseWriter, r *http.Request) {
 	if h.webauthnService == nil {
-		respondError(w, http.StatusServiceUnavailable, "WEBAUTHN_NOT_CONFIGURED")
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
 		return
 	}
 
-	user, ok := getUserFromRequest(r)
+	user, ok := h.apiUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "UNAUTHORIZED")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.CurrentPassword) == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.current_password_required"))
+		return
+	}
+	if err := h.authService.VerifyPassword(user.ID, body.CurrentPassword); err != nil {
+		_, _ = h.authService.RecordAuthenticationFailure(r.Context(), "user", user.ID, realClientIP(r), r.UserAgent(), "invalid_password_passkey_setup")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "auth.invalid_credentials"))
 		return
 	}
 
 	userIDStr := strconv.FormatInt(user.ID, 10)
+	if h.totpService != nil {
+		if err := h.totpService.DiscardPendingTOTPFor("user", user.ID); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.passkey_operation_failed"))
+			return
+		}
+	}
+	if err := h.webauthnService.DiscardPendingEnrollment(userIDStr); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.pending_passkey_check_failed"))
+		return
+	}
 	options, sessionData, err := h.webauthnService.BeginRegistration(userIDStr, user.Username, user.Username)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, err.Error())
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
 
 	sessID, err := h.webauthnService.StoreSession(userIDStr, sessionData)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "SESSION_STORE_FAILED")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -555,7 +1044,7 @@ func (h *UserSecurityHandler) PasskeyBeginRegister(w http.ResponseWriter, r *htt
 		MaxAge:   service.WebAuthnSessionCookieAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil,
+		Secure:   config.RequestProto(r) == "https",
 	})
 
 	respondJSON(w, http.StatusOK, options)
@@ -565,30 +1054,30 @@ func (h *UserSecurityHandler) PasskeyBeginRegister(w http.ResponseWriter, r *htt
 // Validates the authenticator response and stores the credential.
 func (h *UserSecurityHandler) PasskeyFinishRegister(w http.ResponseWriter, r *http.Request) {
 	if h.webauthnService == nil {
-		respondError(w, http.StatusServiceUnavailable, "WEBAUTHN_NOT_CONFIGURED")
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
 		return
 	}
 
-	user, ok := getUserFromRequest(r)
+	user, ok := h.apiUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "UNAUTHORIZED")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	cookie, err := r.Cookie("wa_reg_session")
 	if err != nil {
-		respondError(w, http.StatusBadRequest, "No registration session found.")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.registration_session_missing"))
 		return
 	}
 
 	sessionData, storedUserID, err := h.webauthnService.LoadSession(cookie.Value)
 	if err != nil || sessionData == nil {
-		respondError(w, http.StatusBadRequest, "Registration session expired or invalid.")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.registration_session_invalid"))
 		return
 	}
 
 	if storedUserID != strconv.FormatInt(user.ID, 10) {
-		respondError(w, http.StatusForbidden, "SESSION_USER_MISMATCH")
+		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
 
@@ -598,8 +1087,22 @@ func (h *UserSecurityHandler) PasskeyFinishRegister(w http.ResponseWriter, r *ht
 		credName = "Passkey"
 	}
 
-	if err := h.webauthnService.FinishRegistration(strconv.FormatInt(user.ID, 10), credName, sessionData, r); err != nil {
-		respondError(w, http.StatusBadRequest, err.Error())
+	userIDStr := strconv.FormatInt(user.ID, 10)
+	pendingCredentialID, err := h.webauthnService.FinishRegistrationPendingWithCredentialID(userIDStr, credName, sessionData, r)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.passkey_operation_failed"))
+		return
+	}
+	recoveryKeys, err := h.webauthnService.GenerateRecoveryKeys(userIDStr)
+	if err != nil {
+		_ = h.webauthnService.DiscardPendingEnrollment(userIDStr)
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.recovery_keys_prepare_failed"))
+		return
+	}
+	acknowledgementID, err := h.webauthnService.CreatePendingAcknowledgement(userIDStr, pendingCredentialID)
+	if err != nil {
+		_ = h.webauthnService.DiscardPendingEnrollment(userIDStr)
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.recovery_keys_prepare_failed"))
 		return
 	}
 
@@ -607,33 +1110,33 @@ func (h *UserSecurityHandler) PasskeyFinishRegister(w http.ResponseWriter, r *ht
 	http.SetCookie(w, &http.Cookie{
 		Name: "wa_reg_session", Value: "", Path: "/", MaxAge: -1,
 	})
-	respondJSON(w, http.StatusOK, nil)
+	respondJSON(w, http.StatusOK, map[string]any{"registered": false, "recovery_keys_saved_required": true, "recovery_keys": recoveryKeys, "acknowledgement_id": acknowledgementID})
 }
 
 // PasskeyBeginLogin handles POST /api/v1/users/passkeys/begin-login.
 // Returns a WebAuthn PublicKeyCredentialRequestOptions JSON blob.
 func (h *UserSecurityHandler) PasskeyBeginLogin(w http.ResponseWriter, r *http.Request) {
 	if h.webauthnService == nil {
-		respondError(w, http.StatusServiceUnavailable, "WEBAUTHN_NOT_CONFIGURED")
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
 		return
 	}
 
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "UNAUTHORIZED")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	userIDStr := strconv.FormatInt(user.ID, 10)
 	options, sessionData, err := h.webauthnService.BeginLogin(userIDStr, user.Username)
 	if err != nil {
-		respondError(w, http.StatusBadRequest, err.Error())
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
 
 	sessID, err := h.webauthnService.StoreSession(userIDStr, sessionData)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "SESSION_STORE_FAILED")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -644,7 +1147,7 @@ func (h *UserSecurityHandler) PasskeyBeginLogin(w http.ResponseWriter, r *http.R
 		MaxAge:   service.WebAuthnSessionCookieAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil,
+		Secure:   config.RequestProto(r) == "https",
 	})
 
 	respondJSON(w, http.StatusOK, options)
@@ -654,35 +1157,35 @@ func (h *UserSecurityHandler) PasskeyBeginLogin(w http.ResponseWriter, r *http.R
 // Validates the assertion and updates the credential in the database.
 func (h *UserSecurityHandler) PasskeyFinishLogin(w http.ResponseWriter, r *http.Request) {
 	if h.webauthnService == nil {
-		respondError(w, http.StatusServiceUnavailable, "WEBAUTHN_NOT_CONFIGURED")
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
 		return
 	}
 
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "UNAUTHORIZED")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	cookie, err := r.Cookie("wa_login_session")
 	if err != nil {
-		respondError(w, http.StatusBadRequest, "No login session found.")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.login_session_missing"))
 		return
 	}
 
 	sessionData, storedUserID, err := h.webauthnService.LoadSession(cookie.Value)
 	if err != nil || sessionData == nil {
-		respondError(w, http.StatusBadRequest, "Login session expired or invalid.")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.login_session_invalid"))
 		return
 	}
 
 	if storedUserID != strconv.FormatInt(user.ID, 10) {
-		respondError(w, http.StatusForbidden, "SESSION_USER_MISMATCH")
+		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
 
 	if err := h.webauthnService.FinishLogin(strconv.FormatInt(user.ID, 10), sessionData, r); err != nil {
-		respondError(w, http.StatusUnauthorized, err.Error())
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
 
@@ -697,7 +1200,7 @@ func (h *UserSecurityHandler) PasskeyFinishLogin(w http.ResponseWriter, r *http.
 func (h *UserSecurityHandler) Recovery(w http.ResponseWriter, r *http.Request) {
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "notifications.unauthorized"), http.StatusUnauthorized)
 		return
 	}
 
@@ -707,8 +1210,43 @@ func (h *UserSecurityHandler) Recovery(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		h.handleRecoveryAction(w, r, user)
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
 	}
+}
+
+// RecoveryConfirm completes the one-time recovery-key acknowledgement step.
+func (h *UserSecurityHandler) RecoveryConfirm(w http.ResponseWriter, r *http.Request) {
+	user, ok := getUserFromRequest(r)
+	if !ok {
+		http.Error(w, i18n.Tr(r, "notifications.unauthorized"), http.StatusUnauthorized)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil || r.FormValue("acknowledged") != "true" || strings.TrimSpace(r.FormValue("acknowledgement_id")) == "" {
+		http.Error(w, i18n.Tr(r, "pages.confirm_keys_saved"), http.StatusBadRequest)
+		return
+	}
+	acknowledgementID := r.FormValue("acknowledgement_id")
+	if h.totpService != nil && h.totpService.ConfirmTOTPActivationByAcknowledgement("user", user.ID, acknowledgementID) == nil {
+		h.notifyRequiredUserEvent(r, user.ID, "2fa_enabled")
+		recordUserEvent(r, h.auditService, user.ID, "user.mfa_enabled", "user:"+strconv.FormatInt(user.ID, 10), "method=totp")
+		if h.emailService != nil {
+			sendVerifiedUserAccountEmail(r, h.authService, user.ID, func(address string) error {
+				return h.emailService.SendTwoFactorEnabled(address, user.Username, "TOTP", realClientIP(r), requestTimestamp(r, time.Now()))
+			})
+		}
+		http.Redirect(w, r, "/users/security?msg=recovery_keys_saved", http.StatusSeeOther)
+		return
+	}
+	if h.webauthnService == nil || h.webauthnService.ActivatePendingCredential(strconv.FormatInt(user.ID, 10), acknowledgementID) != nil {
+		http.Error(w, i18n.Tr(r, "user_security.no_pending_totp"), http.StatusConflict)
+		return
+	}
+	recordUserEvent(r, h.auditService, user.ID, "user.mfa_enabled", "user:"+strconv.FormatInt(user.ID, 10), "method=passkey")
+	http.Redirect(w, r, "/users/security?msg=recovery_keys_saved", http.StatusSeeOther)
 }
 
 // renderRecoveryPage renders the recovery keys status page.
@@ -727,17 +1265,17 @@ func (h *UserSecurityHandler) renderRecoveryPage(w http.ResponseWriter, r *http.
 	}
 
 	data := recoveryPageData{
-		Data:                  newPageData(h.config, r, "Recovery Keys", user),
+		Data:                  h.pageData(r, i18n.Tr(r, "pages.recovery_keys"), user),
 		HasMFA:                hasMFA,
 		RecoveryKeysRemaining: remaining,
 	}
-	h.renderer.Render(w, "template/page/users/security/recovery.html", data)
+	h.renderer.Render(w, "template/user/security/recovery.tmpl", data)
 }
 
 // handleRecoveryAction handles recovery key regeneration
 func (h *UserSecurityHandler) handleRecoveryAction(w http.ResponseWriter, r *http.Request, user *service.User) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "auth.invalid_form"), http.StatusBadRequest)
 		return
 	}
 
@@ -748,40 +1286,36 @@ func (h *UserSecurityHandler) handleRecoveryAction(w http.ResponseWriter, r *htt
 		// Regenerate recovery keys (requires password confirmation)
 		password := strings.TrimSpace(r.FormValue("password"))
 		if password == "" {
-			http.Error(w, "Password required to regenerate recovery keys", http.StatusBadRequest)
+			http.Error(w, i18n.Tr(r, "user_security.password_required_regenerate_keys"), http.StatusBadRequest)
 			return
 		}
 
 		// Verify password
 		if err := h.authService.VerifyPassword(user.ID, password); err != nil {
-			http.Error(w, "Incorrect password", http.StatusUnauthorized)
+			http.Error(w, i18n.Tr(r, "auth.invalid_credentials"), http.StatusUnauthorized)
 			return
 		}
 
 		// Check if user has 2FA enabled
 		if !h.totpService.HasTOTP(user.ID) {
-			http.Error(w, "2FA must be enabled to regenerate recovery keys", http.StatusBadRequest)
+			http.Error(w, i18n.Tr(r, "user_security.totp_required_regenerate_keys"), http.StatusBadRequest)
 			return
 		}
-
-		// Get current TOTP secret
-		secret, err := h.totpService.GetTOTPSecret(user.ID)
-		if err != nil {
-			http.Error(w, "Failed to get TOTP secret", http.StatusInternalServerError)
+		secret, err := h.totpService.GetTOTPSecretFor("user", user.ID)
+		if err != nil || !h.totpService.VerifyTOTPCode(secret, strings.TrimSpace(r.FormValue("totp_code"))) {
+			http.Error(w, i18n.Tr(r, "auth.invalid_credentials"), http.StatusUnauthorized)
 			return
 		}
-
-		// Regenerate recovery keys (this replaces old ones)
-		newKeys, err := h.totpService.EnableTOTP(user.ID, secret)
+		newKeys, err := h.totpService.RegenerateRecoveryKeysFor("user", user.ID)
 		if err != nil {
-			http.Error(w, "Failed to regenerate recovery keys", http.StatusInternalServerError)
+			http.Error(w, i18n.Tr(r, "user_security.recovery_keys_regenerate_failed"), http.StatusInternalServerError)
 			return
 		}
 
 		// Show new recovery keys
-		h.renderRecoveryKeys(w, r, user, newKeys)
+		h.renderRecoveryKeys(w, r, user, newKeys, "")
 
 	default:
-		http.Error(w, "Invalid action", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "notifications.invalid_action"), http.StatusBadRequest)
 	}
 }

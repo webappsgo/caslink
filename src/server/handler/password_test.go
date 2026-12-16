@@ -15,7 +15,7 @@ import (
 )
 
 // newPasswordTestHandler builds a PasswordHandler backed by a real schema
-// store, a real (deliberately unconfigured — no SMTP host set) EmailService,
+// store, an EmailService with a deliberately unreachable SMTP relay,
 // and a real template renderer, plus an already-registered user for
 // password-reset flows.
 func newPasswordTestHandler(t *testing.T) (*PasswordHandler, *service.AuthService, *service.User) {
@@ -24,23 +24,26 @@ func newPasswordTestHandler(t *testing.T) (*PasswordHandler, *service.AuthServic
 	st := newSchemaTestStore(t)
 	authService := service.NewAuthService(st)
 	cfg := config.DefaultConfig()
+	cfg.Server.Notifications.Email.SMTP.Host = "127.0.0.1"
+	cfg.Server.Notifications.Email.SMTP.Port = 1
 	emailService := service.NewEmailService(cfg)
 	renderer, err := tmpl.New()
 	if err != nil {
 		t.Fatalf("tmpl.New failed: %v", err)
 	}
 
-	user, err := authService.RegisterUser(context.Background(), "alice", "alice@example.com", "correct-horse-battery-staple")
+	user, err := authService.RegisterUser(context.Background(), "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
 
-	return NewPasswordHandler(authService, emailService, renderer, cfg), authService, user
+	handler := NewPasswordHandler(authService, emailService, renderer, cfg)
+	handler.SetAuditService(service.NewAuditService(st))
+	return handler, authService, user
 }
 
 // TestForgotPasswordPageSMTPUnconfigured verifies the request page renders
-// (200) with the "email not configured" notice when SMTP isn't set up —
-// the default state in this hermetic test environment.
+// (200) with the "email not configured" notice when SMTP isn't available.
 func TestForgotPasswordPageSMTPUnconfigured(t *testing.T) {
 	h, _, _ := newPasswordTestHandler(t)
 
@@ -61,7 +64,7 @@ func TestForgotPasswordPageSMTPUnconfigured(t *testing.T) {
 func TestForgotPasswordJSONSMTPUnconfigured(t *testing.T) {
 	h, _, _ := newPasswordTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/forgot", strings.NewReader(`{"email":"alice@example.com"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/forgot", strings.NewReader(`{"email":"alice@caslink.test"}`))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.ForgotPassword(w, r)
@@ -76,7 +79,7 @@ func TestForgotPasswordJSONSMTPUnconfigured(t *testing.T) {
 func TestForgotPasswordFormSMTPUnconfigured(t *testing.T) {
 	h, _, _ := newPasswordTestHandler(t)
 
-	form := url.Values{"email": {"alice@example.com"}}
+	form := url.Values{"email": {"alice@caslink.test"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/auth/password/forgot", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -84,6 +87,67 @@ func TestForgotPasswordFormSMTPUnconfigured(t *testing.T) {
 
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303 redirect, got %d", w.Code)
+	}
+}
+
+func TestForgotPasswordAuditOmitsAccountIdentifier(t *testing.T) {
+	h, _, _ := newPasswordTestHandler(t)
+	body := `{"email":"alice@caslink.test"}`
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/forgot", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.RemoteAddr = "192.0.2.4:12345"
+	w := httptest.NewRecorder()
+	h.ForgotPassword(w, r)
+	events, _, err := h.auditService.ListEvents(context.Background(), 1, 250)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Action != "user.password_reset_requested" {
+			continue
+		}
+		if event.UserID != nil || event.UserType != "anonymous" || event.Details != "" || event.IPAddress != "192.0.2.4" {
+			t.Fatalf("reset-request event leaks identity or lacks IP: %+v", event)
+		}
+		return
+	}
+	t.Fatal("password reset request audit event missing")
+}
+
+func TestForgotUsernamePageAndGenericAPIResponse(t *testing.T) {
+	h, _, _ := newPasswordTestHandler(t)
+
+	page := httptest.NewRecorder()
+	h.ForgotUsernamePage(page, httptest.NewRequest(http.MethodGet, "/server/auth/username/forgot", nil))
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `action="/server/auth/username/forgot"`) {
+		t.Fatalf("username reminder page did not render its form: %d %s", page.Code, page.Body.String())
+	}
+
+	responses := make([]string, 0, 2)
+	for _, email := range []string{"alice@caslink.test", "missing@caslink.test"} {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/username/forgot", strings.NewReader(`{"email":"`+email+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ForgotUsername(w, r)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("expected 202 for %q, got %d: %s", email, w.Code, w.Body.String())
+		}
+		responses = append(responses, w.Body.String())
+	}
+	if responses[0] != responses[1] {
+		t.Fatalf("response revealed account existence: %q != %q", responses[0], responses[1])
+	}
+}
+
+func TestForgotUsernameFormShowsGenericSuccess(t *testing.T) {
+	h, _, _ := newPasswordTestHandler(t)
+	form := url.Values{"email": {"missing@caslink.test"}}
+	r := httptest.NewRequest(http.MethodPost, "/server/auth/username/forgot", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.ForgotUsername(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "username reminder") {
+		t.Fatalf("expected generic success page, got %d: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -158,9 +222,9 @@ func TestResetPasswordJSONInvalidToken(t *testing.T) {
 // real AuthService.CreatePasswordResetToken, never mocked or backdoored —
 // successfully resets the password over the JSON API.
 func TestResetPasswordJSONSuccess(t *testing.T) {
-	h, authService, _ := newPasswordTestHandler(t)
+	h, authService, user := newPasswordTestHandler(t)
 
-	token, err := authService.CreatePasswordResetToken(context.Background(), "alice@example.com", "user")
+	token, err := authService.CreatePasswordResetToken(context.Background(), "alice@caslink.test", "user")
 	if err != nil {
 		t.Fatalf("CreatePasswordResetToken failed: %v", err)
 	}
@@ -168,10 +232,9 @@ func TestResetPasswordJSONSuccess(t *testing.T) {
 		t.Fatal("expected a non-empty reset token")
 	}
 
-	body := `{"password":"a-new-strong-password","password_confirm":"a-new-strong-password"}`
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset/"+token, strings.NewReader(body))
+	body := `{"token":"` + token + `","password":"a-new-strong-password","password_confirm":"a-new-strong-password"}`
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
-	r = withChiURLParam(r, "token", token)
 	w := httptest.NewRecorder()
 	h.ResetPassword(w, r)
 
@@ -190,11 +253,25 @@ func TestResetPasswordJSONSuccess(t *testing.T) {
 	if env.Data["success"] != true {
 		t.Errorf("expected success=true, got %v", env.Data["success"])
 	}
+	events, _, err := h.auditService.ListEvents(context.Background(), 1, 250)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetEvent, changedEvent := false, false
+	for _, event := range events {
+		if event.UserID == nil || *event.UserID != user.ID {
+			continue
+		}
+		resetEvent = resetEvent || event.Action == "user.password_reset_completed"
+		changedEvent = changedEvent || (event.Action == "user.password_changed" && event.Details == "method=reset_link")
+	}
+	if !resetEvent || !changedEvent {
+		t.Fatalf("reset audit events: completed=%t changed=%t", resetEvent, changedEvent)
+	}
 
 	// Reusing the same (now consumed) token must fail.
-	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset/"+token, strings.NewReader(body))
+	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset", strings.NewReader(body))
 	r2.Header.Set("Content-Type", "application/json")
-	r2 = withChiURLParam(r2, "token", token)
 	w2 := httptest.NewRecorder()
 	h.ResetPassword(w2, r2)
 	if w2.Code != http.StatusBadRequest {
@@ -207,7 +284,7 @@ func TestResetPasswordJSONSuccess(t *testing.T) {
 func TestResetPasswordFormSuccess(t *testing.T) {
 	h, authService, _ := newPasswordTestHandler(t)
 
-	token, err := authService.CreatePasswordResetToken(context.Background(), "alice@example.com", "user")
+	token, err := authService.CreatePasswordResetToken(context.Background(), "alice@caslink.test", "user")
 	if err != nil {
 		t.Fatalf("CreatePasswordResetToken failed: %v", err)
 	}

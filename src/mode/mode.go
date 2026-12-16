@@ -2,9 +2,8 @@ package mode
 
 import (
 	"os"
+	"strconv"
 	"strings"
-
-	"github.com/webappsgo/caslink/src/config"
 )
 
 // Mode represents the application mode
@@ -16,6 +15,9 @@ const (
 
 	// Development mode - enables debug features, verbose logging
 	Development Mode = "development"
+
+	// Debug mode - development behavior with independently controlled debug endpoints
+	Debug Mode = "debug"
 )
 
 // String returns the string representation of the mode
@@ -30,21 +32,16 @@ func (m Mode) IsProduction() bool {
 
 // IsDevelopment returns true if running in development mode
 func (m Mode) IsDevelopment() bool {
-	return m == Development
+	return m == Development || m == Debug
 }
 
 // Detect determines the application mode from various sources.
 //
 // Priority order:
 // 1. CLI flag (--mode)
-// 2. Environment variable (MODE, CASLINK_MODE, APP_ENV, ENV, ENVIRONMENT)
+// 2. Environment variable (MODE)
 // 3. Config file (server.mode)
 // 4. Default: production
-//
-// Development mode is enabled if ANY of:
-//   - Mode explicitly set to "development" or "dev"
-//   - DEBUG environment variable is truthy
-//   - Running in container with DEBUG=true
 //
 // Production mode is the default for safety.
 func Detect(cliMode string, configMode string) Mode {
@@ -53,24 +50,9 @@ func Detect(cliMode string, configMode string) Mode {
 		return parseMode(cliMode)
 	}
 
-	// Priority 2: Environment variables (check multiple common names)
-	envVars := []string{
-		"MODE",
-		"CASLINK_MODE",
-		"APP_ENV",
-		"ENV",
-		"ENVIRONMENT",
-	}
-
-	for _, envVar := range envVars {
-		if value := os.Getenv(envVar); value != "" {
-			return parseMode(value)
-		}
-	}
-
-	// Check DEBUG flag (common in containers)
-	if config.MustParseBool(os.Getenv("DEBUG"), false) {
-		return Development
+	// Priority 2: the single mode environment variable defined by PART 5.
+	if value := os.Getenv("MODE"); value != "" {
+		return parseMode(value)
 	}
 
 	// Priority 3: Config file
@@ -87,8 +69,10 @@ func parseMode(s string) Mode {
 	normalized := strings.ToLower(strings.TrimSpace(s))
 
 	switch normalized {
-	case "development", "dev", "devel", "debug":
+	case "development", "dev", "devel":
 		return Development
+	case "debug":
+		return Debug
 	case "production", "prod", "release":
 		return Production
 	default:
@@ -99,66 +83,54 @@ func parseMode(s string) Mode {
 
 // IsContainer detects if running inside a container
 func IsContainer() bool {
-	// Check for common container indicators
-	indicators := []string{
-		"/.dockerenv",        // Docker
-		"/.containerenv",     // Podman
-		"/run/.containerenv", // Podman alternative
-		"/proc/1/cgroup",     // cgroup check (read separately)
-	}
+	return detectContainer(os.Getenv, func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, os.ReadFile, parentProcessName)
+}
 
-	for _, path := range indicators {
-		if _, err := os.Stat(path); err == nil {
+func detectContainer(getenv func(string) string, fileExists func(string) bool, readFile func(string) ([]byte, error), parentName func() string) bool {
+	if getenv("INVOCATION_ID") != "" || getenv("RC_SVCNAME") != "" {
+		return false
+	}
+	for _, path := range []string{"/.dockerenv", "/.containerenv", "/run/.containerenv", "/dev/lxc"} {
+		if fileExists(path) {
 			return true
 		}
 	}
-
-	// Check environment variables
-	containerEnvVars := []string{
-		"KUBERNETES_SERVICE_HOST", // Kubernetes
-		"CONTAINER",               // Generic container flag
-		"DOCKER_CONTAINER",        // Docker
-	}
-
-	for _, envVar := range containerEnvVars {
-		if os.Getenv(envVar) != "" {
+	for _, name := range []string{"container", "CONTAINER", "DOCKER_CONTAINER", "KUBERNETES_SERVICE_HOST"} {
+		if getenv(name) != "" {
 			return true
 		}
 	}
-
-	// Check if running under container init systems
-	if isContainerInit() {
+	if isContainerProcess(parentName()) {
 		return true
 	}
-
+	data, err := readFile("/proc/1/cgroup")
+	if err == nil {
+		cgroup := strings.ToLower(string(data))
+		for _, marker := range []string{"docker", "kubepods", "lxc"} {
+			if strings.Contains(cgroup, marker) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
-// isContainerInit checks if the parent process is a container init system
-func isContainerInit() bool {
-	// Read /proc/1/comm to see what PID 1 is
-	data, err := os.ReadFile("/proc/1/comm")
-	if err != nil {
+func isContainerProcess(name string) bool {
+	switch strings.TrimSpace(strings.ToLower(name)) {
+	case "tini", "dumb-init", "s6-svscan", "runsv", "runsvdir", "catatonit", "docker-init", "caslink":
+		return true
+	default:
 		return false
 	}
+}
 
-	pid1 := strings.TrimSpace(string(data))
-
-	// Common container init systems
-	containerInits := []string{
-		"tini",
-		"dumb-init",
-		"s6-svscan",
-		"runsv",
-		"runsvdir",
-		"docker-init",
+func parentProcessName() string {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(os.Getppid()) + "/comm")
+	if err != nil {
+		return ""
 	}
-
-	for _, init := range containerInits {
-		if pid1 == init {
-			return true
-		}
-	}
-
-	return false
+	return strings.TrimSpace(string(data))
 }

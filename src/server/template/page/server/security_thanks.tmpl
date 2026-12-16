@@ -1,0 +1,14 @@
+{{define "content"}}
+<div class="container container-sm"><article>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "security.thanks_title"}}</h1><p class="page-lead">{{t .Lang "security.thanks_intro"}}</p></header>
+  <section class="section-card" aria-labelledby="security-thanks-list-heading">
+    <h2 id="security-thanks-list-heading">{{t .Lang "security.thanks_list_title"}}</h2>
+    {{if .Entries}}
+    <div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">{{t .Lang "security.thanks_credit"}}</th><th scope="col">{{t .Lang "security.thanks_date"}}</th><th scope="col">{{t .Lang "security.thanks_severity"}}</th></tr></thead><tbody>
+    {{range .Entries}}<tr><td>{{.credit}}</td><td>{{.date}}</td><td>{{.severity}}</td></tr>{{end}}
+    </tbody></table></div>
+    {{else}}<p>{{t .Lang "security.thanks_empty"}}</p>{{end}}
+    <p><a href="{{path "/server/security"}}">{{t .Lang "security.title"}}</a></p>
+  </section>
+</article></div>
+{{end}}

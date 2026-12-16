@@ -1,0 +1,70 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "notifications.title"}}</h1></header>
+  <section class="section-card" aria-labelledby="notification-activity-title" data-notification-live data-notification-socket="{{path "/users/notifications/ws"}}" data-notification-poll="{{path "/users/notifications"}}" data-notification-read-action="{{path "/users/notifications/"}}" data-notification-read-action-has-id data-notification-csrf="{{.CSRFToken}}" data-notification-read-label="{{t .Lang "notifications.mark_read"}}" data-notification-level-info="{{t .Lang "notifications.type_info"}}" data-notification-level-security="{{t .Lang "notifications.type_security"}}" data-notification-level-success="{{t .Lang "notifications.type_success"}}" data-notification-level-warning="{{t .Lang "notifications.type_warning"}}" data-notification-level-error="{{t .Lang "notifications.type_error"}}" data-notification-count-pattern="{{tf .Lang "notifications.unread_count" "count" "__COUNT__"}}">
+    <h2 id="notification-activity-title">{{t .Lang "notifications.activity_title"}}</h2>
+    <div class="cluster mb-4">
+      <p class="text-muted" role="status" aria-live="polite" data-notification-unread-count>{{tf .Lang "notifications.unread_count" "count" (countInt64 .Lang .UnreadCount)}}</p>
+    {{if .UnreadCount}}
+    <form method="POST" action="{{path "/users/notifications/read-all"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="mark_all_read">
+      <button class="btn btn-secondary btn-sm" type="submit">{{t .Lang "notifications.mark_all_read"}}</button>
+    </form>
+    {{end}}
+    </div>
+  {{if .Items}}
+  <ol class="hub-list" aria-label="{{t .Lang "notifications.title"}}" data-notification-items>
+    {{range .Items}}
+    <li class="hub-item" data-read="{{.Read}}">
+      <div class="stack">
+        <div>
+          <span class="badge badge-neutral">{{t $.Lang (printf "notifications.type_%s" .Type)}}</span>
+          {{if and (not .Read) .Link}}
+          <form method="POST" action="{{path "/users/notifications" .ID "/read"}}">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="action" value="mark_read">
+            <input type="hidden" name="notification_id" value="{{.ID}}">
+            <input type="hidden" name="redirect" value="{{.Link}}">
+            <button class="btn hub-title" type="submit">{{.Title}}</button>
+          </form>
+          {{else if .Link}}<a class="hub-title" href="{{path .Link}}">{{.Title}}</a>{{else}}<strong class="hub-title">{{.Title}}</strong>{{end}}
+          {{if not .Read}}<span class="badge badge-error" aria-label="{{tf $.Lang "notifications.unread_count" "count" "1"}}"></span>{{end}}
+        </div>
+        {{if .Message}}<p class="hub-desc">{{.Message}}</p>{{end}}
+        <time class="text-muted" datetime="{{.CreatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</time>
+      </div>
+      {{if and (not .Read) (not .Link)}}
+      <form method="POST" action="{{path "/users/notifications" .ID "/read"}}">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="action" value="mark_read">
+        <input type="hidden" name="notification_id" value="{{.ID}}">
+        <button class="btn btn-secondary btn-sm" type="submit">{{t $.Lang "notifications.mark_read"}}</button>
+      </form>
+      {{end}}
+    </li>
+    {{end}}
+  </ol>
+  {{else}}
+  <div class="empty-state" aria-live="polite" data-notification-empty><p>{{t .Lang "notifications.empty"}}</p><a class="btn btn-secondary" href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></div>
+  {{end}}
+  {{if .Items}}
+  <dialog open class="modal" aria-labelledby="user-notification-clear-title">
+    <div class="modal-body">
+      <h2 id="user-notification-clear-title">{{t .Lang "notifications.clear_all"}}</h2>
+      <p>{{t .Lang "notifications.clear_confirmation"}}</p>
+    </div>
+    <div class="modal-actions">
+      <a class="btn btn-secondary" href="{{path "/users/notifications"}}">{{t .Lang "notifications.keep_notifications"}}</a>
+      <form method="POST" action="{{path "/users/notifications/clear"}}">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <input type="hidden" name="action" value="clear_all">
+        <button class="btn btn-danger" type="submit">{{t .Lang "notifications.clear_all"}}</button>
+      </form>
+    </div>
+  </dialog>
+  {{end}}
+  </section>
+</div>
+{{end}}

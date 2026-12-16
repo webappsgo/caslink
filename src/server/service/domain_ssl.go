@@ -32,6 +32,8 @@ func (s *DomainService) EnableDNS01SSL(issuer acmedns.Issuer, encryptionKey []by
 	if issuer == nil || len(encryptionKey) != appcrypto.KeySize {
 		return
 	}
+	s.encryptionMu.Lock()
+	defer s.encryptionMu.Unlock()
 	s.sslIssuer = issuer
 	s.encryptionKey = encryptionKey
 	s.encKeyVersion = keyVersion
@@ -40,8 +42,29 @@ func (s *DomainService) EnableDNS01SSL(issuer acmedns.Issuer, encryptionKey []by
 	s.onCertChange = onCertChange
 }
 
+// SetEncryptionKey updates the active key/version used for stored DNS and
+// certificate material after a root-key rotation.
+func (s *DomainService) SetEncryptionKey(encryptionKey []byte, keyVersion int) error {
+	if s == nil || len(encryptionKey) != appcrypto.KeySize || keyVersion < 1 {
+		return errors.New("domain encryption key/version is invalid")
+	}
+	s.encryptionMu.Lock()
+	s.encryptionKey = append([]byte(nil), encryptionKey...)
+	s.encKeyVersion = keyVersion
+	s.encryptionMu.Unlock()
+	return nil
+}
+
+func (s *DomainService) encryptionKeySnapshot() []byte {
+	s.encryptionMu.RLock()
+	defer s.encryptionMu.RUnlock()
+	return append([]byte(nil), s.encryptionKey...)
+}
+
 // sslConfigured reports whether DNS-01 issuance has been wired up.
 func (s *DomainService) sslConfigured() bool {
+	s.encryptionMu.RLock()
+	defer s.encryptionMu.RUnlock()
 	return s.sslIssuer != nil && len(s.encryptionKey) == appcrypto.KeySize
 }
 
@@ -119,7 +142,7 @@ func (s *DomainService) SetDNSProvider(ctx context.Context, ownerType string, ow
 	if err != nil {
 		return model.ErrSSLCredentialsInvalid
 	}
-	encCreds, err := appcrypto.EncryptGCM(s.encryptionKey, credJSON)
+	encCreds, err := appcrypto.EncryptGCM(s.encryptionKeySnapshot(), credJSON)
 	if err != nil {
 		return fmt.Errorf("encrypt dns credentials: %w", err)
 	}
@@ -157,7 +180,7 @@ func (s *DomainService) IssueDNS01Cert(ctx context.Context, ownerType string, ow
 		return nil, model.ErrSSLNotConfigured
 	}
 
-	credBytes, err := appcrypto.DecryptGCM(s.encryptionKey, cd.SSLCredentials)
+	credBytes, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), cd.SSLCredentials)
 	if err != nil {
 		return nil, s.recordSSLError(ctx, cd, model.ErrSSLCredentialsInvalid)
 	}
@@ -178,11 +201,11 @@ func (s *DomainService) IssueDNS01Cert(ctx context.Context, ownerType string, ow
 		return nil, fmt.Errorf("%w: %v", model.ErrSSLIssuanceFailed, err)
 	}
 
-	encCert, err := appcrypto.EncryptGCM(s.encryptionKey, result.CertPEM)
+	encCert, err := appcrypto.EncryptGCM(s.encryptionKeySnapshot(), result.CertPEM)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt certificate: %w", err)
 	}
-	encKey, err := appcrypto.EncryptGCM(s.encryptionKey, result.KeyPEM)
+	encKey, err := appcrypto.EncryptGCM(s.encryptionKeySnapshot(), result.KeyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt certificate key: %w", err)
 	}
@@ -210,6 +233,56 @@ func (s *DomainService) IssueDNS01Cert(ctx context.Context, ownerType string, ow
 		s.onCertChange(cd.Domain)
 	}
 	return cd, nil
+}
+
+// RenewExpiringDNSCertificates reissues stored DNS-01 certificates when 30 days
+// or fewer remain. HTTP-01 and TLS-ALPN-01 certificates are managed by autocert.
+func (s *DomainService) RenewExpiringDNSCertificates(ctx context.Context) error {
+	if !s.sslConfigured() {
+		return nil
+	}
+	cutoff := time.Now().Add(30 * 24 * time.Hour)
+	rows, err := s.store.UsersDB.QueryContext(ctx,
+		`SELECT owner_type, owner_id, domain
+		 FROM custom_domains
+		 WHERE verification_status = 'verified' AND status = 'active'
+		   AND ssl_enabled = 1 AND ssl_provider IS NOT NULL AND ssl_provider <> ''
+		   AND ssl_expires_at IS NOT NULL AND ssl_expires_at <= ?
+		 ORDER BY ssl_expires_at ASC`, cutoff)
+	if err != nil {
+		return fmt.Errorf("list expiring DNS-01 certificates: %w", err)
+	}
+	type ownedDomain struct {
+		ownerType string
+		ownerID   int64
+		domain    string
+	}
+	var expiring []ownedDomain
+	for rows.Next() {
+		var item ownedDomain
+		if err := rows.Scan(&item.ownerType, &item.ownerID, &item.domain); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("read expiring DNS-01 certificate: %w", err)
+		}
+		expiring = append(expiring, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate expiring DNS-01 certificates: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close expiring DNS-01 certificate query: %w", err)
+	}
+
+	var firstErr error
+	for _, item := range expiring {
+		if _, err := s.IssueDNS01Cert(ctx, item.ownerType, item.ownerID, item.domain); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("renew %s: %w", item.domain, err)
+			}
+		}
+	}
+	return firstErr
 }
 
 // CertificateFor returns the DNS-01–issued TLS certificate for host from the
@@ -249,11 +322,11 @@ func (s *DomainService) CertificateFor(ctx context.Context, host string) (*tls.C
 		return nil, nil
 	}
 
-	certBytes, err := appcrypto.DecryptGCM(s.encryptionKey, certPEM.String)
+	certBytes, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), certPEM.String)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt certificate for %s: %w", name, err)
 	}
-	keyBytes, err := appcrypto.DecryptGCM(s.encryptionKey, keyPEM.String)
+	keyBytes, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), keyPEM.String)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt certificate key for %s: %w", name, err)
 	}

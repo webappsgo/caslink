@@ -1,0 +1,30 @@
+{{define "content"}}
+<div class="container container-lg">
+  <header class="page-header">
+    <h1 class="page-title">{{.PageTitle}}</h1>
+    <p class="page-lead">{{t .Lang "graphql.description"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="graphql-explorer-title">
+    <h2 id="graphql-explorer-title">{{t .Lang "graphql.query"}}</h2>
+    {{if .TextBrowser}}
+    <p>{{t .Lang "graphql.noscript"}}</p>
+    <form method="get" action="{{path .GraphQLAPIURL}}">
+      <div class="form-group">
+        <label for="graphql-query">{{t .Lang "graphql.query"}}</label>
+        <textarea class="input break-anywhere" id="graphql-query" name="query" rows="10" required></textarea>
+      </div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "graphql.run_query"}}</button>
+    </form>
+    {{else}}
+    <div id="graphiql" data-endpoint="{{.GraphQLAPIURL}}" data-load-error="{{t .Lang "graphql.load_error"}}" aria-label="{{.PageTitle}}"></div>
+    <noscript>
+      <p>{{t .Lang "graphql.noscript"}} <a href="{{path .GraphQLAPIURL}}"><code>{{path .GraphQLAPIURL}}</code></a></p>
+    </noscript>
+    <script src="{{asset "vendor/graphiql/react-18.2.0.production.min.js"}}" defer></script>
+    <script src="{{asset "vendor/graphiql/react-dom-18.2.0.production.min.js"}}" defer></script>
+    <script src="{{asset "vendor/graphiql/graphiql-3.8.3.min.js"}}" defer></script>
+    <script src="{{asset "js/docs-graphiql.js"}}" defer></script>
+    {{end}}
+  </section>
+</div>
+{{end}}

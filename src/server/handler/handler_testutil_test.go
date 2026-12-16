@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"testing"
@@ -22,11 +23,18 @@ func newSchemaTestStore(t *testing.T) *store.Store {
 	if err != nil {
 		t.Fatalf("failed to open in-memory DB: %v", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
 
 	st := store.NewTestStore(db)
 	if err := st.InitSchema(); err != nil {
 		t.Fatalf("InitSchema failed: %v", err)
+	}
+	if err := st.EnsureGeneratedAppSecrets(context.Background()); err != nil {
+		t.Fatalf("EnsureGeneratedAppSecrets failed: %v", err)
 	}
 	return st
 }

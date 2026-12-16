@@ -1,0 +1,13 @@
+Subject: SSL Certificate Renewed - {app_name}
+---
+SSL CERTIFICATE RENEWED
+
+From: {app_name} ({fqdn})
+Time: {timestamp}
+
+Certificate domain: {fqdn}
+New validity date: {valid_until}
+
+--
+{app_name}
+{app_url}

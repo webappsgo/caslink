@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# @@License : MIT
 set -e
 
 # =============================================================================
@@ -33,7 +34,6 @@ setup_directories() {
     mkdir -p \
         /data/db/postgres \
         /data/db/valkey \
-        /data/db/sqlite \
         /data/log/postgres \
         /run/postgresql \
         /run/valkey
@@ -52,19 +52,26 @@ init_postgres() {
         return 0
     fi
 
+    local pg_bindir
+    pg_bindir="$(pg_config --bindir)"
+    if [ ! -x "$pg_bindir/initdb" ] || [ ! -x "$pg_bindir/pg_ctl" ] || [ ! -x "$pg_bindir/psql" ]; then
+        log_error "PostgreSQL server tools were not found in $pg_bindir"
+        exit 1
+    fi
+
     log "Initializing PostgreSQL database..."
-    su - postgres -c "initdb -D /data/db/postgres"
+    su - postgres -c "\"$pg_bindir/initdb\" -D /data/db/postgres"
 
     # Copy optimized config
-    cp /config/postgres/postgresql.conf /data/db/postgres/postgresql.conf
+    cp /usr/share/caslink/postgres/postgresql.conf /data/db/postgres/postgresql.conf
 
     # Start PostgreSQL temporarily to create database and user
-    su - postgres -c "pg_ctl -D /data/db/postgres -l /data/log/postgres/init.log start"
+    su - postgres -c "\"$pg_bindir/pg_ctl\" -D /data/db/postgres -l /data/log/postgres/init.log start"
 
     # Wait for PostgreSQL to be ready
     local timeout=30
     while [ $timeout -gt 0 ]; do
-        if su - postgres -c "pg_isready -q" 2>/dev/null; then
+        if su - postgres -c "\"$pg_bindir/pg_isready\" -q" 2>/dev/null; then
             break
         fi
         sleep 1
@@ -79,14 +86,19 @@ init_postgres() {
     # Create application database and user
     local db_user="${DB_USER:-caslink}"
     local db_name="${DB_NAME:-caslink}"
-    local db_pass="${DB_PASSWORD:-caslink}"
+    local db_pass="${DB_PASSWORD:-$(openssl rand -hex 24)}"
 
-    su - postgres -c "psql -c \"CREATE USER ${db_user} WITH PASSWORD '${db_pass}';\""
-    su - postgres -c "psql -c \"CREATE DATABASE ${db_name} OWNER ${db_user};\""
-    su - postgres -c "psql -c \"GRANT ALL PRIVILEGES ON DATABASE ${db_name} TO ${db_user};\""
+    if [[ ! "$db_user" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ || ! "$db_name" =~ ^[a-zA-Z_][a-zA-Z0-9_]{0,62}$ ]]; then
+        log_error "DB_USER and DB_NAME must be valid PostgreSQL identifiers"
+        exit 1
+    fi
+
+    su - postgres -c "\"$pg_bindir/psql\" -c \"CREATE USER ${db_user} WITH PASSWORD '${db_pass}';\""
+    su - postgres -c "\"$pg_bindir/psql\" -c \"CREATE DATABASE ${db_name} OWNER ${db_user};\""
+    su - postgres -c "\"$pg_bindir/psql\" -c \"GRANT ALL PRIVILEGES ON DATABASE ${db_name} TO ${db_user};\""
 
     # Stop PostgreSQL (supervisor will restart it)
-    su - postgres -c "pg_ctl -D /data/db/postgres stop"
+    su - postgres -c "\"$pg_bindir/pg_ctl\" -D /data/db/postgres stop"
 
     log "PostgreSQL initialization complete"
 }
@@ -99,13 +111,8 @@ log "MODE: ${MODE:-production}"
 log "DEBUG: ${DEBUG:-false}"
 log "TZ: ${TZ:-America/New_York}"
 log "PORT: ${PORT:-80}"
-log "TOR_ENABLED: ${TOR_ENABLED:-false}"
-
 setup_directories
 init_postgres
 
-# Export TOR_ENABLED for supervisord %(ENV_TOR_ENABLED)s interpolation
-export TOR_ENABLED="${TOR_ENABLED:-false}"
-
-log "Starting supervisord (manages postgresql + valkey + tor + ${APP_NAME})..."
+log "Starting supervisord (manages PostgreSQL, Valkey, and ${APP_NAME})..."
 exec /usr/bin/supervisord -c /etc/supervisor/supervisord.conf

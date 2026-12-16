@@ -1,0 +1,64 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/security"}}">{{t .Lang "pages.back_security"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.active_sessions"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+  <section class="section-card mb-4" aria-labelledby="active-sessions-title">
+    <h2 id="active-sessions-title">{{t .Lang "pages.active_sessions"}}</h2>
+    <p class="text-muted">{{t .Lang "pages.sessions_description"}}</p>
+    {{if .Sessions}}
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.session"}}</th>
+            <th scope="col">{{t .Lang "pages.ip_address"}}</th>
+            <th scope="col">{{t .Lang "pages.user_agent"}}</th>
+            <th scope="col">{{t .Lang "pages.created"}}</th>
+            <th scope="col">{{t .Lang "pages.last_active"}}</th>
+            <th scope="col" aria-label="{{t .Lang "pages.revoke"}}"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Sessions}}
+          <tr{{if .IsCurrent}}{{end}}>
+            <td>
+              <code>...{{.ShortID}}</code>
+              {{if .IsCurrent}}<span class="status status-ok">{{t $.Lang "pages.this_session"}}</span>{{end}}
+            </td>
+            <td class="text-muted">{{if .IPAddress}}{{.IPAddress}}{{else}}&mdash;{{end}}</td>
+            <td class="text-muted">{{if .UserAgent}}{{.UserAgent}}{{else}}&mdash;{{end}}</td>
+            <td class="text-muted">{{.CreatedAt}}</td>
+            <td class="text-muted">{{.LastActive}}</td>
+            <td>
+              {{if not .IsCurrent}}
+              <form method="POST" action="{{path "/users/security/sessions"}}" data-confirm="{{t $.Lang "pages.revoke_session"}}">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <input type="hidden" name="session_id" value="{{.ID}}">
+                <button type="submit" class="btn btn-danger btn-sm">{{t $.Lang "pages.revoke"}}</button>
+              </form>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted">{{t .Lang "pages.no_sessions"}}</p>
+    {{end}}
+  </section>
+  <section class="section-card" aria-labelledby="revoke-sessions-title">
+    <h2 id="revoke-sessions-title">{{t .Lang "pages.revoke_other_sessions"}}</h2>
+    <p class="text-muted">{{t .Lang "pages.sign_out_devices"}}</p>
+    <form method="POST" action="{{path "/users/security/sessions/revoke-all"}}" data-confirm="{{t .Lang "pages.revoke_all_confirm"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button type="submit" class="btn btn-danger btn-sm">
+        {{t .Lang "pages.revoke_all"}}
+      </button>
+    </form>
+  </section>
+</div>
+{{end}}

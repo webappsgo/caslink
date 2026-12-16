@@ -1,0 +1,146 @@
+name: Docker AIO Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.claude/**'
+    tags:
+      - 'v*'
+      - '*-beta'
+  workflow_dispatch:
+
+concurrency:
+  group: docker-aio-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+env:
+  PROJECT_NAME: caslink
+  PROJECT_ORG: webappsgo
+  INTERNAL_NAME: caslink
+  REGISTRY: ghcr.io
+
+jobs:
+  build-aio:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to Container Registry
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set build info
+        env:
+          SECRET_OFFICIAL_SITE: ${{ secrets.OFFICIAL_SITE }}
+        run: |
+          IMAGE_NAME=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          COMMIT_ID=$(git rev-parse --short=7 HEAD)
+          # OFFICIAL_SITE (optional): site.txt wins; otherwise use repository secrets or leave empty
+          # Never guess or assume - must be explicitly defined by user
+          if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${SECRET_OFFICIAL_SITE}"; fi
+          # One line, empty or an http(s) URL without quotes, spaces or shell characters: it is data for build arguments and environment files, never shell source
+          case "$SITE" in ''|http://*|https://*) ;; *) echo "::error::OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
+          if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+          OFFICIAL_SITE="$SITE"
+          YYMM=$(date -u +%y%m)
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            VERSION=${VERSION#v}
+            if [[ "$VERSION" == *-beta ]]; then
+              if ! [[ "$VERSION" =~ ^[0-9]{14}-beta$ ]]; then
+                echo "::error::Beta tag '$VERSION' must match YYYYMMDDHHMMSS-beta"
+                exit 1
+              fi
+              IS_TAG=false
+              IS_BETA=true
+            else
+              if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Stable tag '$VERSION' must be SemVer"
+                exit 1
+              fi
+              IS_TAG=true
+              IS_BETA=false
+            fi
+          else
+            VERSION=$COMMIT_ID
+            IS_TAG=false
+            IS_BETA=false
+          fi
+          BUILD_EPOCH=$(date -u +%s)
+          BUILD_DATE=$(date -u -d "@$BUILD_EPOCH" +"%Y-%m-%dT%H:%M:%SZ")
+          {
+            printf 'IMAGE_NAME=%s\n' "$IMAGE_NAME"
+            printf 'COMMIT_ID=%s\n' "$COMMIT_ID"
+            printf 'OFFICIAL_SITE=%s\n' "$OFFICIAL_SITE"
+            printf 'YYMM=%s\n' "$YYMM"
+            printf 'VERSION=%s\n' "$VERSION"
+            printf 'IS_TAG=%s\n' "$IS_TAG"
+            printf 'IS_BETA=%s\n' "$IS_BETA"
+            printf 'BUILD_EPOCH=%s\n' "$BUILD_EPOCH"
+            printf 'BUILD_DATE=%s\n' "$BUILD_DATE"
+          } >> "$GITHUB_ENV"
+      - name: Determine tags
+        id: tags
+        run: |
+          IMAGE="$REGISTRY/$IMAGE_NAME"
+          TAGS="${IMAGE}:${COMMIT_ID}-aio"
+          if [[ "$IS_TAG" == "true" ]]; then
+            TAGS="$TAGS,${IMAGE}:$VERSION-aio,${IMAGE}:latest-aio,${IMAGE}:$YYMM-aio"
+          elif [[ "$IS_BETA" == "true" ]]; then
+            TAGS="$TAGS,${IMAGE}:beta-aio"
+          fi
+          printf 'tags=%s\n' "$TAGS" >> "$GITHUB_OUTPUT"
+      - name: Build and push AIO image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.aio
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+            BUILD_EPOCH=${{ env.BUILD_EPOCH }}
+            COMMIT_ID=${{ env.COMMIT_ID }}
+            OFFICIAL_SITE=${{ env.OFFICIAL_SITE }}
+          labels: |
+            org.opencontainers.image.vendor=webappsgo
+            org.opencontainers.image.authors=webappsgo
+            org.opencontainers.image.title=${{ env.PROJECT_NAME }}-aio
+            org.opencontainers.image.description=${{ env.PROJECT_NAME }} - all-in-one (debian + postgresql + valkey + tor)
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.created=${{ env.BUILD_DATE }}
+            org.opencontainers.image.revision=${{ env.COMMIT_ID }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=MIT
+          annotations: |
+            manifest:org.opencontainers.image.vendor=webappsgo
+            manifest:org.opencontainers.image.authors=webappsgo
+            manifest:org.opencontainers.image.title=${{ env.PROJECT_NAME }}-aio
+            manifest:org.opencontainers.image.description=${{ env.PROJECT_NAME }} - all-in-one (debian + postgresql + valkey + tor)
+            manifest:org.opencontainers.image.version=${{ env.VERSION }}
+            manifest:org.opencontainers.image.created=${{ env.BUILD_DATE }}
+            manifest:org.opencontainers.image.revision=${{ env.COMMIT_ID }}
+            manifest:org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
+            manifest:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}
+            manifest:org.opencontainers.image.licenses=MIT
+      - name: Verify published AIO image
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.COMMIT_ID }}-aio
+        run: |
+          docker pull "$IMAGE"
+          bash scripts/verify-docker-image.sh "$IMAGE"

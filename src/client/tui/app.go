@@ -3,8 +3,12 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -12,6 +16,9 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/webappsgo/caslink/src/client/config"
+	commonbanner "github.com/webappsgo/caslink/src/common/banner"
+	"github.com/webappsgo/caslink/src/common/display"
+	commonformat "github.com/webappsgo/caslink/src/common/format"
 )
 
 // view identifies the active panel.
@@ -25,31 +32,47 @@ const (
 
 // linkRecord is a simplified link for display.
 type linkRecord struct {
-	Code      string    `json:"code"`
-	URL       string    `json:"url"`
-	ShortURL  string    `json:"short_url"`
-	Clicks    int64     `json:"clicks"`
+	Code      string    `json:"short_code"`
+	URL       string    `json:"long_url"`
+	ShortURL  string    `json:"-"`
 	CreatedAt time.Time `json:"created_at"`
-	Active    bool      `json:"active"`
+}
+
+type urlListResponse struct {
+	URLs []linkRecord `json:"urls"`
+}
+
+type statsRecord struct {
+	TotalClicks int `json:"total_clicks"`
+	UniqueIPs   int `json:"unique_ips"`
+	Last24h     int `json:"last_24h"`
+	Last7d      int `json:"last_7d"`
+	Last30d     int `json:"last_30d"`
 }
 
 // apiResponse is the server envelope.
 type apiResponse struct {
-	OK   bool            `json:"ok"`
-	Data json.RawMessage `json:"data,omitempty"`
+	OK      bool            `json:"ok"`
+	Data    json.RawMessage `json:"data,omitempty"`
+	Error   string          `json:"error,omitempty"`
+	Message string          `json:"message,omitempty"`
 }
 
 // model is the root bubbletea model for the TUI.
 type model struct {
-	cfg        *config.CLIConfig
-	activeView view
-	links      []linkRecord
-	cursor     int
-	loading    bool
-	err        string
-	width      int
-	height     int
-	styles     styles
+	cfg          *config.CLIConfig
+	banner       commonbanner.Banner
+	activeView   view
+	links        []linkRecord
+	stats        *statsRecord
+	statsLoading bool
+	cursor       int
+	loading      bool
+	err          string
+	revoked      bool
+	width        int
+	height       int
+	styles       styles
 }
 
 // styles holds pre-built lipgloss styles.
@@ -105,47 +128,157 @@ type fetchLinksMsg struct {
 	err   error
 }
 
-// fetchLinksCmd fires an HTTP request to list links.
-func fetchLinksCmd(cfg *config.CLIConfig) tea.Cmd {
-	return func() tea.Msg {
-		apiVersion := cfg.APIVersion
-		if apiVersion == "" {
-			apiVersion = "v1"
-		}
-		url := strings.TrimRight(cfg.Server, "/") + "/api/" + apiVersion + "/links"
-		req, err := http.NewRequest(http.MethodGet, url, nil)
+type fetchStatsMsg struct {
+	stats *statsRecord
+	err   error
+}
+
+type loginProcessMsg struct{ err error }
+
+type revokedTokenError struct{}
+
+func (revokedTokenError) Error() string { return "your session has been revoked. Log in again." }
+
+func requestJSON(cfg *config.CLIConfig, path string) (json.RawMessage, error) {
+	apiVersion := cfg.APIVersion
+	if apiVersion == "" {
+		apiVersion = "v1"
+	}
+	bases := append([]string{strings.TrimRight(cfg.Server, "/")}, cfg.Cluster...)
+	var lastErr error
+	for _, base := range bases {
+		requestURL := strings.TrimRight(base, "/") + "/api/" + apiVersion + path
+		req, err := http.NewRequest(http.MethodGet, requestURL, nil)
 		if err != nil {
-			return fetchLinksMsg{err: err}
+			return nil, err
 		}
 		if cfg.Token != "" {
 			req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		}
-		client := &http.Client{Timeout: 30 * time.Second}
-		resp, err := client.Do(req)
+		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 		if err != nil {
-			return fetchLinksMsg{err: fmt.Errorf("request failed: %w", err)}
+			lastErr = err
+			continue
 		}
-		defer resp.Body.Close()
+		var envelope apiResponse
+		decodeErr := json.NewDecoder(resp.Body).Decode(&envelope)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
+			lastErr = decodeErr
+			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized && (envelope.Error == "TOKEN_REVOKED" || envelope.Error == "TOKEN_EXPIRED") {
+			rejectedToken := cfg.Token
+			cfg.Token = ""
+			if cfg.CachedToken == rejectedToken {
+				_ = config.SaveCLIConfig(cfg)
+			}
+			if tokenFile, pathErr := config.GetTokenFile(); pathErr == nil {
+				if contents, readErr := os.ReadFile(tokenFile); readErr == nil && strings.TrimSpace(string(contents)) == rejectedToken {
+					_ = os.Remove(tokenFile)
+				}
+			}
+			return nil, revokedTokenError{}
+		}
+		if !envelope.OK {
+			return nil, fmt.Errorf("[%s] %s", envelope.Error, envelope.Message)
+		}
+		return envelope.Data, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no server URL is configured")
+	}
+	return nil, fmt.Errorf("request failed: %w", lastErr)
+}
 
-		var ar apiResponse
-		if err := json.NewDecoder(resp.Body).Decode(&ar); err != nil {
-			return fetchLinksMsg{err: fmt.Errorf("decode: %w", err)}
+func urlResourcePath(cfg *config.CLIConfig, code string) (string, error) {
+	base := "/urls"
+	name := strings.TrimSpace(cfg.UserContext)
+	if name != "" {
+		kind := ""
+		switch name[0] {
+		case '@':
+			kind, name = "user", strings.TrimSpace(name[1:])
+		case '+':
+			kind, name = "org", strings.TrimSpace(name[1:])
 		}
-		if !ar.OK {
-			return fetchLinksMsg{err: fmt.Errorf("server error (HTTP %d)", resp.StatusCode)}
+		if name == "" {
+			return "", fmt.Errorf("--user requires a user or organization name")
 		}
-		var links []linkRecord
-		if err := json.Unmarshal(ar.Data, &links); err != nil {
+		if kind == "" {
+			data, err := requestJSON(cfg, "/users/resolve/"+url.PathEscape(name))
+			if err != nil {
+				return "", fmt.Errorf("resolve --user %q: %w", name, err)
+			}
+			var resolved struct {
+				Type string `json:"type"`
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(data, &resolved); err != nil {
+				return "", fmt.Errorf("parse user context: %w", err)
+			}
+			kind, name = resolved.Type, resolved.Name
+		}
+		switch kind {
+		case "user":
+			base = "/users/" + url.PathEscape(name) + "/urls"
+		case "org":
+			base = "/orgs/" + url.PathEscape(name) + "/urls"
+		default:
+			return "", fmt.Errorf("server returned unknown --user context type %q", kind)
+		}
+	}
+	if code != "" {
+		base += "/" + url.PathEscape(code)
+	}
+	return base, nil
+}
+
+// fetchLinksCmd fires an HTTP request to list links.
+func fetchLinksCmd(cfg *config.CLIConfig) tea.Cmd {
+	return func() tea.Msg {
+		path, err := urlResourcePath(cfg, "")
+		if err != nil {
+			return fetchLinksMsg{err: err}
+		}
+		data, err := requestJSON(cfg, path)
+		if err != nil {
+			return fetchLinksMsg{err: err}
+		}
+		var page urlListResponse
+		if err := json.Unmarshal(data, &page); err != nil {
 			return fetchLinksMsg{err: fmt.Errorf("parse links: %w", err)}
 		}
-		return fetchLinksMsg{links: links}
+		for i := range page.URLs {
+			page.URLs[i].ShortURL = strings.TrimRight(cfg.Server, "/") + "/" + page.URLs[i].Code
+		}
+		return fetchLinksMsg{links: page.URLs}
+	}
+}
+
+func fetchStatsCmd(cfg *config.CLIConfig, code string) tea.Cmd {
+	return func() tea.Msg {
+		path, err := urlResourcePath(cfg, code)
+		if err != nil {
+			return fetchStatsMsg{err: err}
+		}
+		data, err := requestJSON(cfg, path+"/stats")
+		if err != nil {
+			return fetchStatsMsg{err: err}
+		}
+		var stats statsRecord
+		if err := json.Unmarshal(data, &stats); err != nil {
+			return fetchStatsMsg{err: fmt.Errorf("parse statistics: %w", err)}
+		}
+		return fetchStatsMsg{stats: &stats}
 	}
 }
 
 // NewApp returns a configured bubbletea program for the TUI.
-func NewApp(cfg *config.CLIConfig) *tea.Program {
+func NewApp(cfg *config.CLIConfig, startup commonbanner.Banner) *tea.Program {
 	m := model{
 		cfg:        cfg,
+		banner:     startup,
 		activeView: viewLinks,
 		loading:    true,
 		styles:     newStyles(),
@@ -166,11 +299,47 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case fetchLinksMsg:
 		m.loading = false
 		if msg.err != nil {
+			m.revoked = errors.As(msg.err, new(revokedTokenError))
 			m.err = msg.err.Error()
+			if m.revoked {
+				m.err = "Your session has been revoked."
+			}
 		} else {
 			m.links = msg.links
 			m.err = ""
+			m.revoked = false
 		}
+	case fetchStatsMsg:
+		m.statsLoading = false
+		if msg.err != nil {
+			m.revoked = errors.As(msg.err, new(revokedTokenError))
+			m.err = msg.err.Error()
+			if m.revoked {
+				m.err = "Your session has been revoked."
+			}
+			m.stats = nil
+		} else {
+			m.err = ""
+			m.revoked = false
+			m.stats = msg.stats
+		}
+	case loginProcessMsg:
+		if msg.err != nil {
+			m.err = msg.err.Error()
+			m.revoked = false
+			return m, nil
+		}
+		cfg, err := config.LoadCLIConfig()
+		if err != nil {
+			m.err = err.Error()
+			return m, nil
+		}
+		cfg.UserContext = m.cfg.UserContext
+		m.cfg = cfg
+		m.loading = true
+		m.revoked = false
+		m.err = ""
+		return m, fetchLinksCmd(m.cfg)
 
 	case tea.KeyMsg:
 		switch msg.String() {
@@ -181,6 +350,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.activeView = viewLinks
 		case "2":
 			m.activeView = viewStats
+			if m.cursor >= 0 && m.cursor < len(m.links) {
+				m.statsLoading = true
+				m.stats = nil
+				return m, fetchStatsCmd(m.cfg, m.links[m.cursor].Code)
+			}
 		case "3":
 			m.activeView = viewSettings
 
@@ -189,14 +363,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.loading = true
 				return m, fetchLinksCmd(m.cfg)
 			}
+		case "l":
+			if m.revoked {
+				cmd := exec.Command(os.Args[0], "--server", m.cfg.Server, "--prompt", "login")
+				return m, tea.ExecProcess(cmd, func(err error) tea.Msg { return loginProcessMsg{err: err} })
+			}
 
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--
+				if m.activeView == viewStats {
+					m.statsLoading, m.stats = true, nil
+					return m, fetchStatsCmd(m.cfg, m.links[m.cursor].Code)
+				}
 			}
 		case "down", "j":
 			if m.cursor < len(m.links)-1 {
 				m.cursor++
+				if m.activeView == viewStats {
+					m.statsLoading, m.stats = true, nil
+					return m, fetchStatsCmd(m.cfg, m.links[m.cursor].Code)
+				}
 			}
 		}
 	}
@@ -211,9 +398,11 @@ func (m model) View() string {
 
 	var b strings.Builder
 
-	// Title bar
-	b.WriteString(m.styles.title.Render("CASLINK"))
-	b.WriteString("\n")
+	fancy := display.EmojiEnabled() && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
+	for _, line := range commonbanner.Lines(m.banner, fancy) {
+		b.WriteString(m.styles.title.Render(line))
+		b.WriteString("\n")
+	}
 
 	// Navigation tabs
 	tabs := []string{"1: Links", "2: Stats", "3: Settings"}
@@ -239,7 +428,11 @@ func (m model) View() string {
 	}
 
 	// Help bar
-	b.WriteString(m.styles.help.Render("j/k: navigate  r: refresh  q: quit"))
+	if m.revoked {
+		b.WriteString(m.styles.help.Render("l: re-login  q: quit"))
+	} else {
+		b.WriteString(m.styles.help.Render("j/k: navigate  r: refresh  q: quit"))
+	}
 
 	return b.String()
 }
@@ -259,7 +452,7 @@ func (m model) renderLinks() string {
 
 	// Column header
 	b.WriteString(m.styles.muted.Render(
-		fmt.Sprintf("  %-12s %-40s %8s\n", "CODE", "URL", "CLICKS"),
+		fmt.Sprintf("  %-12s %-40s %s\n", "CODE", "URL", "CREATED"),
 	))
 
 	maxURL := m.width - 30
@@ -275,7 +468,7 @@ func (m model) renderLinks() string {
 		if len(urlDisplay) > maxURL {
 			urlDisplay = urlDisplay[:maxURL-1] + "…"
 		}
-		line := fmt.Sprintf("  %-12s %-*s %8d", l.Code, maxURL, urlDisplay, l.Clicks)
+		line := fmt.Sprintf("  %-12s %-*s %s", l.Code, maxURL, urlDisplay, commonformat.TimestampLocale(m.cfg.Lang, l.CreatedAt))
 		if i == m.cursor {
 			b.WriteString(m.styles.selected.Render(line))
 		} else {
@@ -295,9 +488,21 @@ func (m model) renderStatsPanel() string {
 		return m.styles.muted.Render("\n  Select a link from the Links tab first.")
 	}
 	l := m.links[m.cursor]
+	if m.statsLoading {
+		return m.styles.muted.Render("\n  Loading statistics…")
+	}
+	if m.err != "" {
+		return m.styles.error.Render("\n  Error: " + m.err)
+	}
+	if m.stats == nil {
+		return m.styles.muted.Render("\n  Statistics are not available.")
+	}
+	lang := m.cfg.Lang
 	return fmt.Sprintf(
-		"\n  Link:   %s\n  URL:    %s\n  Short:  %s\n  Clicks: %d\n  Active: %v\n",
-		l.Code, l.URL, l.ShortURL, l.Clicks, l.Active,
+		"\n  Link:        %s\n  URL:         %s\n  Short:       %s\n  Clicks:      %s\n  Unique IPs:  %s\n  Last 24h:    %s\n  Last 7 days: %s\n  Last 30 days: %s\n",
+		l.Code, l.URL, l.ShortURL,
+		commonformat.Count(lang, int64(m.stats.TotalClicks)), commonformat.Count(lang, int64(m.stats.UniqueIPs)),
+		commonformat.Count(lang, int64(m.stats.Last24h)), commonformat.Count(lang, int64(m.stats.Last7d)), commonformat.Count(lang, int64(m.stats.Last30d)),
 	)
 }
 

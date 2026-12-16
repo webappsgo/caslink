@@ -3,7 +3,11 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -24,7 +28,11 @@ func newTestDomainStore(t *testing.T) *store.Store {
 	if err != nil {
 		t.Fatalf("failed to open in-memory DB: %v", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close test database: %v", err)
+		}
+	})
 
 	schema := `CREATE TABLE IF NOT EXISTS custom_domains (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,7 +91,11 @@ func domainAuditActions(t *testing.T, st *store.Store, domainID int64) []string 
 	if err != nil {
 		t.Fatalf("query custom_domain_audit: %v", err)
 	}
-	defer rows.Close()
+	t.Cleanup(func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close domain audit rows: %v", err)
+		}
+	})
 	var actions []string
 	for rows.Next() {
 		var a string
@@ -91,6 +103,9 @@ func domainAuditActions(t *testing.T, st *store.Store, domainID int64) []string 
 			t.Fatalf("scan audit action: %v", err)
 		}
 		actions = append(actions, a)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate audit actions: %v", err)
 	}
 	return actions
 }
@@ -104,8 +119,8 @@ func TestAddDomainIsApexDetection(t *testing.T) {
 		domain   string
 		wantApex bool
 	}{
-		{"example.com", true},
-		{"www.example.com", false},
+		{"caslink.test", true},
+		{"www.caslink.test", false},
 		{"api.mycompany.com", false},
 		{"localhost", false}, // single label, not a usable apex either way
 	}
@@ -126,13 +141,13 @@ func TestAddDomainEnforcement(t *testing.T) {
 	cfg := config.CustomDomainsConfig{
 		MaxDomainsPerUser: 2,
 		MaxDomainsPerOrg:  20,
-		Reserved:          []string{"localhost", "*.local", "*.test", "*.example", "*.invalid"},
+		Reserved:          []string{"localhost", "*.local", "*.test", "*.invalid"},
 		BlockedPatterns:   []string{".*\\.(gov|mil|edu)$"},
 	}
 
 	t.Run("reserved rejected", func(t *testing.T) {
 		s := NewDomainService(newTestDomainStore(t), cfg)
-		for _, d := range []string{"localhost", "foo.local", "bar.test", "acme.example", "x.invalid"} {
+		for _, d := range []string{"localhost", "foo.local", "bar.test", "acme.invalid", "x.invalid"} {
 			if _, err := s.AddDomain(ctx, "user", 1, d); err != model.ErrDomainReserved {
 				t.Errorf("AddDomain(%q) err = %v, want ErrDomainReserved", d, err)
 			}
@@ -180,13 +195,13 @@ func TestIsDomainVerifiedActive(t *testing.T) {
 	s := NewDomainService(st, config.CustomDomainsConfig{})
 	ctx := context.Background()
 
-	cd, err := s.AddDomain(ctx, "user", 1, "example.com")
+	cd, err := s.AddDomain(ctx, "user", 1, "caslink.test")
 	if err != nil {
 		t.Fatalf("AddDomain failed: %v", err)
 	}
 
 	// Not verified yet — must not be eligible for automatic ACME issuance.
-	ok, err := s.IsDomainVerifiedActive(ctx, "example.com")
+	ok, err := s.IsDomainVerifiedActive(ctx, "caslink.test")
 	if err != nil {
 		t.Fatalf("IsDomainVerifiedActive failed: %v", err)
 	}
@@ -201,7 +216,7 @@ func TestIsDomainVerifiedActive(t *testing.T) {
 		t.Fatalf("failed to mark domain verified: %v", err)
 	}
 
-	ok, err = s.IsDomainVerifiedActive(ctx, "example.com")
+	ok, err = s.IsDomainVerifiedActive(ctx, "caslink.test")
 	if err != nil {
 		t.Fatalf("IsDomainVerifiedActive failed: %v", err)
 	}
@@ -209,13 +224,13 @@ func TestIsDomainVerifiedActive(t *testing.T) {
 		t.Fatal("expected verified, active, non-wildcard domain to be eligible for SSL")
 	}
 
-	// A wildcard domain must never be eligible — only DNS-01 can issue
-	// wildcard certs, and DNS-01 is not implemented.
+	// A wildcard domain is not eligible for autocert's HTTP-01/TLS-ALPN-01
+	// policy; DNS-01 issuance has its own provider-configured path.
 	if _, err := st.UsersDB.ExecContext(ctx,
 		`UPDATE custom_domains SET is_wildcard = 1 WHERE id = ?`, cd.ID); err != nil {
 		t.Fatalf("failed to mark domain wildcard: %v", err)
 	}
-	ok, err = s.IsDomainVerifiedActive(ctx, "example.com")
+	ok, err = s.IsDomainVerifiedActive(ctx, "caslink.test")
 	if err != nil {
 		t.Fatalf("IsDomainVerifiedActive failed: %v", err)
 	}
@@ -224,7 +239,7 @@ func TestIsDomainVerifiedActive(t *testing.T) {
 	}
 
 	// Unknown domain.
-	ok, err = s.IsDomainVerifiedActive(ctx, "not-registered.example")
+	ok, err = s.IsDomainVerifiedActive(ctx, "not-registered.invalid")
 	if err != nil {
 		t.Fatalf("IsDomainVerifiedActive failed: %v", err)
 	}
@@ -265,17 +280,17 @@ func countDomains(t *testing.T, st *store.Store) int {
 func TestCleanupExpiredPendingVerifications(t *testing.T) {
 	st := newTestDomainStore(t)
 	// 1h verification window.
-	s := NewDomainService(st, config.CustomDomainsConfig{VerificationTTL: 3600})
+	s := NewDomainService(st, config.CustomDomainsConfig{VerificationTTL: time.Hour})
 	ctx := context.Background()
 
 	now := time.Now()
 	old := now.Add(-2 * time.Hour) // outside the 1h window
 	fresh := now.Add(-10 * time.Minute)
 
-	expiredPending := insertDomainRow(t, st, "expired-pending.example", "pending", "pending", old)
-	insertDomainRow(t, st, "expired-failed.example", "failed", "pending", old)
-	freshPending := insertDomainRow(t, st, "fresh-pending.example", "pending", "pending", fresh)
-	activeOld := insertDomainRow(t, st, "active-old.example", "verified", "active", old)
+	expiredPending := insertDomainRow(t, st, "expired-pending.invalid", "pending", "pending", old)
+	insertDomainRow(t, st, "expired-failed.invalid", "failed", "pending", old)
+	freshPending := insertDomainRow(t, st, "fresh-pending.invalid", "pending", "pending", fresh)
+	activeOld := insertDomainRow(t, st, "active-old.invalid", "verified", "active", old)
 
 	removed, err := s.CleanupExpiredPendingVerifications(ctx)
 	if err != nil {
@@ -303,7 +318,7 @@ func TestCleanupExpiredPendingVerifications(t *testing.T) {
 
 func TestRetryPendingVerifications(t *testing.T) {
 	st := newTestDomainStore(t)
-	s := NewDomainService(st, config.CustomDomainsConfig{VerificationTTL: 3600})
+	s := NewDomainService(st, config.CustomDomainsConfig{VerificationTTL: time.Hour})
 	ctx := context.Background()
 
 	now := time.Now()
@@ -364,7 +379,7 @@ func TestResolve(t *testing.T) {
 	insertDomainRow(t, st, "links.acme.com", "verified", "active", now)
 	insertDomainRow(t, st, "pending.acme.com", "pending", "pending", now)
 	insertDomainRow(t, st, "suspended.acme.com", "verified", "suspended", now)
-	insertWildcardDomain(t, st, "wild.example.com")
+	insertWildcardDomain(t, st, "wild.caslink.test")
 
 	t.Run("verified active resolves with owner", func(t *testing.T) {
 		cd, err := s.Resolve(ctx, "links.acme.com")
@@ -389,7 +404,7 @@ func TestResolve(t *testing.T) {
 	})
 
 	t.Run("unknown host is not found", func(t *testing.T) {
-		if _, err := s.Resolve(ctx, "nope.example"); err != ErrDomainNotFound {
+		if _, err := s.Resolve(ctx, "nope.invalid"); err != ErrDomainNotFound {
 			t.Errorf("Resolve(unknown) err = %v, want ErrDomainNotFound", err)
 		}
 	})
@@ -407,7 +422,7 @@ func TestResolve(t *testing.T) {
 	})
 
 	t.Run("wildcard is excluded", func(t *testing.T) {
-		if _, err := s.Resolve(ctx, "wild.example.com"); err != ErrDomainNotFound {
+		if _, err := s.Resolve(ctx, "wild.caslink.test"); err != ErrDomainNotFound {
 			t.Errorf("Resolve(wildcard) err = %v, want ErrDomainNotFound", err)
 		}
 	})
@@ -452,7 +467,7 @@ func TestDomainAuditTrail(t *testing.T) {
 	ctx := context.Background()
 
 	// AddDomain records a "created" lifecycle event owned by the caller.
-	cd, err := s.AddDomain(ctx, "user", 7, "audit.example.com")
+	cd, err := s.AddDomain(ctx, "user", 7, "audit.caslink.test")
 	if err != nil {
 		t.Fatalf("AddDomain: %v", err)
 	}
@@ -490,5 +505,111 @@ func TestDomainAuditTrail(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("audit[%d] = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+func TestDiscoverPublicIPsUsesOrderedFamilySpecificServices(t *testing.T) {
+	var calls []string
+	ips, err := discoverPublicIPsWith(context.Background(), func(_ context.Context, url, network string) net.IP {
+		calls = append(calls, network+" "+url)
+		if network == "tcp4" && url == ipLookupServices[1] {
+			return net.ParseIP("198.51.100.9")
+		}
+		if network == "tcp6" && url == ipLookupServices[0] {
+			return net.ParseIP("2001:db8::9")
+		}
+		return nil
+	}, func() net.IP {
+		t.Fatal("local IPv6 fallback used despite successful external lookup")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("discoverPublicIPsWith: %v", err)
+	}
+	if len(ips) != 2 || !ips[0].Equal(net.ParseIP("198.51.100.9")) || !ips[1].Equal(net.ParseIP("2001:db8::9")) {
+		t.Fatalf("discovered IPs = %v, want IPv4 then IPv6", ips)
+	}
+	wantCalls := []string{
+		"tcp4 " + ipLookupServices[0], "tcp4 " + ipLookupServices[1],
+		"tcp6 " + ipLookupServices[0],
+	}
+	if len(calls) != len(wantCalls) {
+		t.Fatalf("lookup calls = %v, want %v", calls, wantCalls)
+	}
+	for i := range wantCalls {
+		if calls[i] != wantCalls[i] {
+			t.Errorf("lookup call %d = %q, want %q", i, calls[i], wantCalls[i])
+		}
+	}
+}
+
+func TestDiscoverPublicIPsUsesLocalIPv6OnlyAsFallback(t *testing.T) {
+	want := net.ParseIP("2001:db8::42")
+	ips, err := discoverPublicIPsWith(context.Background(), func(_ context.Context, _, network string) net.IP {
+		if network == "tcp4" {
+			return net.ParseIP("203.0.113.7")
+		}
+		return nil
+	}, func() net.IP { return want })
+	if err != nil {
+		t.Fatalf("discoverPublicIPsWith: %v", err)
+	}
+	if len(ips) != 2 || !ips[1].Equal(want) {
+		t.Fatalf("discovered IPs = %v, want IPv4 and local IPv6 fallback %s", ips, want)
+	}
+}
+
+func TestFetchIPRequiresHTTP200AndBareAddress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/forbidden":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("203.0.113.8"))
+		case "/not-bare":
+			_, _ = w.Write([]byte("Your IP is 203.0.113.8"))
+		case "/redirect":
+			http.Redirect(w, r, "/valid", http.StatusFound)
+		default:
+			_, _ = w.Write([]byte("203.0.113.8\n"))
+		}
+	}))
+	defer server.Close()
+
+	for path, want := range map[string]net.IP{
+		"/forbidden": nil,
+		"/not-bare":  nil,
+		"/redirect":  nil,
+		"/valid":     net.ParseIP("203.0.113.8"),
+	} {
+		got := fetchIP(context.Background(), server.URL+path, "tcp4")
+		if (got == nil) != (want == nil) || (got != nil && !got.Equal(want)) {
+			t.Errorf("fetchIP(%s) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestDomainServicePublicIPCachePreservesLastGoodAndReturnsCopies(t *testing.T) {
+	service := NewDomainService(nil, config.CustomDomainsConfig{})
+	first := net.ParseIP("198.51.100.9")
+	if err := service.refreshPublicIPsWith(context.Background(), func(context.Context) ([]net.IP, error) {
+		return []net.IP{first}, nil
+	}); err != nil {
+		t.Fatalf("initial public IP refresh: %v", err)
+	}
+	got := service.PublicIPs()
+	if len(got) != 1 || !got[0].Equal(first) {
+		t.Fatalf("PublicIPs() = %v, want [%s]", got, first)
+	}
+	got[0][0] = 0
+	if !service.PublicIPs()[0].Equal(first) {
+		t.Fatal("PublicIPs returned mutable cached storage")
+	}
+	if err := service.refreshPublicIPsWith(context.Background(), func(context.Context) ([]net.IP, error) {
+		return nil, errors.New("lookup unavailable")
+	}); err == nil {
+		t.Fatal("failed refresh returned nil")
+	}
+	if cached := service.PublicIPs(); len(cached) != 1 || !cached[0].Equal(first) {
+		t.Fatalf("failed refresh replaced last known-good IPs: %v", cached)
 	}
 }

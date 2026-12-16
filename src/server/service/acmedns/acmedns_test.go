@@ -18,11 +18,11 @@ func bigOne() *big.Int { return big.NewInt(1) }
 
 func TestChallengeRecordName(t *testing.T) {
 	cases := map[string]string{
-		"example.com":    "_acme-challenge.example.com",
-		"*.example.com":  "_acme-challenge.example.com",
-		"example.com.":   "_acme-challenge.example.com",
-		"*.example.com.": "_acme-challenge.example.com",
-		"sub.example.io": "_acme-challenge.sub.example.io",
+		"caslink.test":    "_acme-challenge.caslink.test",
+		"*.caslink.test":  "_acme-challenge.caslink.test",
+		"caslink.test.":   "_acme-challenge.caslink.test",
+		"*.caslink.test.": "_acme-challenge.caslink.test",
+		"sub.example.io":  "_acme-challenge.sub.example.io",
 	}
 	for in, want := range cases {
 		if got := ChallengeRecordName(in); got != want {
@@ -32,7 +32,7 @@ func TestChallengeRecordName(t *testing.T) {
 }
 
 func TestGenerateKeyAndCSR(t *testing.T) {
-	domains := []string{"a.example.com", "b.example.com"}
+	domains := []string{"a.caslink.test", "b.caslink.test"}
 	key, csrDER, err := generateKeyAndCSR(domains)
 	if err != nil {
 		t.Fatalf("generateKeyAndCSR: %v", err)
@@ -47,10 +47,10 @@ func TestGenerateKeyAndCSR(t *testing.T) {
 	if err := csr.CheckSignature(); err != nil {
 		t.Fatalf("CSR signature: %v", err)
 	}
-	if csr.Subject.CommonName != "a.example.com" {
-		t.Errorf("CN = %q, want a.example.com", csr.Subject.CommonName)
+	if csr.Subject.CommonName != "a.caslink.test" {
+		t.Errorf("CN = %q, want a.caslink.test", csr.Subject.CommonName)
 	}
-	if len(csr.DNSNames) != 2 || csr.DNSNames[0] != "a.example.com" || csr.DNSNames[1] != "b.example.com" {
+	if len(csr.DNSNames) != 2 || csr.DNSNames[0] != "a.caslink.test" || csr.DNSNames[1] != "b.caslink.test" {
 		t.Errorf("DNSNames = %v, want the two input domains", csr.DNSNames)
 	}
 }
@@ -85,7 +85,7 @@ func makeSelfSignedDER(t *testing.T, notAfter time.Time) []byte {
 		SerialNumber: bigOne(),
 		NotBefore:    notAfter.Add(-24 * time.Hour),
 		NotAfter:     notAfter,
-		DNSNames:     []string{"leaf.example.com"},
+		DNSNames:     []string{"leaf.caslink.test"},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -134,7 +134,7 @@ func TestLeafNotAfterEmptyChain(t *testing.T) {
 }
 
 func TestNewACMEIssuerStagingVsProd(t *testing.T) {
-	prod, err := NewACMEIssuer("admin@example.com", false)
+	prod, err := NewACMEIssuer("admin@caslink.test", false)
 	if err != nil {
 		t.Fatalf("prod issuer: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestIssueDNS01GuardsBadInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issuer: %v", err)
 	}
-	if _, err := iss.IssueDNS01(context.Background(), nil, "example.com"); err == nil {
+	if _, err := iss.IssueDNS01(context.Background(), nil, "caslink.test"); err == nil {
 		t.Error("expected error for nil provider")
 	}
 	if _, err := iss.IssueDNS01(context.Background(), NewMockProvider("mock")); err == nil {
@@ -203,16 +203,16 @@ func TestProviderRegistry(t *testing.T) {
 func TestMockProviderRecords(t *testing.T) {
 	m := NewMockProvider("mock")
 	ctx := context.Background()
-	if err := m.Present(ctx, "_acme-challenge.example.com", "tok"); err != nil {
+	if err := m.Present(ctx, "_acme-challenge.caslink.test", "tok"); err != nil {
 		t.Fatalf("Present: %v", err)
 	}
-	if got := m.Presented()["_acme-challenge.example.com"]; got != "tok" {
+	if got := m.Presented()["_acme-challenge.caslink.test"]; got != "tok" {
 		t.Errorf("Presented value = %q, want tok", got)
 	}
-	if err := m.CleanUp(ctx, "_acme-challenge.example.com", "tok"); err != nil {
+	if err := m.CleanUp(ctx, "_acme-challenge.caslink.test", "tok"); err != nil {
 		t.Fatalf("CleanUp: %v", err)
 	}
-	if got := m.CleanedUp(); len(got) != 1 || got[0] != "_acme-challenge.example.com" {
+	if got := m.CleanedUp(); len(got) != 1 || got[0] != "_acme-challenge.caslink.test" {
 		t.Errorf("CleanedUp = %v", got)
 	}
 
@@ -226,14 +226,14 @@ func TestMockIssuer(t *testing.T) {
 	want := &CertResult{CertPEM: []byte("cert"), KeyPEM: []byte("key"), NotAfter: time.Now()}
 	iss := &MockIssuer{Result: want}
 	prov := NewMockProvider("mock")
-	got, err := iss.IssueDNS01(context.Background(), prov, "a.example.com", "b.example.com")
+	got, err := iss.IssueDNS01(context.Background(), prov, "a.caslink.test", "b.caslink.test")
 	if err != nil {
 		t.Fatalf("IssueDNS01: %v", err)
 	}
 	if got != want {
 		t.Error("returned result is not the configured one")
 	}
-	if d := iss.Domains(); len(d) != 2 || d[0] != "a.example.com" {
+	if d := iss.Domains(); len(d) != 2 || d[0] != "a.caslink.test" {
 		t.Errorf("recorded domains = %v", d)
 	}
 	if iss.CalledWith != prov {

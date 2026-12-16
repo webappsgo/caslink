@@ -1,0 +1,14 @@
+{{define "content"}}
+<div class="container container-sm"><article>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "security.policy_title"}}</h1><p class="page-lead">{{t .Lang "security.policy_intro"}}</p></header>
+  {{if .HasCustomPolicy}}
+  <section class="section-card" aria-labelledby="security-policy-content-title"><h2 id="security-policy-content-title">{{t .Lang "security.policy"}}</h2>{{.Policy}}</section>
+  {{else}}
+  <section class="section-card" aria-labelledby="security-scope-title"><h2 id="security-scope-title">{{t .Lang "security.scope"}}</h2><p>{{t .Lang "security.scope_text"}}</p>{{if .ScopeHosts}}<ul>{{range .ScopeHosts}}<li><code>{{.}}</code></li>{{end}}</ul>{{end}}</section>
+  <section class="section-card" aria-labelledby="security-out-title"><h2 id="security-out-title">{{t .Lang "security.out"}}</h2><p>{{t .Lang "security.out_text"}}</p></section>
+  <section class="section-card" aria-labelledby="security-coord-title"><h2 id="security-coord-title">{{t .Lang "security.coord"}}</h2><p>{{t .Lang "security.coord_text"}}</p></section>
+  <section class="section-card" aria-labelledby="security-harbor-title"><h2 id="security-harbor-title">{{t .Lang "security.harbor"}}</h2><p>{{t .Lang "security.harbor_text"}}</p></section>
+  <section class="section-card" aria-labelledby="security-report-title"><h2 id="security-report-title">{{t .Lang "security.report"}}</h2><p><a href="{{path "/server/security"}}">{{t .Lang "security.report_link"}}</a>.</p></section>
+  {{end}}
+</article></div>
+{{end}}

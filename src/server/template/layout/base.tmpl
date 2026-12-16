@@ -1,0 +1,16 @@
+{{define "base"}}<!DOCTYPE html>
+<html lang="{{if .Lang}}{{.Lang}}{{else}}en{{end}}" dir="{{if .Direction}}{{.Direction}}{{else}}ltr{{end}}" class="theme-{{if .Theme}}{{.Theme}}{{else}}dark{{end}}"{{if ne .Theme "auto"}} data-theme="{{if .Theme}}{{.Theme}}{{else}}dark{{end}}"{{end}}>
+{{template "partial/head" .}}
+<body>
+{{if .MaintenanceShell}}<a class="skip-link" href="#main-content">{{t .Lang "nav.skip_to_content"}}</a>{{else}}{{template "partial/skip_links" .}}{{end}}
+{{if not .MaintenanceShell}}{{template "partial/banner_dock" .}}{{end}}
+{{if and (not .BasePath) (or .User .MultiUserEnabled)}}<input type="checkbox" id="nav-toggle" class="nav-checkbox visually-hidden" aria-label="{{t .Lang "nav.open_menu"}}">{{end}}
+{{template "body" .}}
+{{if not .MaintenanceShell}}{{template "partial/toast" .}}
+{{template "partial/confirm_dialog" .}}
+{{template "partial/session_expired" .}}{{end}}
+{{if and (not .DisableScripts) (not .MaintenanceShell)}}
+{{template "partial/scripts" .}}
+{{end}}
+</body>
+</html>{{end}}

@@ -1,0 +1,89 @@
+{{define "content"}}
+<div class="container container-md">
+  <header class="page-header">
+    <h1 class="page-title">📦 {{.Project.Name}}</h1>
+    {{if .Project.Tagline}}<p class="page-lead">{{.Project.Tagline}}</p>{{end}}
+    {{if .Project.Description}}<p>{{.Project.Description}}</p>{{end}}
+  </header>
+
+  <div class="status-banner {{.StatusClass}}" role="status">
+    <span class="status-icon" aria-hidden="true">{{.StatusIcon}}</span>
+    <span class="status-text">{{.StatusLabel}}</span>
+    {{if .PendingRestart}}<ul aria-label="{{t .Lang "health.restart_required"}}">{{range .RestartReason}}<li>{{.}}</li>{{end}}</ul>{{end}}
+    {{if .DegradedReasons}}<ul aria-label="{{t .Lang "health.degraded_reasons"}}">{{range .DegradedReasons}}<li>{{t $.Lang (printf "health.degraded_reason.%s" .)}}</li>{{end}}</ul>{{end}}
+    {{if .Maintenance}}<p>{{t .Lang "health.failure_message"}}</p><p>{{t .Lang (printf "health.maintenance_reason.%s" .Maintenance.Reason)}} · {{count .Lang .Maintenance.SelfHealing.Attempts}}</p>{{end}}
+  </div>
+
+  <section class="section-card" aria-labelledby="health-version">
+    <h2 id="health-version">{{t .Lang "health.section.version"}}</h2>
+    <dl class="info-list">
+      <dt>{{t .Lang "health.version"}}</dt><dd><code>{{.Version}}</code></dd>
+      <dt>{{t .Lang "health.go_version"}}</dt><dd><code>{{.GoVersion}}</code></dd>
+      <dt>{{t .Lang "health.build"}}</dt>
+      <dd><code>{{.Commit}}</code>{{if .BuildDate}} · <time datetime="{{.BuildDateTime}}">{{.BuildDateDisplay}}</time>{{end}}</dd>
+    </dl>
+  </section>
+
+  <section class="section-card" aria-labelledby="health-runtime">
+    <h2 id="health-runtime">{{t .Lang "health.section.runtime"}}</h2>
+    <dl class="info-list">
+      <dt>{{t .Lang "health.uptime"}}</dt><dd>{{.UptimeDisplay}}</dd>
+      <dt>{{t .Lang "health.mode"}}</dt><dd><span class="badge badge-{{.Mode}}">{{t .Lang (printf "health.modes.%s" .Mode)}}</span></dd>
+      <dt>{{t .Lang "health.last_checked"}}</dt><dd><time datetime="{{.Timestamp}}">{{.TimestampDisplay}}</time></dd>
+    </dl>
+  </section>
+
+  {{if .Cluster.Enabled}}
+  <section class="section-card" aria-labelledby="health-cluster">
+    <h2 id="health-cluster">{{t .Lang "health.section.cluster"}}</h2>
+    <dl class="info-list">
+      <dt>{{t .Lang "health.status"}}</dt><dd><span class="status {{.ClusterStatusClass}}">{{.ClusterStatusIcon}} {{.ClusterStatusLabel}}</span></dd>
+      {{if .Cluster.Primary}}<dt>{{t .Lang "health.primary"}}</dt>
+      <dd><div class="code-block"><code class="code-content">{{.Cluster.Primary}}</code><button class="btn btn-secondary btn-sm copy-btn" type="button" data-js-copy data-copy="{{.Cluster.Primary}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div></dd>{{end}}
+      {{if .Cluster.Role}}<dt>{{t .Lang "health.role"}}</dt><dd>{{t .Lang (printf "health.roles.%s" .Cluster.Role)}}</dd>{{end}}
+      <dt>{{t .Lang "health.nodes"}}</dt><dd>{{count .Lang .Cluster.NodeCount}}</dd>
+    </dl>
+    <ul class="node-list">
+      {{range .Cluster.Nodes}}<li class="node-item"><div class="code-block"><code class="code-content">{{.}}</code><button class="btn btn-secondary btn-sm copy-btn" type="button" data-js-copy data-copy="{{.}}" data-copied-label="{{t $.Lang "common.copied"}}" aria-label="{{t $.Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t $.Lang "common.copy"}}</span></button></div>{{if eq . $.Cluster.Primary}}<span class="badge badge-info">👑 {{t $.Lang "health.primary"}}</span>{{end}}</li>{{end}}
+    </ul>
+  </section>
+  {{end}}
+
+  <section class="section-card" aria-labelledby="health-features">
+    <h2 id="health-features">{{t .Lang "health.section.features"}}</h2>
+    <ul class="feature-list">
+      <li class="{{if .Features.Tor.Enabled}}feature-enabled{{else}}feature-disabled{{end}}">🧅 {{t .Lang "health.feature.tor"}}: <span class="status {{.TorStatusClass}}">{{.TorStatusIcon}} {{.TorStatusLabel}}</span>{{if .Features.Tor.Hostname}}<div class="code-block"><code>{{.Features.Tor.Hostname}}</code><button class="btn btn-secondary btn-sm copy-btn" type="button" data-js-copy data-copy="{{.Features.Tor.Hostname}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>{{end}}</li>
+      <li class="{{if .Features.I2P.Enabled}}feature-enabled{{else}}feature-disabled{{end}}">🔗 {{t .Lang "health.feature.i2p"}}: <span class="status {{.I2PStatusClass}}">{{.I2PStatusIcon}} {{.I2PStatusLabel}}</span>{{if .Features.I2P.Hostname}}<div class="code-block"><code>{{.Features.I2P.Hostname}}</code><button class="btn btn-secondary btn-sm copy-btn" type="button" data-js-copy data-copy="{{.Features.I2P.Hostname}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>{{end}}</li>
+      <li class="feature-enabled">🌍 {{t .Lang "health.feature.geoip"}} ({{t .Lang "health.values.active"}})</li>
+      <li class="feature-enabled">💾 {{t .Lang "health.feature.cache"}}: {{if .Features.Cache.Fallback}}<span class="status status-warning">⚠️ {{t .Lang "health.values.fallback"}}</span>{{else}}<span class="status status-ok">✅ {{t .Lang "health.values.ok"}}</span>{{end}}</li>
+      <li class="{{if .Features.CustomSlugs}}feature-enabled{{else}}feature-disabled{{end}}">🔗 {{t .Lang "health.feature.custom_slugs"}}: {{if .Features.CustomSlugs}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+      <li class="{{if .Features.Analytics}}feature-enabled{{else}}feature-disabled{{end}}">📊 {{t .Lang "health.feature.analytics"}}: {{if .Features.Analytics}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+      <li class="{{if .Features.MultiUser}}feature-enabled{{else}}feature-disabled{{end}}">👥 {{t .Lang "health.feature.multi_user"}}: {{if .Features.MultiUser}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+      <li class="{{if .Features.Organizations}}feature-enabled{{else}}feature-disabled{{end}}">🏢 {{t .Lang "health.feature.organizations"}}: {{if .Features.Organizations}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+      <li class="{{if .Features.CustomDomains}}feature-enabled{{else}}feature-disabled{{end}}">🌐 {{t .Lang "health.feature.custom_domains"}}: {{if .Features.CustomDomains}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+      <li class="{{if .Features.Billing}}feature-enabled{{else}}feature-disabled{{end}}">💳 {{t .Lang "health.feature.billing"}}: {{if .Features.Billing}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+      <li class="{{if .Features.Federation}}feature-enabled{{else}}feature-disabled{{end}}">🔄 {{t .Lang "health.feature.federation"}}: {{if .Features.Federation}}{{t .Lang "health.enabled"}}{{else}}{{t .Lang "health.disabled"}}{{end}}</li>
+    </ul>
+  </section>
+
+  <section class="section-card" aria-labelledby="health-checks">
+    <h2 id="health-checks">{{t .Lang "health.section.checks"}}</h2>
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead><tr><th scope="col">{{t .Lang "health.component"}}</th><th scope="col">{{t .Lang "health.status"}}</th></tr></thead>
+        <tbody>{{range .CheckRows}}<tr><td>{{.Label}}</td><td><span class="status {{.StatusClass}}">{{.StatusIcon}} {{.Value}}</span></td></tr>{{end}}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section-card" aria-labelledby="health-stats">
+    <h2 id="health-stats">{{t .Lang "health.section.stats"}}</h2>
+    <dl class="info-list stats-grid"><dt>{{t .Lang "health.total_requests"}}</dt><dd>{{countInt64 .Lang .Stats.RequestsTotal}}</dd><dt>{{t .Lang "health.requests_24h"}}</dt><dd>{{countInt64 .Lang .Stats.Requests24h}}</dd><dt>{{t .Lang "health.active_connections"}}</dt><dd>{{countInt64 .Lang .Stats.ActiveConnections}}</dd></dl>
+  </section>
+
+  <div class="text-muted">
+    <p>{{t .Lang "health.last_checked"}} <time datetime="{{.Timestamp}}">{{.TimestampDisplay}}</time></p>
+    <p class="auto-refresh">{{t .Lang "health.auto_refresh"}} <span id="countdown">30</span>{{t .Lang "health.seconds_suffix"}}</p>
+  </div>
+</div>
+{{end}}

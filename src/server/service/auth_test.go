@@ -2,9 +2,101 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/server/store"
 )
+
+func TestPartialSessionIsHashedAndSingleUse(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	token, err := svc.IssuePartialSession(context.Background(), "user", 42)
+	if err != nil {
+		t.Fatalf("IssuePartialSession: %v", err)
+	}
+	digest := sha256.Sum256([]byte(token))
+	hash := hex.EncodeToString(digest[:])
+	var stored string
+	if err := st.UsersDB.QueryRow(`SELECT id FROM partial_sessions WHERE id=?`, hash).Scan(&stored); err != nil {
+		t.Fatalf("partial token digest not stored: %v", err)
+	}
+	if stored == token {
+		t.Fatal("partial-session plaintext was persisted")
+	}
+	typ, id, err := svc.ConsumePartialSession(context.Background(), token)
+	if err != nil || typ != "user" || id != 42 {
+		t.Fatalf("ConsumePartialSession = %q,%d,%v", typ, id, err)
+	}
+	if _, _, err := svc.ConsumePartialSession(context.Background(), token); err == nil {
+		t.Fatal("partial session was reusable")
+	}
+}
+
+func TestPartialSessionRetainsOperatorAuthenticationMethod(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	token, err := svc.IssuePartialSessionWithAuthMethod(ctx, "admin", 7, "server_token")
+	if err != nil {
+		t.Fatalf("IssuePartialSessionWithAuthMethod: %v", err)
+	}
+	method, err := svc.PartialSessionAuthMethod(ctx, token)
+	if err != nil || method != "server_token" {
+		t.Fatalf("PartialSessionAuthMethod = %q, %v; want server_token", method, err)
+	}
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT auth_method FROM partial_sessions`).Scan(&method); err != nil {
+		t.Fatalf("read persisted partial-session auth method: %v", err)
+	}
+	if method != "server_token" {
+		t.Fatalf("persisted auth method = %q; want server_token", method)
+	}
+	if _, _, err := svc.ConsumePartialSession(ctx, token); err != nil {
+		t.Fatalf("ConsumePartialSession: %v", err)
+	}
+	if _, err := svc.PartialSessionAuthMethod(ctx, token); err == nil {
+		t.Fatal("consumed partial session retained an authentication method")
+	}
+}
+
+func TestSAMLSessionIdentityRevokesMatchingSessions(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,admin_id,expires_at) VALUES('saml-admin-session',1,?)`, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("insert admin SAML session: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_sessions(id,user_id,expires_at) VALUES('saml-user-session',1,?)`, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("insert user SAML session: %v", err)
+	}
+	for _, session := range []struct{ kind, id string }{{"admin", "saml-admin-session"}, {"user", "saml-user-session"}} {
+		if err := svc.SetSAMLSessionIdentity(ctx, session.kind, session.id, "saml:okta", "subject-1", "session-1"); err != nil {
+			t.Fatalf("SetSAMLSessionIdentity(%s): %v", session.kind, err)
+		}
+		source, nameID, index, err := svc.SAMLSessionIdentity(ctx, session.kind, session.id)
+		if err != nil || source != "saml:okta" || nameID != "subject-1" || index != "session-1" {
+			t.Fatalf("SAMLSessionIdentity(%s) = %q,%q,%q,%v", session.kind, source, nameID, index, err)
+		}
+	}
+	if err := svc.RevokeSAMLIdentitySessions(ctx, "saml:okta", "subject-1", "session-1"); err != nil {
+		t.Fatalf("RevokeSAMLIdentitySessions: %v", err)
+	}
+	for _, target := range []struct {
+		db    store.DatabaseAccess
+		table string
+		id    string
+	}{{st.ServerDB, "admin_sessions", "saml-admin-session"}, {st.UsersDB, "user_sessions", "saml-user-session"}} {
+		var count int
+		if err := target.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+target.table+` WHERE id=?`, target.id).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("matching SAML session remains in %s: count=%d err=%v", target.table, count, err)
+		}
+	}
+}
 
 // Admin authentication: covers the primary-admin bootstrap path, successful
 // login with a real Argon2id hash/verify round trip, wrong-password
@@ -14,16 +106,16 @@ func TestAuthenticateAdmin_Success(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-horse-battery", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-horse-battery", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
-	admin, err := svc.AuthenticateAdmin(ctx, "root", "correct-horse-battery")
+	admin, err := svc.AuthenticateAdmin(ctx, "steward", "correct-horse-battery")
 	if err != nil {
 		t.Fatalf("AuthenticateAdmin failed: %v", err)
 	}
-	if admin.Username != "root" {
-		t.Errorf("expected username %q, got %q", "root", admin.Username)
+	if admin.Username != "steward" {
+		t.Errorf("expected username %q, got %q", "steward", admin.Username)
 	}
 	if !admin.IsPrimary {
 		t.Error("expected primary admin flag to be true")
@@ -34,7 +126,7 @@ func TestAuthenticateAdmin_Success(t *testing.T) {
 
 	// Re-fetch to confirm last_login was updated as a side effect of the
 	// successful authentication above.
-	admin2, err := svc.AuthenticateAdmin(ctx, "root", "correct-horse-battery")
+	admin2, err := svc.AuthenticateAdmin(ctx, "steward", "correct-horse-battery")
 	if err != nil {
 		t.Fatalf("second AuthenticateAdmin failed: %v", err)
 	}
@@ -49,10 +141,10 @@ func TestCreatePrimaryAdmin_AlreadyExists(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "password1", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "password1", "root@caslink.test"); err != nil {
 		t.Fatalf("first CreatePrimaryAdmin failed: %v", err)
 	}
-	if err := svc.CreatePrimaryAdmin(ctx, "second", "password2", "second@example.com"); err == nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "second", "password2", "second@caslink.test"); err == nil {
 		t.Error("expected error when creating a second admin, got nil")
 	}
 }
@@ -65,11 +157,11 @@ func TestAuthenticateAdmin_WrongPasswordAndNoSuchUser(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
-	_, wrongPassErr := svc.AuthenticateAdmin(ctx, "root", "wrong-password")
+	_, wrongPassErr := svc.AuthenticateAdmin(ctx, "steward", "wrong-password")
 	if wrongPassErr == nil {
 		t.Fatal("expected error for wrong password, got nil")
 	}
@@ -92,14 +184,14 @@ func TestAuthenticateAdmin_EmptyCredentials(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
 	if _, err := svc.AuthenticateAdmin(ctx, "", ""); err == nil {
 		t.Error("expected error for empty username/password, got nil")
 	}
-	if _, err := svc.AuthenticateAdmin(ctx, "root", ""); err == nil {
+	if _, err := svc.AuthenticateAdmin(ctx, "steward", ""); err == nil {
 		t.Error("expected error for empty password, got nil")
 	}
 }
@@ -111,10 +203,10 @@ func TestAdminSession_CreateValidateDelete(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
-	admin, err := svc.AuthenticateAdmin(ctx, "root", "correct-password")
+	admin, err := svc.AuthenticateAdmin(ctx, "steward", "correct-password")
 	if err != nil {
 		t.Fatalf("AuthenticateAdmin failed: %v", err)
 	}
@@ -144,6 +236,55 @@ func TestAdminSession_CreateValidateDelete(t *testing.T) {
 	}
 }
 
+func TestSessionCreatedAtReturnsBothSessionTypes(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	if err := svc.CreatePrimaryAdmin(ctx, "session-admin", "correct-password", "session-admin@caslink.test"); err != nil {
+		t.Fatalf("CreatePrimaryAdmin: %v", err)
+	}
+	adminID, err := svc.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatalf("PrimaryAdminID: %v", err)
+	}
+	adminSession, err := svc.CreateSession(ctx, adminID, false)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	user, err := svc.RegisterUser(ctx, "session-user", "session-user@caslink.test", "correct-password")
+	if err != nil {
+		t.Fatalf("RegisterUser: %v", err)
+	}
+	userSession, err := svc.CreateUserSession(ctx, user.ID, false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	want := time.Now().Add(-10 * time.Minute).Unix()
+	for _, tc := range []struct {
+		kind string
+		id   string
+		db   store.DatabaseAccess
+		tbl  string
+	}{
+		{kind: "admin", id: adminSession, db: st.ServerDB, tbl: "admin_sessions"},
+		{kind: "user", id: userSession, db: st.UsersDB, tbl: "user_sessions"},
+	} {
+		if _, err := tc.db.ExecContext(ctx, `UPDATE `+tc.tbl+` SET created_at=? WHERE id=?`, want, tc.id); err != nil {
+			t.Fatalf("set %s session creation time: %v", tc.kind, err)
+		}
+		got, err := svc.SessionCreatedAt(ctx, tc.kind, tc.id)
+		if err != nil || got.Unix() != want {
+			t.Errorf("SessionCreatedAt(%s) = %v, %v; want Unix %d", tc.kind, got, err, want)
+		}
+	}
+	if _, err := svc.SessionCreatedAt(ctx, "admin", "missing-session"); err == nil {
+		t.Error("SessionCreatedAt accepted an unknown session")
+	}
+	if _, err := svc.SessionCreatedAt(ctx, "other", adminSession); err == nil {
+		t.Error("SessionCreatedAt accepted an unknown account type")
+	}
+}
+
 // An unknown session ID must fail validation.
 func TestAdminSession_ValidateUnknown(t *testing.T) {
 	st := newFullSchemaStore(t)
@@ -160,12 +301,13 @@ func TestAdminSession_ValidateUnknown(t *testing.T) {
 func TestAdminSession_Expired(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
+	svc.SetAuditService(NewAuditService(st))
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
-	admin, err := svc.AuthenticateAdmin(ctx, "root", "correct-password")
+	admin, err := svc.AuthenticateAdmin(ctx, "steward", "correct-password")
 	if err != nil {
 		t.Fatalf("AuthenticateAdmin failed: %v", err)
 	}
@@ -182,30 +324,40 @@ func TestAdminSession_Expired(t *testing.T) {
 	if _, err := svc.ValidateSession(ctx, expiredSessionID); err == nil {
 		t.Error("expected error validating an expired session")
 	}
+	var action, details string
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT action,details FROM audit_log WHERE action='admin.session_expired' ORDER BY id DESC LIMIT 1`).Scan(&action, &details); err != nil {
+		t.Fatalf("expired-session audit event missing: %v", err)
+	}
+	if action != "admin.session_expired" || !strings.Contains(details, "admin_username=steward") || !strings.Contains(details, "session_id="+expiredSessionID) {
+		t.Fatalf("expired-session audit event = %q %q", action, details)
+	}
+	var remaining int
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE id=?`, expiredSessionID).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("expired session count=%d err=%v, want 0", remaining, err)
+	}
 }
 
-// rememberMe must extend the admin session lifetime (90 days) beyond the
-// default (30 days).
-func TestAdminSession_RememberMeExtendsExpiry(t *testing.T) {
+// The admin session absolute lifetime is fixed and does not honor remember-me.
+func TestAdminSessionUsesFixedAbsoluteLifetime(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
-	admin, err := svc.AuthenticateAdmin(ctx, "root", "correct-password")
+	admin, err := svc.AuthenticateAdmin(ctx, "steward", "correct-password")
 	if err != nil {
 		t.Fatalf("AuthenticateAdmin failed: %v", err)
 	}
 
 	shortID, err := svc.CreateSession(ctx, admin.ID, false)
 	if err != nil {
-		t.Fatalf("CreateSession (no remember) failed: %v", err)
+		t.Fatalf("CreateSession failed: %v", err)
 	}
 	longID, err := svc.CreateSession(ctx, admin.ID, true)
 	if err != nil {
-		t.Fatalf("CreateSession (remember) failed: %v", err)
+		t.Fatalf("CreateSession with legacy remember flag failed: %v", err)
 	}
 
 	var shortExpiry, longExpiry int64
@@ -218,8 +370,8 @@ func TestAdminSession_RememberMeExtendsExpiry(t *testing.T) {
 		t.Fatalf("failed to read long session expiry: %v", err)
 	}
 
-	if longExpiry <= shortExpiry {
-		t.Errorf("expected rememberMe session to expire later: remembered=%d, default=%d", longExpiry, shortExpiry)
+	if longExpiry-shortExpiry > 1 || shortExpiry-longExpiry > 1 {
+		t.Errorf("session expiry changed with legacy remember flag: false=%d, true=%d", shortExpiry, longExpiry)
 	}
 }
 
@@ -237,7 +389,7 @@ func TestNeedsSetup(t *testing.T) {
 		t.Error("expected NeedsSetup to be true with no admins")
 	}
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 
@@ -279,7 +431,7 @@ func TestRegisterAndAuthenticateUser(t *testing.T) {
 
 	// Login by email, mixed case, to also exercise the identifier
 	// normalization on the login path.
-	byEmail, err := svc.AuthenticateUser(ctx, "ALICE@example.com", "hunter2-hunter2")
+	byEmail, err := svc.AuthenticateUser(ctx, "ALICE@EXAMPLE.COM", "hunter2-hunter2")
 	if err != nil {
 		t.Fatalf("AuthenticateUser by email failed: %v", err)
 	}
@@ -295,14 +447,14 @@ func TestRegisterUser_DuplicateUsernameAndEmail(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if _, err := svc.RegisterUser(ctx, "bob", "bob@example.com", "password123"); err != nil {
+	if _, err := svc.RegisterUser(ctx, "bob", "bob@caslink.test", "password123"); err != nil {
 		t.Fatalf("initial RegisterUser failed: %v", err)
 	}
 
-	if _, err := svc.RegisterUser(ctx, "bob", "someone-else@example.com", "password456"); err == nil {
+	if _, err := svc.RegisterUser(ctx, "bob", "someone-else@caslink.test", "password456"); err == nil {
 		t.Error("expected error registering a duplicate username")
 	}
-	if _, err := svc.RegisterUser(ctx, "someone-else", "bob@example.com", "password789"); err == nil {
+	if _, err := svc.RegisterUser(ctx, "someone-else", "bob@caslink.test", "password789"); err == nil {
 		t.Error("expected error registering a duplicate email")
 	}
 }
@@ -314,7 +466,7 @@ func TestAuthenticateUser_WrongPasswordAndNoSuchUser(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if _, err := svc.RegisterUser(ctx, "carol", "carol@example.com", "correct-password"); err != nil {
+	if _, err := svc.RegisterUser(ctx, "carol", "carol@caslink.test", "correct-password"); err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
 
@@ -341,7 +493,7 @@ func TestUserSession_CreateValidateExpiry(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	user, err := svc.RegisterUser(ctx, "dave", "dave@example.com", "correct-password")
+	user, err := svc.RegisterUser(ctx, "dave", "dave@caslink.test", "correct-password")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -373,6 +525,36 @@ func TestUserSession_CreateValidateExpiry(t *testing.T) {
 	}
 }
 
+func TestUserSessionMetadataDetectsNewAddressOrBrowser(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	user, err := svc.RegisterUser(ctx, "sessioncheck", "sessioncheck@caslink.test", "correct-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, isNew, err := svc.CreateUserSessionWithMetadata(ctx, user.ID, false, "192.0.2.1", "Browser A")
+	if err != nil || isNew {
+		t.Fatalf("first session = (%q, %v, %v), want no novelty", first, isNew, err)
+	}
+	var ip, agent string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT ip_address,user_agent FROM user_sessions WHERE id=?`, first).Scan(&ip, &agent); err != nil {
+		t.Fatal(err)
+	}
+	if ip != "192.0.2.1" || agent != "Browser A" {
+		t.Fatalf("stored session metadata = (%q, %q)", ip, agent)
+	}
+	if _, isNew, err := svc.CreateUserSessionWithMetadata(ctx, user.ID, false, "192.0.2.1", "Browser A"); err != nil || isNew {
+		t.Fatalf("known session metadata = new %v, err %v; want false", isNew, err)
+	}
+	if _, isNew, err := svc.CreateUserSessionWithMetadata(ctx, user.ID, false, "198.51.100.2", "Browser A"); err != nil || !isNew {
+		t.Fatalf("new address = new %v, err %v; want true", isNew, err)
+	}
+	if _, isNew, err := svc.CreateUserSessionWithMetadata(ctx, user.ID, false, "192.0.2.1", "Browser B"); err != nil || !isNew {
+		t.Fatalf("new browser = new %v, err %v; want true", isNew, err)
+	}
+}
+
 // GetUserByID resolves a known user and errors on an unknown one — used by
 // the Bearer-auth middleware to hydrate the full User from a TokenRecord.
 func TestGetUserByID(t *testing.T) {
@@ -380,7 +562,7 @@ func TestGetUserByID(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	user, err := svc.RegisterUser(ctx, "erin", "erin@example.com", "correct-password")
+	user, err := svc.RegisterUser(ctx, "erin", "erin@caslink.test", "correct-password")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -407,15 +589,15 @@ func TestAuthenticate_TOTPEnabledFlagRoundTrips(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx,
-		`UPDATE admins SET totp_enabled = 1 WHERE username = ?`, "root"); err != nil {
+		`INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) SELECT 'admin',id,'test-secret',1,'[]',1,0 FROM admins WHERE username=?`, "steward"); err != nil {
 		t.Fatalf("failed to enable TOTP for admin: %v", err)
 	}
 
-	admin, err := svc.AuthenticateAdmin(ctx, "root", "correct-password")
+	admin, err := svc.AuthenticateAdmin(ctx, "steward", "correct-password")
 	if err != nil {
 		t.Fatalf("AuthenticateAdmin failed: %v", err)
 	}
@@ -430,9 +612,10 @@ func TestAuthenticate_TOTPEnabledFlagRoundTrips(t *testing.T) {
 func TestPasswordReset_FullFlow(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
+	svc.SetPasswordPolicy(config.PasswordPolicyConfig{HistoryCount: 2})
 	ctx := context.Background()
 
-	user, err := svc.RegisterUser(ctx, "frank", "frank@example.com", "old-password-123")
+	user, err := svc.RegisterUser(ctx, "frank", "frank@caslink.test", "old-password-123")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -442,7 +625,7 @@ func TestPasswordReset_FullFlow(t *testing.T) {
 		t.Fatalf("CreateUserSession failed: %v", err)
 	}
 
-	token, err := svc.CreatePasswordResetToken(ctx, "frank@example.com", "user")
+	token, err := svc.CreatePasswordResetToken(ctx, "frank@caslink.test", "user")
 	if err != nil {
 		t.Fatalf("CreatePasswordResetToken failed: %v", err)
 	}
@@ -460,6 +643,16 @@ func TestPasswordReset_FullFlow(t *testing.T) {
 
 	if err := svc.ResetPassword(ctx, token, "new-password-456"); err != nil {
 		t.Fatalf("ResetPassword failed: %v", err)
+	}
+	reuseToken, err := svc.CreatePasswordResetToken(ctx, "frank@caslink.test", "user")
+	if err != nil || reuseToken == "" {
+		t.Fatalf("CreatePasswordResetToken for reuse check: token=%q err=%v", reuseToken, err)
+	}
+	if err := svc.ResetPassword(ctx, reuseToken, "old-password-123"); !errors.Is(err, ErrPasswordRecentlyUsed) {
+		t.Fatalf("password reset allowed recent password reuse: %v", err)
+	}
+	if _, _, err := svc.ValidatePasswordResetToken(ctx, reuseToken); err != nil {
+		t.Fatalf("rejected password reuse consumed reset token: %v", err)
 	}
 
 	// Old password must no longer work; new password must.
@@ -489,7 +682,7 @@ func TestCreatePasswordResetToken_UnknownEmail(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	token, err := svc.CreatePasswordResetToken(ctx, "nobody@example.com", "user")
+	token, err := svc.CreatePasswordResetToken(ctx, "nobody@caslink.test", "user")
 	if err != nil {
 		t.Fatalf("expected nil error for unknown email, got: %v", err)
 	}
@@ -516,7 +709,7 @@ func TestVerifyAndChangePassword(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	user, err := svc.RegisterUser(ctx, "grace", "grace@example.com", "original-password")
+	user, err := svc.RegisterUser(ctx, "grace", "grace@caslink.test", "original-password")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -540,6 +733,138 @@ func TestVerifyAndChangePassword(t *testing.T) {
 	}
 }
 
+func TestPasswordHistoryRejectsRecentPasswordsAndPrunesPerAccount(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	svc.SetPasswordPolicy(config.PasswordPolicyConfig{HistoryCount: 2})
+	ctx := context.Background()
+	user, err := svc.RegisterUser(ctx, "history-user", "history-user@caslink.test", "history-original")
+	if err != nil {
+		t.Fatalf("RegisterUser failed: %v", err)
+	}
+	for _, password := range []string{"history-second", "history-third"} {
+		if err := svc.ChangePassword(user.ID, password); err != nil {
+			t.Fatalf("ChangePassword(%q) failed: %v", password, err)
+		}
+	}
+	if err := svc.ChangePassword(user.ID, "history-original"); !errors.Is(err, ErrPasswordRecentlyUsed) {
+		t.Fatalf("reusing a password in history returned %v, want ErrPasswordRecentlyUsed", err)
+	}
+	if err := svc.ChangePassword(user.ID, "history-fourth"); err != nil {
+		t.Fatalf("ChangePassword after history rotation failed: %v", err)
+	}
+	if err := svc.ChangePassword(user.ID, "history-original"); err != nil {
+		t.Fatalf("password older than the configured history window was rejected: %v", err)
+	}
+	var historyCount int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM password_history WHERE account_kind='user' AND account_id=?`, user.ID).Scan(&historyCount); err != nil {
+		t.Fatalf("count history records: %v", err)
+	}
+	if historyCount != 2 {
+		t.Fatalf("history rows = %d, want 2 after pruning", historyCount)
+	}
+	var changedAt time.Time
+	var temporary bool
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,password_temporary FROM users WHERE id=?`, user.ID).Scan(&changedAt, &temporary); err != nil {
+		t.Fatalf("read password state: %v", err)
+	}
+	if changedAt.IsZero() || temporary {
+		t.Fatalf("password state changed_at=%v temporary=%v, want timestamp and non-temporary", changedAt, temporary)
+	}
+	if err := svc.CreatePrimaryAdmin(ctx, "history-admin", "admin-history-original", "history-admin@caslink.test"); err != nil {
+		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
+	}
+	adminID, err := svc.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatalf("PrimaryAdminID failed: %v", err)
+	}
+	if err := svc.ChangeAdminPassword(ctx, adminID, "admin-history-second"); err != nil {
+		t.Fatalf("ChangeAdminPassword failed: %v", err)
+	}
+	if err := svc.ChangeAdminPassword(ctx, adminID, "admin-history-original"); !errors.Is(err, ErrPasswordRecentlyUsed) {
+		t.Fatalf("admin password reuse returned %v, want ErrPasswordRecentlyUsed", err)
+	}
+	var adminHistoryCount int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM password_history WHERE account_kind='admin' AND account_id=?`, adminID).Scan(&adminHistoryCount); err != nil {
+		t.Fatalf("count admin history records: %v", err)
+	}
+	if adminHistoryCount != 1 {
+		t.Fatalf("admin history rows = %d, want 1", adminHistoryCount)
+	}
+}
+
+func TestPasswordChangeRequiredHonorsTemporaryExpiryAndUnsetTimestamps(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	user, err := svc.RegisterUser(ctx, "lifecycle-user", "lifecycle@caslink.test", "original-password")
+	if err != nil {
+		t.Fatalf("RegisterUser: %v", err)
+	}
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || required {
+		t.Fatalf("fresh password required=%v err=%v, want false", required, err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
+		t.Fatalf("temporary password required=%v err=%v, want true", required, err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=0,password_changed_at=NULL WHERE id=?`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetPasswordPolicy(config.PasswordPolicyConfig{MaxAgeDays: 30})
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
+		t.Fatalf("unset timestamp required=%v err=%v, want true", required, err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now().Add(-31*24*time.Hour), user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
+		t.Fatalf("expired password required=%v err=%v, want true", required, err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now(), user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || required {
+		t.Fatalf("current password required=%v err=%v, want false", required, err)
+	}
+}
+
+func TestRestrictedPasswordChangeMarkerSurvivesRefreshUntilCompletion(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	user, err := svc.RegisterUser(ctx, "restricted-session", "restricted-session@caslink.test", "temporary-password")
+	if err != nil {
+		t.Fatalf("RegisterUser: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	sessionID, err := svc.CreateUserSession(ctx, user.ID, false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	if restricted, err := svc.SessionMustChangePassword(ctx, "user", sessionID); err != nil || !restricted {
+		t.Fatalf("new session restricted=%v err=%v, want true", restricted, err)
+	}
+	refreshed, err := svc.RefreshWebSession(ctx, "user", sessionID)
+	if err != nil {
+		t.Fatalf("RefreshWebSession: %v", err)
+	}
+	if restricted, err := svc.SessionMustChangePassword(ctx, "user", refreshed.ID); err != nil || !restricted {
+		t.Fatalf("refreshed session restricted=%v err=%v, want true", restricted, err)
+	}
+	completed, err := svc.CompletePasswordChangeSession(ctx, "user", refreshed.ID)
+	if err != nil {
+		t.Fatalf("CompletePasswordChangeSession: %v", err)
+	}
+	if restricted, err := svc.SessionMustChangePassword(ctx, "user", completed.ID); err != nil || restricted {
+		t.Fatalf("completed session restricted=%v err=%v, want false", restricted, err)
+	}
+}
+
 // UpdateUserProfile applies partial updates and rejects an email already
 // used by a different account.
 func TestUpdateUserProfile(t *testing.T) {
@@ -547,11 +872,11 @@ func TestUpdateUserProfile(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	user1, err := svc.RegisterUser(ctx, "heidi", "heidi@example.com", "password123")
+	user1, err := svc.RegisterUser(ctx, "heidi", "heidi@caslink.test", "password123")
 	if err != nil {
 		t.Fatalf("RegisterUser (user1) failed: %v", err)
 	}
-	if _, err := svc.RegisterUser(ctx, "ivan", "ivan@example.com", "password123"); err != nil {
+	if _, err := svc.RegisterUser(ctx, "ivan", "ivan@caslink.test", "password123"); err != nil {
 		t.Fatalf("RegisterUser (user2) failed: %v", err)
 	}
 
@@ -569,13 +894,13 @@ func TestUpdateUserProfile(t *testing.T) {
 	}
 
 	// Changing to an email already used by a different account must fail.
-	takenEmail := "ivan@example.com"
+	takenEmail := "ivan@caslink.test"
 	if _, err := svc.UpdateUserProfile(ctx, user1.ID, nil, nil, &takenEmail); err != ErrEmailAlreadyInUse {
 		t.Errorf("expected ErrEmailAlreadyInUse, got %v", err)
 	}
 
 	// Changing to a free email must succeed and reset email_verified.
-	newEmail := "heidi-new@example.com"
+	newEmail := "heidi-new@caslink.test"
 	updated, err = svc.UpdateUserProfile(ctx, user1.ID, nil, nil, &newEmail)
 	if err != nil {
 		t.Fatalf("UpdateUserProfile with new email failed: %v", err)
@@ -588,6 +913,25 @@ func TestUpdateUserProfile(t *testing.T) {
 	}
 }
 
+func TestUpdateUserTimezone(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	user, err := svc.RegisterUser(context.Background(), "timezone-user", "timezone@caslink.test", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.UpdateUserTimezone(context.Background(), user.ID, "Asia/Tokyo"); err != nil {
+		t.Fatalf("UpdateUserTimezone: %v", err)
+	}
+	updated, err := svc.GetUserByID(context.Background(), user.ID)
+	if err != nil || updated.Timezone != "Asia/Tokyo" {
+		t.Fatalf("stored timezone = %q, err = %v", updated.Timezone, err)
+	}
+	if err := svc.UpdateUserTimezone(context.Background(), user.ID, "Not/AZone"); err == nil {
+		t.Fatal("invalid timezone accepted")
+	}
+}
+
 // GetUserSessions, RevokeSession, and RevokeAllUserSessions cover the
 // active-sessions management surface used by the security settings page.
 func TestSessionManagement(t *testing.T) {
@@ -595,7 +939,7 @@ func TestSessionManagement(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	user, err := svc.RegisterUser(ctx, "judy", "judy@example.com", "password123")
+	user, err := svc.RegisterUser(ctx, "judy", "judy@caslink.test", "password123")
 	if err != nil {
 		t.Fatalf("RegisterUser failed: %v", err)
 	}
@@ -649,10 +993,10 @@ func TestRevokeAllUserSessions_AdminType(t *testing.T) {
 	svc := NewAuthService(st)
 	ctx := context.Background()
 
-	if err := svc.CreatePrimaryAdmin(ctx, "root", "correct-password", "root@example.com"); err != nil {
+	if err := svc.CreatePrimaryAdmin(ctx, "steward", "correct-password", "root@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
-	admin, err := svc.AuthenticateAdmin(ctx, "root", "correct-password")
+	admin, err := svc.AuthenticateAdmin(ctx, "steward", "correct-password")
 	if err != nil {
 		t.Fatalf("AuthenticateAdmin failed: %v", err)
 	}

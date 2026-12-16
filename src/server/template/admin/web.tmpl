@@ -1,0 +1,31 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin_config.ui.web_title"}}</h1></header>
+<p>{{t .Lang "admin_config.ui.web_intro"}}</p>
+<section class="section-card" aria-labelledby="web-settings-title">
+  <h2 id="web-settings-title">{{t .Lang "admin_config.ui.web_settings_title"}}</h2>
+  <p>{{t .Lang "admin_config.ui.web_settings_intro"}}</p>
+  <nav aria-label="{{t .Lang "admin_config.ui.web_sections"}}">
+    <ul>
+      <li><a href="{{path .BasePath "/web/robots"}}">{{t .Lang "admin_config.ui.web_robots_title"}}</a></li>
+      <li><a href="{{path .BasePath "/web/security"}}">{{t .Lang "admin_config.ui.web_security_title"}}</a></li>
+      <li><a href="{{path .BasePath "/web/well-known"}}">{{t .Lang "admin_config.ui.web_well_known_title"}}</a></li>
+    </ul>
+  </nav>
+</section>
+<section class="section-card" aria-labelledby="web-health-title">
+  <h2 id="web-health-title">{{t .Lang "admin_config.ui.web_health_title"}}</h2>
+  <p>{{t .Lang "admin_config.ui.web_health_intro"}}</p>
+  <form method="post" action="{{path .BasePath "/web"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group">
+      <label class="check">
+        <input type="checkbox" name="root_healthz" value="true"{{if .RootHealthz}} checked{{end}}>
+        <span class="check-box"></span>
+        <span class="check-label">{{t .Lang "admin_config.ui.web_health_toggle"}}</span>
+      </label>
+      <p class="form-group-help">{{t .Lang "admin_config.ui.web_health_help"}}</p>
+    </div>
+    <button class="btn btn-primary" type="submit">{{t .Lang "admin_config.ui.web_save"}}</button>
+  </form>
+</section>
+{{end}}

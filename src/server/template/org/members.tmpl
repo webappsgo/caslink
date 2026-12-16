@@ -1,0 +1,106 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}">
+    <a href="{{path "/orgs/" .Org.Slug "/"}}">{{t .Lang "pages.back_to_dashboard"}}</a>
+  </nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.members"}} &mdash; {{.Org.Name}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+
+  <section class="section-card mb-4" aria-labelledby="members-title">
+    <div class="cluster gap-4">
+      <h2 id="members-title">{{t .Lang "pages.members"}}</h2>
+      {{if .IsAdminOrOwner}}
+      <a class="btn btn-primary" href="{{path "/orgs/" .Org.Slug "/members/invite"}}">{{t .Lang "pages.invite_member"}}</a>
+      {{end}}
+    </div>
+    {{if .Members}}
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.username"}}</th>
+            <th scope="col">{{t .Lang "pages.role"}}</th>
+            <th scope="col">{{t .Lang "pages.joined"}}</th>
+            {{if .IsAdminOrOwner}}<th scope="col" aria-label="{{t .Lang "pages.remove"}}"></th>{{end}}
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Members}}
+          <tr>
+            <td>{{.Username}}</td>
+            <td>
+              {{if eq .Role "owner"}}
+              <span class="status status-ok">{{t $.Lang "pages.owner"}}</span>
+              {{else if eq .Role "admin"}}
+              <span class="badge badge-info">{{t $.Lang "pages.admin"}}</span>
+              {{else}}
+              <span class="badge badge-neutral">{{t $.Lang "pages.member"}}</span>
+              {{end}}
+            </td>
+            <td class="text-muted">{{.JoinedAt}}</td>
+            {{if $.IsAdminOrOwner}}
+            <td>
+              {{if ne .Role "owner"}}
+              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/members"}}" data-confirm="{{t $.Lang "pages.remove_member_confirm"}}">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <input type="hidden" name="action" value="remove">
+                <input type="hidden" name="user_id" value="{{.UserID}}">
+                <button type="submit" class="btn btn-danger btn-sm">{{t $.Lang "pages.remove"}}</button>
+              </form>
+              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/members"}}">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <input type="hidden" name="action" value="change_role">
+                <input type="hidden" name="user_id" value="{{.UserID}}">
+                <select name="role" class="input">
+                  <option value="member"{{if eq .Role "member"}} selected{{end}}>{{t $.Lang "pages.member"}}</option>
+                  <option value="admin"{{if eq .Role "admin"}} selected{{end}}>{{t $.Lang "pages.admin"}}</option>
+                </select>
+                <button type="submit" class="btn btn-secondary btn-sm">{{t $.Lang "pages.update_role"}}</button>
+              </form>
+              {{end}}
+            </td>
+            {{end}}
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted">{{t .Lang "pages.no_members"}}</p>
+    {{end}}
+  </section>
+
+  <section class="section-card" aria-labelledby="leave-org-title">
+    <h2 id="leave-org-title">{{t .Lang "pages.leave_organization"}}</h2>
+    <form method="POST" action="{{path "/orgs/" .Org.Slug "/members/leave"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button type="submit" class="btn btn-danger">{{t .Lang "pages.leave_organization"}}</button>
+    </form>
+  </section>
+
+  {{if .IsAdminOrOwner}}
+  <section class="section-card" aria-labelledby="add-member-title">
+    <h2 id="add-member-title">{{t .Lang "pages.add_existing_member"}}</h2>
+    <form method="POST" action="{{path "/orgs/" .Org.Slug "/members"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="action" value="add_existing">
+      <div class="form-group">
+        <label for="user-id">{{t .Lang "pages.user_id"}}</label>
+        <input class="input" type="number" id="user-id" name="user_id" min="1" step="1" required>
+      </div>
+      <div class="form-group">
+        <label for="member-role">{{t .Lang "pages.role"}}</label>
+        <select class="input" id="member-role" name="role">
+          <option value="member">{{t .Lang "pages.member"}}</option>
+          {{if .IsOwner}}<option value="admin">{{t .Lang "pages.admin"}}</option>{{end}}
+        </select>
+      </div>
+      <button type="submit" class="btn btn-secondary">{{t .Lang "pages.add_existing_member"}}</button>
+    </form>
+  </section>
+  {{end}}
+
+</div>
+{{end}}

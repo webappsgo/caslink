@@ -1,0 +1,92 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "users.email_settings.title"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" role="status" aria-live="polite">{{.Flash.Message}}</div>
+  {{end}}
+
+  <section class="section-card mb-3" aria-labelledby="account-email-title">
+    <h2 id="account-email-title">{{t .Lang "users.email_settings.account_title"}}</h2>
+    <p class="text-muted">{{t .Lang "users.email_settings.account_purpose"}}</p>
+    <dl class="mt-3">
+      <div>
+        <dt>{{t .Lang "users.email_settings.email_address"}}</dt>
+        <dd class="long-string">{{.AccountEmail}}</dd>
+      </div>
+      <div>
+        <dt>{{t .Lang "users.email_settings.status"}}</dt>
+        <dd>{{if .AccountVerified}}{{t .Lang "users.email_settings.verified"}}{{else}}{{t .Lang "users.email_settings.unverified"}}{{end}}</dd>
+      </div>
+    </dl>
+    {{if .AccountPending}}
+    <p class="alert alert-warning mt-3" role="status">{{t .Lang "users.email_settings.pending_address"}} <span class="long-string">{{.AccountPending}}</span></p>
+    {{end}}
+    <form method="POST" action="{{path "/users/settings/email/account"}}" class="mt-3">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="account-email">{{t .Lang "users.email_settings.new_email"}}</label>
+        <input class="input" id="account-email" name="email" type="email" inputmode="email" autocomplete="email" maxlength="254" required>
+      </div>
+      <div class="form-group">
+        <label for="account-current-password">{{t .Lang "users.email_settings.current_password"}}</label>
+        <input class="input" id="account-current-password" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      {{if .TwoFactorEnabled}}
+      <div class="form-group">
+        <label for="account-totp-code">{{t .Lang "users.email_settings.totp_code"}}</label>
+        <input class="input" id="account-totp-code" name="totp_code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required>
+      </div>
+      {{end}}
+      <button type="submit" class="btn btn-primary">{{t .Lang "users.email_settings.change_account"}}</button>
+    </form>
+  </section>
+
+  <section class="section-card" aria-labelledby="notification-email-title">
+    <h2 id="notification-email-title">{{t .Lang "users.email_settings.notification_title"}}</h2>
+    <p class="text-muted">{{t .Lang "users.email_settings.notification_purpose"}}</p>
+    {{if .HasNotificationEmail}}
+    <dl class="mt-3">
+      <div>
+        <dt>{{t .Lang "users.email_settings.email_address"}}</dt>
+        <dd class="long-string">{{.NotificationEmail}}</dd>
+      </div>
+      <div>
+        <dt>{{t .Lang "users.email_settings.status"}}</dt>
+        <dd>{{if .NotificationVerified}}{{t .Lang "users.email_settings.verified"}}{{else}}{{t .Lang "users.email_settings.unverified"}}{{end}}</dd>
+      </div>
+    </dl>
+    {{if .NotificationPending}}
+    <p class="alert alert-warning mt-3" role="status">{{t .Lang "users.email_settings.pending_address"}} <span class="long-string">{{.NotificationPending}}</span></p>
+    {{end}}
+    {{else}}
+    <p class="text-muted mt-3">{{t .Lang "users.email_settings.using_account_email"}}</p>
+    {{end}}
+
+    <form method="POST" action="{{path "/users/settings/email/notification"}}" class="mt-3">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="notification-email">{{t .Lang "users.email_settings.new_email"}}</label>
+        <input class="input" id="notification-email" name="email" type="email" inputmode="email" autocomplete="email" maxlength="254" required>
+      </div>
+      <div class="form-group">
+        <label for="notification-current-password">{{t .Lang "users.email_settings.current_password"}}</label>
+        <input class="input" id="notification-current-password" name="current_password" type="password" autocomplete="current-password" required>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "users.email_settings.save_notification"}}</button>
+    </form>
+
+    {{if .HasNotificationEmail}}
+    <form method="POST" action="{{path "/users/settings/email/notification/remove"}}" class="mt-3">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <button type="submit" class="btn btn-secondary">{{t .Lang "users.email_settings.remove_notification"}}</button>
+    </form>
+    {{end}}
+    <form method="POST" action="{{path "/users/settings/email/use-account"}}" class="mt-3">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <label class="check"><input type="checkbox" name="use_account_email" value="on"{{if .UseAccountEmail}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "users.email_settings.use_account_help"}}</span></label>
+      <button type="submit" class="btn btn-secondary">{{t .Lang "users.email_settings.use_account_email"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}

@@ -1,0 +1,47 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}">
+    <a href="{{path "/orgs/"}}">{{t .Lang "pages.back_to_organizations"}}</a>
+  </nav>
+  <header class="page-header"><h1 class="page-title" id="create-organization-title">{{t .Lang "pages.create_organization"}}</h1></header>
+  <section class="section-card" aria-labelledby="organization-details-title">
+    <h2 id="organization-details-title">{{t .Lang "common.details"}}</h2>
+    {{if .Flash}}
+    <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+    {{end}}
+    <form method="POST" action="{{path "/orgs/new"}}" id="org-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      {{if .Invite}}<input type="hidden" name="invite" value="{{.Invite}}">{{end}}
+      <div class="form-group">
+        <label for="name">{{t .Lang "pages.organization_name"}} <span>*</span></label>
+        <input class="input" type="text" id="name" name="name"
+               required minlength="3" maxlength="40"
+               placeholder="{{t .Lang "swagger.example_value"}}"
+               value="{{.OrgName}}"
+               data-slug-source>
+        <span class="form-group-help text-muted">{{t .Lang "pages.org_name_length"}}</span>
+      </div>
+      <div class="form-group">
+        <label for="slug">{{t .Lang "pages.slug"}} <span>*</span></label>
+        <input class="input" type="text" id="slug" name="slug"
+               required minlength="3" maxlength="40"
+               pattern="^[a-z0-9][a-z0-9\-]{1,38}[a-z0-9]$"
+               placeholder="{{t .Lang "swagger.example_value"}}"
+               value="{{.OrgSlug}}">
+        <span class="form-group-help text-muted">{{t .Lang "pages.org_slug_rules"}}</span>
+      </div>
+      <div class="form-group">
+        <label for="description">{{t .Lang "pages.description"}}</label>
+        <textarea class="input" id="description" name="description"
+                  maxlength="500" rows="3"
+                  >{{.OrgDescription}}</textarea>
+        <span class="form-group-help text-muted">{{t .Lang "pages.max_500_chars"}}</span>
+      </div>
+      <div class="cluster mt-3">
+        <a href="{{path "/orgs/"}}" class="btn btn-secondary">{{t .Lang "common.cancel"}}</a>
+        <button type="submit" class="btn btn-primary">{{t .Lang "pages.create_organization"}}</button>
+      </div>
+    </form>
+  </section>
+</div>
+{{end}}

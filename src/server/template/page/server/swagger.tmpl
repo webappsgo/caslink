@@ -1,0 +1,15 @@
+{{define "content"}}
+<div class="container container-lg">
+  <header class="page-header">
+    <h1 class="page-title">{{.PageTitle}}</h1>
+    <p class="page-lead">{{t .Lang "swagger.description"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="swagger-console-title">
+    <h2 id="swagger-console-title">{{t .Lang "pages.api_docs"}}</h2>
+    <p><a class="btn btn-secondary" href="{{.SpecURL}}">{{t .Lang "swagger.plain_specification"}}</a></p>
+    <div id="swagger-ui" data-spec-url="{{.SpecURL}}" data-theme="{{.Theme}}" data-server-label="{{t .Lang "swagger.select_server"}}"></div>
+    <script src="{{path "/server/docs/swagger/static/swagger-ui-bundle.js"}}" defer></script>
+    <script src="{{path "/server/docs/swagger/static/swagger-init.js"}}" defer></script>
+  </section>
+</div>
+{{end}}

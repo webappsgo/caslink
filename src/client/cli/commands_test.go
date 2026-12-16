@@ -3,7 +3,12 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,7 +16,115 @@ import (
 	"time"
 
 	"github.com/webappsgo/caslink/src/client/config"
+	commonformat "github.com/webappsgo/caslink/src/common/format"
 )
+
+func TestGetBytesWithFailoverAndBusinessError(t *testing.T) {
+	var primaryCalls, secondaryCalls int
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryCalls++
+		if r.URL.Path != "/api/v1/qr/abc" {
+			t.Errorf("primary path = %q", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer primary.Close()
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondaryCalls++
+		if got := r.Header.Get("Authorization"); got != "Bearer token" {
+			t.Errorf("Authorization = %q", got)
+		}
+		_, _ = w.Write([]byte("png-bytes"))
+	}))
+	defer secondary.Close()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := &config.CLIConfig{Server: primary.URL, Cluster: []string{secondary.URL}}
+	c := &client{base: primary.URL, cluster: []string{secondary.URL}, apiVersion: "v1", token: "token", http: http.DefaultClient, cfg: cfg}
+	data, err := c.getBytesWithFailover("/qr/abc")
+	if err != nil || string(data) != "png-bytes" {
+		t.Fatalf("getBytesWithFailover = %q, %v", data, err)
+	}
+	if primaryCalls != 1 || secondaryCalls != 1 || c.base != secondary.URL || cfg.Server != secondary.URL {
+		t.Fatalf("failover state calls=(%d,%d) base=%q cfg=%q", primaryCalls, secondaryCalls, c.base, cfg.Server)
+	}
+
+	primaryCalls, secondaryCalls = 0, 0
+	business := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		primaryCalls++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"INVALID_REQUEST","message":"bad QR request"}`))
+	}))
+	defer business.Close()
+	c.base, c.cluster = business.URL, []string{secondary.URL}
+	if _, err := c.getBytesWithFailover("/qr/abc"); err == nil || !strings.Contains(err.Error(), "bad QR request") {
+		t.Fatalf("business error = %v", err)
+	}
+	if primaryCalls != 1 || secondaryCalls != 0 || c.base != business.URL {
+		t.Fatalf("business error retried or changed base: calls=(%d,%d) base=%q", primaryCalls, secondaryCalls, c.base)
+	}
+}
+
+func TestRenderQRAndWriterErrors(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 2, 2))
+	img.SetGray(0, 0, color.Gray{Y: 0})
+	img.SetGray(0, 1, color.Gray{Y: 0})
+	img.SetGray(1, 0, color.Gray{Y: 255})
+	img.SetGray(1, 1, color.Gray{Y: 0})
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, img); err != nil {
+		t.Fatal(err)
+	}
+	var rendered bytes.Buffer
+	if err := renderQR(&rendered, encoded.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rendered.String(), "█▄\n"; got != want {
+		t.Fatalf("renderQR = %q, want %q", got, want)
+	}
+	if err := renderQR(io.Discard, []byte("not png")); err == nil {
+		t.Fatal("renderQR accepted invalid PNG")
+	}
+	if err := renderQR(failingWriter{}, encoded.Bytes()); err == nil {
+		t.Fatal("renderQR ignored a writer error")
+	}
+}
+
+func TestRefreshClusterUpdatesStaleHealthAndSkipsFreshCache(t *testing.T) {
+	var calls int
+	healthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.URL.Path != "/api/v1/server/healthz" {
+			t.Errorf("health path = %q", r.URL.Path)
+		}
+		if r.Header.Get("Accept") != "application/json" {
+			t.Errorf("Accept = %q, want application/json", r.Header.Get("Accept"))
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"cluster":{"enabled":true,"primary":"https://primary.example.test/","nodes":["https://primary.example.test/","https://node.example.test/"]}}}`))
+	}))
+	defer healthServer.Close()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := &config.CLIConfig{Server: healthServer.URL, ClusterRefreshedAt: time.Now().Unix()}
+	c := &client{base: healthServer.URL, cfg: cfg, apiVersion: "v1", http: healthServer.Client()}
+	c.refreshCluster()
+	if calls != 0 {
+		t.Fatalf("fresh health cache made %d requests", calls)
+	}
+	cfg.ClusterRefreshedAt = time.Now().Add(-time.Hour).Unix()
+	c.refreshCluster()
+	if calls != 1 || c.base != "https://primary.example.test" || cfg.Server != c.base {
+		t.Fatalf("health did not update primary: calls=%d base=%q cfg=%+v", calls, c.base, cfg)
+	}
+	if len(c.cluster) != 1 || c.cluster[0] != "https://node.example.test" || len(cfg.Cluster) != 1 || c.apiVersion != "v1" || cfg.APIVersion != "" {
+		t.Fatalf("health cluster state = client:%+v config:%+v", c, cfg)
+	}
+	if cfg.ClusterRefreshedAt <= 0 {
+		t.Fatalf("health refresh timestamp = %d", cfg.ClusterRefreshedAt)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
 
 // TestNewClient covers flag-over-config precedence: an explicit GlobalFlags
 // value must win over the persisted config value, and a trailing slash on
@@ -28,16 +141,16 @@ func TestNewClient(t *testing.T) {
 	}{
 		{
 			name:      "config values used when flags empty",
-			cfg:       &config.CLIConfig{Server: "https://link.example.com/", Token: "cfg-token"},
+			cfg:       &config.CLIConfig{Server: "https://link.caslink.test/", Token: "cfg-token"},
 			gf:        GlobalFlags{},
-			wantBase:  "https://link.example.com",
+			wantBase:  "https://link.caslink.test",
 			wantToken: "cfg-token",
 		},
 		{
 			name:      "flags override config",
-			cfg:       &config.CLIConfig{Server: "https://link.example.com", Token: "cfg-token"},
-			gf:        GlobalFlags{Server: "https://override.example.com", Token: "flag-token", Debug: true},
-			wantBase:  "https://override.example.com",
+			cfg:       &config.CLIConfig{Server: "https://link.caslink.test", Token: "cfg-token"},
+			gf:        GlobalFlags{Server: "https://override.caslink.test", Token: "flag-token", Debug: true},
+			wantBase:  "https://override.caslink.test",
 			wantToken: "flag-token",
 			wantDebug: true,
 		},
@@ -66,6 +179,54 @@ func TestNewClient(t *testing.T) {
 	}
 }
 
+func TestURLResourcePath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		user string
+		code string
+		want string
+	}{
+		{name: "default token scope", want: "/urls"},
+		{name: "current user", user: "@me", want: "/users/me/urls"},
+		{name: "named user", user: "@alice", code: "a/b", want: "/users/alice/urls/a%2Fb"},
+		{name: "organization", user: "+team", want: "/orgs/team/urls"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &client{user: tc.user}
+			got, err := c.urlResourcePath(tc.code)
+			if err != nil {
+				t.Fatalf("urlResourcePath() error = %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("urlResourcePath() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestURLResourcePathAutoDetect(t *testing.T) {
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/users/resolve/team" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"type":"org","name":"team"}}`))
+	}))
+	defer ts.Close()
+	c := &client{base: ts.URL, user: "team", token: "usr_test", http: ts.Client()}
+	got, err := c.urlResourcePath("abc")
+	if err != nil {
+		t.Fatalf("urlResourcePath() error = %v", err)
+	}
+	if got != "/orgs/team/urls/abc" {
+		t.Errorf("urlResourcePath() = %q", got)
+	}
+	if gotAuth != "Bearer usr_test" {
+		t.Errorf("Authorization = %q", gotAuth)
+	}
+}
+
 // newTestClient builds a client wired to httptest server ts, bypassing
 // newClient's config-precedence logic since these tests only exercise do().
 func newTestClient(ts *httptest.Server) *client {
@@ -77,30 +238,28 @@ func newTestClient(ts *httptest.Server) *client {
 
 func TestClientDo_Success(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/links" {
+		if r.URL.Path != "/api/v1/urls" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"data":[{"code":"abc"}]}`))
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"urls":[{"short_code":"abc"}]}}`))
 	}))
 	defer ts.Close()
 
 	c := newTestClient(ts)
-	ar, err := c.do(http.MethodGet, "/links", nil)
+	ar, err := c.do(http.MethodGet, "/urls", nil)
 	if err != nil {
 		t.Fatalf("do() error = %v", err)
 	}
 	if !ar.OK {
 		t.Error("ar.OK = false, want true")
 	}
-	var links []struct {
-		Code string `json:"code"`
-	}
-	if err := json.Unmarshal(ar.Data, &links); err != nil {
+	var page urlListResponse
+	if err := json.Unmarshal(ar.Data, &page); err != nil {
 		t.Fatalf("unmarshal data: %v", err)
 	}
-	if len(links) != 1 || links[0].Code != "abc" {
-		t.Errorf("links = %+v, want one link with code abc", links)
+	if len(page.URLs) != 1 || page.URLs[0].Code != "abc" {
+		t.Errorf("links = %+v, want one link with code abc", page.URLs)
 	}
 }
 
@@ -115,7 +274,7 @@ func TestClientDo_SendsAuthHeader(t *testing.T) {
 
 	c := newTestClient(ts)
 	c.token = "adm_abc123"
-	if _, err := c.do(http.MethodGet, "/links", nil); err != nil {
+	if _, err := c.do(http.MethodGet, "/urls", nil); err != nil {
 		t.Fatalf("do() error = %v", err)
 	}
 	if want := "Bearer adm_abc123"; gotAuth != want {
@@ -136,7 +295,7 @@ func TestClientDo_NoAuthHeaderWhenTokenEmpty(t *testing.T) {
 	defer ts.Close()
 
 	c := newTestClient(ts)
-	if _, err := c.do(http.MethodGet, "/links", nil); err != nil {
+	if _, err := c.do(http.MethodGet, "/urls", nil); err != nil {
 		t.Fatalf("do() error = %v", err)
 	}
 	if sawHeader {
@@ -172,7 +331,7 @@ func TestClientDo_ServerErrorEnvelope(t *testing.T) {
 			defer ts.Close()
 
 			c := newTestClient(ts)
-			_, err := c.do(http.MethodGet, "/links", nil)
+			_, err := c.do(http.MethodGet, "/urls", nil)
 			if err == nil {
 				t.Fatal("do() expected error, got nil")
 			}
@@ -192,7 +351,7 @@ func TestClientDo_MalformedJSON(t *testing.T) {
 	defer ts.Close()
 
 	c := newTestClient(ts)
-	_, err := c.do(http.MethodGet, "/links", nil)
+	_, err := c.do(http.MethodGet, "/urls", nil)
 	if err == nil {
 		t.Fatal("do() expected decode error, got nil")
 	}
@@ -208,12 +367,40 @@ func TestClientDo_ConnectionError(t *testing.T) {
 		base: "http://127.0.0.1:1", // reserved port, connection refused
 		http: &http.Client{Timeout: 2 * time.Second},
 	}
-	_, err := c.do(http.MethodGet, "/links", nil)
+	_, err := c.do(http.MethodGet, "/urls", nil)
 	if err == nil {
 		t.Fatal("do() expected connection error, got nil")
 	}
 	if !strings.Contains(err.Error(), "request failed") {
 		t.Errorf("error = %q, want it to mention request failed", err.Error())
+	}
+	var connectionErr ConnectionError
+	if !errors.As(err, &connectionErr) || connectionErr.ExitCode() != 69 {
+		t.Fatalf("error %T does not carry connection exit code 69", err)
+	}
+}
+
+func TestCLIErrorExitCodes(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "authentication", err: &businessError{err: fmt.Errorf("unauthorized"), status: http.StatusUnauthorized}, want: 77},
+		{name: "permission", err: &businessError{err: fmt.Errorf("forbidden"), status: http.StatusForbidden}, want: 77},
+		{name: "not found", err: &businessError{err: fmt.Errorf("missing"), status: http.StatusNotFound}, want: 66},
+		{name: "validation", err: &businessError{err: fmt.Errorf("invalid"), status: http.StatusUnprocessableEntity, code: "VALIDATION_FAILED"}, want: 65},
+		{name: "usage", err: UsageError{err: fmt.Errorf("bad arguments")}, want: 2},
+		{name: "configuration", err: ConfigError{err: fmt.Errorf("invalid server")}, want: 78},
+		{name: "revoked token", err: RevokedTokenError{}, want: 77},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			coded, ok := tt.err.(interface{ ExitCode() int })
+			if !ok || coded.ExitCode() != tt.want {
+				t.Fatalf("error exit code = %v, want %d", coded, tt.want)
+			}
+		})
 	}
 }
 
@@ -227,7 +414,7 @@ func TestDoWithFailover_PrimarySucceeds(t *testing.T) {
 
 	c := newTestClient(ts)
 	c.cluster = []string{"http://127.0.0.1:1"}
-	ar, err := c.doWithFailover(http.MethodGet, "/links", nil)
+	ar, err := c.doWithFailover(http.MethodGet, "/urls", nil)
 	if err != nil {
 		t.Fatalf("doWithFailover() error = %v", err)
 	}
@@ -250,7 +437,7 @@ func TestDoWithFailover_PromotesWorkingClusterMember(t *testing.T) {
 		cluster: []string{"http://127.0.0.1:1", good.URL},
 		http:    &http.Client{Timeout: 2 * time.Second},
 	}
-	ar, err := c.doWithFailover(http.MethodGet, "/links", nil)
+	ar, err := c.doWithFailover(http.MethodGet, "/urls", nil)
 	if err != nil {
 		t.Fatalf("doWithFailover() error = %v", err)
 	}
@@ -270,7 +457,7 @@ func TestDoWithFailover_AllUnreachable(t *testing.T) {
 		cluster: []string{"http://127.0.0.1:2"},
 		http:    &http.Client{Timeout: 2 * time.Second},
 	}
-	_, err := c.doWithFailover(http.MethodGet, "/links", nil)
+	_, err := c.doWithFailover(http.MethodGet, "/urls", nil)
 	if err == nil {
 		t.Fatal("doWithFailover() expected error, got nil")
 	}
@@ -286,7 +473,7 @@ func TestDoWithFailover_NoClusterConfigured(t *testing.T) {
 		base: "http://127.0.0.1:1",
 		http: &http.Client{Timeout: 2 * time.Second},
 	}
-	_, err := c.doWithFailover(http.MethodGet, "/links", nil)
+	_, err := c.doWithFailover(http.MethodGet, "/urls", nil)
 	if err == nil {
 		t.Fatal("doWithFailover() expected error, got nil")
 	}
@@ -319,7 +506,7 @@ func TestDoWithFailover_4xxNotRetried(t *testing.T) {
 
 	c := newTestClient(primary)
 	c.cluster = []string{clusterSrv.URL}
-	_, err := c.doWithFailover(http.MethodGet, "/links/xyz", nil)
+	_, err := c.doWithFailover(http.MethodGet, "/urls/xyz", nil)
 	if err == nil {
 		t.Fatal("doWithFailover() error = nil, want the primary's business error to be returned")
 	}
@@ -337,26 +524,23 @@ func TestDoWithFailover_4xxNotRetried(t *testing.T) {
 func TestRenderLinks_Table(t *testing.T) {
 	created := time.Date(2026, 1, 2, 15, 4, 0, 0, time.UTC)
 	links := []linkRecord{
-		{Code: "abc", URL: "https://example.com", ShortURL: "https://l.co/abc", Clicks: 5, Active: true, CreatedAt: created},
-		{Code: "def", URL: "https://example.org", ShortURL: "https://l.co/def", Clicks: 0, Active: false, CreatedAt: created},
+		{Code: "abc", URL: "https://caslink.test", ShortURL: "https://l.co/abc", CreatedAt: created},
+		{Code: "def", URL: "https://caslink.invalid", ShortURL: "https://l.co/def", CreatedAt: created},
 	}
 	var buf bytes.Buffer
-	if err := renderLinks(&buf, links, "table"); err != nil {
+	if err := renderLinks(&buf, links, "table", "en"); err != nil {
 		t.Fatalf("renderLinks() error = %v", err)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "CODE") || !strings.Contains(out, "abc") {
+	if !strings.Contains(out, "CODE") || !strings.Contains(out, "abc") || !strings.Contains(out, commonformat.TimestampLocale("en", created)) {
 		t.Errorf("table output missing expected content: %q", out)
-	}
-	if !strings.Contains(out, "yes") || !strings.Contains(out, "no") {
-		t.Errorf("table output missing active/inactive markers: %q", out)
 	}
 }
 
 func TestRenderLinks_JSON(t *testing.T) {
-	links := []linkRecord{{Code: "abc", URL: "https://example.com", Clicks: 3, Active: true}}
+	links := []linkRecord{{Code: "abc", URL: "https://caslink.test"}}
 	var buf bytes.Buffer
-	if err := renderLinks(&buf, links, "json"); err != nil {
+	if err := renderLinks(&buf, links, "json", "en"); err != nil {
 		t.Fatalf("renderLinks() error = %v", err)
 	}
 	var got []linkRecord
@@ -369,19 +553,19 @@ func TestRenderLinks_JSON(t *testing.T) {
 }
 
 func TestRenderLinks_CSV(t *testing.T) {
-	links := []linkRecord{{Code: "abc", URL: "https://example.com", ShortURL: "https://l.co/abc", Clicks: 3, Active: true}}
+	links := []linkRecord{{Code: "abc", URL: "https://caslink.test", ShortURL: "https://l.co/abc"}}
 	var buf bytes.Buffer
-	if err := renderLinks(&buf, links, "csv"); err != nil {
+	if err := renderLinks(&buf, links, "csv", "en"); err != nil {
 		t.Fatalf("renderLinks() error = %v", err)
 	}
 	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("csv output = %d lines, want 2 (header + row)", len(lines))
 	}
-	if !strings.HasPrefix(lines[0], "code,url,short_url,clicks,active,created_at") {
+	if !strings.HasPrefix(lines[0], "code,url,short_url,created_at") {
 		t.Errorf("csv header = %q", lines[0])
 	}
-	if !strings.HasPrefix(lines[1], "abc,https://example.com,https://l.co/abc,3,true,") {
+	if !strings.HasPrefix(lines[1], "abc,https://caslink.test,https://l.co/abc,") {
 		t.Errorf("csv row = %q", lines[1])
 	}
 }
@@ -392,7 +576,7 @@ func TestRenderLinks_Empty(t *testing.T) {
 	for _, format := range []string{"table", "json", "csv"} {
 		t.Run(format, func(t *testing.T) {
 			var buf bytes.Buffer
-			if err := renderLinks(&buf, nil, format); err != nil {
+			if err := renderLinks(&buf, nil, format, "en"); err != nil {
 				t.Fatalf("renderLinks(%q) error = %v", format, err)
 			}
 		})
@@ -402,17 +586,17 @@ func TestRenderLinks_Empty(t *testing.T) {
 func TestRenderStats_Table(t *testing.T) {
 	s := statsRecord{
 		Code:         "abc",
-		TotalClicks:  10,
+		TotalClicks:  12847,
 		UniqueClicks: 7,
 		Countries:    []countryCount{{Country: "US", Count: 5}},
 		Referrers:    []referrerCount{{Referrer: "google.com", Count: 3}},
 	}
 	var buf bytes.Buffer
-	if err := renderStats(&buf, s, "table"); err != nil {
+	if err := renderStats(&buf, s, "table", "en"); err != nil {
 		t.Fatalf("renderStats() error = %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"abc", "10", "7", "US", "google.com"} {
+	for _, want := range []string{"abc", "12,847", "7", "US", "google.com"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("table output missing %q:\n%s", want, out)
 		}
@@ -424,7 +608,7 @@ func TestRenderStats_Table(t *testing.T) {
 func TestRenderStats_NoCountriesOrReferrers(t *testing.T) {
 	s := statsRecord{Code: "abc", TotalClicks: 1, UniqueClicks: 1}
 	var buf bytes.Buffer
-	if err := renderStats(&buf, s, "table"); err != nil {
+	if err := renderStats(&buf, s, "table", "en"); err != nil {
 		t.Fatalf("renderStats() error = %v", err)
 	}
 	out := buf.String()
@@ -436,7 +620,7 @@ func TestRenderStats_NoCountriesOrReferrers(t *testing.T) {
 func TestRenderStats_JSON(t *testing.T) {
 	s := statsRecord{Code: "abc", TotalClicks: 10, UniqueClicks: 7}
 	var buf bytes.Buffer
-	if err := renderStats(&buf, s, "json"); err != nil {
+	if err := renderStats(&buf, s, "json", "en"); err != nil {
 		t.Fatalf("renderStats() error = %v", err)
 	}
 	var got statsRecord
@@ -451,10 +635,10 @@ func TestRenderStats_JSON(t *testing.T) {
 func TestRenderStats_CSV(t *testing.T) {
 	s := statsRecord{Code: "abc", TotalClicks: 10, UniqueClicks: 7}
 	var buf bytes.Buffer
-	if err := renderStats(&buf, s, "csv"); err != nil {
+	if err := renderStats(&buf, s, "csv", "en"); err != nil {
 		t.Fatalf("renderStats() error = %v", err)
 	}
-	want := "code,total_clicks,unique_clicks\nabc,10,7\n"
+	want := "short_code,total_clicks,unique_ips\nabc,10,7\n"
 	if buf.String() != want {
 		t.Errorf("csv output = %q, want %q", buf.String(), want)
 	}
@@ -489,6 +673,31 @@ func TestBuildRootCmd_HasExpectedCommands(t *testing.T) {
 	}
 }
 
+func TestLoginCmdRejectsInvalidTokenWithoutReplacingSavedToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/server/auth/check" {
+			t.Errorf("request path = %q, want /api/v1/server/auth/check", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer invalid-token" {
+			t.Errorf("Authorization = %q, want supplied token", got)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"UNAUTHORIZED","message":"invalid token"}`))
+	}))
+	defer server.Close()
+
+	cfg := &config.CLIConfig{Server: server.URL, Token: "previous-token"}
+	flags := &GlobalFlags{Token: "invalid-token"}
+	cmd := loginCmd(cfg, flags)
+	cmd.SetOut(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("login succeeded with an invalid token")
+	}
+	if cfg.Token != "previous-token" {
+		t.Fatalf("saved token changed to %q after failed authentication", cfg.Token)
+	}
+}
+
 // TestLogoutCmd_ClearsToken ensures the logout command clears the in-memory
 // token and persists the cleared config, and removes any standalone token
 // file — a full regression check for the credential-clearing path.
@@ -496,7 +705,7 @@ func TestLogoutCmd_ClearsToken(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 
-	cfg := &config.CLIConfig{Server: "https://link.example.com", Token: "adm_abc"}
+	cfg := &config.CLIConfig{Server: "https://link.caslink.test", Token: "adm_abc"}
 	if err := config.SaveCLIConfig(cfg); err != nil {
 		t.Fatalf("seed SaveCLIConfig() error = %v", err)
 	}
@@ -529,7 +738,7 @@ func TestDeleteCmd_Success(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
 		gotPath = r.URL.Path
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer ts.Close()
 
@@ -548,8 +757,8 @@ func TestDeleteCmd_Success(t *testing.T) {
 	if gotMethod != http.MethodDelete {
 		t.Errorf("method = %q, want DELETE", gotMethod)
 	}
-	if gotPath != "/api/v1/links/abc" {
-		t.Errorf("path = %q, want /api/v1/links/abc", gotPath)
+	if gotPath != "/api/v1/urls/abc" {
+		t.Errorf("path = %q, want /api/v1/urls/abc", gotPath)
 	}
 	if !strings.Contains(out.String(), "Deleted link abc") {
 		t.Errorf("output = %q, want confirmation message", out.String())
@@ -561,10 +770,13 @@ func TestDeleteCmd_Success(t *testing.T) {
 func TestCreateCmd_SendsCustomCode(t *testing.T) {
 	var gotBody string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/urls" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
 		body := make([]byte, r.ContentLength)
 		_, _ = r.Body.Read(body)
 		gotBody = string(body)
-		_, _ = fmt.Fprintf(w, `{"ok":true,"data":{"code":"custom","url":"https://example.com"}}`)
+		_, _ = fmt.Fprintf(w, `{"ok":true,"data":{"short_code":"custom","long_url":"https://caslink.test"}}`)
 	}))
 	defer ts.Close()
 
@@ -573,13 +785,41 @@ func TestCreateCmd_SendsCustomCode(t *testing.T) {
 
 	cfg := &config.CLIConfig{Server: ts.URL}
 	root := BuildRootCmd(cfg, &GlobalFlags{})
-	root.SetArgs([]string{"create", "https://example.com", "--code", "custom"})
+	root.SetArgs([]string{"create", "https://caslink.test", "--code", "custom"})
 	var out bytes.Buffer
 	root.SetOut(&out)
 	if err := root.Execute(); err != nil {
 		t.Fatalf("create command error = %v", err)
 	}
-	if !strings.Contains(gotBody, `"code":"custom"`) {
+	if !strings.Contains(gotBody, `"custom_code":"custom"`) {
 		t.Errorf("request body = %q, want it to include custom code", gotBody)
+	}
+}
+
+func TestBuildRootCmdPreservesPreResolvedGlobalFlags(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/urls" {
+			t.Errorf("request path = %q, want /api/v1/urls", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+			t.Errorf("Authorization = %q, want pre-resolved bearer token", got)
+		}
+		_, _ = fmt.Fprintln(w, `{"ok":true,"data":{"short_code":"resolved","long_url":"https://example.test"}}`)
+	}))
+	defer server.Close()
+
+	flags := &GlobalFlags{Server: server.URL, Token: "test-token", Output: "json"}
+	root := BuildRootCmd(&config.CLIConfig{}, flags)
+	root.SetArgs([]string{"create", "https://example.test"})
+	var output bytes.Buffer
+	root.SetOut(&output)
+	if err := root.Execute(); err != nil {
+		t.Fatalf("create command with pre-resolved flags failed: %v", err)
+	}
+	if !strings.Contains(output.String(), "resolved") {
+		t.Errorf("output = %q, want created link data", output.String())
+	}
+	if !strings.Contains(root.UsageString(), "--token string") || strings.Contains(root.UsageString(), "test-token") {
+		t.Errorf("usage output exposes or omits token flag: %q", root.UsageString())
 	}
 }

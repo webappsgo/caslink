@@ -1,0 +1,54 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.profile.title"}}</h1></header>
+<section class="section-card" aria-labelledby="admin-account-details-title">
+<h2 id="admin-account-details-title">{{t .Lang "common.details"}}</h2>
+<dl class="info-list">
+  <div><dt class="info-label">{{t .Lang "admin.profile.username"}}</dt><dd class="info-value">{{.Admin.Username}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.profile.account_email"}}</dt><dd class="info-value break-anywhere">{{.Admin.Email}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.profile.primary"}}</dt><dd class="info-value">{{if .Admin.IsPrimary}}{{t .Lang "common.yes"}}{{else}}{{t .Lang "common.no"}}{{end}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.profile.totp"}}</dt><dd class="info-value">{{if .Admin.TOTPEnabled}}{{t .Lang "common.enabled"}}{{else}}{{t .Lang "common.disabled"}}{{end}}</dd></div>
+</dl>
+</section>
+<section class="section-card" aria-labelledby="admin-email-settings-title">
+  <h2 id="admin-email-settings-title">{{t .Lang "common.settings"}}</h2>
+  <p>{{t .Lang "admin.profile.notification_email_used_for"}}</p>
+<form method="post" action="{{path .BasePath "/" .Admin.Username "/profile"}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <div class="form-group"><label for="admin-username">{{t .Lang "admin.profile.username"}}</label><input id="admin-username" name="username" type="text" value="{{.Admin.Username}}" autocomplete="username" required minlength="3" maxlength="32" class="input"></div>
+  <div class="form-group"><label for="admin-account-email">{{t .Lang "admin.profile.account_email"}}</label><input id="admin-account-email" name="email" type="email" value="{{.Admin.Email}}" autocomplete="email" required maxlength="254" class="input"></div>
+  <div class="form-group"><label for="admin-notification-email">{{t .Lang "admin.profile.notification_email"}}</label><input id="admin-notification-email" name="notification_email" type="email" value="{{.NotificationEmail}}" autocomplete="email" maxlength="254" class="input"></div>
+  <div class="form-group"><label for="admin-current-password">{{t .Lang "pages.current_password"}}</label><input id="admin-current-password" name="current_password" type="password" autocomplete="current-password" class="input"></div>
+  {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="admin-profile-totp-code">{{t .Lang "pages.six_digit_code"}}</label><input id="admin-profile-totp-code" name="totp_code" inputmode="numeric" autocomplete="one-time-code" class="input"></div>{{end}}
+  <button class="btn btn-primary" type="submit">{{t .Lang "common.save"}}</button>
+</form>
+</section>
+<section class="section-card" aria-labelledby="admin-change-password-title">
+  <h2 id="admin-change-password-title">{{t .Lang "pages.change_password"}}</h2>
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/password"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="admin-password-current-password">{{t .Lang "pages.current_password"}}</label><input id="admin-password-current-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    <div class="form-group"><label for="admin-new-password">{{t .Lang "pages.new_password"}}</label><input id="admin-new-password" type="password" name="new_password" autocomplete="new-password" required class="input"></div>
+    {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="admin-password-code">{{t .Lang "pages.six_digit_code"}}</label><input id="admin-password-code" name="code" inputmode="numeric" autocomplete="one-time-code" class="input"></div><div class="form-group"><label for="admin-password-recovery">{{t .Lang "auth.recovery_key"}}</label><input id="admin-password-recovery" name="recovery_key" autocomplete="off" class="input"></div>{{end}}
+    <button type="submit" class="btn btn-primary">{{t .Lang "pages.change_password"}}</button>
+  </form>
+</section>
+<section class="section-card" aria-labelledby="admin-api-tokens-title">
+  <h2 id="admin-api-tokens-title">{{t .Lang "pages.api_tokens"}}</h2>
+  {{if .NewToken}}<p role="status">{{t .Lang "pages.save_token_warning"}}</p><pre tabindex="0" class="break-anywhere">{{.NewToken}}</pre>{{end}}
+  {{if .Tokens}}<ul class="hub-list">{{range .Tokens}}<li class="hub-item">{{.Name}} — {{.Masked}} ({{.Scope}})</li>{{end}}</ul>{{end}}
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/token"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="admin-token-password">{{t .Lang "pages.current_password"}}</label><input id="admin-token-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="admin-token-code">{{t .Lang "pages.six_digit_code"}}</label><input id="admin-token-code" name="code" inputmode="numeric" autocomplete="one-time-code" class="input"></div><div class="form-group"><label for="admin-token-recovery">{{t .Lang "auth.recovery_key"}}</label><input id="admin-token-recovery" name="recovery_key" autocomplete="off" class="input"></div>{{end}}
+    <button type="submit" class="btn btn-danger" data-confirm="{{t .Lang "pages.confirm_token_rotation"}}">{{t .Lang "pages.rotate_token"}}</button>
+  </form>
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/token/existing"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="admin-existing-token">{{t .Lang "admin.profile.existing_token"}}</label><input id="admin-existing-token" type="password" name="existing_token" autocomplete="off" required class="input"></div>
+    <div class="form-group"><label for="admin-existing-token-password">{{t .Lang "pages.current_password"}}</label><input id="admin-existing-token-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="admin-existing-token-code">{{t .Lang "pages.six_digit_code"}}</label><input id="admin-existing-token-code" name="totp_code" inputmode="numeric" autocomplete="one-time-code" class="input"></div>{{end}}
+    <button type="submit" class="btn btn-secondary">{{t .Lang "admin.profile.existing_token"}}</button>
+  </form>
+</section>
+<nav aria-label="{{t .Lang "nav.main_navigation"}}"><ul><li><a href="{{path .BasePath "/" .Admin.Username "/profile/security"}}">{{t .Lang "admin.nav.security"}}</a></li><li><a href="{{path .BasePath "/" .Admin.Username "/preferences"}}">{{t .Lang "admin.preferences.title"}}</a></li><li><a href="{{path .BasePath "/" .Admin.Username "/notifications"}}">{{t .Lang "admin.notifications.title"}}</a></li></ul></nav>
+{{end}}

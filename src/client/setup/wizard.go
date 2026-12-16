@@ -37,7 +37,7 @@ type model struct {
 // initialModel returns a freshly initialised wizard model.
 func initialModel(cfg *config.CLIConfig) model {
 	server := textinput.New()
-	server.Placeholder = "https://link.example.com"
+	server.Placeholder = "https://link.caslink.test"
 	server.Focus()
 	server.CharLimit = 512
 	server.Width = 60
@@ -160,10 +160,14 @@ func (m model) View() string {
 	b.WriteString("\n\n")
 
 	if m.err != "" {
-		b.WriteString(fmt.Sprintf("  Error: %s\n\n", m.err))
+		b.WriteString("  Error: ")
+		b.WriteString(m.err)
+		b.WriteString("\n\n")
 	}
 	if m.status != "" {
-		b.WriteString(fmt.Sprintf("  %s\n\n", m.status))
+		b.WriteString("  ")
+		b.WriteString(m.status)
+		b.WriteString("\n\n")
 	}
 
 	b.WriteString("  [Enter] confirm  [Esc] cancel\n\n")
@@ -182,7 +186,7 @@ func testConnectionCmd(server string) tea.Cmd {
 		if err != nil {
 			return connResultMsg{err: err}
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode >= 400 {
 			return connResultMsg{err: fmt.Errorf("server returned HTTP %d", resp.StatusCode)}
 		}

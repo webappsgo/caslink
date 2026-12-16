@@ -75,6 +75,15 @@ func TestParseBoolEmptyUsesDefault(t *testing.T) {
 	}
 }
 
+func TestParseBoolOrDefault(t *testing.T) {
+	if got := ParseBoolOrDefault("test", "yes", false); !got {
+		t.Fatal("ParseBoolOrDefault() did not parse a truthy value")
+	}
+	if got := ParseBoolOrDefault("test", "invalid", true); !got {
+		t.Fatal("ParseBoolOrDefault() did not use the supplied default for invalid configuration")
+	}
+}
+
 // TestMustParseBool verifies MustParseBool returns the parsed value for
 // valid input and panics for invalid input.
 func TestMustParseBool(t *testing.T) {

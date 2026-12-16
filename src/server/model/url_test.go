@@ -17,7 +17,7 @@ func TestURLPasswordHashNeverExposedInJSON(t *testing.T) {
 	u := URL{
 		ID:           1,
 		ShortCode:    "abc123",
-		LongURL:      "https://example.com",
+		LongURL:      "https://caslink.test",
 		PasswordHash: &hash,
 	}
 
@@ -68,7 +68,7 @@ func TestURLOptionalFieldsOmittedWhenNil(t *testing.T) {
 	u := URL{
 		ID:        1,
 		ShortCode: "abc123",
-		LongURL:   "https://example.com",
+		LongURL:   "https://caslink.test",
 	}
 
 	out, err := json.Marshal(u)
@@ -111,7 +111,7 @@ func TestURLOptionalFieldsPresentWhenSet(t *testing.T) {
 	u := URL{
 		ID:        1,
 		ShortCode: "abc123",
-		LongURL:   "https://example.com",
+		LongURL:   "https://caslink.test",
 		Title:     &title,
 		OrgID:     &orgID,
 		ExpiresAt: &expires,

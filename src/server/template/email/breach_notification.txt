@@ -1,0 +1,84 @@
+Subject: Important Security Notice - {app_name}
+---
+IMPORTANT SECURITY NOTICE
+
+This notice was sent to: {recipient_email}
+Account: {recipient_username}
+From: {app_name} ({fqdn})
+Date: {timestamp}
+Reference: {breach_id}
+
+We are writing to inform you of a security incident that may have affected
+your account on {app_name}.
+
+────────────────────────────────────────────────────────────────────────
+WHAT HAPPENED
+
+{breach_summary}
+
+Date discovered: {breach_date}
+Incident type: {breach_type}
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+WHAT INFORMATION WAS INVOLVED
+
+The following categories of data may have been affected:
+
+{affected_data}
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+WHAT WE ARE DOING
+
+We take the security of your information seriously. Upon discovering this
+incident, we immediately:
+
+- Secured affected systems and contained the incident
+- Launched a comprehensive investigation
+- Notified relevant authorities as required by law
+- Enhanced our security measures to prevent future incidents
+
+{notification_deadline}
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+WHAT YOU SHOULD DO
+
+We recommend you take the following steps to protect your account:
+
+{recommended_actions}
+
+1. Change your password immediately:
+   {app_url}/server/auth/password/forgot
+
+2. Review your account activity:
+   {app_url}/users/security
+
+3. Enable two-factor authentication if not already enabled:
+   {app_url}/users/security/2fa
+
+4. Monitor your accounts for any suspicious activity
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+CONTACT INFORMATION
+
+If you have questions or need assistance:
+
+Email: {contact_email}
+{contact_phone}
+{dpo_contact}
+
+Reference this ID in all communications: {breach_id}
+────────────────────────────────────────────────────────────────────────
+
+{regulatory_notice}
+
+We sincerely apologize for any concern or inconvenience this may cause.
+We remain committed to protecting your information and will continue to
+take steps to enhance our security measures.
+
+--
+{app_name}
+{app_url}

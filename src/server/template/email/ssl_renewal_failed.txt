@@ -1,0 +1,17 @@
+Subject: SSL Renewal Failed - {app_name}
+---
+SSL CERTIFICATE RENEWAL FAILED
+
+From: {app_name} ({fqdn})
+Time: {timestamp}
+
+Renewal failed for {fqdn}.
+Error: {error}
+Current certificate expires in {expires_in} on {expiry_date}.
+Next retry: {next_retry}
+
+Review certificate status in the admin panel.
+
+--
+{app_name}
+{app_url}

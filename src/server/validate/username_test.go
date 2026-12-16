@@ -14,26 +14,22 @@ func TestValidUsername(t *testing.T) {
 		// Valid names
 		{name: "simple lowercase", username: "alice", wantErr: false},
 		{name: "with numbers", username: "alice42", wantErr: false},
-		{name: "with underscore", username: "alice_bob", wantErr: false},
 		{name: "with hyphen", username: "alice-bob", wantErr: false},
-		{name: "exactly 3 chars", username: "abc", wantErr: false},
-		{name: "exactly 32 chars", username: "abcdefghijklmnopqrstuvwxyz123456", wantErr: false},
+		{name: "exactly 2 chars", username: "ab", wantErr: false},
+		{name: "exactly 39 chars", username: "abcdefghijklmnopqrstuvwxyz1234567890123", wantErr: false},
 
 		// Too short
 		{name: "1 char", username: "a", wantErr: true},
-		{name: "2 chars", username: "ab", wantErr: true},
 		{name: "empty", username: "", wantErr: true},
 
 		// Too long
-		{name: "33 chars", username: "abcdefghijklmnopqrstuvwxyz1234567", wantErr: true},
+		{name: "40 chars", username: "abcdefghijklmnopqrstuvwxyz12345678901234", wantErr: true},
 
-		// Starts with non-letter
-		{name: "starts with digit", username: "1alice", wantErr: true},
-		{name: "starts with underscore", username: "_alice", wantErr: true},
+		// Starts with a non-alphanumeric character
+		{name: "starts with digit", username: "1alice", wantErr: false},
 		{name: "starts with hyphen", username: "-alice", wantErr: true},
 
 		// Ends with special char
-		{name: "ends with underscore", username: "alice_", wantErr: true},
 		{name: "ends with hyphen", username: "alice-", wantErr: true},
 
 		// Mixed case is normalized to lowercase — "Alice" becomes "alice" which is valid
@@ -49,8 +45,10 @@ func TestValidUsername(t *testing.T) {
 		// Consecutive special chars
 		{name: "double underscore", username: "alice__bob", wantErr: true},
 		{name: "double hyphen", username: "alice--bob", wantErr: true},
-		{name: "underscore-hyphen", username: "alice_-bob", wantErr: true},
-		{name: "hyphen-underscore", username: "alice-_bob", wantErr: true},
+		{name: "underscore rejected", username: "alice_bob", wantErr: true},
+		{name: "NFKC normalized", username: "ａｌｉｃｅ", wantErr: false},
+		{name: "reserved NFKC alias", username: "ａｄｍｉｎ", wantErr: true},
+		{name: "reserved leading at alias", username: "@admin", wantErr: true},
 
 		// Blocklisted words
 		{name: "admin exact", username: "admin", wantErr: true},
@@ -61,9 +59,10 @@ func TestValidUsername(t *testing.T) {
 		{name: "contains admin", username: "myadmin1", wantErr: true},
 		{name: "contains root", username: "myroot1x", wantErr: true},
 
-		// Admin exempt
-		{name: "admin is exempt", username: "admin", isAdmin: true, wantErr: false},
-		{name: "blocklisted admin exempt", username: "root", isAdmin: true, wantErr: false},
+		// Admins skip the additional username blocklist, but still honor reserved names.
+		{name: "valid admin name", username: "steward", isAdmin: true, wantErr: false},
+		{name: "reserved admin name", username: "admin", isAdmin: true, wantErr: true},
+		{name: "reserved root admin name", username: "root", isAdmin: true, wantErr: true},
 	}
 
 	for _, tc := range tests {

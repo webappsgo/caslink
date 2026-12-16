@@ -1,0 +1,59 @@
+{{define "content"}}
+<div class="container container-lg">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}">
+    <a href="{{path "/orgs/" .Org.Slug "/"}}">{{t .Lang "pages.back_to_dashboard"}}</a>
+  </nav>
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "pages.active_sessions"}} &mdash; {{.Org.Name}}</h1>
+  </header>
+
+  <section class="section-card" aria-labelledby="org-active-sessions-title">
+    <h2 id="org-active-sessions-title">{{t .Lang "pages.active_sessions"}}</h2>
+    <p class="text-muted" aria-live="polite">{{tf .Lang "pages.org_sessions_summary" "total" (count .Lang .Total) "page" (count .Lang .Page) "per_page" (count .Lang .PerPage)}}</p>
+    {{if .Sessions}}
+    <div class="table-wrapper">
+      <table class="data-table">
+        <caption class="visually-hidden">{{t .Lang "pages.active_sessions"}} — {{.Org.Name}}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.session"}}</th>
+            <th scope="col">{{t .Lang "pages.username"}}</th>
+            <th scope="col">{{t .Lang "pages.user_id"}}</th>
+            <th scope="col">{{t .Lang "pages.created"}}</th>
+            <th scope="col">{{t .Lang "pages.last_active"}}</th>
+            <th scope="col">{{t .Lang "pages.ip_address"}}</th>
+            <th scope="col">{{t .Lang "pages.user_agent"}}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Sessions}}
+          <tr>
+            <td>
+              <code class="break-anywhere">{{.SessionID}}</code>
+              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/security/sessions/" .SessionID "/revoke"}}">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <button type="submit" class="btn btn-danger btn-sm">{{t $.Lang "pages.revoke"}}</button>
+              </form>
+            </td>
+            <td class="break-anywhere">{{.Username}}</td>
+            <td><code class="break-anywhere">{{.UserID}}</code></td>
+            <td>{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</td>
+            <td>{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .LastActive}}</td>
+            <td class="ip-address break-anywhere">{{if .IPAddress}}{{.IPAddress}}{{else}}&mdash;{{end}}</td>
+            <td class="long-string break-anywhere">{{if .UserAgent}}{{.UserAgent}}{{else}}&mdash;{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted">{{t .Lang "pages.no_sessions"}}</p>
+    {{end}}
+    <nav class="cluster mt-3" aria-label="{{t .Lang "pages.active_sessions"}}">
+      {{if .PreviousURL}}<a class="btn btn-secondary" href="{{path "/orgs/" .Org.Slug "/security/sessions" .PreviousURL}}">{{t .Lang "org_audit.previous"}}</a>{{else}}<span></span>{{end}}
+      {{if gt .TotalPages 0}}<span>{{tf .Lang "org_audit.page" "page" (count .Lang .Page) "pages" (count .Lang .TotalPages)}}</span>{{end}}
+      {{if .NextURL}}<a class="btn btn-secondary" href="{{path "/orgs/" .Org.Slug "/security/sessions" .NextURL}}">{{t .Lang "org_audit.next"}}</a>{{else}}<span></span>{{end}}
+    </nav>
+  </section>
+</div>
+{{end}}

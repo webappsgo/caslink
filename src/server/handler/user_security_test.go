@@ -2,13 +2,21 @@ package handler
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base32"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -68,6 +76,7 @@ func buildUserSecurityFixture(t *testing.T, withWebAuthn bool) *userSecurityTest
 	}
 
 	h := NewUserSecurityHandler(authService, totpService, qrService, emailService, webauthnSvc, renderer, cfg)
+	h.SetAuditService(service.NewAuditService(st))
 
 	return &userSecurityTestFixture{
 		handler:     h,
@@ -76,6 +85,10 @@ func buildUserSecurityFixture(t *testing.T, withWebAuthn bool) *userSecurityTest
 		webauthnSvc: webauthnSvc,
 		store:       st,
 	}
+}
+
+func withSecurityAPIOwner(r *http.Request, user *service.User) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), BearerContextKey, &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}))
 }
 
 func (f *userSecurityTestFixture) registerUser(t *testing.T, username, email, password string) *service.User {
@@ -91,6 +104,13 @@ func formRequest(method, target, body string) *http.Request {
 	r := httptest.NewRequest(method, target, strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	return r
+}
+
+func passkeyBeginRequest(user *service.User, password string) *http.Request {
+	body, _ := json.Marshal(map[string]string{"current_password": password})
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/begin-register", strings.NewReader(string(body)))
+	r.Header.Set("Content-Type", "application/json")
+	return withUser(r, user)
 }
 
 // ---------------------------------------------------------------------
@@ -111,7 +131,7 @@ func TestPasswordGetUnauthenticated(t *testing.T) {
 
 func TestPasswordGetRenders(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/password", nil), user)
 	w := httptest.NewRecorder()
@@ -124,7 +144,7 @@ func TestPasswordGetRenders(t *testing.T) {
 
 func TestPasswordMethodNotAllowed(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodPut, "/users/security/password", nil), user)
 	w := httptest.NewRecorder()
@@ -137,7 +157,7 @@ func TestPasswordMethodNotAllowed(t *testing.T) {
 
 func TestPasswordChangeMissingFields(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/password", "current_password=&new_password=&confirm_password="), user)
 	w := httptest.NewRecorder()
@@ -150,7 +170,7 @@ func TestPasswordChangeMissingFields(t *testing.T) {
 
 func TestPasswordChangeMismatch(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	body := "current_password=correct-horse-battery-staple&new_password=new-password-1&confirm_password=new-password-2"
 	r := withUser(formRequest(http.MethodPost, "/users/security/password", body), user)
@@ -164,7 +184,7 @@ func TestPasswordChangeMismatch(t *testing.T) {
 
 func TestPasswordChangeTooShort(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	body := "current_password=correct-horse-battery-staple&new_password=short&confirm_password=short"
 	r := withUser(formRequest(http.MethodPost, "/users/security/password", body), user)
@@ -178,7 +198,7 @@ func TestPasswordChangeTooShort(t *testing.T) {
 
 func TestPasswordChangeWrongCurrentPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	body := "current_password=totally-wrong-password&new_password=new-password-123&confirm_password=new-password-123"
 	r := withUser(formRequest(http.MethodPost, "/users/security/password", body), user)
@@ -197,15 +217,16 @@ func TestPasswordChangeWrongCurrentPassword(t *testing.T) {
 
 func TestPasswordChangeSuccess(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	f.handler.SetNotificationService(service.NewNotificationService(f.store))
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	body := "current_password=correct-horse-battery-staple&new_password=new-password-123&confirm_password=new-password-123"
 	r := withUser(formRequest(http.MethodPost, "/users/security/password", body), user)
 	w := httptest.NewRecorder()
 	f.handler.Password(w, r)
 
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("expected 303 redirect, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("password change response = %d headers=%v, want 303 and Clear-Site-Data: %s", w.Code, w.Header(), w.Body.String())
 	}
 	if loc := w.Header().Get("Location"); loc != "/users/security?msg=password_changed" {
 		t.Errorf("unexpected redirect location: %q", loc)
@@ -217,6 +238,10 @@ func TestPasswordChangeSuccess(t *testing.T) {
 	}
 	if err := f.authService.VerifyPassword(user.ID, "correct-horse-battery-staple"); err == nil {
 		t.Error("expected old password to no longer verify")
+	}
+	items, err := f.handler.notificationService.ListUserNotifications(context.Background(), user.ID, 10)
+	if err != nil || len(items) != 1 || items[0].Type != "security" || items[0].Title != "Password changed" {
+		t.Fatalf("password-change notifications = %+v, err=%v", items, err)
 	}
 }
 
@@ -238,7 +263,7 @@ func TestSessionsGetUnauthenticated(t *testing.T) {
 
 func TestSessionsGetRenders(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	if _, err := f.authService.CreateUserSession(context.Background(), user.ID, false); err != nil {
 		t.Fatalf("CreateUserSession failed: %v", err)
 	}
@@ -254,7 +279,7 @@ func TestSessionsGetRenders(t *testing.T) {
 
 func TestSessionsRevokeMissingID(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/sessions", "session_id="), user)
 	w := httptest.NewRecorder()
@@ -267,7 +292,7 @@ func TestSessionsRevokeMissingID(t *testing.T) {
 
 func TestSessionsRevokeOwnSession(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	sessionID, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
 	if err != nil {
 		t.Fatalf("CreateUserSession failed: %v", err)
@@ -277,8 +302,8 @@ func TestSessionsRevokeOwnSession(t *testing.T) {
 	w := httptest.NewRecorder()
 	f.handler.Sessions(w, r)
 
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("expected 303 redirect, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("session revoke response = %d headers=%v, want 303 and Clear-Site-Data: %s", w.Code, w.Header(), w.Body.String())
 	}
 
 	sessions, err := f.authService.GetUserSessions(context.Background(), user.ID, "user")
@@ -299,8 +324,8 @@ func TestSessionsRevokeOwnSession(t *testing.T) {
 // could revoke any other user's session by supplying its ID.
 func TestSessionsRevokeAnotherUsersSessionForbidden(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	victim := f.registerUser(t, "victim", "victim@example.com", "correct-horse-battery-staple")
-	attacker := f.registerUser(t, "attacker", "attacker@example.com", "correct-horse-battery-staple")
+	victim := f.registerUser(t, "victim", "victim@caslink.test", "correct-horse-battery-staple")
+	attacker := f.registerUser(t, "attacker", "attacker@caslink.test", "correct-horse-battery-staple")
 
 	victimSessionID, err := f.authService.CreateUserSession(context.Background(), victim.ID, false)
 	if err != nil {
@@ -348,7 +373,7 @@ func TestTwoFactorGetUnauthenticated(t *testing.T) {
 
 func TestTwoFactorGetRendersDisabled(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/2fa", nil), user)
 	w := httptest.NewRecorder()
@@ -361,7 +386,7 @@ func TestTwoFactorGetRendersDisabled(t *testing.T) {
 
 func TestTwoFactorInvalidAction(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=bogus"), user)
 	w := httptest.NewRecorder()
@@ -374,7 +399,7 @@ func TestTwoFactorInvalidAction(t *testing.T) {
 
 func TestTwoFactorEnableNoPasswordShowsConfirm(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=enable"), user)
 	w := httptest.NewRecorder()
@@ -387,7 +412,7 @@ func TestTwoFactorEnableNoPasswordShowsConfirm(t *testing.T) {
 
 func TestTwoFactorEnableWrongPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=enable&password=wrong-password"), user)
 	w := httptest.NewRecorder()
@@ -400,7 +425,7 @@ func TestTwoFactorEnableWrongPassword(t *testing.T) {
 
 func TestTwoFactorEnableCorrectPasswordShowsQR(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=enable&password=correct-horse-battery-staple"), user)
 	w := httptest.NewRecorder()
@@ -423,7 +448,7 @@ func TestTwoFactorEnableCorrectPasswordShowsQR(t *testing.T) {
 
 func TestTwoFactorVerifyMissingFields(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=verify"), user)
 	w := httptest.NewRecorder()
@@ -436,11 +461,14 @@ func TestTwoFactorVerifyMissingFields(t *testing.T) {
 
 func TestTwoFactorVerifyInvalidCode(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	secret, err := f.totpService.GenerateTOTPSecret()
 	if err != nil {
 		t.Fatalf("GenerateTOTPSecret failed: %v", err)
+	}
+	if err = f.totpService.StorePendingTOTPFor("user", user.ID, secret); err != nil {
+		t.Fatalf("StorePendingTOTPFor failed: %v", err)
 	}
 
 	body := "action=verify&secret=" + secret + "&code=000000"
@@ -456,13 +484,17 @@ func TestTwoFactorVerifyInvalidCode(t *testing.T) {
 	}
 }
 
-func TestTwoFactorVerifySuccessEnablesAndShowsRecoveryKeys(t *testing.T) {
+func TestTwoFactorVerifyStagesRecoveryKeysUntilAcknowledged(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	f.handler.SetNotificationService(service.NewNotificationService(f.store))
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	secret, err := f.totpService.GenerateTOTPSecret()
 	if err != nil {
 		t.Fatalf("GenerateTOTPSecret failed: %v", err)
+	}
+	if err = f.totpService.StorePendingTOTPFor("user", user.ID, secret); err != nil {
+		t.Fatalf("StorePendingTOTPFor failed: %v", err)
 	}
 	code := computeTOTPCode(t, secret, time.Now().Unix()/30)
 
@@ -474,8 +506,25 @@ func TestTwoFactorVerifySuccessEnablesAndShowsRecoveryKeys(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
+	if f.totpService.HasTOTP(user.ID) {
+		t.Fatal("TOTP must remain disabled until the recovery keys are acknowledged")
+	}
+	acknowledgementField := strings.Split(w.Body.String(), `name="acknowledgement_id" value="`)
+	if len(acknowledgementField) != 2 {
+		t.Fatal("recovery-key page omitted the one-time acknowledgement ID")
+	}
+	acknowledgementID := strings.SplitN(acknowledgementField[1], `"`, 2)[0]
+	if acknowledgementID == "" {
+		t.Fatal("recovery-key page rendered an empty acknowledgement ID")
+	}
+	ack := withUser(formRequest(http.MethodPost, "/users/security/recovery-keys/ack", "acknowledged=true&acknowledgement_id="+acknowledgementID), user)
+	ackResponse := httptest.NewRecorder()
+	f.handler.RecoveryConfirm(ackResponse, ack)
+	if ackResponse.Code != http.StatusSeeOther {
+		t.Fatalf("recovery-key acknowledgment status=%d body=%s", ackResponse.Code, ackResponse.Body.String())
+	}
 	if !f.totpService.HasTOTP(user.ID) {
-		t.Error("expected 2FA to be enabled after successful verification")
+		t.Fatal("TOTP was not enabled after the recovery keys were acknowledged")
 	}
 	remaining, err := f.totpService.GetRemainingRecoveryKeyCount(user.ID)
 	if err != nil {
@@ -484,11 +533,62 @@ func TestTwoFactorVerifySuccessEnablesAndShowsRecoveryKeys(t *testing.T) {
 	if remaining != 10 {
 		t.Errorf("expected 10 fresh recovery keys, got %d", remaining)
 	}
+	items, err := f.handler.notificationService.ListUserNotifications(context.Background(), user.ID, 10)
+	if err != nil || len(items) != 1 || items[0].Title != "2FA enabled" {
+		t.Fatalf("2FA-enabled notifications = %+v, err=%v", items, err)
+	}
+}
+
+func TestUserTOTPAIFlowStagesAndAcknowledges(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "api-mfa", "api-mfa@caslink.test", "correct-horse-battery-staple")
+	withAPIOwner := func(r *http.Request) *http.Request {
+		return r.WithContext(context.WithValue(r.Context(), BearerContextKey, &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}))
+	}
+	start := httptest.NewRecorder()
+	f.handler.APITOTPStart(start, withAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))))
+	if start.Code != http.StatusOK {
+		t.Fatalf("TOTP API start status=%d body=%s", start.Code, start.Body.String())
+	}
+	secret, err := f.totpService.GetPendingTOTPFor("user", user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := computeTOTPCode(t, secret, time.Now().Unix()/30)
+	verify := httptest.NewRecorder()
+	f.handler.APITOTPVerify(verify, withAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/verify", strings.NewReader(`{"code":"`+code+`"}`))))
+	if verify.Code != http.StatusOK {
+		t.Fatalf("TOTP API verify status=%d body=%s", verify.Code, verify.Body.String())
+	}
+	if f.totpService.HasTOTP(user.ID) {
+		t.Fatal("TOTP API activated the credential before acknowledgment")
+	}
+	var response struct {
+		Data struct {
+			RecoveryKeys      []string `json:"recovery_keys"`
+			AcknowledgementID string   `json:"acknowledgement_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(verify.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.RecoveryKeys) != 10 || response.Data.AcknowledgementID == "" {
+		t.Fatalf("recovery key count=%d acknowledgement_id=%t", len(response.Data.RecoveryKeys), response.Data.AcknowledgementID != "")
+	}
+	ack := httptest.NewRecorder()
+	ackBody, err := json.Marshal(map[string]any{"acknowledgement_id": response.Data.AcknowledgementID, "acknowledged": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.handler.APIAcknowledgeRecoveryKeys(ack, withAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/recovery-keys/ack", strings.NewReader(string(ackBody)))))
+	if ack.Code != http.StatusOK || !f.totpService.HasTOTP(user.ID) {
+		t.Fatalf("TOTP API acknowledgment status=%d body=%s enabled=%t", ack.Code, ack.Body.String(), f.totpService.HasTOTP(user.ID))
+	}
 }
 
 func TestTwoFactorDisableNoPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=disable"), user)
 	w := httptest.NewRecorder()
@@ -501,7 +601,7 @@ func TestTwoFactorDisableNoPassword(t *testing.T) {
 
 func TestTwoFactorDisableWrongPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	secret, _ := f.totpService.GenerateTOTPSecret()
 	if _, err := f.totpService.EnableTOTP(user.ID, secret); err != nil {
 		t.Fatalf("EnableTOTP failed: %v", err)
@@ -521,7 +621,8 @@ func TestTwoFactorDisableWrongPassword(t *testing.T) {
 
 func TestTwoFactorDisableSuccess(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	f.handler.SetNotificationService(service.NewNotificationService(f.store))
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	secret, _ := f.totpService.GenerateTOTPSecret()
 	if _, err := f.totpService.EnableTOTP(user.ID, secret); err != nil {
 		t.Fatalf("EnableTOTP failed: %v", err)
@@ -539,6 +640,10 @@ func TestTwoFactorDisableSuccess(t *testing.T) {
 	}
 	if f.totpService.HasTOTP(user.ID) {
 		t.Error("expected 2FA to be disabled")
+	}
+	items, err := f.handler.notificationService.ListUserNotifications(context.Background(), user.ID, 10)
+	if err != nil || len(items) != 1 || items[0].Title != "2FA disabled" {
+		t.Fatalf("2FA-disabled notifications = %+v, err=%v", items, err)
 	}
 }
 
@@ -560,7 +665,7 @@ func TestPasskeysGetUnauthenticated(t *testing.T) {
 
 func TestPasskeysGetRendersWithNoCredentials(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/passkeys", nil), user)
 	w := httptest.NewRecorder()
@@ -569,11 +674,14 @@ func TestPasskeysGetRendersWithNoCredentials(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `data-confirm-url="/users/security/recovery-keys/ack"`) {
+		t.Fatalf("passkeys page did not render the base-path-aware recovery URL: %s", w.Body.String())
+	}
 }
 
 func TestPasskeysGetRendersWhenWebAuthnNotConfigured(t *testing.T) {
 	f := newUserSecurityTestFixtureNoWebAuthn(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/passkeys", nil), user)
 	w := httptest.NewRecorder()
@@ -586,7 +694,7 @@ func TestPasskeysGetRendersWhenWebAuthnNotConfigured(t *testing.T) {
 
 func TestPasskeyActionWebAuthnNotConfigured(t *testing.T) {
 	f := newUserSecurityTestFixtureNoWebAuthn(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", "action=delete&credential_id=1"), user)
 	w := httptest.NewRecorder()
@@ -611,7 +719,7 @@ func TestPasskeyActionWebAuthnNotConfigured(t *testing.T) {
 
 func TestPasskeyActionInvalidAction(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", "action=bogus"), user)
 	w := httptest.NewRecorder()
@@ -624,7 +732,7 @@ func TestPasskeyActionInvalidAction(t *testing.T) {
 
 func TestPasskeyActionDeleteMissingCredentialID(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", "action=delete&credential_id="), user)
 	w := httptest.NewRecorder()
@@ -643,7 +751,7 @@ func TestPasskeyActionDeleteNoSuchCredentialFails(t *testing.T) {
 	// the delete path itself is NOT vulnerable to IDOR: it can never delete
 	// another user's credential even given their credential ID.
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", "action=delete&credential_id=does-not-exist"), user)
 	w := httptest.NewRecorder()
@@ -682,9 +790,9 @@ func TestPasskeyBeginRegisterUnauthenticated(t *testing.T) {
 
 func TestPasskeyBeginRegisterWebAuthnNotConfigured(t *testing.T) {
 	f := newUserSecurityTestFixtureNoWebAuthn(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/begin-register", nil), user)
+	r := passkeyBeginRequest(user, "correct-horse-battery-staple")
 	w := httptest.NewRecorder()
 	f.handler.PasskeyBeginRegister(w, r)
 
@@ -693,11 +801,27 @@ func TestPasskeyBeginRegisterWebAuthnNotConfigured(t *testing.T) {
 	}
 }
 
+func TestPasskeyBeginRegisterRequiresCurrentPassword(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	for _, password := range []string{"", "incorrect-password"} {
+		r := passkeyBeginRequest(user, password)
+		w := httptest.NewRecorder()
+		f.handler.PasskeyBeginRegister(w, r)
+		if password == "" && w.Code != http.StatusBadRequest {
+			t.Errorf("missing password status=%d, want %d", w.Code, http.StatusBadRequest)
+		}
+		if password != "" && w.Code != http.StatusUnauthorized {
+			t.Errorf("incorrect password status=%d, want %d", w.Code, http.StatusUnauthorized)
+		}
+	}
+}
+
 func TestPasskeyBeginRegisterSuccessSetsCeremonyCookie(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/begin-register", nil), user)
+	r := passkeyBeginRequest(user, "correct-horse-battery-staple")
 	w := httptest.NewRecorder()
 	f.handler.PasskeyBeginRegister(w, r)
 
@@ -721,7 +845,7 @@ func TestPasskeyBeginRegisterSuccessSetsCeremonyCookie(t *testing.T) {
 
 func TestPasskeyFinishRegisterMissingCookie(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/finish-register", nil), user)
 	w := httptest.NewRecorder()
@@ -734,13 +858,13 @@ func TestPasskeyFinishRegisterMissingCookie(t *testing.T) {
 
 func TestPasskeyFinishRegisterSessionUserMismatch(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	owner := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
-	intruder := f.registerUser(t, "mallory", "mallory@example.com", "correct-horse-battery-staple")
+	owner := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	intruder := f.registerUser(t, "mallory", "mallory@caslink.test", "correct-horse-battery-staple")
 
 	// Begin a registration ceremony as the owner to obtain a real, stored
 	// session, then attempt to finish it while authenticated as a different
 	// user with the same cookie value.
-	beginReq := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/begin-register", nil), owner)
+	beginReq := passkeyBeginRequest(owner, "correct-horse-battery-staple")
 	beginW := httptest.NewRecorder()
 	f.handler.PasskeyBeginRegister(beginW, beginReq)
 	if beginW.Code != http.StatusOK {
@@ -766,6 +890,41 @@ func TestPasskeyFinishRegisterSessionUserMismatch(t *testing.T) {
 	}
 }
 
+func TestPasskeyRecoveryAcknowledgmentActivatesPendingCredential(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "passkey-owner", "passkey-owner@caslink.test", "correct-horse-battery-staple")
+	userID := strconv.FormatInt(user.ID, 10)
+	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkey_credentials (id,user_id,credential_id,public_key,name,active) VALUES (?,?,?,?,?,0)`, "pending-passkey", userID, "pending-credential", []byte("{}"), "New passkey"); err != nil {
+		t.Fatalf("insert pending credential: %v", err)
+	}
+	acknowledgementID, err := f.webauthnSvc.CreatePendingAcknowledgement(userID, "pending-credential")
+	if err != nil {
+		t.Fatalf("create pending acknowledgement: %v", err)
+	}
+
+	request := withUser(formRequest(http.MethodPost, "/users/security/recovery-keys/ack", "acknowledged=false&acknowledgement_id="+acknowledgementID), user)
+	response := httptest.NewRecorder()
+	f.handler.RecoveryConfirm(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("unacknowledged confirmation status=%d, want %d", response.Code, http.StatusBadRequest)
+	}
+	pending, err := f.webauthnSvc.HasPendingCredentials(userID)
+	if err != nil || !pending {
+		t.Fatalf("pending status after rejected confirmation=%v, err=%v", pending, err)
+	}
+
+	request = withUser(formRequest(http.MethodPost, "/users/security/recovery-keys/ack", "acknowledgement_id="+acknowledgementID+"&acknowledged=true"), user)
+	response = httptest.NewRecorder()
+	f.handler.RecoveryConfirm(response, request)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("confirmed activation status=%d body=%s", response.Code, response.Body.String())
+	}
+	credentials, err := f.webauthnSvc.GetCredentials(userID)
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("active credentials=%d err=%v, want one", len(credentials), err)
+	}
+}
+
 func TestPasskeyBeginLoginUnauthenticated(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 
@@ -780,7 +939,7 @@ func TestPasskeyBeginLoginUnauthenticated(t *testing.T) {
 
 func TestPasskeyBeginLoginNoCredentialsRegistered(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/begin-login", nil), user)
 	w := httptest.NewRecorder()
@@ -794,7 +953,7 @@ func TestPasskeyBeginLoginNoCredentialsRegistered(t *testing.T) {
 
 func TestPasskeyFinishLoginMissingCookie(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
 	r := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/finish-login", nil), user)
 	w := httptest.NewRecorder()
@@ -812,7 +971,7 @@ func TestPasskeyFinishLoginMissingCookie(t *testing.T) {
 func TestRecoveryGetUnauthenticated(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 
-	r := httptest.NewRequest(http.MethodGet, "/users/security/recovery", nil)
+	r := httptest.NewRequest(http.MethodGet, "/users/security/recovery/regenerate", nil)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -823,9 +982,9 @@ func TestRecoveryGetUnauthenticated(t *testing.T) {
 
 func TestRecoveryGetRendersWithoutMFA(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/recovery", nil), user)
+	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/recovery/regenerate", nil), user)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -836,9 +995,9 @@ func TestRecoveryGetRendersWithoutMFA(t *testing.T) {
 
 func TestRecoveryInvalidAction(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/recovery", "action=bogus"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/recovery/regenerate", "action=bogus"), user)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -849,9 +1008,9 @@ func TestRecoveryInvalidAction(t *testing.T) {
 
 func TestRecoveryRegenerateNoPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/recovery", "action=regenerate"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/recovery/regenerate", "action=regenerate"), user)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -862,13 +1021,13 @@ func TestRecoveryRegenerateNoPassword(t *testing.T) {
 
 func TestRecoveryRegenerateWrongPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	secret, _ := f.totpService.GenerateTOTPSecret()
 	if _, err := f.totpService.EnableTOTP(user.ID, secret); err != nil {
 		t.Fatalf("EnableTOTP failed: %v", err)
 	}
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/recovery", "action=regenerate&password=wrong-password"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/recovery/regenerate", "action=regenerate&password=wrong-password"), user)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -879,9 +1038,9 @@ func TestRecoveryRegenerateWrongPassword(t *testing.T) {
 
 func TestRecoveryRegenerateWithoutMFAEnabled(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/recovery", "action=regenerate&password=correct-horse-battery-staple"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/recovery/regenerate", "action=regenerate&password=correct-horse-battery-staple"), user)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -892,14 +1051,15 @@ func TestRecoveryRegenerateWithoutMFAEnabled(t *testing.T) {
 
 func TestRecoveryRegenerateSuccess(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@example.com", "correct-horse-battery-staple")
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 	secret, _ := f.totpService.GenerateTOTPSecret()
 	oldKeys, err := f.totpService.EnableTOTP(user.ID, secret)
 	if err != nil {
 		t.Fatalf("EnableTOTP failed: %v", err)
 	}
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/recovery", "action=regenerate&password=correct-horse-battery-staple"), user)
+	code := currentTOTPCode(t, secret)
+	r := withUser(formRequest(http.MethodPost, "/users/security/recovery/regenerate", "action=regenerate&password=correct-horse-battery-staple&totp_code="+code), user)
 	w := httptest.NewRecorder()
 	f.handler.Recovery(w, r)
 
@@ -919,5 +1079,131 @@ func TestRecoveryRegenerateSuccess(t *testing.T) {
 	body := w.Body.String()
 	if strings.Contains(body, oldKeys[0]) {
 		t.Error("expected the old recovery key to no longer be shown")
+	}
+}
+
+func currentTOTPCode(t *testing.T, secret string) string {
+	t.Helper()
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var counter [8]byte
+	binary.BigEndian.PutUint64(counter[:], uint64(time.Now().Unix()/30))
+	mac := hmac.New(sha1.New, key)
+	_, _ = mac.Write(counter[:])
+	digest := mac.Sum(nil)
+	offset := digest[len(digest)-1] & 0x0f
+	value := binary.BigEndian.Uint32(digest[offset:offset+4]) & 0x7fffffff
+	return fmt.Sprintf("%06d", int(math.Mod(float64(value), 1_000_000)))
+}
+
+func TestUserSecurityAPIChangePassword(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "api-password", "api-password@caslink.test", "correct-horse-battery-staple")
+	body := `{"current_password":"correct-horse-battery-staple","new_password":"new-password-123","confirm_password":"new-password-123"}`
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/password", strings.NewReader(body)), user)
+	w := httptest.NewRecorder()
+	f.handler.APIChangePassword(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("password API status=%d headers=%v body=%s", w.Code, w.Header(), w.Body.String())
+	}
+	if err := f.authService.VerifyPassword(user.ID, "new-password-123"); err != nil {
+		t.Fatal("password API did not persist the new password")
+	}
+	events, _, err := f.handler.auditService.ListEvents(context.Background(), 1, 250)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Action == "user.password_changed" && event.UserID != nil && *event.UserID == user.ID && event.Details == "method=direct" {
+			return
+		}
+	}
+	t.Fatal("password change audit event missing or incomplete")
+}
+
+func TestUserSecurityAPISessionsAndOwnerScopedRevocation(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "api-sessions", "api-sessions@caslink.test", "correct-horse-battery-staple")
+	sessionID, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodGet, "/api/v1/users/security/sessions", nil), user)
+	w := httptest.NewRecorder()
+	f.handler.APISessions(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), sessionID) {
+		t.Fatalf("sessions API status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	routeContext := chi.NewRouteContext()
+	routeContext.URLParams.Add("session_id", sessionID)
+	r = httptest.NewRequest(http.MethodDelete, "/api/v1/users/security/sessions/"+sessionID, nil)
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, routeContext))
+	r = withSecurityAPIOwner(r, user)
+	w = httptest.NewRecorder()
+	f.handler.APIRevokeSession(w, r)
+	if w.Code != http.StatusOK || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("session revoke API status=%d headers=%v body=%s", w.Code, w.Header(), w.Body.String())
+	}
+	remaining, err := f.authService.GetUserSessions(context.Background(), user.ID, "user")
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("revoked session remains: sessions=%v err=%v", remaining, err)
+	}
+}
+
+func TestUserSecurityAPI2FAAndRecovery(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "api-recovery", "api-recovery@caslink.test", "correct-horse-battery-staple")
+
+	status := httptest.NewRecorder()
+	f.handler.API2FAStatus(status, withSecurityAPIOwner(httptest.NewRequest(http.MethodGet, "/api/v1/users/security/2fa", nil), user))
+	if status.Code != http.StatusOK || !strings.Contains(compactJSONForTest(t, status.Body.String()), `"enabled":false`) {
+		t.Fatalf("initial 2FA status=%d body=%s", status.Code, status.Body.String())
+	}
+	secret, err := f.totpService.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.totpService.EnableTOTP(user.ID, secret); err != nil {
+		t.Fatal(err)
+	}
+
+	regen := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/recovery/regenerate", strings.NewReader(`{"password":"correct-horse-battery-staple"}`)), user)
+	regenResponse := httptest.NewRecorder()
+	f.handler.APIRecoveryRegenerate(regenResponse, regen)
+	if regenResponse.Code != http.StatusOK || !strings.Contains(compactJSONForTest(t, regenResponse.Body.String()), `"remaining":10`) {
+		t.Fatalf("recovery regeneration status=%d body=%s", regenResponse.Code, regenResponse.Body.String())
+	}
+
+	disable := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/disable", strings.NewReader(`{"password":"correct-horse-battery-staple"}`)), user)
+	disableResponse := httptest.NewRecorder()
+	f.handler.APITOTPDisable(disableResponse, disable)
+	if disableResponse.Code != http.StatusOK || f.totpService.HasTOTP(user.ID) {
+		t.Fatalf("2FA disable status=%d body=%s enabled=%t", disableResponse.Code, disableResponse.Body.String(), f.totpService.HasTOTP(user.ID))
+	}
+}
+
+func TestUserSecurityAPIPasskeysListAndRegistration(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "api-passkeys", "api-passkeys@caslink.test", "correct-horse-battery-staple")
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodGet, "/api/v1/users/security/passkeys", nil), user)
+	w := httptest.NewRecorder()
+	f.handler.APIPasskeys(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(compactJSONForTest(t, w.Body.String()), `"passkeys":[]`) {
+		t.Fatalf("passkey list status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	body := `{"password":"correct-horse-battery-staple"}`
+	r = withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(body)), user)
+	r.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	f.handler.APIStartPasskeyRegistration(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("passkey registration start status=%d body=%s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"challenge_id"`) {
+		t.Fatalf("passkey registration start omitted its one-time challenge ID: %s", w.Body.String())
 	}
 }

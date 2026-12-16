@@ -1,0 +1,30 @@
+{{define "content"}}
+<div class="container container-lg page-debug-components">
+  <header class="page-header mb-4">
+    <h1 class="page-title">{{t .Lang "debug.gallery.title"}}</h1>
+    <p>{{t .Lang "debug.gallery.description"}}</p>
+  </header>
+  <script src="{{asset "js/debug-gallery.js"}}" defer></script>
+  <span class="visually-hidden" id="debug-gallery-invalid-help">{{t .Lang "debug.gallery.invalid_help"}}</span>
+  <span class="visually-hidden" id="debug-gallery-help">{{t .Lang "debug.gallery.help"}}</span>
+  {{range $theme := .GalleryThemes}}
+  {{range $direction := $.GalleryDirections}}
+  <div data-theme="{{$theme}}" dir="{{$direction}}">
+    {{range $component := $.GalleryComponents}}
+    <section class="section-card" aria-labelledby="debug-component-{{$component.Name}}">
+      <h2 id="debug-component-{{$component.Name}}">{{t $.Lang $component.LabelKey}}</h2>
+      <div class="feature-list">
+        {{range $state := $component.States}}
+        <div data-component="{{$component.Name}}" data-state="{{$state.Name}}">
+          <span class="badge badge-neutral" aria-hidden="true">{{t $.Lang $state.LabelKey}}</span>
+          {{$state.Example}}
+        </div>
+        {{end}}
+      </div>
+    </section>
+    {{end}}
+  </div>
+  {{end}}
+  {{end}}
+</div>
+{{end}}

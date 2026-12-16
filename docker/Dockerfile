@@ -3,12 +3,16 @@
 # =============================================================================
 FROM casjaysdev/go:latest AS builder
 
-ARG TARGETARCH
-ARG VERSION=dev
-ARG BUILD_DATE
-ARG COMMIT_ID
+RUN apk add --no-cache git bash
 
-WORKDIR /build
+ARG TARGETARCH
+ARG VERSION=devel
+ARG BUILD_DATE
+ARG BUILD_EPOCH
+ARG COMMIT_ID
+ARG OFFICIAL_SITE
+
+WORKDIR /app
 
 # Copy go.mod first for layer caching
 COPY go.mod go.sum ./
@@ -17,31 +21,37 @@ RUN go mod download
 # Copy source and build
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -buildvcs=false -trimpath \
-    -ldflags "-s -w -X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildDate=${BUILD_DATE}'" \
-    -o /build/binary/caslink ./src
+    -ldflags "-s -w -X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildEpoch=${BUILD_EPOCH}' -X 'main.OfficialSite=${OFFICIAL_SITE}'" \
+    -o /app/binary/caslink ./src
 
 # =============================================================================
 # Runtime Stage - Minimal Alpine image
 # =============================================================================
 FROM alpine:latest
 
+ARG VERSION=devel
+ARG BUILD_DATE
+ARG BUILD_EPOCH
+ARG COMMIT_ID
+ARG LICENSE=MIT
+
 # OCI labels are intentionally NOT baked here — CI applies all
 # org.opencontainers.image.* metadata at build time via docker/metadata-action
 # (labels:/annotations:), per AI.md PART 27.
 
-# Install required packages including Tor
+# Install required packages including Tor and I2P.
 RUN apk add --no-cache \
     git \
     curl \
     bash \
     tini \
-    tor
-
-# Create directories with proper structure
-RUN mkdir -p /config /config/security /data/db /data/logs /data/tor /data/backup
+    tor \
+    i2pd \
+    tzdata \
+    ca-certificates
 
 # Copy binary from builder stage (multi-stage build)
-COPY --from=builder /build/binary/caslink /usr/local/bin/caslink
+COPY --from=builder /app/binary/caslink /usr/local/bin/caslink
 
 # Copy BUILD-TIME overlay (entrypoint.sh) from docker/rootfs/ into image
 # Note: This is docker/rootfs/ (build context), NOT runtime ./rootfs/ volumes
@@ -57,7 +67,8 @@ RUN chmod 755 /usr/local/bin/*
 # Note: Tor auto-enabled because tor binary is installed above.
 # MODE is intentionally unset — the binary defaults to production; only the
 # dev/test compose files set MODE (AI.md PART 27).
-ENV TZ=America/New_York
+ENV TZ=America/New_York \
+    DATABASE_DIR=/data/db/sqlite
 
 # Expose internal port (always 80)
 EXPOSE 80
@@ -65,8 +76,8 @@ EXPOSE 80
 # Stop signal for graceful shutdown
 STOPSIGNAL SIGRTMIN+3
 
-# Health check (AI.md PART 27 timing: start 90s, interval 10s, timeout 5s)
-HEALTHCHECK --start-period=90s --interval=10s --timeout=5s --retries=3 \
+# Health check allows first-run initialization and scheduled security data setup.
+HEALTHCHECK --start-period=10m --interval=5m --timeout=15s --retries=3 \
     CMD /usr/local/bin/caslink --status || exit 1
 
 # Use tini as init with signal propagation

@@ -1,64 +1,326 @@
 #!/usr/bin/env bash
-# incus.sh - Incus-based integration tests for caslink (PREFERRED)
-# See AI.md PART 29 for testing rules
+##@Version           :  202612040000-git
+# @@License          :  MIT
+# @@Description      :  Validate service installation lifecycle in Incus system containers.
+# @@ReadME            :  tests/incus.sh
+# @@Resource         :  AI.md PART 29
 
-set -euo pipefail
+# shellcheck disable=SC2034
+VERSION="202612040000-git"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
-PROJECT_NAME="caslink"
-PROJECT_ORG="webappsgo"
-INCUS_NAME="caslink-test-$$"
+# @@License : MIT
+# Full service lifecycle tests in Incus system containers per AI.md PART 29.
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+set -eo pipefail
 
-log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
-log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
-log_error() { echo -e "${RED}[ERROR]${NC} $*"; }
+MODE="${1:-all}"
+case "$MODE" in
+  systemd | openrc) MODES=("$MODE") ;;
+  all) MODES=(systemd openrc) ;;
+  *)
+    echo "Usage: $0 [systemd|openrc|all]" >&2
+    exit 2
+    ;;
+esac
+command -v incus >/dev/null 2>&1 || {
+  echo 'ERROR: incus not found' >&2
+  exit 69
+}
+command -v timeout >/dev/null 2>&1 || {
+  echo 'ERROR: timeout not found' >&2
+  exit 69
+}
+command -v docker >/dev/null 2>&1 || {
+  echo 'ERROR: docker not found; Incus tests build with casjaysdev/go' >&2
+  exit 69
+}
+docker info >/dev/null 2>&1 || {
+  echo 'ERROR: Docker daemon is unavailable; Incus tests build with casjaysdev/go' >&2
+  exit 69
+}
+incus info >/dev/null 2>&1 || {
+  echo 'ERROR: Incus daemon is unavailable' >&2
+  exit 69
+}
+PROJECT_DIR="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+  echo 'ERROR: not in a Git worktree' >&2
+  exit 69
+}
+__idea_value() {
+  awk -v key="$1" '
+    {
+      separator = index($0, ":")
+      if (!found && separator > 0 && substr($0, 1, separator - 1) == key) {
+        value = substr($0, separator + 1)
+        sub(/^[[:space:]]*/, "", value)
+        found = 1
+      }
+    }
+    END { print value }
+  ' "$PROJECT_DIR/IDEA.md" | tr -d '\"' | tr -d "'"
+}
+PROJECT_NAME="$(__idea_value project_name)"
+PROJECT_ORG="$(__idea_value project_org)"
+INTERNAL_NAME="$(__idea_value internal_name)"
+PROJECT_NAME="${PROJECT_NAME:-$(basename "$PROJECT_DIR")}"
+PROJECT_ORG="${PROJECT_ORG:-$(basename "$(dirname "$PROJECT_DIR")")}"
+INTERNAL_NAME="${INTERNAL_NAME:-$PROJECT_NAME}"
+CASLINK_PROJECT_TMP_DIR="${CASLINK_PROJECT_TMP_DIR:-${TMPDIR:-$HOME/.local/tmp}/$PROJECT_ORG/$INTERNAL_NAME}"
+BIN_DIR="${BINDIR:-$CASLINK_PROJECT_TMP_DIR/go/bin}"
+[[ "$BIN_DIR" = /* ]] || BIN_DIR="$CASLINK_PROJECT_TMP_DIR/$BIN_DIR"
+CASLINK_GO_CACHE="${CASLINK_GO_CACHE:-$CASLINK_PROJECT_TMP_DIR/go/mod}"
+CASLINK_GO_BUILD="${CASLINK_GO_BUILD:-$CASLINK_PROJECT_TMP_DIR/go/build}"
+PREFIX="${PROJECT_NAME}-$(od -An -N4 -tx4 /dev/urandom | tr -d '[:space:]')"
+CONTAINERS=()
+CASLINK_INCUS_OP_TIMEOUT="${CASLINK_INCUS_OP_TIMEOUT:-60}"
+CASLINK_INCUS_INSTALL_TIMEOUT="${CASLINK_INCUS_INSTALL_TIMEOUT:-900}"
+CASLINK_INCUS_RUN_TIMEOUT="${CASLINK_INCUS_RUN_TIMEOUT:-3600}"
+umask 077
+mkdir -p "$CASLINK_PROJECT_TMP_DIR/runs"
+chmod 0700 "$CASLINK_PROJECT_TMP_DIR/runs"
+TEST_DIR="$(mktemp -d "$CASLINK_PROJECT_TMP_DIR/runs/$INTERNAL_NAME-XXXXXX")"
+SOURCE_DIR="$TEST_DIR/source"
+mkdir -p "$SOURCE_DIR"
+git -C "$PROJECT_DIR" ls-files -co --exclude-standard -z >"$TEST_DIR/source-files.list"
+tar -C "$PROJECT_DIR" --ignore-failed-read -cf - --null -T "$TEST_DIR/source-files.list" | tar -C "$SOURCE_DIR" -xf -
+__cleanup() {
+  local container
+  for container in "${CONTAINERS[@]}"; do timeout "$CASLINK_INCUS_OP_TIMEOUT" incus delete "$container" --force >/dev/null 2>&1 || true; done
+  rm -rf -- "$TEST_DIR"
+}
+trap __cleanup EXIT INT TERM
 
-if ! command -v incus &>/dev/null; then
-    log_error "incus not found. Install Incus or use tests/docker.sh instead."
+mkdir -p "$BIN_DIR" "$CASLINK_GO_CACHE" "$CASLINK_GO_BUILD"
+build_args=(--rm --no-healthcheck --name "${PREFIX}-build" -v "$SOURCE_DIR:/app" -v "$BIN_DIR:/out" -v "$CASLINK_GO_CACHE:/usr/local/share/go/pkg/mod" -v "$CASLINK_GO_BUILD:/usr/local/share/go/cache" -w /app -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache)
+__build_binary() {
+  local output="$1" package="$2"
+  docker run "${build_args[@]}" casjaysdev/go:latest go build -buildvcs=false -gcflags 'all=-N -l' -o "/out/$output" "$package"
+}
+__build_binary "$PROJECT_NAME" ./src
+if [ -d "$SOURCE_DIR/src/client" ]; then __build_binary "$PROJECT_NAME-cli" ./src/client; fi
+if [ -d "$SOURCE_DIR/src/agent" ]; then __build_binary "$PROJECT_NAME-agent" ./src/agent; fi
+SERVER="$BIN_DIR/$PROJECT_NAME"
+[ -x "$SERVER" ] || {
+  echo "ERROR: missing built server $SERVER" >&2
+  exit 1
+}
+
+__wait_boot() {
+  local container="$1" mode="$2"
+  for _ in $(seq 1 90); do
+    timeout 5 incus exec "$container" -- true >/dev/null 2>&1 && break
+    sleep 1
+  done
+  timeout 5 incus exec "$container" -- true >/dev/null 2>&1 || {
+    echo "ERROR: $container did not boot" >&2
+    return 1
+  }
+  if [ "$mode" = systemd ]; then
+    timeout "$CASLINK_INCUS_OP_TIMEOUT" incus exec "$container" -- sh -c 'systemctl is-system-running 2>/dev/null | grep -Ev -- "^(starting|stopping)$"' >/dev/null || true
+  else
+    timeout "$CASLINK_INCUS_OP_TIMEOUT" incus exec "$container" -- test -d /run/openrc || true
+  fi
+}
+
+__run_mode() {
+  local mode="$1" image container
+  if [ "$mode" = systemd ]; then image=images:debian/trixie; else image=images:alpine/3.24; fi
+  container="${PREFIX}-${mode}"
+  CONTAINERS+=("$container")
+  timeout "$CASLINK_INCUS_OP_TIMEOUT" incus launch "$image" "$container" -c limits.cpu="${CASLINK_INCUS_CPUS:-2}" -c limits.memory="${CASLINK_INCUS_MEM:-4GiB}" -c limits.cpu.priority="${CASLINK_INCUS_CPU_PRIORITY:-2}"
+  __wait_boot "$container" "$mode"
+  __install_packages() {
+    local command="$1" attempt
+    for ((attempt = 1; attempt <= 3; attempt++)); do
+      if timeout "$CASLINK_INCUS_INSTALL_TIMEOUT" incus exec "$container" -- sh -c "$command"; then return 0; fi
+      if [ "$attempt" -lt 3 ]; then sleep "$attempt"; fi
+    done
+    echo "ERROR: package installation failed after three attempts in $container" >&2
+    return 1
+  }
+  if [ "$mode" = systemd ]; then
+    __install_packages 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl jq file tor i2pd' >/dev/null
+    timeout "$CASLINK_INCUS_OP_TIMEOUT" incus exec "$container" -- systemctl disable --now tor.service tor@default.service i2pd.service >/dev/null 2>&1 || true
+  else
+    __install_packages 'apk add --no-cache bash curl jq file tor i2pd tzdata ca-certificates' >/dev/null
+    timeout "$CASLINK_INCUS_OP_TIMEOUT" incus exec "$container" -- sh -c 'rc-service tor stop >/dev/null 2>&1 || true; rc-service i2pd stop >/dev/null 2>&1 || true; rc-update del tor >/dev/null 2>&1 || true; rc-update del i2pd >/dev/null 2>&1 || true'
+  fi
+  timeout "$CASLINK_INCUS_OP_TIMEOUT" incus file push "$SERVER" "$container/usr/local/bin/$PROJECT_NAME"
+  timeout "$CASLINK_INCUS_OP_TIMEOUT" incus exec "$container" -- chmod 0755 "/usr/local/bin/$PROJECT_NAME"
+  for component in cli agent; do
+    local candidate="$BIN_DIR/$PROJECT_NAME-$component"
+    [ -x "$candidate" ] || continue
+    timeout "$CASLINK_INCUS_OP_TIMEOUT" incus file push "$candidate" "$container/usr/local/bin/$(basename "$candidate")"
+    timeout "$CASLINK_INCUS_OP_TIMEOUT" incus exec "$container" -- chmod 0755 "/usr/local/bin/$(basename "$candidate")"
+  done
+  timeout "$CASLINK_INCUS_RUN_TIMEOUT" incus exec "$container" -- env PROJECT_NAME="$PROJECT_NAME" INTERNAL_NAME="$INTERNAL_NAME" PROJECT_ORG="$PROJECT_ORG" INIT_MODE="$mode" REQUIRE_OVERLAY="${REQUIRE_OVERLAY:-0}" TOR_WAIT="${TOR_WAIT:-300}" I2P_WAIT="${I2P_WAIT:-600}" bash -s <<'REMOTE'
+set -eo pipefail
+failures=0
+__fail() { echo "FAIL: $*" >&2; failures=$((failures+1)); }
+__check() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then echo "PASS: $label"; else __fail "$label"; fi; }
+if [ "$INIT_MODE" = systemd ]; then unit="/etc/systemd/system/${INTERNAL_NAME}.service"; __active(){ systemctl is-active --quiet "$INTERNAL_NAME"; }; __enabled(){ systemctl is-enabled --quiet "$INTERNAL_NAME"; }; __pid(){ systemctl show -p MainPID --value "$INTERNAL_NAME"; }; __check 'PID 1 is systemd' test "$(cat /proc/1/comm)" = systemd;
+else unit="/etc/init.d/${INTERNAL_NAME}"; __active(){ rc-service "$INTERNAL_NAME" status 2>&1 | grep -- started >/dev/null; }; __enabled(){ [ "$(rc-update show default | awk -v service="$INTERNAL_NAME" '$1 == service && $3 == "default" {found=1} END {print found+0}')" = 1 ]; }; __pid(){ cat "/var/run/$PROJECT_ORG/$INTERNAL_NAME/$INTERNAL_NAME.pid"; }; __check 'OpenRC is active' test -d /run/openrc; __check 'systemd is absent' test ! -d /run/systemd/system; fi
+__wait_for(){ local max="$1"; shift; local i; for i in $(seq 1 "$max"); do "$@" && return 0; sleep 1; done; return 1; }
+__port(){ awk '
+    /^server:[[:space:]]*($|#)/ { in_server=1; child_indent=0; next }
+    /^[^[:space:]#]/ { in_server=0 }
+    in_server {
+        line=$0
+        indent=length(line)
+        sub(/^[[:space:]]*/, "", line)
+        indent-=length(line)
+        if (!child_indent && line !~ /^($|#)/) child_indent=indent
+        if (indent==child_indent && line ~ /^port:[[:space:]]*/) {
+            split(line, fields, /[[:space:]]+/)
+            value=fields[2]
+            gsub(/[^0-9,]/, "", value)
+            sub(/,.*/, "", value)
+            print value
+            exit
+        }
+    }
+' "/etc/$PROJECT_ORG/$INTERNAL_NAME/server.yml"; }
+__health(){ curl -q -LSsf --max-time 8 -H 'Accept: application/json' "http://127.0.0.1:$(__port)/api/v1/server/healthz"; }
+__healthup(){ __health | jq -e '.status' >/dev/null; }
+__overlay(){ __health | jq -r ".features.$1.$2"; }
+__overlay_contract(){
+    local network="$1" state __enabled running hostname __check
+    state="$(__overlay "$network" status)"
+    __enabled="$(__overlay "$network" enabled)"
+    running="$(__overlay "$network" running)"
+    hostname="$(__overlay "$network" hostname)"
+    __check="$(__health | jq -r ".checks.$network // \"omitted\"")"
+    case "$state" in
+        disabled) test "$__enabled" = false && test "$running" = false && test -z "$hostname" && test "$__check" = omitted ;;
+        starting) test "$__enabled" = true && test "$running" = false && test -z "$hostname" && test "$__check" = ok ;;
+        healthy) test "$__enabled" = true && test "$running" = true && test -n "$hostname" && test "$__check" = ok ;;
+        unavailable) test "$__enabled" = true && test "$running" = false && test -z "$hostname" && test "$__check" = degraded ;;
+        *) return 1 ;;
+    esac
+}
+if [ "$INIT_MODE" = systemd ]; then __check 'PID 1 is systemd' test "$(cat /proc/1/comm)" = systemd; else __check 'OpenRC is running' test -d /run/openrc; __check 'systemd is absent' test ! -d /run/systemd/system; fi
+/usr/local/bin/$PROJECT_NAME --version
+/usr/local/bin/$PROJECT_NAME --help >/dev/null
+__check 'server binary rename' sh -c 'base="${TMPDIR:-$HOME/.local/tmp}/$PROJECT_ORG/$INTERNAL_NAME/runs"; mkdir -p "$base" && chmod 0700 "$base" || exit 1; dir="$(mktemp -d "$base/$INTERNAL_NAME-rename-XXXXXX")" || exit 1; if cp "/usr/local/bin/$PROJECT_NAME" "$dir/renamed-server" && chmod +x "$dir/renamed-server" && "$dir/renamed-server" --help 2>&1 | grep -- renamed-server >/dev/null; then result=0; else result=1; fi; rm -rf -- "$dir"; exit "$result"'
+/usr/local/bin/$PROJECT_NAME --service --install
+__check 'service file installed' test -f "$unit"
+__check 'service enabled' __enabled
+__check 'service active' __wait_for 30 __active
+__check 'health after install' __wait_for 60 __healthup
+config="/etc/$PROJECT_ORG/$INTERNAL_NAME"; data="/var/lib/$PROJECT_ORG/$INTERNAL_NAME"
+__check_private_dir(){ __check "$1 private mode and owner" sh -c 'test "$(stat -c %a "$1")" = 700 && test "$(stat -c %U:%G "$1")" = "$2:$2"' _ "$1" "$INTERNAL_NAME"; }
+__check_private_file(){ __check "$1 private mode and owner" sh -c 'test "$(stat -c %a "$1")" = 600 && test "$(stat -c %U:%G "$1")" = "$2:$2"' _ "$1" "$INTERNAL_NAME"; }
+for path in "$config/server.d" "$config/assets" "$config/ssl" "$config/tor" "$config/i2p" "$data/security" "$data/tor" "$data/tor/site" "$data/i2p" "$data/db"; do __check_private_dir "$path"; done
+__check_private_file "$config/server.yml"
+__check_private_file "$config/secrets.yml"
+old="$(__pid)"; /usr/local/bin/$PROJECT_NAME --service restart
+__check 'service active after restart' __wait_for 30 __active
+__check 'health after restart' __wait_for 60 __healthup
+__check 'restart changes PID' test "$(__pid)" != "$old"
+/usr/local/bin/$PROJECT_NAME --service stop
+__check 'service stopped' __wait_for 30 sh -c '! __active'
+__check 'port closes on stop' sh -c '! curl -q -LSsf --max-time 3 "http://127.0.0.1:$(__port)/api/v1/server/healthz"'
+/usr/local/bin/$PROJECT_NAME --service start
+__check 'service starts' __wait_for 30 __active
+__check 'health after start' __wait_for 60 __healthup
+__check 'API health text negotiation' sh -c 'curl -q -LSsf --max-time 8 -H "Accept: text/plain" -o /dev/null -w "%{content_type}" "http://127.0.0.1:'"$(__port)"'/api/v1/server/healthz" | grep -- "^text/plain" >/dev/null'
+__check 'frontend health text negotiation' sh -c 'curl -q -LSsf --max-time 8 -H "Accept: text/plain" -o /dev/null -w "%{content_type}" "http://127.0.0.1:'"$(__port)"'/server/healthz" | grep -- "^text/plain" >/dev/null'
+__check 'Tor installed' command -v tor
+__check 'Tor enabled' test "$(__overlay tor enabled)" = true
+for i in $(seq 1 "$TOR_WAIT"); do [ "$(__overlay tor status)" = healthy ] && break; sleep 1; done
+__check 'Tor health contract' __overlay_contract tor
+if [ "$(__overlay tor status)" = healthy ]; then __check 'Tor hostname format' sh -c '[[ "$(__overlay tor hostname)" =~ ^[a-z2-7]{56}\.onion$ ]]'; __check 'Tor key persisted' test -s "$data/tor/site/hs_ed25519_secret_key"; for d in "$config/tor" "$data/tor" "$data/tor/site"; do __check "$d mode 700" test "$(stat -c %a "$d")" = 700; done; elif [ "$REQUIRE_OVERLAY" = 1 ]; then __fail 'Tor bootstrap required but unavailable'; else echo 'SKIP: Tor did not bootstrap (network unavailable); contract checks continue'; fi
+TOR_CANDIDATES=()
+__hide_tor_binaries(){
+    for candidate in /usr/sbin/tor /usr/local/bin/tor /usr/bin/tor; do
+        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
+            mv "$candidate" "$candidate.e2e-hidden"
+            TOR_CANDIDATES+=("$candidate")
+        fi
+    done
+}
+__restore_tor_binaries(){
+    for ((index=${#TOR_CANDIDATES[@]}-1; index>=0; index--)); do
+        candidate="${TOR_CANDIDATES[$index]}"
+        mv "$candidate.e2e-hidden" "$candidate" 2>/dev/null || true
+    done
+    TOR_CANDIDATES=()
+}
+__hide_tor_binaries
+trap '__restore_tor_binaries' EXIT
+/usr/local/bin/$PROJECT_NAME --service restart
+__check 'health after disabling missing Tor provider' __wait_for 60 __healthup
+__check 'Tor missing-provider contract' __overlay_contract tor
+__check 'Tor disabled without binary' test "$(__overlay tor enabled)" = false
+__check 'Tor status disabled without binary' test "$(__overlay tor status)" = disabled
+__check 'Tor hostname empty without binary' test -z "$(__overlay tor hostname)"
+__check 'Tor checks omitted without binary' test "$(__health | jq '(.checks | has("tor"))')" = false
+__restore_tor_binaries; trap - EXIT
+/usr/local/bin/$PROJECT_NAME --service restart; __check 'health after restoring Tor provider' __wait_for 60 __healthup
+__check 'i2pd installed' command -v i2pd
+__check 'I2P disabled contract by default' __overlay_contract i2p
+__check 'I2P off by default in system container' test "$(__overlay i2p enabled)" = false
+__check 'I2P omitted from checks by default' test "$(__health | jq '(.checks | has("i2p"))')" = false
+mkdir -p "$config/server.d"; printf 'server:\n  i2p:\n    enabled: true\n' > "$config/server.d/50-i2p.yml"; chown "$INTERNAL_NAME:$INTERNAL_NAME" "$config/server.d" "$config/server.d/50-i2p.yml"; chmod 0700 "$config/server.d"; chmod 0600 "$config/server.d/50-i2p.yml"
+/usr/local/bin/$PROJECT_NAME --service restart; __check 'health with I2P enabled' __wait_for 60 __healthup; __check 'I2P enabled by drop-in' test "$(__overlay i2p enabled)" = true; __check 'I2P provider' test "$(__overlay i2p provider)" = i2pd
+for i in $(seq 1 "$I2P_WAIT"); do [ "$(__overlay i2p status)" = healthy ] && break; sleep 1; done
+__check 'I2P enabled health contract' __overlay_contract i2p
+if [ "$(__overlay i2p status)" = healthy ]; then __check 'I2P hostname format' sh -c '[[ "$(__overlay i2p hostname)" =~ ^[a-z2-7]{52}\.b32\.i2p$ ]]'; elif [ "$REQUIRE_OVERLAY" = 1 ]; then __fail 'I2P bootstrap required but unavailable'; else echo 'SKIP: I2P did not bootstrap (network unavailable); contract checks continue'; fi
+__check 'health does not leak paths' sh -c '! __health | grep -Eq "/(etc|var|home|config|data)/"'
+I2PD_BIN="$(command -v i2pd)"
+mv "$I2PD_BIN" "${I2PD_BIN}.e2e-hidden"; trap 'mv "${I2PD_BIN}.e2e-hidden" "$I2PD_BIN" 2>/dev/null || true' EXIT
+/usr/local/bin/$PROJECT_NAME --service restart
+__check 'health without I2P provider' __wait_for 60 __healthup
+__check 'I2P missing-provider contract' __overlay_contract i2p
+__check 'I2P disabled without provider' test "$(__overlay i2p enabled)" = false
+__check 'I2P provider none without binary' test "$(__overlay i2p provider)" = none
+__check 'I2P checks omitted without provider' test "$(__health | jq '(.checks | has("i2p"))')" = false
+mv "${I2PD_BIN}.e2e-hidden" "$I2PD_BIN"; trap - EXIT
+rm -f "$config/server.d/50-i2p.yml"; /usr/local/bin/$PROJECT_NAME --service restart
+__check 'health after removing I2P opt-in' __wait_for 60 __healthup
+__check 'I2P disabled health contract after opt-out' __overlay_contract i2p
+__check 'I2P disabled after removing opt-in' test "$(__overlay i2p enabled)" = false
+if [ "$failures" -gt 0 ]; then
+    printf 'FAIL: %s service-lifecycle assertion(s) failed\n' "$failures" >&2
     exit 1
 fi
-
-cleanup() {
-    log_info "Cleaning up Incus container: $INCUS_NAME"
-    incus delete "$INCUS_NAME" --force 2>/dev/null || true
+REMOTE
+  timeout "$CASLINK_INCUS_OP_TIMEOUT" incus restart "$container"
+  __wait_boot "$container" "$mode"
+  timeout "$CASLINK_INCUS_RUN_TIMEOUT" incus exec "$container" -- env PROJECT_NAME="$PROJECT_NAME" INTERNAL_NAME="$INTERNAL_NAME" PROJECT_ORG="$PROJECT_ORG" INIT_MODE="$mode" bash -s <<'REMOTE'
+set -eo pipefail
+if [ "$INIT_MODE" = systemd ]; then __active(){ systemctl is-active --quiet "$INTERNAL_NAME"; }; __enabled(){ systemctl is-enabled --quiet "$INTERNAL_NAME"; }; unit="/etc/systemd/system/$INTERNAL_NAME.service"; else __active(){ rc-service "$INTERNAL_NAME" status 2>&1 | grep -- started >/dev/null; }; __enabled(){ [ "$(rc-update show default | awk -v service="$INTERNAL_NAME" '$1 == service && $3 == "default" {found=1} END {print found+0}')" = 1 ]; }; unit="/etc/init.d/$INTERNAL_NAME"; fi
+__wait_for(){ local max="$1"; shift; local i; for i in $(seq 1 "$max"); do "$@" && return 0; sleep 1; done; return 1; }
+__port(){ awk '
+    /^server:[[:space:]]*($|#)/ { in_server=1; child_indent=0; next }
+    /^[^[:space:]#]/ { in_server=0 }
+    in_server {
+        line=$0
+        indent=length(line)
+        sub(/^[[:space:]]*/, "", line)
+        indent-=length(line)
+        if (!child_indent && line !~ /^($|#)/) child_indent=indent
+        if (indent==child_indent && line ~ /^port:[[:space:]]*/) {
+            split(line, fields, /[[:space:]]+/)
+            value=fields[2]
+            gsub(/[^0-9,]/, "", value)
+            sub(/,.*/, "", value)
+            print value
+            exit
+        }
+    }
+' "/etc/$PROJECT_ORG/$INTERNAL_NAME/server.yml"; }
+__health(){ curl -q -LSsf --max-time 8 -H 'Accept: application/json' "http://127.0.0.1:$(__port)/api/v1/server/healthz" | jq -e '.status' >/dev/null; }
+__wait_for 120 __enabled; __wait_for 120 __active; __wait_for 120 __health
+/usr/local/bin/$PROJECT_NAME --service --disable
+! __enabled && ! __active
+/usr/local/bin/$PROJECT_NAME --service --install
+__enabled; __wait_for 60 __active; __wait_for 60 __health
+printf 'y\n' | /usr/local/bin/$PROJECT_NAME --service --uninstall
+test ! -e "$unit"; ! __enabled; ! __active; test ! -d "/var/lib/$PROJECT_ORG/$INTERNAL_NAME"
+REMOTE
+  echo "PASS: $mode service lifecycle and reboot persistence"
 }
-trap cleanup EXIT
 
-log_info "Building caslink for testing..."
-cd "$PROJECT_DIR"
-
-docker run --rm \
-    -v "${PROJECT_DIR}:/build" \
-    -v "${HOME}/.cache/go-build:/root/.cache/go-build" \
-    -v "${HOME}/go/pkg/mod:/go/pkg/mod" \
-    -w /build \
-    -e CGO_ENABLED=0 \
-    golang:alpine \
-    go build -o "/build/binaries/${PROJECT_NAME}-linux-amd64" ./src
-
-log_info "Creating Incus container: $INCUS_NAME"
-incus launch images:debian/12 "$INCUS_NAME"
-sleep 5
-
-log_info "Copying binary into container..."
-incus file push "${PROJECT_DIR}/binaries/${PROJECT_NAME}-linux-amd64" \
-    "${INCUS_NAME}/usr/local/bin/${PROJECT_NAME}"
-incus exec "$INCUS_NAME" -- chmod +x "/usr/local/bin/${PROJECT_NAME}"
-
-log_info "Running tests in Incus container..."
-incus exec "$INCUS_NAME" -- bash -c "
-    set -euo pipefail
-    echo 'Testing binary...'
-    ${PROJECT_NAME} --version
-    ${PROJECT_NAME} --help
-    echo 'All Incus tests passed.'
-"
-
-log_info "All Incus integration tests passed."
+for init in "${MODES[@]}"; do __run_mode "$init"; done
+echo "Incus tests completed: ${MODES[*]}"

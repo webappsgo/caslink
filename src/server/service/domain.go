@@ -50,6 +50,10 @@ type DomainService struct {
 
 	resolveCacheMu sync.RWMutex
 	resolveCache   map[string]resolveCacheEntry
+	encryptionMu   sync.RWMutex
+
+	publicIPMu sync.RWMutex
+	publicIPs  []net.IP
 
 	// DNS-01 SSL issuance capability (PART 36). Populated by EnableDNS01SSL;
 	// when issuer is nil the SetDNSProvider/IssueDNS01Cert paths return
@@ -210,7 +214,7 @@ type DNSInstructions struct {
 // non-fatal — the verification record is always returned.
 func (s *DomainService) BuildDNSInstructions(ctx context.Context, cd *CustomDomain) DNSInstructions {
 	var ipStrs []string
-	for _, ip := range serverPublicIPs(ctx) {
+	for _, ip := range s.PublicIPs() {
 		ipStrs = append(ipStrs, ip.String())
 	}
 	return DNSInstructions{
@@ -239,29 +243,28 @@ type SSLStatusInfo struct {
 	Eligible      bool       `json:"eligible"`
 }
 
-// SSLStatusFor builds the SSL status report for a domain. Non-wildcard domains
-// are auto-managed by the server's autocert.Manager via HTTP-01/TLS-ALPN-01
-// (issuance and renewal are automatic); wildcard domains would require DNS-01,
-// which is not implemented, so they report challenge_type "dns-01" and are
-// never eligible. Eligibility mirrors autocert's HostPolicy exactly.
+// SSLStatusFor builds the SSL status report for a domain. Verified non-wildcard
+// domains can use the server's automatic HTTP-01/TLS-ALPN-01 flow. Domains
+// configured with a DNS provider, including wildcards, use the DNS-01 issuer.
 func (s *DomainService) SSLStatusFor(ctx context.Context, cd *CustomDomain) SSLStatusInfo {
-	challenge := "http-01"
-	if cd.IsWildcard {
+	challenge := "auto"
+	if cd.SSLChallenge != "" {
+		challenge = cd.SSLChallenge
+	}
+	providerConfigured := cd.SSLProvider != ""
+	if cd.IsWildcard || providerConfigured {
 		challenge = "dns-01"
 	}
-	eligible := false
-	if !cd.IsWildcard {
-		if ok, err := s.IsDomainVerifiedActive(ctx, cd.Domain); err == nil {
-			eligible = ok
-		}
-	}
+	verifiedActive := cd.VerificationStatus == "verified" && cd.Status == "active"
+	dnsIssuerReady := providerConfigured && s.sslConfigured()
+	autoManaged := verifiedActive && (!cd.IsWildcard || dnsIssuerReady) && (!providerConfigured || dnsIssuerReady)
 	return SSLStatusInfo{
 		Enabled:       cd.SSLEnabled,
 		Status:        cd.SSLStatus,
 		ExpiresAt:     cd.SSLExpiresAt,
 		ChallengeType: challenge,
-		AutoManaged:   !cd.IsWildcard,
-		Eligible:      eligible,
+		AutoManaged:   autoManaged,
+		Eligible:      autoManaged,
 	}
 }
 
@@ -301,8 +304,8 @@ func (s *DomainService) AddDomain(ctx context.Context, ownerType string, ownerID
 	}
 
 	// Determine if apex or subdomain. An apex (registrable root) domain has
-	// exactly one dot, e.g. "example.com" (2 labels); anything with more dots,
-	// e.g. "www.example.com", is a subdomain. This is a heuristic — it
+	// exactly one dot, e.g. "caslink.test" (2 labels); anything with more dots,
+	// e.g. "www.caslink.test", is a subdomain. This is a heuristic — it
 	// misclassifies second-level-TLD apexes like "example.co.uk" (2 dots) as
 	// a subdomain — but is materially more correct than the prior check
 	// (`!strings.Contains(domain, ".")`), which only matched single-label
@@ -372,8 +375,6 @@ func (s *DomainService) GetUserDomains(ctx context.Context, userID int64) ([]*Cu
 	if err != nil {
 		return nil, fmt.Errorf("failed to query domains: %w", err)
 	}
-	defer rows.Close()
-
 	var domains []*CustomDomain
 	for rows.Next() {
 		var d CustomDomain
@@ -383,11 +384,17 @@ func (s *DomainService) GetUserDomains(ctx context.Context, userID int64) ([]*Cu
 			&d.Status, &d.CreatedAt, &d.UpdatedAt,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan domain: %w", err)
+			return nil, fmt.Errorf("failed to scan domain: %w", errors.Join(err, rows.Close()))
 		}
 		domains = append(domains, &d)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close domain rows: %w", err)
+	}
 	return domains, nil
 }
 
@@ -404,8 +411,6 @@ func (s *DomainService) GetOrgDomains(ctx context.Context, orgID int64) ([]*Cust
 	if err != nil {
 		return nil, fmt.Errorf("failed to query domains: %w", err)
 	}
-	defer rows.Close()
-
 	var domains []*CustomDomain
 	for rows.Next() {
 		var d CustomDomain
@@ -415,11 +420,17 @@ func (s *DomainService) GetOrgDomains(ctx context.Context, orgID int64) ([]*Cust
 			&d.Status, &d.CreatedAt, &d.UpdatedAt,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan domain: %w", err)
+			return nil, fmt.Errorf("failed to scan domain: %w", errors.Join(err, rows.Close()))
 		}
 		domains = append(domains, &d)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close domain rows: %w", err)
+	}
 	return domains, nil
 }
 
@@ -506,18 +517,19 @@ func (s *DomainService) ListAllDomains(ctx context.Context, page, limit int) ([]
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to list domains: %w", err)
 	}
-	defer rows.Close()
-
 	var domains []*CustomDomain
 	for rows.Next() {
 		var d CustomDomain
 		if err := scanCustomDomain(rows, &d); err != nil {
-			return nil, 0, fmt.Errorf("failed to scan domain: %w", err)
+			return nil, 0, fmt.Errorf("failed to scan domain: %w", errors.Join(err, rows.Close()))
 		}
 		domains = append(domains, &d)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("failed to iterate domains: %w", err)
+		return nil, 0, errors.Join(fmt.Errorf("failed to iterate domains: %w", err), rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, fmt.Errorf("failed to close domain rows: %w", err)
 	}
 	return domains, total, nil
 }
@@ -615,76 +627,146 @@ func (s *DomainService) DeleteOwnedDomain(ctx context.Context, ownerType string,
 	return nil
 }
 
-// discoverPublicIPv4 fetches the server's outbound IPv4 address from an
-// external service. It tries multiple providers in order and returns the
-// first usable address. Returns nil when all attempts fail.
-func discoverPublicIPv4(ctx context.Context) net.IP {
-	services := []string{
-		"https://api.ipify.org",
-		"https://ifconfig.me/ip",
-		"https://icanhazip.com",
-		"https://checkip.amazonaws.com",
-	}
+var ipLookupServices = []string{
+	"http://ifcfg.us",
+	"http://ifconfig.co",
+	"http://ifconfig.me/ip",
+	"http://api.ipify.org",
+	"http://icanhazip.com",
+	"http://checkip.amazonaws.com",
+}
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	for _, url := range services {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// discoverPublicIPs tries each IP family independently, so a service that is
+// unavailable over one family does not prevent discovery over the other.
+func discoverPublicIPs(ctx context.Context) ([]net.IP, error) {
+	return discoverPublicIPsWith(ctx, fetchIP, getLocalGlobalIPv6)
+}
+
+func discoverPublicIPsWith(ctx context.Context, fetch func(context.Context, string, string) net.IP, localIPv6 func() net.IP) ([]net.IP, error) {
+	var ips []net.IP
+	for _, network := range []string{"tcp4", "tcp6"} {
+		for _, url := range ipLookupServices {
+			ip := fetch(ctx, url, network)
+			if ip != nil && (network == "tcp4") == (ip.To4() != nil) {
+				ips = append(ips, ip)
+				break
+			}
+		}
+	}
+	hasIPv6 := false
+	for _, ip := range ips {
+		hasIPv6 = hasIPv6 || ip.To4() == nil
+	}
+	if !hasIPv6 {
+		if ip := localIPv6(); ip != nil {
+			ips = append(ips, ip)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("failed to discover public IP")
+	}
+	return ips, nil
+}
+
+// getLocalGlobalIPv6 supplies the final fallback when external IPv6 lookup
+// fails; link-local and unique-local addresses are excluded.
+func getLocalGlobalIPv6() net.IP {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
-		_ = resp.Body.Close()
-		if err != nil {
-			continue
-		}
-		ip := net.ParseIP(strings.TrimSpace(string(body)))
-		if ip != nil && ip.To4() != nil {
-			return ip
+		for _, addr := range addrs {
+			var ip net.IP
+			switch value := addr.(type) {
+			case *net.IPNet:
+				ip = value.IP
+			case *net.IPAddr:
+				ip = value.IP
+			}
+			if ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() && !isULA(ip) {
+				return ip
+			}
 		}
 	}
 	return nil
 }
 
-// serverPublicIPs returns all public IP addresses the server is reachable on.
-// It discovers the outbound IPv4 via external HTTP and collects global unicast
-// IPv6 addresses from local interfaces.
-func serverPublicIPs(ctx context.Context) []net.IP {
-	var ips []net.IP
+func isULA(ip net.IP) bool {
+	return len(ip) == net.IPv6len && ip[0]&0xfe == 0xfc
+}
 
-	if v4 := discoverPublicIPv4(ctx); v4 != nil {
-		ips = append(ips, v4)
+// fetchIP asks one service for the caller's address over the requested family.
+func fetchIP(ctx context.Context, url, network string) net.IP {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, addr)
+		}},
 	}
-
-	ifaces, err := net.Interfaces()
-	if err == nil {
-		for _, iface := range ifaces {
-			addrs, err := iface.Addrs()
-			if err != nil {
-				continue
-			}
-			for _, addr := range addrs {
-				var ip net.IP
-				switch v := addr.(type) {
-				case *net.IPNet:
-					ip = v.IP
-				case *net.IPAddr:
-					ip = v.IP
-				}
-				if ip == nil || ip.To4() != nil {
-					continue // only IPv6
-				}
-				if ip.IsGlobalUnicast() && !ip.IsPrivate() {
-					ips = append(ips, ip)
-				}
-			}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		if err := resp.Body.Close(); err != nil {
+			return nil
 		}
+		return nil
 	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 65))
+	closeErr := resp.Body.Close()
+	if readErr != nil || closeErr != nil || len(body) > 64 {
+		return nil
+	}
+	return net.ParseIP(strings.TrimSpace(string(body)))
+}
 
-	return ips
+// RefreshPublicIPs replaces the cached DNS guidance addresses after discovering
+// one address per family. A failed refresh keeps the last known-good values.
+func (s *DomainService) RefreshPublicIPs(ctx context.Context) error {
+	return s.refreshPublicIPsWith(ctx, discoverPublicIPs)
+}
+
+func (s *DomainService) refreshPublicIPsWith(ctx context.Context, discover func(context.Context) ([]net.IP, error)) error {
+	ips, err := discover(ctx)
+	if err != nil {
+		return err
+	}
+	s.publicIPMu.Lock()
+	s.publicIPs = cloneIPs(ips)
+	s.publicIPMu.Unlock()
+	return nil
+}
+
+// PublicIPs returns a copy of the last successfully discovered public addresses.
+func (s *DomainService) PublicIPs() []net.IP {
+	s.publicIPMu.RLock()
+	defer s.publicIPMu.RUnlock()
+	return cloneIPs(s.publicIPs)
+}
+
+func cloneIPs(ips []net.IP) []net.IP {
+	cloned := make([]net.IP, len(ips))
+	for i, ip := range ips {
+		cloned[i] = append(net.IP(nil), ip...)
+	}
+	return cloned
 }
 
 // VerifyDomain proves domain ownership via a DNS TXT record. The owner must
@@ -744,14 +826,9 @@ func (s *DomainService) VerifyDomain(ctx context.Context, domainID int64) error 
 		return fmt.Errorf("TXT_RECORD_MISSING: TXT record %s not found or does not match the verification token. DNS propagation can take up to 48 hours", record)
 	}
 
-	// Mark domain as verified and active. Non-wildcard domains become
-	// eligible for automatic Let's Encrypt issuance the moment they go
-	// active (see IsDomainVerifiedActive / server.go's autocert HostPolicy),
-	// so flip ssl_status from "none" to "pending" here rather than leaving it
-	// permanently "none" — the cert itself is obtained lazily on first HTTPS
-	// handshake by autocert.Manager, not by this method. Wildcard domains
-	// require DNS-01, which is not implemented (TODO.AI.md PART 36), so their
-	// ssl_status is left untouched.
+	// Mark the domain verified and active. Non-wildcard domains become eligible
+	// for automatic Let's Encrypt issuance on the next HTTPS handshake. Wildcard
+	// and explicitly DNS-configured domains are issued through the DNS-01 flow.
 	sslStatus := domain.SSLStatus
 	sslEnabled := domain.SSLEnabled
 	if !domain.IsWildcard && sslStatus == "none" {
@@ -789,10 +866,8 @@ func (s *DomainService) VerifyDomain(ctx context.Context, domainID int64) error 
 }
 
 // IsDomainVerifiedActive reports whether host is a verified, active,
-// non-wildcard custom domain — the set of domains autocert.Manager's dynamic
-// HostPolicy (server.go) permits automatic ACME issuance for. Wildcard
-// domains are excluded: HTTP-01 and TLS-ALPN-01 cannot issue wildcard certs
-// (RFC 8555 requires DNS-01), and DNS-01 is not implemented.
+// non-wildcard custom domain that autocert.Manager's dynamic HostPolicy may
+// serve through HTTP-01 or TLS-ALPN-01. DNS-01 issuance is handled separately.
 func (s *DomainService) IsDomainVerifiedActive(ctx context.Context, host string) (bool, error) {
 	var count int
 	err := s.store.UsersDB.QueryRowContext(ctx,
@@ -901,7 +976,7 @@ func (s *DomainService) invalidateResolveCache() {
 // falling back to 24h when unset or invalid (PART 36 verification_ttl: 24h).
 func (s *DomainService) verificationTTL() time.Duration {
 	if s.cfg.VerificationTTL > 0 {
-		return time.Duration(s.cfg.VerificationTTL) * time.Second
+		return s.cfg.VerificationTTL
 	}
 	return 24 * time.Hour
 }
@@ -931,13 +1006,15 @@ func (s *DomainService) RetryPendingVerifications(ctx context.Context) (int, err
 	for rows.Next() {
 		var id int64
 		if scanErr := rows.Scan(&id); scanErr != nil {
-			rows.Close()
-			return 0, fmt.Errorf("failed to scan pending domain id: %w", scanErr)
+			return 0, fmt.Errorf("failed to scan pending domain id: %w", errors.Join(scanErr, rows.Close()))
 		}
 		ids = append(ids, id)
 	}
+	if err := rows.Err(); err != nil {
+		return 0, errors.Join(err, rows.Close())
+	}
 	if closeErr := rows.Close(); closeErr != nil {
-		return 0, closeErr
+		return 0, fmt.Errorf("failed to close pending domain rows: %w", closeErr)
 	}
 
 	for _, id := range ids {

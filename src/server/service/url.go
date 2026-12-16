@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/webappsgo/caslink/src/geoip"
 	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/store"
+	"github.com/webappsgo/caslink/src/server/validate"
 )
 
 // URLService handles URL shortening operations
@@ -143,7 +145,7 @@ func (s *URLService) CreateURL(ctx context.Context, req *model.CreateURLRequest)
 	          mobile_url, desktop_url, tablet_url)
 	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	result, err := s.store.ServerDB.ExecContext(ctx, query,
+	result, err := s.store.UsersDB.ExecContext(ctx, query,
 		shortCode, req.LongURL, req.Title, req.Description, nil, isCustom, passwordHash, expiresAt,
 		opts.visibility, opts.tags, opts.utmSource, opts.utmMedium, opts.utmCampaign, opts.utmTerm, opts.utmContent,
 		opts.geoMode, opts.geoCountries, opts.mobileURL, opts.desktopURL, opts.tabletURL)
@@ -294,7 +296,7 @@ func (s *URLService) UpdateURL(ctx context.Context, shortCode string, req *model
 	          visibility = ?, tags = ?, utm_source = ?, utm_medium = ?, utm_campaign = ?, utm_term = ?, utm_content = ?,
 	          geo_mode = ?, geo_countries = ?, mobile_url = ?, desktop_url = ?, tablet_url = ?, updated_at = CURRENT_TIMESTAMP
 	          WHERE short_code = ?`
-	if _, err := s.store.ServerDB.ExecContext(ctx, query,
+	if _, err := s.store.UsersDB.ExecContext(ctx, query,
 		longURL, title, description, passwordHash, expiresAt,
 		visibility, tagsCSV, utmSource, utmMedium, utmCampaign, utmTerm, utmContent,
 		geoMode, geoCountriesCSV, mobileURL, desktopURL, tabletURL, shortCode); err != nil {
@@ -312,18 +314,42 @@ func (s *URLService) UpdateURL(ctx context.Context, shortCode string, req *model
 // (`DELETE /api/{api_version}/links/{code}`). Returns model.ErrURLNotFound
 // if the code does not exist.
 func (s *URLService) DeleteURL(ctx context.Context, shortCode string) error {
-	result, err := s.store.ServerDB.ExecContext(ctx, `DELETE FROM urls WHERE short_code = ?`, shortCode)
-	if err != nil {
-		return fmt.Errorf("failed to delete URL: %w", err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to confirm delete: %w", err)
-	}
-	if rows == 0 {
-		return model.ErrURLNotFound
-	}
-	return nil
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var currentID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM urls WHERE short_code = ?`, shortCode).Scan(&currentID); err != nil {
+			if err == sql.ErrNoRows {
+				return model.ErrURLNotFound
+			}
+			return fmt.Errorf("failed to locate URL before delete: %w", err)
+		}
+		var announcementID string
+		publicationErr := tx.QueryRowContext(ctx, `SELECT announcement_id FROM federation_publications WHERE url_id=? AND tombstone=0`, currentID).Scan(&announcementID)
+		if publicationErr != nil && publicationErr != sql.ErrNoRows && !isMissingFederationSchema(publicationErr) {
+			return fmt.Errorf("failed to inspect federation publication: %w", publicationErr)
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM urls WHERE short_code = ? AND id = ?`, shortCode, currentID)
+		if err != nil {
+			return fmt.Errorf("failed to delete URL: %w", err)
+		}
+		rows, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to confirm delete: %w", err)
+		}
+		if rows == 0 {
+			return model.ErrURLNotFound
+		}
+		if announcementID != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO federation_tombstone_outbox(announcement_id,updated_at) VALUES(?,?)`, announcementID, time.Now().UTC()); err != nil {
+				return fmt.Errorf("failed to queue federation tombstone: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+func isMissingFederationSchema(err error) bool {
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "no such table") || strings.Contains(message, "does not exist") || strings.Contains(message, "invalid object name")
 }
 
 // GetURLByCode retrieves a URL by its short code
@@ -359,7 +385,7 @@ func (s *URLService) GetURLByCodeForOwner(ctx context.Context, shortCode, ownerT
 	}
 
 	query := `SELECT ` + urlSelectColumns + ` FROM urls WHERE short_code = ? AND ` + column + ` = ?`
-	u, err := scanURLRow(s.store.ServerDB.QueryRowContext(ctx, query, shortCode, ownerID))
+	u, err := scanURLRow(s.store.UsersDB.QueryRowContext(ctx, query, shortCode, ownerID))
 	if err == sql.ErrNoRows {
 		return nil, model.ErrURLNotFound
 	}
@@ -442,7 +468,7 @@ func scanURLRow(row rowScanner) (*model.URL, error) {
 func (s *URLService) getURLByCodeRaw(ctx context.Context, shortCode string) (*model.URL, error) {
 	query := `SELECT ` + urlSelectColumns + ` FROM urls WHERE short_code = ?`
 
-	u, err := scanURLRow(s.store.ServerDB.QueryRowContext(ctx, query, shortCode))
+	u, err := scanURLRow(s.store.UsersDB.QueryRowContext(ctx, query, shortCode))
 	if err == sql.ErrNoRows {
 		return nil, model.ErrURLNotFound
 	}
@@ -475,7 +501,7 @@ func (s *URLService) RecordClick(ctx context.Context, urlID int64, ipAddress, us
 	query := `INSERT INTO clicks (url_id, ip_hash, country, city, user_agent, referrer, device)
 	          VALUES (?, ?, ?, ?, ?, ?, ?)`
 
-	_, err := s.store.ServerDB.ExecContext(ctx, query, urlID, ipHash, country, city, userAgent, referrer, device)
+	_, err := s.store.UsersDB.ExecContext(ctx, query, urlID, ipHash, country, city, userAgent, referrer, device)
 	if err != nil {
 		return fmt.Errorf("failed to record click: %w", err)
 	}
@@ -497,6 +523,41 @@ func (s *URLService) LookupCountry(ipAddress string) string {
 		return ""
 	}
 	return s.geo.LookupCountry(ip)
+}
+
+// GeoIPContentAllowed applies a country, UNKNOWN, or TOR policy to an
+// immutable public content identifier.
+func (s *URLService) GeoIPContentAllowed(ipAddress, contentID string, tor bool) bool {
+	if s == nil || s.geo == nil {
+		return true
+	}
+	location := "UNKNOWN"
+	if tor {
+		location = "TOR"
+	} else if country := s.LookupCountry(ipAddress); country != "" {
+		location = country
+	}
+	return s.geo.ContentAllowed(location, contentID)
+}
+
+// LookupLocation returns a country or city/country label for a public client IP.
+// It returns an empty string when GeoIP is unavailable or the address is local.
+func (s *URLService) LookupLocation(ipAddress string) string {
+	if s.geo == nil || !s.geo.Enabled() {
+		return ""
+	}
+	ip := net.ParseIP(ipAddress)
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return ""
+	}
+	result := s.geo.LookupCity(ip)
+	if result.City == "" {
+		return result.CountryCode
+	}
+	if result.CountryCode == "" {
+		return result.City
+	}
+	return result.City + ", " + result.CountryCode
 }
 
 // CreateURLForUser creates a shortened URL owned by the given userID.
@@ -529,6 +590,14 @@ func (s *URLService) CreateURLForUser(ctx context.Context, userID int64, req *mo
 		}
 		shortCode = code
 	}
+	var passwordHash *string
+	if req.Password != "" {
+		hash, err := hashPasswordArgon2id(req.Password)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash URL password: %w", err)
+		}
+		passwordHash = &hash
+	}
 
 	var expiresAt *time.Time
 	if req.ExpiresAt != nil {
@@ -542,13 +611,13 @@ func (s *URLService) CreateURLForUser(ctx context.Context, userID int64, req *mo
 		return nil, err
 	}
 
-	query := `INSERT INTO urls (short_code, long_url, title, description, user_id, custom_code, expires_at,
+	query := `INSERT INTO urls (short_code, long_url, title, description, user_id, custom_code, password_hash, expires_at,
 	          visibility, tags, utm_source, utm_medium, utm_campaign, utm_term, utm_content, geo_mode, geo_countries,
 	          mobile_url, desktop_url, tablet_url)
-	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	result, err := s.store.ServerDB.ExecContext(ctx, query,
-		shortCode, req.LongURL, req.Title, req.Description, userID, isCustom, expiresAt,
+	result, err := s.store.UsersDB.ExecContext(ctx, query,
+		shortCode, req.LongURL, req.Title, req.Description, userID, isCustom, passwordHash, expiresAt,
 		opts.visibility, opts.tags, opts.utmSource, opts.utmMedium, opts.utmCampaign, opts.utmTerm, opts.utmContent,
 		opts.geoMode, opts.geoCountries, opts.mobileURL, opts.desktopURL, opts.tabletURL)
 	if err != nil {
@@ -561,15 +630,16 @@ func (s *URLService) CreateURLForUser(ctx context.Context, userID int64, req *mo
 	}
 
 	urlRecord := &model.URL{
-		ID:         id,
-		ShortCode:  shortCode,
-		LongURL:    req.LongURL,
-		Title:      req.Title,
-		UserID:     &userID,
-		CustomCode: isCustom,
-		ExpiresAt:  expiresAt,
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
+		ID:           id,
+		ShortCode:    shortCode,
+		LongURL:      req.LongURL,
+		Title:        req.Title,
+		UserID:       &userID,
+		CustomCode:   isCustom,
+		PasswordHash: passwordHash,
+		ExpiresAt:    expiresAt,
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
 	}
 	opts.applyTo(urlRecord)
 	return urlRecord, nil
@@ -607,6 +677,14 @@ func (s *URLService) CreateURLForOrg(ctx context.Context, orgID int64, req *mode
 		}
 		shortCode = code
 	}
+	var passwordHash *string
+	if req.Password != "" {
+		hash, err := hashPasswordArgon2id(req.Password)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash URL password: %w", err)
+		}
+		passwordHash = &hash
+	}
 
 	var expiresAt *time.Time
 	if req.ExpiresAt != nil {
@@ -620,13 +698,13 @@ func (s *URLService) CreateURLForOrg(ctx context.Context, orgID int64, req *mode
 		return nil, err
 	}
 
-	query := `INSERT INTO urls (short_code, long_url, title, description, org_id, custom_code, expires_at,
+	query := `INSERT INTO urls (short_code, long_url, title, description, org_id, custom_code, password_hash, expires_at,
 	          visibility, tags, utm_source, utm_medium, utm_campaign, utm_term, utm_content, geo_mode, geo_countries,
 	          mobile_url, desktop_url, tablet_url)
-	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	result, err := s.store.ServerDB.ExecContext(ctx, query,
-		shortCode, req.LongURL, req.Title, req.Description, orgID, isCustom, expiresAt,
+	result, err := s.store.UsersDB.ExecContext(ctx, query,
+		shortCode, req.LongURL, req.Title, req.Description, orgID, isCustom, passwordHash, expiresAt,
 		opts.visibility, opts.tags, opts.utmSource, opts.utmMedium, opts.utmCampaign, opts.utmTerm, opts.utmContent,
 		opts.geoMode, opts.geoCountries, opts.mobileURL, opts.desktopURL, opts.tabletURL)
 	if err != nil {
@@ -639,15 +717,16 @@ func (s *URLService) CreateURLForOrg(ctx context.Context, orgID int64, req *mode
 	}
 
 	urlRecord := &model.URL{
-		ID:         id,
-		ShortCode:  shortCode,
-		LongURL:    req.LongURL,
-		Title:      req.Title,
-		OrgID:      &orgID,
-		CustomCode: isCustom,
-		ExpiresAt:  expiresAt,
-		CreatedAt:  time.Now(),
-		UpdatedAt:  time.Now(),
+		ID:           id,
+		ShortCode:    shortCode,
+		LongURL:      req.LongURL,
+		Title:        req.Title,
+		OrgID:        &orgID,
+		CustomCode:   isCustom,
+		PasswordHash: passwordHash,
+		ExpiresAt:    expiresAt,
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
 	}
 	opts.applyTo(urlRecord)
 	return urlRecord, nil
@@ -669,28 +748,32 @@ func (s *URLService) ListByUserPage(ctx context.Context, userID int64, limit, of
 	}
 	query := `SELECT ` + urlSelectColumns + ` FROM urls WHERE user_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`
 
-	rows, err := s.store.ServerDB.QueryContext(ctx, query, userID, limit, offset)
+	rows, err := s.store.UsersDB.QueryContext(ctx, query, userID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list URLs: %w", err)
 	}
-	defer rows.Close()
-
 	var urls []*model.URL
 	for rows.Next() {
 		u, err := scanURLRow(rows)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan URL row: %w", err)
+			return nil, fmt.Errorf("failed to scan URL row: %w", errors.Join(err, rows.Close()))
 		}
 		urls = append(urls, u)
 	}
-	return urls, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close user URL rows: %w", err)
+	}
+	return urls, nil
 }
 
 // CountByUser returns the total number of URLs owned by a user, for
 // pagination totals on GET /api/v1/urls.
 func (s *URLService) CountByUser(ctx context.Context, userID int64) (int, error) {
 	var n int
-	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE user_id = ?`, userID).Scan(&n)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE user_id = ?`, userID).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count URLs: %w", err)
 	}
@@ -708,28 +791,32 @@ func (s *URLService) ListByOrgPage(ctx context.Context, orgID int64, limit, offs
 	}
 	query := `SELECT ` + urlSelectColumns + ` FROM urls WHERE org_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`
 
-	rows, err := s.store.ServerDB.QueryContext(ctx, query, orgID, limit, offset)
+	rows, err := s.store.UsersDB.QueryContext(ctx, query, orgID, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list URLs: %w", err)
 	}
-	defer rows.Close()
-
 	var urls []*model.URL
 	for rows.Next() {
 		u, err := scanURLRow(rows)
 		if err != nil {
-			return nil, fmt.Errorf("failed to scan URL row: %w", err)
+			return nil, fmt.Errorf("failed to scan URL row: %w", errors.Join(err, rows.Close()))
 		}
 		urls = append(urls, u)
 	}
-	return urls, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close organization URL rows: %w", err)
+	}
+	return urls, nil
 }
 
 // CountByOrg returns the total number of URLs owned by an org, for
 // pagination totals on org-scoped list endpoints.
 func (s *URLService) CountByOrg(ctx context.Context, orgID int64) (int, error) {
 	var n int
-	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE org_id = ?`, orgID).Scan(&n)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE org_id = ?`, orgID).Scan(&n)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count URLs: %w", err)
 	}
@@ -742,23 +829,14 @@ func (s *URLService) validateCustomCode(code string) error {
 	if len(code) < 3 || len(code) > 50 {
 		return model.ErrInvalidCustomCode
 	}
-
-	// Check for reserved words (per SPEC PART 36)
-	reservedWords := []string{
-		"api", "admin", "www", "app", "help", "about", "setup",
-		"login", "register", "dashboard", "health", "version",
+	if err := validate.ValidateReservedName(code); err != nil {
+		// Match the existing-code response so the route does not disclose the
+		// reserved-name inventory.
+		return model.ErrCodeAlreadyExists
 	}
-
-	codeLower := strings.ToLower(code)
-	for _, reserved := range reservedWords {
-		if codeLower == reserved {
-			return model.ErrReservedWord
-		}
-	}
-
-	// Check allowed characters (alphanumeric only)
+	// Check allowed characters (alphanumeric only).
 	for _, ch := range code {
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') {
 			return model.ErrInvalidCustomCode
 		}
 	}
@@ -770,7 +848,7 @@ func (s *URLService) validateCustomCode(code string) error {
 func (s *URLService) codeExists(ctx context.Context, code string) (bool, error) {
 	var exists bool
 	query := `SELECT EXISTS(SELECT 1 FROM urls WHERE short_code = ?)`
-	err := s.store.ServerDB.QueryRowContext(ctx, query, code).Scan(&exists)
+	err := s.store.UsersDB.QueryRowContext(ctx, query, code).Scan(&exists)
 	return exists, err
 }
 
@@ -987,8 +1065,7 @@ func derefStr(s *string) string {
 }
 
 // DetectDeviceType classifies a User-Agent string as "mobile", "tablet", or
-// "desktop" using simple substring heuristics (no external UA-parsing
-// dependency is vendored — see TODO.AI.md). Used both for per-link device
+// "desktop" using stable device-family markers. Used for per-link device
 // targeting (RedirectURL) and to populate clicks.device for analytics.
 func DetectDeviceType(userAgent string) string {
 	ua := strings.ToLower(userAgent)

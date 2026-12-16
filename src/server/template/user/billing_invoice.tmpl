@@ -1,0 +1,12 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/billing"}}">{{t .Lang "billing.page_title"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{tf .Lang "billing.invoice_page_title" "number" .Invoice.Number}}</h1><p>{{tf .Lang "billing.invoice_issued_state" "date" .Invoice.IssuedAt "state" .Invoice.State}}</p></header>
+  <section class="section-card" aria-labelledby="invoice-items-title">
+    <h2 id="invoice-items-title">{{t .Lang "billing.invoice_items"}}</h2>
+    <div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">{{t .Lang "billing.description"}}</th><th scope="col">{{t .Lang "billing.quantity"}}</th><th scope="col">{{t .Lang "billing.unit_minor_units"}}</th><th scope="col">{{t .Lang "billing.tax_rate_bps"}}</th></tr></thead><tbody>{{range .Invoice.Items}}<tr><th scope="row">{{.Description}}</th><td>{{.Quantity}}</td><td>{{.UnitMinor}}</td><td>{{.TaxRateBPS}}</td></tr>{{end}}</tbody></table></div>
+    <dl class="info-list"><dt>{{t .Lang "billing.subtotal"}}</dt><dd>{{.Invoice.SubtotalMinor}} {{.Invoice.Currency}}</dd><dt>{{t .Lang "billing.tax"}}</dt><dd>{{.Invoice.TaxMinor}} {{.Invoice.Currency}}</dd><dt>{{t .Lang "billing.total"}}</dt><dd>{{.Invoice.TotalMinor}} {{.Invoice.Currency}}</dd><dt>{{t .Lang "billing.paid"}}</dt><dd>{{.Invoice.PaidMinor}} {{.Invoice.Currency}}</dd><dt>{{t .Lang "billing.due"}}</dt><dd>{{.Invoice.DueAt}}</dd></dl>
+    <p><a href="{{path "/users/billing/invoices/" .Invoice.ID "/export?format=pdf"}}">{{t .Lang "billing.download_pdf"}}</a> · <a href="{{path "/users/billing/invoices/" .Invoice.ID "/export?format=csv"}}">{{t .Lang "billing.download_csv"}}</a></p>
+  </section>
+</div>
+{{end}}

@@ -1,25 +1,63 @@
-name: caslink-test
+name: caslink
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "1"
 
 services:
   caslink:
-    image: ghcr.io/webappsgo/caslink:latest
-    container_name: caslink-test
+    image: ghcr.io/webappsgo/caslink:devel
+    container_name: caslink-app
+    hostname: caslink
     restart: "no"
+    pull_policy: always
+    logging: *default-logging
     environment:
-      - MODE=development
-      - DEBUG=true
-      - TZ=America/New_York
+      DEBUG: true
+      MODE: development
+      PORT: ${CASLINK_CONTAINER_PORTS:-80}
+      TZ: ${TZ:-America/New_York}
+      CACHE_URL: valkey://caslink-cache:6379
     ports:
-      - "64581:80"
+      - "172.17.0.1:64581:80"
+      - "172.17.0.1:64444:443"
     volumes:
-      # TEMP DIR WORKFLOW: ./rootfs/ resolves to $TEMP_DIR/rootfs/
+      # TEMP DIR WORKFLOW: ./volumes/ resolves to $TEMP_DIR/volumes/
       # NEVER run from project directory - always use temp dir workflow
-      - ./rootfs/config:/config
-      - ./rootfs/data:/data
+      - ./volumes/config:/config:z
+      - ./volumes/data:/data:z
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/caslink", "--status"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    depends_on:
+      caslink-cache:
+        condition: service_healthy
     networks:
-      - caslink-test
+      - caslink
+
+  caslink-cache:
+    image: valkey/valkey:alpine
+    container_name: caslink-cache
+    restart: "no"
+    logging: *default-logging
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks:
+      - caslink
 
 networks:
-  caslink-test:
-    name: caslink-test
+  caslink:
+    driver: bridge
+    name: caslink
     external: false

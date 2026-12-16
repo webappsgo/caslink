@@ -1,0 +1,44 @@
+{{define "content"}}
+<div class="container container-md">
+  {{if ne .Kind "list"}}<nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .DomainBasePath}}">← {{t .Lang "users.domains.title"}}</a></nav>{{end}}
+  <header class="page-header"><h1 class="page-title">{{.Title}}</h1></header>
+  {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
+  {{if eq .Kind "list"}}
+    <p><a class="btn btn-primary" href="{{path .DomainBasePath "/add"}}">{{t .Lang "users.domains.add"}}</a></p>
+    {{if .Domains}}
+    <div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">{{t .Lang "users.domains.domain"}}</th><th scope="col">{{t .Lang "users.domains.verification"}}</th><th scope="col">{{t .Lang "users.domains.ssl"}}</th><th scope="col">{{t .Lang "users.domains.status"}}</th></tr></thead><tbody>
+      {{range .Domains}}<tr><td><a href="{{path $.DomainBasePath "/" .Domain}}">{{.Domain}}</a></td><td>{{t $.Lang (printf "users.domains.verification_%s" .VerificationStatus)}}</td><td>{{t $.Lang (printf "users.domains.ssl_%s" .SSLStatus)}}</td><td>{{t $.Lang (printf "users.domains.state_%s" .Status)}}</td></tr>{{end}}
+    </tbody></table></div>
+    {{else}}<section class="section-card" aria-labelledby="domains-empty-title"><h2 id="domains-empty-title">{{t .Lang "users.domains.empty"}}</h2></section>{{end}}
+  {{else if eq .Kind "add"}}
+    <section class="section-card" aria-labelledby="domain-add-title"><h2 id="domain-add-title">{{t .Lang "users.domains.add_title"}}</h2><form method="POST" action="{{path .DomainBasePath "/add"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group"><label for="domain">{{t .Lang "users.domains.domain_name"}}</label><input class="input" id="domain" name="domain" type="text" autocomplete="url" required maxlength="253" placeholder="{{t .Lang "users.domains.placeholder"}}"></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "users.domains.add"}}</button>
+    </form></section>
+  {{else if eq .Kind "detail"}}
+    <section class="section-card" aria-labelledby="domain-details-title"><h2 id="domain-details-title">{{.Domain.Domain}}</h2><p>{{t .Lang "users.domains.verification"}}: {{t .Lang (printf "users.domains.verification_%s" .Domain.VerificationStatus)}}</p><p>{{t .Lang "users.domains.ssl"}}: {{t .Lang (printf "users.domains.ssl_%s" .Domain.SSLStatus)}}</p><p>{{t .Lang "users.domains.status"}}: {{t .Lang (printf "users.domains.state_%s" .Domain.Status)}}</p>
+      <p><a class="btn btn-secondary" href="{{path .DomainBasePath "/" .Domain.Domain "/dns"}}">{{t .Lang "users.domains.dns"}}</a> <a class="btn btn-secondary" href="{{path .DomainBasePath "/" .Domain.Domain "/ssl"}}">{{t .Lang "users.domains.ssl_settings"}}</a> <a class="btn btn-danger" href="{{path .DomainBasePath "/" .Domain.Domain "/delete"}}">{{t .Lang "users.domains.delete"}}</a></p>
+      {{if ne .Domain.VerificationStatus "verified"}}<p><a class="btn btn-primary" href="{{path .DomainBasePath "/" .Domain.Domain "/verify"}}">{{t .Lang "users.domains.verify"}}</a></p>{{end}}
+    </section>
+    <section class="section-card" aria-labelledby="domain-ownership-title"><h2 id="domain-ownership-title">{{t .Lang "users.domains.ownership_record"}}</h2><p>{{t .Lang "users.domains.publish_before_verify"}}</p><dl class="info-list"><dt>{{t .Lang "users.domains.type"}}</dt><dd>{{.DNS.Verification.Type}}</dd><dt>{{t .Lang "users.domains.name"}}</dt><dd class="break-anywhere">{{.DNS.Verification.Name}}</dd><dt>{{t .Lang "users.domains.value"}}</dt><dd class="break-anywhere">{{.DNS.Verification.Value}}</dd></dl></section>
+  {{else if eq .Kind "dns"}}
+    <section class="section-card" aria-labelledby="domain-verification-title"><h2 id="domain-verification-title">{{t .Lang "users.domains.ownership_verification"}}</h2><p>{{t .Lang "users.domains.publish_to_prove"}} {{.Domain.Domain}}.</p><dl class="info-list"><dt>{{t .Lang "users.domains.type"}}</dt><dd>{{.DNS.Verification.Type}}</dd><dt>{{t .Lang "users.domains.name"}}</dt><dd class="break-anywhere">{{.DNS.Verification.Name}}</dd><dt>{{t .Lang "users.domains.value"}}</dt><dd class="break-anywhere">{{.DNS.Verification.Value}}</dd></dl><p>{{t .Lang "users.domains.routing_instructions"}}</p>{{range .DNS.Routing.TargetIPs}}<p class="break-anywhere">{{.}}</p>{{end}}</section>
+  {{else if eq .Kind "ssl"}}
+    {{if .Updated}}<div class="alert alert-success" role="status">{{t .Lang "users.domains.ssl_updated"}}</div>{{end}}
+    <section class="section-card" aria-labelledby="domain-ssl-status-title"><h2 id="domain-ssl-status-title">{{t .Lang "users.domains.ssl_status_for"}} {{.Domain.Domain}}</h2><p>{{t .Lang "users.domains.status"}}: {{t .Lang (printf "users.domains.ssl_%s" .SSL.Status)}}</p><p>{{t .Lang "users.domains.challenge"}}: {{.SSL.ChallengeType}}</p><p>{{t .Lang "users.domains.automatic_management"}}: {{if .SSL.AutoManaged}}{{t .Lang "users.domains.yes"}}{{else}}{{t .Lang "users.domains.no"}}{{end}}</p>{{if .Domain.SSLProvider}}<p>{{t .Lang "users.domains.ssl_provider"}}: {{.Domain.SSLProvider}}</p>{{end}}{{if .SSL.ExpiresAt}}<p>{{t .Lang "users.domains.expires"}}: {{.SSL.ExpiresAt}}</p>{{end}}</section>
+    <section class="section-card" aria-labelledby="domain-ssl-configure-title"><h2 id="domain-ssl-configure-title">{{t .Lang "users.domains.ssl_configure"}}</h2><p>{{t .Lang "users.domains.ssl_automatic_message"}}</p><p>{{t .Lang "users.domains.ssl_dns_message"}}</p>
+      <form method="POST" action="{{path .DomainBasePath "/" .Domain.Domain "/ssl"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="challenge" value="dns-01">
+        <div class="form-group"><label for="provider">{{t .Lang "users.domains.ssl_provider"}}</label><select class="input" id="provider" name="provider" required><option value="">{{t .Lang "users.domains.select_provider"}}</option>{{range .Providers}}<option value="{{.}}">{{.}}</option>{{end}}</select></div>
+        <div class="form-group"><label for="credentials">{{t .Lang "users.domains.ssl_credentials"}}</label><textarea class="input" id="credentials" name="credentials" rows="5" autocomplete="off" aria-describedby="credentials-help" required></textarea><p id="credentials-help">{{t .Lang "users.domains.ssl_credentials_help"}}</p></div>
+        <button class="btn btn-primary" type="submit" name="action" value="configure">{{t .Lang "users.domains.ssl_configure"}}</button>
+      </form>
+      <form method="POST" action="{{path .DomainBasePath "/" .Domain.Domain "/ssl/renew"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-secondary" type="submit" name="action" value="renew">{{t .Lang "users.domains.ssl_renew"}}</button></form>
+    </section>
+  {{else if eq .Kind "delete"}}
+    <section class="section-card" aria-labelledby="domain-delete-title"><h2 id="domain-delete-title">{{t .Lang "users.domains.delete_title"}} {{.Domain.Domain}}</h2><p>{{t .Lang "users.domains.delete_explanation"}}</p><form method="POST" action="{{path .DomainBasePath "/" .Domain.Domain "/delete"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-danger" type="submit">{{t .Lang "users.domains.delete"}}</button></form></section>
+  {{else if eq .Kind "verify"}}
+    <section class="section-card" aria-labelledby="domain-verify-title"><h2 id="domain-verify-title">{{.Domain.Domain}}</h2><p>{{t .Lang "users.domains.publish_before_verify"}}</p><dl class="info-list"><dt>{{t .Lang "users.domains.name"}}</dt><dd class="break-anywhere">{{.DNS.Verification.Name}}</dd><dt>{{t .Lang "users.domains.value"}}</dt><dd class="break-anywhere">{{.DNS.Verification.Value}}</dd></dl><form method="POST" action="{{path .DomainBasePath "/" .Domain.Domain "/verify"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-primary" type="submit">{{t .Lang "users.domains.verify"}}</button></form></section>
+  {{end}}
+</div>
+{{end}}

@@ -2,9 +2,14 @@ package tor
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,7 +63,7 @@ func TestFindTorBinaryNotFound(t *testing.T) {
 		t.Skip("hardcoded candidate paths are OS-specific; this test targets unix defaults")
 	}
 
-	for _, c := range []string{"/usr/bin/tor", "/usr/local/bin/tor"} {
+	for _, c := range []string{"/usr/bin/tor", "/usr/local/bin/tor", "/usr/sbin/tor"} {
 		if _, err := os.Stat(c); err == nil {
 			t.Skipf("skipping: %s exists on this system, would make the test non-deterministic", c)
 		}
@@ -69,6 +74,15 @@ func TestFindTorBinaryNotFound(t *testing.T) {
 
 	if got := findTorBinary(""); got != "" {
 		t.Errorf("findTorBinary() = %q, want empty string", got)
+	}
+}
+
+func TestTorHealthStatusSnapshot(t *testing.T) {
+	tm := NewTorManager(context.Background(), 8080, &config.TorConfig{}, t.TempDir(), t.TempDir())
+	want := TorHealthStatus{Enabled: true, State: "starting", Status: "starting"}
+	tm.setHealth(want)
+	if got := tm.HealthStatus(); got != want {
+		t.Fatalf("HealthStatus() = %+v, want %+v", got, want)
 	}
 }
 
@@ -84,8 +98,8 @@ func TestEnsureTorDirsCreatesAllSubdirs(t *testing.T) {
 	}
 
 	for _, d := range []string{
-		configDir,
-		filepath.Join(dataDir, "tor", "data"),
+		filepath.Join(configDir, "tor"),
+		filepath.Join(dataDir, "tor"),
 		filepath.Join(dataDir, "tor", "site"),
 	} {
 		info, err := os.Stat(d)
@@ -94,6 +108,9 @@ func TestEnsureTorDirsCreatesAllSubdirs(t *testing.T) {
 		}
 		if !info.IsDir() {
 			t.Errorf("%s is not a directory", d)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
+			t.Errorf("%s permissions = %04o, want 0700", d, info.Mode().Perm())
 		}
 	}
 }
@@ -113,40 +130,8 @@ func TestEnsureTorDirsIdempotent(t *testing.T) {
 	}
 }
 
-// TestEnsureTorrcCreatesOnce verifies that ensureTorrc creates the file on
-// first call (created=true) and reports created=false without overwriting
-// the file on a subsequent call, even with different content.
-func TestEnsureTorrcCreatesOnce(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "torrc")
-
-	created, err := ensureTorrc(path, []byte("first\n"))
-	if err != nil {
-		t.Fatalf("ensureTorrc (first): %v", err)
-	}
-	if !created {
-		t.Errorf("ensureTorrc (first) created = false, want true")
-	}
-
-	created, err = ensureTorrc(path, []byte("second\n"))
-	if err != nil {
-		t.Fatalf("ensureTorrc (second): %v", err)
-	}
-	if created {
-		t.Errorf("ensureTorrc (second) created = true, want false")
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("reading torrc: %v", err)
-	}
-	if string(data) != "first\n" {
-		t.Errorf("torrc content = %q, want %q (should not be overwritten)", data, "first\n")
-	}
-}
-
 // TestUpdateTorrcAlwaysOverwrites verifies updateTorrc unconditionally
-// replaces existing content — the counterpart to ensureTorrc's create-once
-// behavior, used when config has changed between restarts.
+// replaces existing content because each Tor start must regenerate its config.
 func TestUpdateTorrcAlwaysOverwrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "torrc")
 
@@ -164,6 +149,15 @@ func TestUpdateTorrcAlwaysOverwrites(t *testing.T) {
 	}
 	if string(data) != "new\n" {
 		t.Errorf("torrc content = %q, want %q", data, "new\n")
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat torrc: %v", err)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("torrc permissions = %04o, want 0600", info.Mode().Perm())
+		}
 	}
 }
 
@@ -185,12 +179,19 @@ func TestGetTorConfig(t *testing.T) {
 			},
 			want: []string{
 				"SocksPort 0\n",
+				"PidFile /data/tor/tor.pid\n",
 				"ControlPort 127.0.0.1:auto\n",
+				"ControlPortWriteToFile /data/tor/control_port\n",
+				"Log notice file /logs/tor.log\n",
+				"HiddenServicePort 80 127.0.0.1:45678\n",
+				"HiddenServiceExportCircuitID haproxy\n",
 				"SafeLogging 1\n",
 				"ExitRelay 0\n",
 				"ExitPolicy reject *:*\n",
+				"PublishServerDescriptor 0\n",
 				"ORPort 0\n",
 				"DirPort 0\n",
+				"SocksPolicy accept 127.0.0.1\n",
 			},
 			mustNot: []string{"SocksPort auto", "BandwidthRate", "AccountingStart"},
 		},
@@ -204,7 +205,7 @@ func TestGetTorConfig(t *testing.T) {
 				MaxMonthlyBandwidth: "100 GB",
 			},
 			want: []string{
-				"SocksPort auto\n",
+				"SocksPort 127.0.0.1:auto\n",
 				"SafeLogging 0\n",
 				"BandwidthRate 1 MB\n",
 				"BandwidthBurst 2 MB\n",
@@ -233,7 +234,7 @@ func TestGetTorConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := getTorConfig(tt.cfg)
+			got := getTorConfig(tt.cfg, "/data/tor/site", "/data/tor", "/logs", 45678, 1234)
 			for _, w := range tt.want {
 				if !strings.Contains(got, w) {
 					t.Errorf("getTorConfig() missing %q\nfull output:\n%s", w, got)
@@ -253,11 +254,23 @@ func TestGetTorConfig(t *testing.T) {
 // become an exit relay, regardless of any other config combination.
 func TestGetTorConfigNeverExitRelay(t *testing.T) {
 	cfg := &config.TorConfig{UseNetwork: true, MaxMonthlyBandwidth: "unlimited"}
-	got := getTorConfig(cfg)
+	got := getTorConfig(cfg, "/data/tor/site", "/data/tor", "/logs", 45678, 1234)
 	for _, want := range []string{"ExitRelay 0\n", "ExitPolicy reject *:*\n", "ORPort 0\n", "DirPort 0\n"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("getTorConfig() missing mandatory non-exit-relay directive %q", want)
 		}
+	}
+}
+
+func TestTorrcPathValueQuotesWhitespaceAndWindowsSeparators(t *testing.T) {
+	for _, path := range []string{`C:\Program Files\webappsgo\caslink`, "/var/lib/web apps/caslink"} {
+		got := torrcPathValue(path)
+		if !strings.HasPrefix(got, `"`) || !strings.HasSuffix(got, `"`) {
+			t.Errorf("torrcPathValue(%q) = %q, want a quoted value", path, got)
+		}
+	}
+	if got := torrcPathValue("/var/lib/webappsgo/caslink"); got != "/var/lib/webappsgo/caslink" {
+		t.Errorf("torrcPathValue(simple path) = %q, want unquoted path", got)
 	}
 }
 
@@ -273,7 +286,7 @@ func TestParseDuration(t *testing.T) {
 		{"valid minutes", "3m", time.Second, 3 * time.Minute},
 		{"empty string uses fallback", "", 90 * time.Second, 90 * time.Second},
 		{"unparseable uses fallback", "not-a-duration", 30 * time.Second, 30 * time.Second},
-		{"negative sign valid", "-5s", time.Minute, -5 * time.Second},
+		{"negative duration uses fallback", "-5s", time.Minute, time.Minute},
 	}
 
 	for _, tt := range tests {
@@ -282,6 +295,44 @@ func TestParseDuration(t *testing.T) {
 				t.Errorf("parseDuration(%q, %v) = %v, want %v", tt.in, tt.fallback, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCircuitIDUsesLow32BitsOfIPv6Source(t *testing.T) {
+	got := CircuitID("[fd12:3456:789a:bcde:1122:3344:5566:7788]:1234")
+	if got != "1432778632" {
+		t.Fatalf("CircuitID() = %q, want %q", got, "1432778632")
+	}
+	if got := CircuitID("127.0.0.1:1234"); got != "" {
+		t.Fatalf("CircuitID(IPv4) = %q, want empty", got)
+	}
+}
+
+func TestIsTorAuthenticationFailure(t *testing.T) {
+	if !isTorAuthenticationFailure(errors.New("515 Authentication failed: cookie rejected")) {
+		t.Fatal("authentication response should trigger the one-time cookie recovery")
+	}
+	if isTorAuthenticationFailure(errors.New("connection refused")) {
+		t.Fatal("unrelated control error should not trigger cookie recovery")
+	}
+	if isTorAuthenticationFailure(nil) {
+		t.Fatal("nil error should not trigger cookie recovery")
+	}
+}
+
+func TestIsTorDataDirectoryLockError(t *testing.T) {
+	for _, test := range []struct {
+		message string
+		want    bool
+	}{
+		{message: "Tor failed: DataDirectory lock is held", want: true},
+		{message: "Tor failed: data directory is already running", want: true},
+		{message: "Tor failed: control authentication failed", want: false},
+		{message: "Tor failed: cannot resolve relay", want: false},
+	} {
+		if got := isTorDataDirectoryLockError(errors.New(test.message)); got != test.want {
+			t.Errorf("isTorDataDirectoryLockError(%q) = %t, want %t", test.message, got, test.want)
+		}
 	}
 }
 
@@ -323,11 +374,9 @@ func TestTorManagerZeroValueBehaviorWithoutStart(t *testing.T) {
 	}
 }
 
-// TestRegenerateAddressMissingKeyFileIsNotAnError verifies that removing a
-// key file that was never created (fresh install, tor never started) does
-// not surface an error from RegenerateAddress's os.Remove call, since
-// os.IsNotExist is explicitly tolerated.
-func TestRegenerateAddressMissingKeyFileIsNotAnError(t *testing.T) {
+// TestRegenerateAddressWithoutTorReportsUnavailable verifies that a missing
+// key file is tolerated, while an address cannot be regenerated without Tor.
+func TestRegenerateAddressWithoutTorReportsUnavailable(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -340,11 +389,209 @@ func TestRegenerateAddressMissingKeyFileIsNotAnError(t *testing.T) {
 	cfg := &config.TorConfig{Binary: filepath.Join(t.TempDir(), "no-such-tor")}
 	tm := NewTorManager(ctx, 8080, cfg, t.TempDir(), dataDir)
 
-	// Start() is never called directly; RegenerateAddress calls Restart(),
-	// whose Start() no-ops because no tor binary can be found. That's exactly
-	// the path this test exercises: key removal succeeds (file absent) and
-	// Restart's Start() no-ops cleanly.
-	if _, err := tm.RegenerateAddress(); err != nil {
-		t.Errorf("RegenerateAddress() with no prior key file returned error: %v", err)
+	// The missing key is harmless. The operation then reports that Tor is
+	// unavailable instead of claiming a new address was generated.
+	if _, err := tm.RegenerateAddress(); err == nil || !strings.Contains(err.Error(), "tor binary is not available") {
+		t.Errorf("RegenerateAddress() without Tor error = %v, want unavailable error", err)
+	}
+}
+
+func TestTorManagerConfigLifecycleAndStatus(t *testing.T) {
+	configDir, dataDir := t.TempDir(), t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	tm := NewTorManager(context.Background(), 8080, &config.TorConfig{Binary: filepath.Join(t.TempDir(), "missing")}, configDir, dataDir)
+	if tm.HealthStatus().Status != "disabled" {
+		t.Fatalf("initial status = %+v", tm.HealthStatus())
+	}
+	if err := tm.Start(); err != nil {
+		t.Fatalf("Start without Tor binary: %v", err)
+	}
+	if status := tm.AdminStatus(); status.Enabled || status.Status != "disabled" {
+		t.Fatalf("missing Tor status = %+v", status)
+	}
+	if err := tm.Restart(); err != nil {
+		t.Fatalf("Restart without Tor binary: %v", err)
+	}
+	updated := &config.TorConfig{UseNetwork: true, Binary: filepath.Join(t.TempDir(), "other-missing")}
+	if err := tm.UpdateConfig(updated); err != nil {
+		t.Fatalf("UpdateConfig without Tor binary: %v", err)
+	}
+	updated.UseNetwork = false
+	if !tm.cfg.UseNetwork {
+		t.Fatal("UpdateConfig retained the caller's mutable config pointer")
+	}
+	if err := tm.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestTorConfigurationHelpers(t *testing.T) {
+	if got := cloneTorConfig(nil); got == nil {
+		t.Fatal("cloneTorConfig(nil) returned nil")
+	}
+	original := &config.TorConfig{UseNetwork: true, MaxCircuits: 9}
+	cloned := cloneTorConfig(original)
+	cloned.UseNetwork = false
+	if !original.UseNetwork {
+		t.Fatal("cloneTorConfig returned the original pointer")
+	}
+	if boolInt(true) != 1 || boolInt(false) != 0 {
+		t.Fatal("boolInt returned an invalid integer")
+	}
+	for _, tc := range []struct{ value, fallback, min, max, want int }{
+		{5, 3, 1, 9, 5}, {0, 3, 1, 9, 3}, {-4, 3, 1, 9, 3}, {20, 3, 1, 9, 3},
+	} {
+		if got := clampInt(tc.value, tc.fallback, tc.min, tc.max); got != tc.want {
+			t.Errorf("clampInt(%d) = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		value, fallback string
+		want            int
+	}{{"20s", "5", 20}, {"1m", "5", 60}, {"bad", "7", 7}} {
+		if got := durationSeconds(tc.value, mustAtoi(t, tc.fallback)); got != tc.want {
+			t.Errorf("durationSeconds(%q) = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+	buffer := &lockedBuffer{}
+	if n, err := buffer.Write([]byte("one\ntwo\nthree")); err != nil || n != len("one\ntwo\nthree") {
+		t.Fatalf("lockedBuffer.Write() = %d, %v", n, err)
+	}
+	if got := buffer.tail(); got != "one | two | three" {
+		t.Fatalf("lockedBuffer.tail() = %q", got)
+	}
+	long := make([]string, 12)
+	for i := range long {
+		long[i] = fmt.Sprintf("line-%d", i)
+	}
+	buffer = &lockedBuffer{}
+	_, _ = buffer.Write([]byte(strings.Join(long, "\n")))
+	if got := buffer.tail(); strings.Contains(got, "line-0") || !strings.Contains(got, "line-11") {
+		t.Fatalf("lockedBuffer.tail() did not retain the last ten lines: %q", got)
+	}
+}
+
+func mustAtoi(t *testing.T, value string) int {
+	t.Helper()
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestTorPrivateFilesAndWaitHelpers(t *testing.T) {
+	dir := t.TempDir()
+	if err := ensurePrivatePath(filepath.Join(dir, "missing"), 0600); err == nil {
+		t.Fatal("ensurePrivatePath accepted a missing file")
+	}
+	if err := ensurePrivatePath(dir, 0700); err != nil {
+		t.Fatalf("ensurePrivatePath on private directory: %v", err)
+	}
+	file := filepath.Join(dir, "tor.pid")
+	if err := os.WriteFile(file, []byte("123\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivatePath(file, 0600); err != nil {
+		t.Fatalf("ensurePrivatePath on file: %v", err)
+	}
+	if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("private file mode = %v, %v", info, err)
+	}
+	if err := updateTorrc(filepath.Join(dir, "tor", "torrc"), []byte("SocksPort 0\n")); err != nil {
+		t.Fatalf("updateTorrc creates parent directory: %v", err)
+	}
+
+	hostname := filepath.Join(dir, "hostname")
+	wantHostname := strings.Repeat("a", 56) + ".onion"
+	if err := os.WriteFile(hostname, []byte(wantHostname+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := waitHostname(context.Background(), hostname)
+	if err != nil || got != wantHostname {
+		t.Fatalf("waitHostname() = %q, %v", got, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := waitHostname(ctx, filepath.Join(dir, "not-ready")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitHostname canceled error = %v", err)
+	}
+	if sleepContext(ctx, time.Millisecond) {
+		t.Fatal("sleepContext returned true for a canceled context")
+	}
+	if !sleepContext(context.Background(), time.Millisecond) {
+		t.Fatal("sleepContext returned false after its timer elapsed")
+	}
+}
+
+func TestTorControlPortWaitAndDedicatedStartupFailure(t *testing.T) {
+	dir := t.TempDir()
+	controlPort := filepath.Join(dir, "control_port")
+	if err := os.WriteFile(controlPort, []byte("PORT=127.0.0.1:9051\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	service := &TorService{stderr: &lockedBuffer{}, processDone: make(chan struct{})}
+	address, err := waitControlPort(context.Background(), service.processDone, service, controlPort, time.Second)
+	if err != nil || address != "127.0.0.1:9051" {
+		t.Fatalf("waitControlPort() = %q, %v", address, err)
+	}
+	if info, err := os.Stat(controlPort); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("control-port file mode = %v, %v", info, err)
+	}
+	if _, err := waitControlPort(context.Background(), service.processDone, service, filepath.Join(dir, "missing"), time.Millisecond); err == nil || !strings.Contains(err.Error(), "was not ready") {
+		t.Fatalf("missing control port error = %v", err)
+	}
+	close(service.processDone)
+	if _, err := waitControlPort(context.Background(), service.processDone, service, filepath.Join(dir, "missing"), time.Second); err == nil || !strings.Contains(err.Error(), "exited before opening") {
+		t.Fatalf("exited process control-port error = %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell Tor process is Unix-specific")
+	}
+	bin := filepath.Join(dir, "tor-failing")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'Tor version 0.4.8.12'; exit 0; fi\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Errorf("close control listener: %v", err)
+		}
+	}()
+	_, err = startDedicatedTor(context.Background(), bin, &config.TorConfig{}, filepath.Join(dir, "config"), filepath.Join(dir, "data"), filepath.Join(dir, "logs"), listener)
+	if err == nil || !strings.Contains(err.Error(), "exited before opening the control port") {
+		t.Fatalf("startDedicatedTor failure = %v", err)
+	}
+}
+
+func TestAccountingLimitAndBandwidthWarningThresholds(t *testing.T) {
+	cfg := &config.TorConfig{MaxMonthlyBandwidth: "100 GB"}
+	if got, want := accountingLimit(cfg), uint64(100)<<30; got != want {
+		t.Fatalf("accountingLimit() = %d, want %d", got, want)
+	}
+	cfg.MaxMonthlyBandwidth = "unlimited"
+	if got := accountingLimit(cfg); got != 0 {
+		t.Fatalf("unlimited accountingLimit() = %d, want 0", got)
+	}
+	manager := &TorManager{}
+	if got := manager.BandwidthWarnings(79); len(got) != 0 {
+		t.Fatalf("warnings below 80%% = %v, want none", got)
+	}
+	if got, want := manager.BandwidthWarnings(80), []int{80}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("warnings at 80%% = %v, want %v", got, want)
+	}
+	if got, want := manager.BandwidthWarnings(95), []int{90, 95}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("warnings at 95%% = %v, want %v", got, want)
+	}
+	if got := manager.BandwidthWarnings(95); len(got) != 0 {
+		t.Fatalf("repeated warnings = %v, want none", got)
+	}
+	manager.BandwidthWarnings(10)
+	if got, want := manager.BandwidthWarnings(90), []int{80, 90}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("warnings after accounting reset = %v, want %v", got, want)
 	}
 }

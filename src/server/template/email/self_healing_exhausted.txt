@@ -1,0 +1,17 @@
+Subject: Operator Action Needed - {app_name}
+---
+SELF-HEALING NEEDS OPERATOR ACTION
+
+{app_name} ({fqdn}) could not recover automatically and remains in
+read-only maintenance mode.
+
+Reason: {reason}
+Failed attempts: {attempts}
+Maintenance began: {since}
+
+Remove the cause and restart the service to leave maintenance mode. The
+server health page has current status and recovery guidance:
+{app_url}/server/healthz
+
+--
+{app_name}

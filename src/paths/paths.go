@@ -1,20 +1,38 @@
 package paths
 
 import (
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"time"
 )
+
+const (
+	projectOrg  = "webappsgo"
+	projectName = "caslink"
+)
+
+// startedElevated records the startup privilege state before any service
+// privilege drop can change the effective user.
+var startedElevated = isRunningAsRoot()
 
 // Paths holds all application directory paths
 type Paths struct {
-	Config string // Configuration directory
-	Data   string // Data directory
-	Cache  string // Cache directory
-	Backup string // Backup directory
-	Log    string // Log directory
-	PID    string // PID file path
+	// Config is the user-editable configuration directory.
+	Config string
+	// Data is the app-managed data directory.
+	Data string
+	// Cache is the cache directory.
+	Cache string
+	// Backup is the backup directory.
+	Backup string
+	// Log is the log directory.
+	Log string
+	// PID is the PID file path.
+	PID string
 }
 
 // GetDefaultPaths returns the default paths based on OS and user privileges.
@@ -28,32 +46,44 @@ type Paths struct {
 //   - Linux:   ~/.config/webappsgo/caslink, ~/.local/share/webappsgo/caslink
 //   - Windows: %APPDATA%\webappsgo\caslink
 //   - macOS:   ~/Library/Application Support/webappsgo/caslink
-func GetDefaultPaths(projectOrg, projectName string) *Paths {
+func GetDefaultPaths(projectOrg, internalName string) *Paths {
 	isRoot := isRunningAsRoot()
 
 	switch runtime.GOOS {
 	case "windows":
-		return getWindowsPaths(projectOrg, projectName, isRoot)
+		return getWindowsPaths(projectOrg, internalName, isRoot)
 	case "darwin":
-		return getDarwinPaths(projectOrg, projectName, isRoot)
+		return getDarwinPaths(projectOrg, internalName, isRoot)
+	case "freebsd", "openbsd", "netbsd":
+		return getBSDPaths(projectOrg, internalName, isRoot)
 	default:
-		// Linux, FreeBSD, and other Unix-like systems
-		return getUnixPaths(projectOrg, projectName, isRoot)
+		return getUnixPaths(projectOrg, internalName, isRoot)
 	}
 }
 
-// getUnixPaths returns paths for Linux, FreeBSD, and other Unix-like systems
-func getUnixPaths(projectOrg, projectName string, isRoot bool) *Paths {
+// IsSystemMode reports the privilege context captured at package startup.
+func IsSystemMode() bool { return startedElevated }
+
+// GetDatabaseDir resolves the SQLite directory from DATABASE_DIR or dataDir.
+func GetDatabaseDir(dataDir string) string {
+	if databaseDir := os.Getenv("DATABASE_DIR"); databaseDir != "" {
+		return ExpandPath(databaseDir)
+	}
+	return filepath.Join(dataDir, "db")
+}
+
+// getUnixPaths returns the Linux paths for a privileged or regular user.
+func getUnixPaths(projectOrg, internalName string, isRoot bool) *Paths {
 	if isRoot {
 		// Root paths (system-wide)
-		base := filepath.Join("/var/lib", projectOrg, projectName)
+		base := filepath.Join("/var/lib", projectOrg, internalName)
 		return &Paths{
-			Config: filepath.Join("/etc", projectOrg, projectName),
+			Config: filepath.Join("/etc", projectOrg, internalName),
 			Data:   base,
-			Cache:  filepath.Join("/var/cache", projectOrg, projectName),
-			Backup: filepath.Join(base, "backups"),
-			Log:    filepath.Join("/var/log", projectOrg, projectName),
-			PID:    filepath.Join("/var/run", projectOrg, projectName+".pid"),
+			Cache:  filepath.Join("/var/cache", projectOrg, internalName),
+			Backup: filepath.Join("/mnt/Backups", projectOrg, internalName),
+			Log:    filepath.Join("/var/log", projectOrg, internalName),
+			PID:    filepath.Join("/var/run", projectOrg, internalName, internalName+".pid"),
 		}
 	}
 
@@ -63,89 +93,202 @@ func getUnixPaths(projectOrg, projectName string, isRoot bool) *Paths {
 	dataDir := getEnvOrDefault("XDG_DATA_HOME", filepath.Join(homeDir, ".local", "share"))
 	cacheDir := getEnvOrDefault("XDG_CACHE_HOME", filepath.Join(homeDir, ".cache"))
 
-	base := filepath.Join(dataDir, projectOrg, projectName)
+	base := filepath.Join(dataDir, projectOrg, internalName)
 
 	return &Paths{
-		Config: filepath.Join(configDir, projectOrg, projectName),
+		Config: filepath.Join(configDir, projectOrg, internalName),
 		Data:   base,
-		Cache:  filepath.Join(cacheDir, projectOrg, projectName),
-		Backup: filepath.Join(base, "backups"),
-		Log:    filepath.Join(base, "logs"),
-		PID:    filepath.Join(base, projectName+".pid"),
+		Cache:  filepath.Join(cacheDir, projectOrg, internalName),
+		Backup: filepath.Join(dataDir, "Backups", projectOrg, internalName),
+		Log:    filepath.Join(homeDir, ".local", "log", projectOrg, internalName),
+		PID:    filepath.Join(base, internalName+".pid"),
+	}
+}
+
+// getBSDPaths returns FreeBSD, OpenBSD, and NetBSD paths.
+func getBSDPaths(projectOrg, internalName string, isRoot bool) *Paths {
+	if isRoot {
+		base := filepath.Join("/var/db", projectOrg, internalName)
+		return &Paths{
+			Config: filepath.Join("/usr/local/etc", projectOrg, internalName),
+			Data:   base,
+			Cache:  filepath.Join("/var/cache", projectOrg, internalName),
+			Backup: filepath.Join("/var/backups", projectOrg, internalName),
+			Log:    filepath.Join("/var/log", projectOrg, internalName),
+			PID:    filepath.Join("/var/run", projectOrg, internalName, internalName+".pid"),
+		}
+	}
+
+	homeDir := getHomeDir()
+	configDir := getEnvOrDefault("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
+	dataDir := getEnvOrDefault("XDG_DATA_HOME", filepath.Join(homeDir, ".local", "share"))
+	cacheDir := getEnvOrDefault("XDG_CACHE_HOME", filepath.Join(homeDir, ".cache"))
+	base := filepath.Join(dataDir, projectOrg, internalName)
+
+	return &Paths{
+		Config: filepath.Join(configDir, projectOrg, internalName),
+		Data:   base,
+		Cache:  filepath.Join(cacheDir, projectOrg, internalName),
+		Backup: filepath.Join(dataDir, "Backups", projectOrg, internalName),
+		Log:    filepath.Join(homeDir, ".local", "log", projectOrg, internalName),
+		PID:    filepath.Join(base, internalName+".pid"),
 	}
 }
 
 // getDarwinPaths returns paths for macOS
-func getDarwinPaths(projectOrg, projectName string, isRoot bool) *Paths {
+func getDarwinPaths(projectOrg, internalName string, isRoot bool) *Paths {
 	if isRoot {
 		// Root paths (system-wide)
-		base := filepath.Join("/Library/Application Support", projectOrg, projectName)
+		base := filepath.Join("/Library/Application Support", projectOrg, internalName)
 		return &Paths{
 			Config: base,
-			Data:   base,
-			Cache:  filepath.Join("/Library/Caches", projectOrg, projectName),
-			Backup: filepath.Join(base, "backups"),
-			Log:    filepath.Join("/Library/Logs", projectOrg, projectName),
-			PID:    filepath.Join("/var/run", projectOrg, projectName+".pid"),
+			Data:   filepath.Join(base, "data"),
+			Cache:  filepath.Join("/Library/Caches", projectOrg, internalName),
+			Backup: filepath.Join("/Library/Backups", projectOrg, internalName),
+			Log:    filepath.Join("/Library/Logs", projectOrg, internalName),
+			PID:    filepath.Join("/var/run", projectOrg, internalName, internalName+".pid"),
 		}
 	}
 
 	// User paths
 	homeDir := getHomeDir()
-	base := filepath.Join(homeDir, "Library/Application Support", projectOrg, projectName)
+	base := filepath.Join(homeDir, "Library/Application Support", projectOrg, internalName)
 
 	return &Paths{
 		Config: base,
 		Data:   base,
-		Cache:  filepath.Join(homeDir, "Library/Caches", projectOrg, projectName),
-		Backup: filepath.Join(base, "backups"),
-		Log:    filepath.Join(homeDir, "Library/Logs", projectOrg, projectName),
-		PID:    filepath.Join(base, projectName+".pid"),
+		Cache:  filepath.Join(homeDir, "Library/Caches", projectOrg, internalName),
+		Backup: filepath.Join(homeDir, "Library/Backups", projectOrg, internalName),
+		Log:    filepath.Join(homeDir, "Library/Logs", projectOrg, internalName),
+		PID:    filepath.Join(base, internalName+".pid"),
 	}
 }
 
 // getWindowsPaths returns paths for Windows
-func getWindowsPaths(projectOrg, projectName string, isRoot bool) *Paths {
+func getWindowsPaths(projectOrg, internalName string, isRoot bool) *Paths {
 	if isRoot {
 		// Administrator paths (system-wide)
 		programData := getEnvOrDefault("ProgramData", "C:\\ProgramData")
-		base := filepath.Join(programData, projectOrg, projectName)
+		base := filepath.Join(programData, projectOrg, internalName)
 
 		return &Paths{
 			Config: base,
-			Data:   base,
+			Data:   filepath.Join(base, "data"),
 			Cache:  filepath.Join(base, "cache"),
-			Backup: filepath.Join(base, "backups"),
+			Backup: filepath.Join(programData, "Backups", projectOrg, internalName),
 			Log:    filepath.Join(base, "logs"),
-			PID:    filepath.Join(base, projectName+".pid"),
+			PID:    filepath.Join(base, internalName+".pid"),
 		}
 	}
 
 	// User paths
 	appData := getEnvOrDefault("APPDATA", filepath.Join(getHomeDir(), "AppData", "Roaming"))
 	localAppData := getEnvOrDefault("LOCALAPPDATA", filepath.Join(getHomeDir(), "AppData", "Local"))
-	base := filepath.Join(appData, projectOrg, projectName)
+	base := filepath.Join(appData, projectOrg, internalName)
+	dataBase := filepath.Join(localAppData, projectOrg, internalName)
 
 	return &Paths{
 		Config: base,
-		Data:   base,
-		Cache:  filepath.Join(localAppData, projectOrg, projectName, "cache"),
-		Backup: filepath.Join(base, "backups"),
-		Log:    filepath.Join(base, "logs"),
-		PID:    filepath.Join(base, projectName+".pid"),
+		Data:   dataBase,
+		Cache:  filepath.Join(dataBase, "cache"),
+		Backup: filepath.Join(localAppData, "Backups", projectOrg, internalName),
+		Log:    filepath.Join(dataBase, "logs"),
+		PID:    filepath.Join(dataBase, internalName+".pid"),
 	}
 }
 
 // isRunningAsRoot returns true if running as root/Administrator
 func isRunningAsRoot() bool {
 	if runtime.GOOS == "windows" {
-		// On Windows, check if running as Administrator
-		// This is a simplified check - proper Windows admin detection requires syscalls
-		return os.Getenv("USERNAME") == "Administrator" || os.Getenv("USERDOMAIN") == "BUILTIN"
+		return isWindowsElevated()
 	}
 
 	// On Unix-like systems, check if UID is 0
 	return os.Geteuid() == 0
+}
+
+// GetBackupDir resolves an explicit flag, BACKUP_DIR, or a platform default.
+func GetBackupDir(flagValue, dataDir string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	if envValue := os.Getenv("BACKUP_DIR"); envValue != "" {
+		return envValue
+	}
+	return GetDefaultBackupDir(dataDir)
+}
+
+// GetDefaultBackupDir returns the platform backup path without consulting
+// BACKUP_DIR, allowing callers to preserve startup environment precedence.
+func GetDefaultBackupDir(dataDir string) string {
+	return getBackupDir(dataDir, startedElevated, systemBackupDir())
+}
+
+// GetProjectTempRoot returns the stable OS-temp root reserved for caslink runs.
+func GetProjectTempRoot() string {
+	root := os.Getenv("TMPDIR")
+	if root == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		root = filepath.Join(home, ".local", "tmp")
+	}
+	return filepath.Join(root, projectOrg, projectName)
+}
+
+func getBackupDir(dataDir string, elevated bool, systemDir string) string {
+	if isWritable(systemDir) {
+		return systemDir
+	}
+	if elevated {
+		return filepath.Join(dataDir, "backup")
+	}
+	return userBackupDir()
+}
+
+func systemBackupDir() string {
+	base := "/mnt/Backups"
+	switch runtime.GOOS {
+	case "darwin":
+		base = "/Library/Backups"
+	case "windows":
+		base = getEnvOrDefault("ProgramData", `C:\\ProgramData`) + string(filepath.Separator) + "Backups"
+	case "freebsd", "openbsd", "netbsd":
+		base = "/var/backups"
+	}
+	return filepath.Join(base, projectOrg, projectName)
+}
+
+func userBackupDir() string {
+	home := getHomeDir()
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Backups", projectOrg, projectName)
+	case "windows":
+		local := getEnvOrDefault("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+		return filepath.Join(local, "Backups", projectOrg, projectName)
+	default:
+		return filepath.Join(home, ".local", "share", "Backups", projectOrg, projectName)
+	}
+}
+
+func isWritable(path string) bool {
+	parent := filepath.Dir(path)
+	info, err := os.Stat(parent)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	testFile, err := os.CreateTemp(parent, ".write_test_"+strconv.FormatInt(time.Now().UnixNano(), 36)+"-")
+	if err != nil {
+		return false
+	}
+	name := testFile.Name()
+	if err := testFile.Close(); err != nil {
+		_ = os.Remove(name)
+		return false
+	}
+	return os.Remove(name) == nil
 }
 
 // getHomeDir returns the user's home directory
@@ -203,7 +346,9 @@ func EnsureDir(path string) error {
 	if err := os.WriteFile(testFile, []byte{}, 0600); err != nil {
 		return err
 	}
-	os.Remove(testFile)
+	if err := os.Remove(testFile); err != nil {
+		return fmt.Errorf("remove directory write-test file: %w", err)
+	}
 
 	return nil
 }

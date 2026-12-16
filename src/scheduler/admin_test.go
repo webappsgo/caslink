@@ -109,6 +109,78 @@ func TestSetTaskEnabledPersistsAndRefusesCriticalDisable(t *testing.T) {
 	}
 }
 
+func TestSetTaskScheduleValidatesAndPersists(t *testing.T) {
+	s := newAdminTestScheduler(t)
+	ctx := context.Background()
+	if err := s.SetTaskSchedule(ctx, "geoip_update", "15 4 * * 0"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.TaskByID(ctx, "geoip_update")
+	if err != nil || view.Schedule != "15 4 * * 0" {
+		t.Fatalf("updated view = %+v, err=%v", view, err)
+	}
+	var stored string
+	if err := s.store.ServerDB.QueryRow(`SELECT schedule FROM scheduler_tasks WHERE id=?`, "geoip_update").Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != view.Schedule {
+		t.Fatalf("stored schedule = %q", stored)
+	}
+	task := s.findTask("geoip_update")
+	configured, err := parseCronSchedule("0 3 * * 0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.schedule = "0 3 * * 0"
+	task.cron = configured
+	s.loadOrInitTaskState(task, time.Now())
+	if task.schedule != "15 4 * * 0" {
+		t.Fatalf("reloaded schedule = %q, want persisted schedule", task.schedule)
+	}
+	if err := s.SetTaskSchedule(ctx, "geoip_update", "bad"); err == nil {
+		t.Fatal("invalid schedule was accepted")
+	}
+	if err := s.SetTaskSchedule(ctx, "missing", "0 0 * * *"); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("unknown task error = %v", err)
+	}
+}
+
+func TestClusterPruneCadenceCannotBeChanged(t *testing.T) {
+	s := newAdminTestScheduler(t)
+	task := newRegisteredTask(t, s, "cluster_prune", "global", "@every 1m", nil)
+	s.tasks = append(s.tasks, task)
+	s.loadOrInitTaskState(task, time.Now())
+	if err := s.SetTaskSchedule(context.Background(), task.id, "@every 10m"); !errors.Is(err, ErrTaskScheduleImmutable) {
+		t.Fatalf("SetTaskSchedule(cluster_prune) error = %v, want ErrTaskScheduleImmutable", err)
+	}
+	var stored string
+	if err := s.store.ServerDB.QueryRow(`SELECT schedule FROM scheduler_tasks WHERE id=?`, task.id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "@every 1m" {
+		t.Fatalf("cluster_prune stored schedule = %q, want @every 1m", stored)
+	}
+	longSchedule, err := parseCronSchedule("@every 10m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.schedule = "@every 10m"
+	task.cron = longSchedule
+	if _, err := s.store.ServerDB.Exec(`UPDATE scheduler_tasks SET schedule=?, next_run=? WHERE id=?`, "@every 10m", time.Now().Add(10*time.Minute).Unix(), task.id); err != nil {
+		t.Fatal(err)
+	}
+	s.loadOrInitTaskState(task, time.Now())
+	if task.schedule != "@every 1m" {
+		t.Fatalf("cluster_prune startup schedule = %q, want @every 1m", task.schedule)
+	}
+	if err := s.store.ServerDB.QueryRow(`SELECT schedule FROM scheduler_tasks WHERE id=?`, task.id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "@every 1m" {
+		t.Fatalf("cluster_prune restored schedule = %q, want @every 1m", stored)
+	}
+}
+
 func TestRunNowRejectsAlreadyRunning(t *testing.T) {
 	s := newAdminTestScheduler(t)
 

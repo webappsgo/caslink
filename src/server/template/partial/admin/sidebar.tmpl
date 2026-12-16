@@ -1,0 +1,1 @@
+{{define "partial/admin/sidebar"}}<nav class="sidebar" id="admin-navigation" aria-label="{{t .Lang "nav.main_navigation"}}">{{range .Nav}}<a href="{{path .URL}}"{{if .Active}} aria-current="page"{{end}}><span class="icon" aria-hidden="true">{{.Icon}}</span>{{.Label}}</a>{{end}}</nav>{{end}}

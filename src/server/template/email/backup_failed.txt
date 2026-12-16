@@ -1,0 +1,15 @@
+Subject: Backup Failed - {app_name}
+---
+BACKUP FAILED
+
+From: {app_name} ({fqdn})
+Time: {timestamp}
+
+The backup failed.
+Filename: {filename}
+Size: {size}
+Error: {error}
+
+--
+{app_name}
+{app_url}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -95,7 +96,10 @@ func NewTrustedProxyResolver(additional []string) *TrustedProxyResolver {
 // cache entry is replaced; on failure the previous good entry is retained and
 // a warning is logged. Safe to call concurrently with IsTrusted.
 func (r *TrustedProxyResolver) Refresh(ctx context.Context) {
-	for _, host := range r.hostnames {
+	r.mu.RLock()
+	hostnames := append([]string(nil), r.hostnames...)
+	r.mu.RUnlock()
+	for _, host := range hostnames {
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
@@ -107,8 +111,37 @@ func (r *TrustedProxyResolver) Refresh(ctx context.Context) {
 		cp := make([]net.IP, len(ips))
 		copy(cp, ips)
 		r.mu.Lock()
-		r.resolved[host] = cp
+		if slices.Contains(r.hostnames, host) {
+			r.resolved[host] = cp
+		}
 		r.mu.Unlock()
+	}
+}
+
+// UpdateAdditional replaces the configured static and hostname entries. Cached
+// resolutions are retained only for hostnames that remain configured.
+func (r *TrustedProxyResolver) UpdateAdditional(additional []string) {
+	static := make([]string, 0, len(additional))
+	hostnames := make([]string, 0, len(additional))
+	for _, entry := range additional {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") || net.ParseIP(entry) != nil {
+			static = append(static, entry)
+		} else {
+			hostnames = append(hostnames, entry)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.static = static
+	r.hostnames = hostnames
+	for host := range r.resolved {
+		if !slices.Contains(hostnames, host) {
+			delete(r.resolved, host)
+		}
 	}
 }
 
@@ -139,8 +172,9 @@ func (r *TrustedProxyResolver) Start(ctx context.Context, interval time.Duration
 // matching one of the currently-cached IPs for a hostname entry. Callers MUST
 // ignore X-Forwarded-* headers when this returns false.
 func (r *TrustedProxyResolver) IsTrusted(peerIP string) bool {
-	if IsTrustedProxy(peerIP, r.static) {
-		return true
+	peerIP = normalizeClientIP(peerIP)
+	if peerIP == "" {
+		return false
 	}
 	ip := net.ParseIP(strings.TrimSpace(peerIP))
 	if ip == nil {
@@ -148,6 +182,9 @@ func (r *TrustedProxyResolver) IsTrusted(peerIP string) bool {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if IsTrustedProxy(peerIP, r.static) {
+		return true
+	}
 	for _, ips := range r.resolved {
 		for _, cached := range ips {
 			if cached.Equal(ip) {
@@ -168,7 +205,8 @@ func (r *TrustedProxyResolver) IsTrusted(peerIP string) bool {
 // wraps this for the static case and adds a background-refreshed hostname
 // cache) when hostname entries must be honored.
 func IsTrustedProxy(peerIP string, additional []string) bool {
-	ip := net.ParseIP(strings.TrimSpace(peerIP))
+	peerIP = normalizeClientIP(peerIP)
+	ip := net.ParseIP(peerIP)
 	if ip == nil {
 		return false
 	}

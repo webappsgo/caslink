@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/service"
 )
@@ -37,13 +38,15 @@ func newQRTestHandler(t *testing.T) (*QRHandler, *model.URL) {
 	qrService := service.NewQRService(st)
 
 	u, err := urlService.CreateURL(context.Background(), &model.CreateURLRequest{
-		LongURL: "https://example.com/target",
+		LongURL: "https://caslink.test/target",
 	})
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
 
-	return NewQRHandler(qrService, urlService), u
+	cfg := config.DefaultConfig()
+	cfg.Server.Domains = []string{"caslink.casapps.us"}
+	return NewQRHandler(qrService, urlService, cfg), u
 }
 
 // TestGenerateQRMissingCode verifies a 400 is returned when the chi route

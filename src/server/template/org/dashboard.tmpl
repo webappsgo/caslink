@@ -1,0 +1,66 @@
+{{define "content"}}
+<div class="container container-lg">
+  <header class="page-header cluster mb-4">
+    <div>
+      <h1 class="page-title">{{.Org.Name}}</h1>
+      <p class="text-muted">
+        <code>{{.Org.Slug}}</code>
+        {{if .Org.Description}}&mdash; {{.Org.Description}}{{end}}
+      </p>
+    </div>
+    <div><a href="{{path "/orgs/" .Org.Slug "/security/audit"}}" class="btn btn-secondary btn-sm">{{t .Lang "org_audit.title"}}</a> <a href="{{path "/orgs/" .Org.Slug "/settings"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.settings"}}</a>{{if .CanManage}} <a href="{{path "/orgs/" .Org.Slug "/email"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.org_email_title"}}</a> <a href="{{path "/orgs/" .Org.Slug "/tokens"}}" class="btn btn-secondary btn-sm">{{t .Lang "users.org_tokens.title"}}</a> <a href="{{path "/orgs/" .Org.Slug "/security/sessions"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.active_sessions"}}</a>{{end}}</div>
+  </header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+
+  <dl class="stats-grid grid mb-4">
+    <div class="stat"><dt class="stat-label">{{t .Lang "pages.total_links"}}</dt><dd class="stat-value">{{count .Lang .Stats.TotalLinks}}</dd></div>
+    <div class="stat"><dt class="stat-label">{{t .Lang "pages.total_clicks"}}</dt><dd class="stat-value">{{count .Lang .Stats.TotalClicks}}</dd></div>
+    <div class="stat"><dt class="stat-label">{{t .Lang "pages.members"}}</dt><dd class="stat-value">{{count .Lang .Stats.MemberCount}}</dd></div>
+  </dl>
+
+  <section class="section-card mb-4" aria-labelledby="org-create-link-title">
+    <h2 id="org-create-link-title">{{t .Lang "pages.create_short_link"}}</h2>
+    <form method="POST" action="{{path "/orgs/" .Org.Slug "/urls"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group"><label for="org-long-url">{{t .Lang "pages.destination_url"}}</label><input class="input" id="org-long-url" name="long_url" type="url" required></div>
+      <div class="form-group"><label for="org-custom-code">{{t .Lang "pages.custom_code"}} ({{t .Lang "pages.optional"}})</label><input class="input" id="org-custom-code" name="custom_code" type="text" maxlength="50" pattern="[a-zA-Z0-9_-]+" title="{{t .Lang "pages.custom_code_hint"}}"></div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.shorten"}}</button>
+    </form>
+  </section>
+
+  <section class="section-card" aria-labelledby="recent-links-title">
+    <div class="cluster mb-3">
+      <h2 id="recent-links-title">{{t .Lang "pages.recent_links"}}</h2>
+      <a href="{{path "/orgs/" .Org.Slug "/members"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.manage_members"}}</a>
+    </div>
+    {{if .RecentLinks}}
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.short_code"}}</th>
+            <th scope="col">{{t .Lang "pages.destination"}}</th>
+            <th scope="col">{{t .Lang "pages.clicks"}}</th>
+            <th scope="col">{{t .Lang "pages.created"}}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .RecentLinks}}
+          <tr>
+            <td><a href="{{path "/" .Code}}">{{.Code}}</a></td>
+            <td class="text-muted break-anywhere">{{.Destination}}</td>
+            <td class="text-muted">{{count $.Lang .Clicks}}</td>
+            <td class="text-muted">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-muted">{{t .Lang "pages.no_org_links"}}</p>
+    {{end}}
+  </section>
+</div>
+{{end}}

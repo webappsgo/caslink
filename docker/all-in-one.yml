@@ -20,15 +20,16 @@ services:
     logging: *default-logging
     environment:
       - MODE=production
-      - PORT=80
+      - PORT=${CASLINK_CONTAINER_PORTS:-80}
       - DEBUG=false
       - TZ=${TZ:-America/New_York}
-      - TOR_ENABLED=${TOR_ENABLED:-false}
     volumes:
       - './volumes/config:/config:z'
       - './volumes/data:/data:z'
     ports:
+      # Set CASLINK_CONTAINER_PORTS=80,443 and configure TLS in server.yml for HTTPS.
       - '172.17.0.1:64580:80'
+      - '172.17.0.1:${CASLINK_HTTPS_PORT:-64443}:443'
     healthcheck:
       test: /usr/local/bin/caslink --status
       interval: 10s

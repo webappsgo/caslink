@@ -1,6 +1,9 @@
 package mode
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 // TestModeStringAndPredicates verifies the small accessor methods on Mode.
 func TestModeStringAndPredicates(t *testing.T) {
@@ -21,6 +24,9 @@ func TestModeStringAndPredicates(t *testing.T) {
 	}
 	if Development.IsProduction() {
 		t.Error("Development.IsProduction() = true, want false")
+	}
+	if Debug.String() != "debug" || !Debug.IsDevelopment() || Debug.IsProduction() {
+		t.Error("Debug mode accessors do not match the debug mode contract")
 	}
 }
 
@@ -54,8 +60,8 @@ func TestDetectCLIFlagWinsOverEverything(t *testing.T) {
 	}
 }
 
-// TestDetectEnvVarWinsOverConfigAndDebug verifies priority 2: an env var
-// (with no CLI flag set) wins over both the config file value and DEBUG.
+// TestDetectEnvVarWinsOverConfig verifies priority 2: an env var wins over
+// the config file value, independently of the DEBUG flag.
 func TestDetectEnvVarWinsOverConfigAndDebug(t *testing.T) {
 	clearModeEnv(t)
 	t.Setenv("MODE", "production")
@@ -66,90 +72,32 @@ func TestDetectEnvVarWinsOverConfigAndDebug(t *testing.T) {
 	}
 }
 
-// TestDetectEnvVarPriorityOrder verifies that among the recognized env
-// vars, MODE is consulted before CASLINK_MODE, APP_ENV, ENV, and
-// ENVIRONMENT, in that documented order.
-func TestDetectEnvVarPriorityOrder(t *testing.T) {
-	tests := []struct {
-		name string
-		set  map[string]string
-		want Mode
-	}{
-		{
-			name: "MODE beats all others",
-			set: map[string]string{
-				"MODE":         "production",
-				"CASLINK_MODE": "development",
-				"APP_ENV":      "development",
-				"ENV":          "development",
-				"ENVIRONMENT":  "development",
-			},
-			want: Production,
-		},
-		{
-			name: "CASLINK_MODE beats APP_ENV/ENV/ENVIRONMENT when MODE unset",
-			set: map[string]string{
-				"CASLINK_MODE": "production",
-				"APP_ENV":      "development",
-				"ENV":          "development",
-				"ENVIRONMENT":  "development",
-			},
-			want: Production,
-		},
-		{
-			name: "APP_ENV beats ENV/ENVIRONMENT when MODE/CASLINK_MODE unset",
-			set: map[string]string{
-				"APP_ENV":     "production",
-				"ENV":         "development",
-				"ENVIRONMENT": "development",
-			},
-			want: Production,
-		},
-		{
-			name: "ENV beats ENVIRONMENT when higher-priority vars unset",
-			set: map[string]string{
-				"ENV":         "production",
-				"ENVIRONMENT": "development",
-			},
-			want: Production,
-		},
-		{
-			name: "ENVIRONMENT used as last resort",
-			set: map[string]string{
-				"ENVIRONMENT": "development",
-			},
-			want: Development,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			clearModeEnv(t)
-			for k, v := range tt.set {
-				t.Setenv(k, v)
-			}
-			if got := Detect("", ""); got != tt.want {
-				t.Errorf("Detect(\"\", \"\") = %q, want %q", got, tt.want)
-			}
-		})
+// TestDetectIgnoresUnsupportedModeEnvironmentAliases verifies PART 5 limits
+// mode selection to MODE and does not treat generic aliases as overrides.
+func TestDetectIgnoresUnsupportedModeEnvironmentAliases(t *testing.T) {
+	clearModeEnv(t)
+	t.Setenv("CASLINK_MODE", "development")
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("ENV", "development")
+	t.Setenv("ENVIRONMENT", "development")
+	if got := Detect("", "production"); got != Production {
+		t.Errorf("Detect with unsupported mode aliases = %q, want %q", got, Production)
 	}
 }
 
-// TestDetectDebugEnvTriggersDevelopment verifies that when no CLI flag and
-// no MODE-family env var is set, a truthy DEBUG env var alone is enough to
-// select Development, even overriding an explicit "production" config value.
-func TestDetectDebugEnvTriggersDevelopment(t *testing.T) {
+// TestDetectDebugEnvDoesNotChangeMode verifies that DEBUG controls diagnostic
+// endpoints independently of the selected application mode.
+func TestDetectDebugEnvDoesNotChangeMode(t *testing.T) {
 	clearModeEnv(t)
 	t.Setenv("DEBUG", "true")
 
-	if got := Detect("", "production"); got != Development {
-		t.Errorf("Detect(\"\", \"production\") with DEBUG=true = %q, want %q", got, Development)
+	if got := Detect("", "production"); got != Production {
+		t.Errorf("Detect(\"\", \"production\") with DEBUG=true = %q, want %q", got, Production)
 	}
 }
 
 // TestDetectConfigModeUsedWhenNoFlagOrEnv verifies priority 3: the config
-// file's mode value is used only once CLI flag, all MODE-family env vars,
-// and DEBUG are all absent/falsy.
+// file's mode is used only when CLI and MODE are absent.
 func TestDetectConfigModeUsedWhenNoFlagOrEnv(t *testing.T) {
 	clearModeEnv(t)
 	if got := Detect("", "development"); got != Development {
@@ -157,27 +105,25 @@ func TestDetectConfigModeUsedWhenNoFlagOrEnv(t *testing.T) {
 	}
 }
 
-// TestDetectModeDebugDebugFalseEdgeCase documents the specific documented
-// edge case: MODE=debug combined with DEBUG=false still resolves to
-// Development, because the MODE env var is consulted (and "debug" parses
-// as Development) before DEBUG is ever checked.
+// TestDetectModeDebugDebugFalseEdgeCase verifies MODE=debug defaults the
+// mode to debug even when the independent DEBUG flag is false.
 func TestDetectModeDebugDebugFalseEdgeCase(t *testing.T) {
 	clearModeEnv(t)
 	t.Setenv("MODE", "debug")
 	t.Setenv("DEBUG", "false")
 
 	got := Detect("", "")
-	if got != Development {
-		t.Errorf("Detect with MODE=debug DEBUG=false = %q, want %q", got, Development)
+	if got != Debug {
+		t.Errorf("Detect with MODE=debug DEBUG=false = %q, want %q", got, Debug)
 	}
 	if !got.IsDevelopment() {
 		t.Error("resolved mode should report IsDevelopment() = true")
 	}
 }
 
-// TestDetectFalsyDebugDoesNotTriggerDevelopment verifies a falsy DEBUG
-// value does not flip the mode to Development when nothing else is set.
-func TestDetectFalsyDebugDoesNotTriggerDevelopment(t *testing.T) {
+// TestDetectFalsyDebugDoesNotChangeMode verifies a falsy DEBUG value does
+// not select a different application mode.
+func TestDetectFalsyDebugDoesNotChangeMode(t *testing.T) {
 	clearModeEnv(t)
 	t.Setenv("DEBUG", "false")
 
@@ -199,7 +145,7 @@ func TestParseModeNormalization(t *testing.T) {
 		{"development", Development},
 		{"dev", Development},
 		{"devel", Development},
-		{"debug", Development},
+		{"debug", Debug},
 		{"DEVELOPMENT", Development},
 		{"  development  ", Development},
 		{"Dev", Development},
@@ -228,11 +174,47 @@ func TestParseModeNormalization(t *testing.T) {
 // image), which would make a "not a container" assertion environment
 // dependent and flaky.
 func TestIsContainerEnvVarDetection(t *testing.T) {
+	t.Setenv("INVOCATION_ID", "")
+	t.Setenv("RC_SVCNAME", "")
 	for _, envVar := range []string{"KUBERNETES_SERVICE_HOST", "CONTAINER", "DOCKER_CONTAINER"} {
 		t.Run(envVar, func(t *testing.T) {
 			t.Setenv(envVar, "1")
 			if !IsContainer() {
 				t.Errorf("IsContainer() = false with %s set, want true", envVar)
+			}
+		})
+	}
+}
+
+func TestDetectContainerSignals(t *testing.T) {
+	tests := []struct {
+		name       string
+		env        map[string]string
+		files      map[string]bool
+		cgroup     string
+		parentName string
+		want       bool
+	}{
+		{name: "docker marker", files: map[string]bool{"/.dockerenv": true}, want: true},
+		{name: "container environment", env: map[string]string{"container": "incus"}, want: true},
+		{name: "container cgroup", cgroup: "0::/docker/abc", want: true},
+		{name: "container init", parentName: "catatonit", want: true},
+		{name: "plain host cgroup", cgroup: "0::/user.slice", want: false},
+		{name: "service manager wins", env: map[string]string{"container": "lxc", "INVOCATION_ID": "systemd"}, files: map[string]bool{"/.dockerenv": true}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := func(key string) string { return tt.env[key] }
+			fileExists := func(path string) bool { return tt.files[path] }
+			readFile := func(path string) ([]byte, error) {
+				if path == "/proc/1/cgroup" {
+					return []byte(tt.cgroup), nil
+				}
+				return nil, os.ErrNotExist
+			}
+			got := detectContainer(getenv, fileExists, readFile, func() string { return tt.parentName })
+			if got != tt.want {
+				t.Errorf("detectContainer() = %t, want %t", got, tt.want)
 			}
 		})
 	}

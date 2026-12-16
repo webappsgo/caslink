@@ -1,0 +1,69 @@
+#!/bin/sh
+# @@License : MIT
+set -eu
+
+if [ "$#" -ne 1 ]; then
+	printf 'Usage: %s IMAGE\n' "${0##*/}" >&2
+	exit 2
+fi
+
+image="$1"
+require_overlay="${REQUIRE_OVERLAY:-0}"
+bootstrap_timeout="${TOR_BOOTSTRAP_TIMEOUT:-180}"
+if ! command -v docker >/dev/null 2>&1; then
+	printf 'Required command is missing: docker\n' >&2
+	exit 1
+fi
+case "$bootstrap_timeout" in
+	''|*[!0-9]*|0)
+	printf 'TOR_BOOTSTRAP_TIMEOUT must be a positive integer.\n' >&2
+	exit 2
+;;
+esac
+
+suffix="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+docker run --rm --name "caslink-${suffix}" --entrypoint sh "$image" -c 'for command in bash curl tor i2pd tini; do command -v "$command" >/dev/null || exit 1; done'
+
+suffix="$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+container="caslink-${suffix}"
+trap 'docker stop --time 5 "$container" >/dev/null 2>&1 || true' EXIT
+
+docker run --detach --rm --no-healthcheck --name "$container" "$image" >/dev/null
+elapsed=0
+tor_status=""
+health_response_seen=0
+while [ "$elapsed" -lt "$bootstrap_timeout" ]; do
+	if ! docker inspect "$container" >/dev/null 2>&1; then
+		printf 'Image container exited before the health endpoint became available.\n' >&2
+		exit 1
+	fi
+	response="$(docker exec "$container" curl -q --silent --show-error --max-time 5 --header 'Accept: application/json' http://127.0.0.1/api/v1/server/healthz 2>/dev/null || true)"
+	if [ -n "$response" ]; then
+		health_response_seen=1
+	fi
+	tor_status="$(printf '%s' "$response" | sed -n 's/.*"tor":{"enabled":[^,]*,"running":[^,]*,"status":"\([^"]*\)".*/\1/p')"
+	if [ "$tor_status" = healthy ]; then
+		printf 'Image command and Tor health checks passed.\n'
+		exit 0
+	fi
+	if [ "$tor_status" = error ]; then
+		printf 'Tor reported an error in the image runtime health response.\n' >&2
+		exit 1
+	fi
+	sleep 2
+	elapsed=$((elapsed + 2))
+done
+
+if [ "$require_overlay" != 1 ] && [ "$health_response_seen" = 1 ]; then
+	case "$tor_status" in
+		starting|unavailable)
+			if ! docker exec "$container" curl -q --silent --show-error --fail --location --max-time 8 https://check.torproject.org/ >/dev/null 2>&1; then
+				printf 'SKIP: no outbound network (Tor status: %s)\n' "$tor_status" >&2
+				exit 0
+			fi
+			;;
+	esac
+fi
+
+printf 'Tor did not become healthy within %s seconds (status: %s).\n' "$bootstrap_timeout" "${tor_status:-unavailable}" >&2
+exit 1

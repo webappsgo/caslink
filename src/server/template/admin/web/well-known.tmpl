@@ -1,0 +1,37 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin_config.ui.web_well_known_title"}}</h1><p class="page-lead">{{t .Lang "admin_config.ui.web_well_known_intro"}}</p></header>
+{{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+<section class="section-card" aria-labelledby="well-known-resources-title">
+  <h2 id="well-known-resources-title">{{t .Lang "common.details"}}</h2>
+  <p>{{t .Lang "admin_config.ui.web_unsupported_note"}}</p>
+  <div class="table-wrapper">
+    <table>
+      <thead><tr>
+        <th scope="col">{{t .Lang "admin_config.ui.web_entry"}}</th>
+        <th scope="col">{{t .Lang "admin_config.ui.web_path"}}</th>
+        <th scope="col">{{t .Lang "admin_config.ui.web_status"}}</th>
+        <th scope="col">{{t .Lang "admin_config.ui.web_source"}}</th>
+        <th scope="col">{{t .Lang "admin_config.ui.web_preview"}}</th>
+      </tr></thead>
+      <tbody>
+        {{range .Rows}}
+        <tr>
+          <td><code>{{.Name}}</code></td>
+          <td>{{if .Navigable}}<a href="{{.PublicURL}}"><code>{{.Path}}</code></a>{{else}}<code>{{.Path}}</code>{{end}}</td>
+          <td>{{.Status}}</td>
+          <td>{{.Source}}</td>
+          <td><a href="{{.PreviewURL}}">{{t $.Lang "admin_config.ui.web_preview"}}</a></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</section>
+{{if .PreviewSelected}}
+<section class="section-card" aria-labelledby="well-known-preview-title">
+  <h2 id="well-known-preview-title">{{t .Lang "admin_config.ui.web_preview"}}: <code>{{.PreviewEntry}}</code></h2>
+  <p>{{t .Lang "admin_config.ui.web_preview_help"}}</p>
+  <pre tabindex="0">{{.Preview}}</pre>
+</section>
+{{end}}
+{{end}}

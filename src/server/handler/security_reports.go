@@ -1,0 +1,281 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"log"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
+	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/server/service"
+	"github.com/webappsgo/caslink/src/server/service/securitykey"
+	"github.com/webappsgo/caslink/src/server/store"
+)
+
+var cveIdentifierPattern = regexp.MustCompile(`^CVE-[0-9]{4}-N[0-9]{4,}$`)
+
+// AdminSecurityReports lists security reports for authenticated server admins.
+func (h *AdminHandler) AdminSecurityReports(w http.ResponseWriter, r *http.Request) {
+	lang := i18n.LangFromContext(r.Context())
+	t := func(key string) string { return i18n.T(lang, "admin.security_reports."+key) }
+	if h.getAdminFromSession(r) == nil {
+		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		return
+	}
+	reports, err := h.store.ListSecurityReports(r.URL.Query().Get("status"))
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	var b strings.Builder
+	b.WriteString(`<h1>` + template.HTMLEscapeString(t("page_title")) + `</h1><form method="get"><label for="status">` + template.HTMLEscapeString(t("status_filter")) + `</label><select id="status" name="status"><option value=""`)
+	if r.URL.Query().Get("status") == "" {
+		b.WriteString(` selected`)
+	}
+	b.WriteString(`>` + template.HTMLEscapeString(t("all_statuses")) + `</option>`)
+	for _, status := range []string{"received", "triaged", "confirmed", "patching", "disclosed", "wont_fix"} {
+		selected := ""
+		if r.URL.Query().Get("status") == status {
+			selected = " selected"
+		}
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, status, selected, template.HTMLEscapeString(t("statuses."+status)))
+	}
+	b.WriteString(`</select><button type="submit">` + template.HTMLEscapeString(t("filter")) + `</button></form><table class="data-table"><thead><tr><th>` + template.HTMLEscapeString(t("tracking_id")) + `</th><th>` + template.HTMLEscapeString(t("summary")) + `</th><th>` + template.HTMLEscapeString(t("severity")) + `</th><th>` + template.HTMLEscapeString(t("status")) + `</th></tr></thead><tbody>`)
+	for _, report := range reports {
+		plain, err := h.decryptSecurityReport(securityReportFromDetail(report))
+		if err != nil {
+			log.Printf("security.report_decrypt_failed tracking_id=%s", report.TrackingID)
+			continue
+		}
+		var body map[string]any
+		if json.Unmarshal(plain, &body) != nil {
+			continue
+		}
+		summary, _ := body["summary"].(string)
+		b.WriteString(`<tr><td><a href="` + template.HTMLEscapeString("/server/"+h.adminPath+"/security/reports/"+report.TrackingID) + `">` + template.HTMLEscapeString(report.TrackingID) + `</a></td><td>` + template.HTMLEscapeString(summary) + `</td><td>` + template.HTMLEscapeString(t("severities."+report.Severity)) + `</td><td>` + template.HTMLEscapeString(t("statuses."+report.Status)) + `</td></tr>`)
+	}
+	b.WriteString(`</tbody></table>`)
+	h.adminLayout(w, r, t("page_title"), "security/reports", template.HTML(b.String()), "", "")
+}
+
+// AdminSecurityReport shows decrypted report data only to an authenticated admin.
+func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Request) {
+	lang := i18n.LangFromContext(r.Context())
+	t := func(key string) string { return i18n.T(lang, "admin.security_reports."+key) }
+	admin := h.getAdminFromSession(r)
+	if admin == nil {
+		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		return
+	}
+	id := chi.URLParam(r, "tracking_id")
+	report, err := h.store.GetSecurityReport(id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	plain, err := h.decryptSecurityReport(securityReportFromDetail(report))
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	var body map[string]any
+	if err = json.Unmarshal(plain, &body); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	if err := h.auditService.RecordEvent(r.Context(), &admin.ID, "admin", "security.report_viewed", "security_report:"+id, "", r.RemoteAddr, r.UserAgent()); err != nil {
+		log.Printf("security.report_view_audit_failed tracking_id=%s", id)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, `<h1>%s: %s</h1><dl>`, template.HTMLEscapeString(t("detail_title")), template.HTMLEscapeString(id))
+	for _, field := range []string{"summary", "component", "endpoint", "severity", "steps", "impact", "suggested_fix", "researcher_gpg", "cve_requested", "disclosure_timeline"} {
+		value := fmt.Sprint(body[field])
+		if value != "<nil>" {
+			label := t(field)
+			if field == "severity" {
+				value = t("severities." + value)
+			}
+			fmt.Fprintf(&b, `<dt>%s</dt><dd>%s</dd>`, template.HTMLEscapeString(label), template.HTMLEscapeString(value))
+		}
+	}
+	researcherHasKey := false
+	if report.ContactEncrypted != "" {
+		if key, keyErr := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey()); keyErr == nil {
+			if contactBytes, decErr := appcrypto.DecryptGCM(key, report.ContactEncrypted); decErr == nil {
+				var contact struct {
+					ResearcherGPG string `json:"researcher_gpg"`
+				}
+				if json.Unmarshal(contactBytes, &contact) == nil {
+					researcherHasKey = strings.TrimSpace(contact.ResearcherGPG) != ""
+				}
+			}
+		}
+	}
+	fmt.Fprintf(&b, `</dl><form method="post" action="/server/%s/security/reports/%s"><input type="hidden" name="csrf_token" value="%s"><label for="status">%s</label><select id="status" name="status">`, template.HTMLEscapeString(h.adminPath), template.HTMLEscapeString(id), template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(t("status")))
+	for _, status := range []string{"received", "triaged", "confirmed", "patching", "disclosed", "wont_fix"} {
+		selected := ""
+		if status == report.Status {
+			selected = " selected"
+		}
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, status, selected, template.HTMLEscapeString(t("statuses."+status)))
+	}
+	fmt.Fprintf(&b, `</select><label for="severity_update">%s</label><select id="severity_update" name="severity">`, template.HTMLEscapeString(t("severity")))
+	for _, severity := range []string{"critical", "high", "medium", "low", "informational"} {
+		selected := ""
+		if severity == report.Severity {
+			selected = " selected"
+		}
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, severity, selected, template.HTMLEscapeString(t("severities."+severity)))
+	}
+	fmt.Fprintf(&b, `</select><label for="researcher_comment">%s</label><textarea id="researcher_comment" name="researcher_comment" maxlength="2000">%s</textarea><label for="disclosure_date">%s</label><input id="disclosure_date" name="disclosure_date" type="date" value="%s"><label for="cve_id">%s</label><input id="cve_id" name="cve_id" maxlength="32" value="%s">`, template.HTMLEscapeString(t("researcher_comment")), template.HTMLEscapeString(report.Comment), template.HTMLEscapeString(t("expected_disclosure_date")), template.HTMLEscapeString(report.DisclosureDate), template.HTMLEscapeString(t("cve_identifier")), template.HTMLEscapeString(report.CVEID))
+	if researcherHasKey {
+		b.WriteString(`<label for="researcher_update">` + template.HTMLEscapeString(t("researcher_update")) + `</label><textarea id="researcher_update" name="researcher_update" maxlength="5000"></textarea>`)
+	}
+	b.WriteString(`<button type="submit">` + template.HTMLEscapeString(t("save_update")) + `</button></form>`)
+	h.adminLayout(w, r, t("detail_title"), "security/reports", template.HTML(b.String()), "", "")
+}
+
+func (h *AdminHandler) decryptSecurityReport(report store.SecurityReport) ([]byte, error) {
+	if report.BodyAlgorithm == "pgp" {
+		if h.pgpManager == nil {
+			return nil, fmt.Errorf("PGP report decryption is unavailable")
+		}
+		return h.pgpManager.DecryptReport(report.BodyEncrypted)
+	}
+	key, err := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
+	if err != nil {
+		return nil, err
+	}
+	return appcrypto.DecryptGCM(key, report.BodyEncrypted)
+}
+
+func securityReportFromDetail(report store.SecurityReportDetail) store.SecurityReport {
+	return store.SecurityReport{
+		TrackingID: report.TrackingID, Severity: report.Severity, Component: report.Component,
+		Status: report.Status, BodyEncrypted: report.BodyEncrypted, BodyAlgorithm: report.BodyAlgorithm,
+		ContactEncrypted: report.ContactEncrypted, CreditPreference: report.CreditPreference, CreditName: report.CreditName,
+	}
+}
+
+// AdminSecurityReportUpdate advances the report state and records public thanks atomically.
+func (h *AdminHandler) AdminSecurityReportUpdate(w http.ResponseWriter, r *http.Request) {
+	admin := h.getAdminFromSession(r)
+	if admin == nil {
+		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+		return
+	}
+	id := chi.URLParam(r, "tracking_id")
+	report, err := h.store.GetSecurityReport(id)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	status, severity, comment, date := r.FormValue("status"), r.FormValue("severity"), strings.TrimSpace(r.FormValue("researcher_comment")), r.FormValue("disclosure_date")
+	cveID := strings.TrimSpace(r.FormValue("cve_id"))
+	researcherUpdate := strings.TrimSpace(r.FormValue("researcher_update"))
+	if len([]rune(researcherUpdate)) > 5000 {
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
+		return
+	}
+	order := map[string]int{"received": 0, "triaged": 1, "confirmed": 2, "patching": 3, "disclosed": 4, "wont_fix": 5}
+	if _, ok := order[status]; !ok || status != "wont_fix" && order[status] < order[report.Status] || status == "wont_fix" && report.Status == "disclosed" || len([]rune(comment)) > 2000 || !map[string]bool{"critical": true, "high": true, "medium": true, "low": true, "informational": true}[severity] || cveID != "" && !cveIdentifierPattern.MatchString(cveID) {
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
+		return
+	}
+	if date != "" {
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
+			return
+		}
+	}
+	var encryptedUpdate string
+	var contactEmail string
+	if researcherUpdate != "" {
+		if report.ContactEncrypted == "" {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
+			return
+		}
+		key, keyErr := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
+		if keyErr != nil {
+			http.Error(w, i18n.Tr(r, "errors.maintenance_mode"), http.StatusServiceUnavailable)
+			return
+		}
+		contactBytes, decErr := appcrypto.DecryptGCM(key, report.ContactEncrypted)
+		if decErr != nil {
+			http.Error(w, i18n.Tr(r, "errors.maintenance_mode"), http.StatusServiceUnavailable)
+			return
+		}
+		var contact struct {
+			Email         string `json:"email"`
+			ResearcherGPG string `json:"researcher_gpg"`
+		}
+		if json.Unmarshal(contactBytes, &contact) != nil || contact.Email == "" || strings.TrimSpace(contact.ResearcherGPG) == "" {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
+			return
+		}
+		if h.emailService == nil || !h.emailService.SMTPConfigured() {
+			http.Error(w, i18n.Tr(r, "errors.maintenance_mode"), http.StatusServiceUnavailable)
+			return
+		}
+		encryptedUpdate, err = securitykey.EncryptForRecipient(r.Context(), contact.ResearcherGPG, []byte(researcherUpdate))
+		if err != nil {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
+			return
+		}
+		contactEmail = contact.Email
+	}
+	if err := h.store.UpdateSecurityReport(id, report.Status, status, severity, comment, date, cveID, report.CreditPreference, report.CreditName, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	if researcherUpdate != "" {
+		if h.emailService != nil {
+			if mailErr := h.emailService.SendEncryptedResearcherUpdate(contactEmail, id, encryptedUpdate); mailErr != nil {
+				log.Printf("security.report_researcher_update_failed tracking_id=%s", id)
+			}
+		}
+	} else if cveID != report.CVEID && cveID != "" {
+		h.sendSecurityReportCVENotice(report, status, cveID)
+	} else if status != report.Status {
+		h.sendSecurityReportStatusNotice(report, status)
+	}
+	log.Printf("security.report_updated tracking_id=%s old_status=%s new_status=%s", id, report.Status, status)
+	if err := h.auditService.RecordEvent(service.WithAuditSource(context.Background(), "web"), &admin.ID, "admin", "security.report_updated", "security_report:"+id, "old_status="+report.Status+" new_status="+status, r.RemoteAddr, r.UserAgent()); err != nil {
+		log.Printf("security.report_update_audit_failed tracking_id=%s", id)
+	}
+	http.Redirect(w, r, "/server/"+h.adminPath+"/security/reports/"+id, http.StatusSeeOther)
+}
+
+func (h *AdminHandler) sendSecurityReportCVENotice(report store.SecurityReportDetail, status, cveID string) {
+	if report.ContactEncrypted == "" || h.emailService == nil || !h.emailService.SMTPConfigured() {
+		return
+	}
+	key, err := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
+	if err != nil {
+		return
+	}
+	contactBytes, err := appcrypto.DecryptGCM(key, report.ContactEncrypted)
+	if err != nil {
+		return
+	}
+	var contact struct {
+		Email string `json:"email"`
+	}
+	if json.Unmarshal(contactBytes, &contact) != nil || contact.Email == "" {
+		return
+	}
+	if err := h.emailService.SendSecurityCVENotice(contact.Email, report.TrackingID, status, cveID); err != nil {
+		log.Printf("security.report_cve_notice_failed tracking_id=%s", report.TrackingID)
+	}
+}

@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+// RestartsAfterExit75 reports that the Windows service manager does not
+// automatically restart a service after this staged-update exit status.
+func RestartsAfterExit75() bool { return false }
+
 func checkStatus(name string) string {
 	out, err := exec.Command("sc", "query", name).Output()
 	if err != nil {
@@ -25,7 +29,7 @@ func install(m *Manager) error {
 		"binPath=", m.BinaryPath,
 		"DisplayName=", m.DisplayName,
 		"start=", "auto",
-		"obj=", "LocalSystem")
+		"obj=", `NT SERVICE\`+m.ServiceName)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("sc create failed: %w", err)
 	}

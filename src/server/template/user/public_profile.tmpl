@@ -1,0 +1,13 @@
+{{define "content"}}
+<div class="container container-md">
+  <header class="page-header">
+    <img class="avatar" src="{{.AvatarURL}}" alt="{{.Username}}" width="128" height="128">
+    <h1 class="page-title">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Username}}{{end}}</h1>
+    <p class="text-muted break-anywhere">@{{.Username}}{{if .Verified}} · {{t .Lang "pages.verified"}}{{end}}</p>
+  </header>
+  {{if .Bio}}<section class="section-card" aria-labelledby="public-profile-bio"><h2 id="public-profile-bio">{{t .Lang "pages.bio"}}</h2><p class="break-anywhere">{{.Bio}}</p></section>{{end}}
+  {{if .Email}}<section class="section-card" aria-labelledby="public-profile-email"><h2 id="public-profile-email">{{t .Lang "pages.email"}}</h2><p class="break-anywhere"><a href="mailto:{{.Email}}">{{.Email}}</a></p></section>{{end}}
+  {{if .Organizations}}<section class="section-card" aria-labelledby="public-profile-organizations"><h2 id="public-profile-organizations">{{t .Lang "nav.organizations"}}</h2><ul>{{range .Organizations}}<li><a class="break-anywhere" href="{{path (printf "/orgs/%s" .Slug)}}">{{.Name}}</a></li>{{end}}</ul></section>{{end}}
+  <p class="text-muted">{{t .Lang "pages.member_since"}}: <time datetime="{{.CreatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{timestamp .Lang .Timezone .DateFormat .TimeFormat .CreatedAt}}</time></p>
+</div>
+{{end}}

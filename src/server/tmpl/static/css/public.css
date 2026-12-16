@@ -1,0 +1,7 @@
+@layer pages {
+  .page-about, .page-help, .page-preferences, .page-privacy, .page-terms, .page-contact, .page-auth, .page-dashboard, .page-offline { --stack-gap: var(--space-6); }
+  body.page-offline { justify-content: center; padding: var(--space-4); text-align: center; }
+  @media (display-mode: standalone) {
+    .install-card { display: none; }
+  }
+}

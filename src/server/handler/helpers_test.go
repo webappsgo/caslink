@@ -8,15 +8,16 @@ import (
 	"testing"
 
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/geoip"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
-// TestRealClientIPXForwardedFor verifies the first (leftmost) address in a
-// comma-separated X-Forwarded-For header wins.
-func TestRealClientIPXForwardedFor(t *testing.T) {
+// TestRealClientIPUsesResolvedRemote verifies handlers use middleware's
+// resolved client address instead of re-parsing proxy headers.
+func TestRealClientIPUsesResolvedRemote(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.Header.Set("X-Forwarded-For", "203.0.113.5, 10.0.0.1")
-	r.RemoteAddr = "192.0.2.1:5555"
+	r.RemoteAddr = "203.0.113.5"
 
 	got := realClientIP(r)
 	if got != "203.0.113.5" {
@@ -24,16 +25,56 @@ func TestRealClientIPXForwardedFor(t *testing.T) {
 	}
 }
 
-// TestRealClientIPXRealIP verifies X-Real-IP is used when no
-// X-Forwarded-For header is present.
-func TestRealClientIPXRealIP(t *testing.T) {
+func TestRequestTimeLocationHonorsUserAndTorPrecedence(t *testing.T) {
+	t.Setenv("TZ", "America/Chicago")
+	user := &service.User{Timezone: "Asia/Tokyo"}
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	if got := requestTimeLocation(request, user).String(); got != "Asia/Tokyo" {
+		t.Fatalf("user timezone = %q, want Asia/Tokyo", got)
+	}
+	torRequest := request.WithContext(geoip.WithTorRequest(request.Context()))
+	if got := requestTimeLocation(torRequest, user).String(); got != "UTC" {
+		t.Fatalf("Tor timezone = %q, want UTC", got)
+	}
+	if got := requestTimeLocation(request, nil).String(); got != "America/Chicago" {
+		t.Fatalf("server timezone = %q, want America/Chicago", got)
+	}
+}
+
+func TestIsTextBrowser(t *testing.T) {
+	tests := []struct {
+		userAgent string
+		want      bool
+	}{
+		{"Lynx/2.9.0", true},
+		{"w3m/0.5.3", true},
+		{"Links 2.29", true},
+		{"ELinks/0.16", true},
+		{"Browsh/1.8", true},
+		{"Mozilla/5.0 Chrome/130.0", false},
+		{"", false},
+	}
+	for _, test := range tests {
+		t.Run(test.userAgent, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("User-Agent", test.userAgent)
+			if got := isTextBrowser(r); got != test.want {
+				t.Fatalf("isTextBrowser(%q) = %v, want %v", test.userAgent, got, test.want)
+			}
+		})
+	}
+}
+
+// TestRealClientIPIgnoresUnresolvedHeaders verifies raw proxy headers do not
+// override the middleware-resolved address.
+func TestRealClientIPIgnoresUnresolvedHeaders(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.Header.Set("X-Real-IP", "198.51.100.9")
 	r.RemoteAddr = "192.0.2.1:5555"
 
 	got := realClientIP(r)
-	if got != "198.51.100.9" {
-		t.Errorf("expected 198.51.100.9, got %q", got)
+	if got != "192.0.2.1" {
+		t.Errorf("expected 192.0.2.1, got %q", got)
 	}
 }
 
@@ -271,12 +312,23 @@ func TestNewPageDataDefaults(t *testing.T) {
 // data unchanged.
 func TestNewPageDataWithUser(t *testing.T) {
 	cfg := config.DefaultConfig()
-	user := &service.User{ID: 1, Username: "bob"}
+	avatarURL := "https://avatars.example.test/user.png"
+	user := &service.User{ID: 1, Username: "bob", Email: "bob@example.test", AvatarType: "url", AvatarURL: &avatarURL}
 
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	data := newPageData(cfg, r, "T", user)
 
 	if data.User != user {
 		t.Errorf("expected user to be attached, got %v", data.User)
+	}
+	if user.Avatar == nil || *user.Avatar != "https://avatars.example.test/user.png" {
+		t.Errorf("clearnet avatar URL = %v, want configured URL", user.Avatar)
+	}
+
+	overlayUser := &service.User{ID: 2, Username: "alice", Email: "alice@example.test", AvatarType: "gravatar"}
+	overlayRequest := r.WithContext(config.WithOverlayHost(r.Context(), "caslinkhidden.onion"))
+	newPageData(cfg, overlayRequest, "T", overlayUser)
+	if overlayUser.Avatar == nil || *overlayUser.Avatar != "/static/icons/avatar-default.svg" {
+		t.Errorf("overlay avatar URL = %v, want local default", overlayUser.Avatar)
 	}
 }

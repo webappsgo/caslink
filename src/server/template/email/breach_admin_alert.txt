@@ -1,0 +1,61 @@
+Subject: [{severity}] Security Breach Detected - {app_name}
+---
+🚨 SECURITY BREACH DETECTED
+
+Server: {app_name} ({fqdn})
+Time: {timestamp}
+Breach ID: {breach_id}
+
+────────────────────────────────────────────────────────────────────────
+SEVERITY: {severity}
+TYPE: {breach_type}
+DETECTION: {detection_method}
+────────────────────────────────────────────────────────────────────────
+
+SUMMARY:
+{breach_summary}
+
+────────────────────────────────────────────────────────────────────────
+DETAILS
+
+Detection trigger: {trigger}
+Source IP: {source_ip}
+Affected scope: {affected_scope}
+Estimated affected users: {affected_users}
+Affected data categories: {affected_data}
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+AUTO-ACTIONS TAKEN
+
+{auto_actions}
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+COMPLIANCE REQUIREMENTS
+
+{compliance_requirements}
+
+Notification deadline: {notify_deadline}
+────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────
+IMMEDIATE ACTION REQUIRED
+
+1. Review breach details:
+   {admin_url}/compliance/breaches/{breach_id}
+
+2. Start investigation (if not auto-started):
+   {admin_url}/compliance/breaches/{breach_id}/investigate
+
+3. Assess containment status
+
+4. Prepare user notifications if required
+────────────────────────────────────────────────────────────────────────
+
+This is an automated security alert from {app_name}.
+Do not reply to this email.
+
+--
+{app_name} Security System
+{app_url}

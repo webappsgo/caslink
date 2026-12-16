@@ -1,0 +1,16 @@
+Subject: Set up your {app_name} account
+---
+Hello {recipient_username},
+
+A user account was created for you on {app_name}.
+
+Set your password and activate the account using this one-time link:
+{invite_url}
+
+This link expires at {expires_at}.
+
+This email was sent to {recipient_email}. If you were not expecting it, you can ignore this message.
+
+--
+{app_name}
+{app_url}

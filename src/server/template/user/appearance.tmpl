@@ -1,0 +1,48 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/settings"}}">{{t .Lang "pages.settings"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "preferences.title"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else}}alert-error{{end}}" role="status">{{.Flash.Message}}</div>
+  {{end}}
+  <form method="POST" action="{{path "/users/settings/appearance"}}" class="section-card" aria-labelledby="appearance-settings-title">
+    <h2 id="appearance-settings-title">{{t .Lang "preferences.appearance"}}</h2>
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group">
+      <label for="appearance-theme">{{t .Lang "admin.preferences.theme"}}</label>
+      <select class="input" id="appearance-theme" name="theme">
+        <option value="dark"{{if eq .Theme "dark"}} selected{{end}}>{{t .Lang "admin.preferences.dark"}}</option>
+        <option value="light"{{if eq .Theme "light"}} selected{{end}}>{{t .Lang "admin.preferences.light"}}</option>
+        <option value="auto"{{if eq .Theme "auto"}} selected{{end}}>{{t .Lang "admin.preferences.auto"}}</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="appearance-font-size">{{t .Lang "admin.preferences.font_size"}}</label>
+      <select class="input" id="appearance-font-size" name="font_size">
+        <option value="small"{{if eq .FontSize "small"}} selected{{end}}>{{t .Lang "admin.preferences.small"}}</option>
+        <option value="medium"{{if eq .FontSize "medium"}} selected{{end}}>{{t .Lang "admin.preferences.medium"}}</option>
+        <option value="large"{{if eq .FontSize "large"}} selected{{end}}>{{t .Lang "admin.preferences.large"}}</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="appearance-date-format">{{t .Lang "admin.preferences.date_format"}}</label>
+      <select class="input" id="appearance-date-format" name="date_format">
+        <option value="auto"{{if eq .DateFormat "auto"}} selected{{end}}>{{t .Lang "admin.preferences.auto"}}</option>
+        <option value="YYYY-MM-DD"{{if eq .DateFormat "YYYY-MM-DD"}} selected{{end}}>{{t .Lang "admin.preferences.date_iso"}}</option>
+        <option value="MM/DD/YYYY"{{if eq .DateFormat "MM/DD/YYYY"}} selected{{end}}>{{t .Lang "admin.preferences.date_us"}}</option>
+        <option value="DD/MM/YYYY"{{if eq .DateFormat "DD/MM/YYYY"}} selected{{end}}>{{t .Lang "admin.preferences.date_eu"}}</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="appearance-time-format">{{t .Lang "admin.preferences.time_format"}}</label>
+      <select class="input" id="appearance-time-format" name="time_format">
+        <option value="auto"{{if eq .TimeFormat "auto"}} selected{{end}}>{{t .Lang "admin.preferences.auto"}}</option>
+        <option value="24h"{{if eq .TimeFormat "24h"}} selected{{end}}>{{t .Lang "admin.preferences.time_24h"}}</option>
+        <option value="12h"{{if eq .TimeFormat "12h"}} selected{{end}}>{{t .Lang "admin.preferences.time_12h"}}</option>
+      </select>
+    </div>
+    <label for="appearance-reduce-motion"><input type="checkbox" id="appearance-reduce-motion" name="reduce_motion"{{if .ReduceMotion}} checked{{end}}> {{t .Lang "admin.preferences.reduce_motion"}}</label>
+    <button type="submit" class="btn btn-primary">{{t .Lang "admin.preferences.save"}}</button>
+  </form>
+</div>
+{{end}}

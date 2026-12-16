@@ -1,0 +1,9 @@
+{{define "body"}}
+{{template "partial/public/header" .}}
+<main id="main-content" class="site-main">
+{{if .Flash}}<div class="container mt-3"><div class="alert alert-success" role="status" aria-live="polite">{{.Flash.Message}}</div></div>{{end}}
+{{template "content" .}}
+</main>
+{{template "partial/public/footer" .}}
+{{template "partial/public/nav_drawer" .}}
+{{end}}

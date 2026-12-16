@@ -1,0 +1,15 @@
+{{define "content"}}
+<div class="container container-sm">
+  <article>
+    <header class="page-header"><h1 class="page-title">{{t .Lang "security.title"}}</h1><p class="page-lead">{{t .Lang "security.intro"}}</p></header>
+    <section class="section-card" aria-labelledby="security-channels-title"><h2 id="security-channels-title">{{t .Lang "security.channels"}}</h2><ol>
+      {{if .ReportURL}}<li><a href="{{.ReportURL}}">{{t .Lang "security.github"}}</a></li>{{end}}
+      <li><a href="{{.SecurityContactURL}}">{{t .Lang "security.report_link"}}</a></li>
+      {{if .ContactEmail}}<li><a href="mailto:{{.ContactEmail}}">{{.ContactEmail}}</a></li>{{end}}
+    </ol><p><a href="{{path "/.well-known/security.txt"}}"><code translate="no">security.txt</code></a></p>
+    <p>{{t .Lang "security.instructions"}}</p></section>
+    <nav aria-label="{{t .Lang "security.channels"}}"><ul><li><a href="{{path "/server/security/policy"}}">{{t .Lang "security.policy"}}</a></li><li><a href="{{path "/server/contact"}}">{{t .Lang "security.other"}}</a></li>{{if .PGPAvailable}}<li><a href="{{path "/.well-known/pgp-key.asc"}}">{{t .Lang "security.pgp"}}</a></li>{{end}}</ul></nav>
+    <p>{{t .Lang "security.security_txt"}} <time datetime="{{.Expires}}">{{.Expires}}</time></p>
+  </article>
+</div>
+{{end}}

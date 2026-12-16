@@ -1,0 +1,75 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.security_keypair.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_keypair.intro"}}</p></header>
+<section class="section-card" aria-labelledby="keypair-management-title">
+<h2 id="keypair-management-title">{{t .Lang "admin.security_keypair.management_title"}}</h2>
+{{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+{{if .Success}}<p class="alert alert-success" role="status">{{.Success}}</p>{{end}}
+{{if .HasKey}}
+  {{if .Active}}
+  <dl class="info-list">
+    <dt>{{t .Lang "admin.security_keypair.fingerprint"}}</dt><dd><code>{{.Fingerprint}}</code></dd>
+    <dt>{{t .Lang "admin.security_keypair.created"}}</dt><dd>{{.CreatedAt}}</dd>
+    <dt>{{t .Lang "admin.security_keypair.expires"}}</dt><dd>{{.ExpiresAt}}</dd>
+  </dl>
+  <p><a href="{{.PublicKeyURL}}">{{t .Lang "admin.security_keypair.download_public"}}</a></p>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <button class="btn btn-primary" formaction="{{path .BasePath "/security/keypair/rotate"}}">{{t .Lang "admin.security_keypair.rotate"}}</button>
+    <button class="btn btn-secondary" formaction="{{path .BasePath "/security/keypair/publish"}}">{{t .Lang "admin.security_keypair.republish"}}</button>
+  </form>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <fieldset>
+      <legend>{{t .Lang "admin.security_keypair.export_title"}}</legend>
+      <label>{{t .Lang "admin.security_keypair.confirm_password"}} <input type="password" name="password" autocomplete="current-password" required class="input"></label>
+      <label>{{t .Lang "admin.security_keypair.reason"}} <input name="reason" maxlength="300" required class="input"></label>
+      <button class="btn btn-primary" formaction="{{path .BasePath "/security/keypair/export"}}">{{t .Lang "admin.security_keypair.export_private"}}</button>
+    </fieldset>
+  </form>
+  {{else}}
+  <p>{{t .Lang "admin.security_keypair.recovery_needed"}}</p>
+  {{end}}
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <fieldset>
+      <legend>{{t .Lang "admin.security_keypair.delete_title"}}</legend>
+      <p>{{t .Lang "admin.security_keypair.delete_warning"}}</p>
+      <label>{{t .Lang "admin.security_keypair.confirm_password"}} <input type="password" name="password" autocomplete="current-password" required class="input"></label>
+      <label>{{t .Lang "admin.security_keypair.reason"}} <input name="reason" maxlength="300" required class="input"></label>
+      <label>{{t .Lang "admin.security_keypair.type_delete"}} <input name="confirmation" autocomplete="off" required class="input"></label>
+      <button class="btn btn-primary" formaction="{{path .BasePath "/security/keypair/delete"}}">{{t .Lang "admin.security_keypair.delete"}}</button>
+    </fieldset>
+  </form>
+{{else}}
+  <p>{{t .Lang "admin.security_keypair.empty"}}</p>
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <button class="btn btn-primary" formaction="{{path .BasePath "/security/keypair/generate"}}">{{t .Lang "admin.security_keypair.generate"}}</button>
+  </form>
+  <form method="post" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <fieldset>
+      <legend>{{t .Lang "admin.security_keypair.import_title"}}</legend>
+      <label>{{t .Lang "admin.security_keypair.private_file"}} <input type="file" name="private_key" accept=".asc,.pgp,.gpg" required class="input"></label>
+      <label>{{t .Lang "admin.security_keypair.passphrase"}} <input type="password" name="key_passphrase" autocomplete="new-password" class="input"></label>
+      <label>{{t .Lang "admin.security_keypair.confirm_password"}} <input type="password" name="password" autocomplete="current-password" required class="input"></label>
+      <label>{{t .Lang "admin.security_keypair.reason"}} <input name="reason" maxlength="300" required class="input"></label>
+      <label class="check"><input type="checkbox" name="override_identity" value="on"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.security_keypair.identity_override"}}</span></label>
+      <button class="btn btn-primary" formaction="{{path .BasePath "/security/keypair/import"}}">{{t .Lang "admin.security_keypair.import_title"}}</button>
+    </fieldset>
+  </form>
+{{end}}
+</section>
+<section class="section-card" aria-labelledby="rotate-installation-secret">
+  <h2 id="rotate-installation-secret">{{t .Lang "admin.security_encryption.rotate_title"}}</h2>
+  <p>{{t .Lang "admin.security_encryption.rotate_warning"}}</p>
+  <form method="post" action="{{path .BasePath "/security/secrets/installation_secret/rotate"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="installation-password">{{t .Lang "admin.security_encryption.password"}}</label><input id="installation-password" type="password" name="password" autocomplete="current-password" required class="input"></div>
+    {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="installation-totp">{{t .Lang "admin.security_encryption.totp"}}</label><input id="installation-totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code" required class="input"></div>{{end}}
+    <div class="form-group"><label for="installation-reason">{{t .Lang "admin.security_encryption.reason"}}</label><textarea id="installation-reason" name="reason" minlength="10" maxlength="500" required class="input" rows="3"></textarea></div>
+    <div class="form-group"><label for="installation-confirm">{{t .Lang "admin.security_encryption.confirm"}}</label><input id="installation-confirm" name="confirm" autocomplete="off" pattern="ROTATE" required class="input"></div>
+    <div class="form-actions"><button type="submit" class="btn btn-danger">{{t .Lang "admin.security_encryption.rotate"}}</button></div>
+  </form>
+</section>
+{{end}}

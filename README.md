@@ -19,10 +19,12 @@ Caslink is a self-hosted URL shortener written in Go. It provides short-link cre
 - Click analytics with referrer, device, and GeoIP information
 - QR code generation and CSV/JSON import and export
 - User accounts, API tokens, TOTP, passkeys, and organization membership
+- OIDC, LDAP, and SAML identity providers with first-login account confirmation
 - Custom domains with DNS verification and certificate management
 - Server administration for configuration, scheduling, backups, updates, account lockouts, and IP-block management
 - Encrypted security-report intake with a managed OpenPGP keypair and audit trail
-- Optional I2P eepsite support and an installable web app with offline access to public information pages
+- Automatic Tor hidden-service support when Tor is available, optional I2P eepsites, and an installable web app with offline access to public information pages
+- Browser privacy controls for Global Privacy Control, Do Not Track, and clearing site data after security-sensitive actions
 - Optional billing with plans, subscriptions, invoices, and payment-provider integrations
 - REST and GraphQL APIs, OpenAPI documentation, and API autodiscovery
 - Eight embedded locales: English, Spanish, Chinese, French, Arabic, German, Italian, and Japanese

@@ -893,6 +893,11 @@ The following entries complete the key-level catalog for settings not grouped in
 | `web.csp.reports_enabled` | Boolean | `true` | No | Accept and store CSP violation reports |
 | `web.robots.allow` | List | `- / - /api` | No | `robots.txt` Allow lines |
 | `web.robots.deny` | List | `- /server/{admin_path}` | No | `robots.txt` Disallow lines |
+
+Each `clear_site_data_on_*` switch controls only its matching response class.
+Setting one to `false` omits the header without undoing session revocation,
+cookie expiration, or audit recording. The `executionContexts` directive is
+opt-in and is never sent by default.
 | `web.security.report_url` | URL | `"https://github.com/{project_org}/{...` | No | Primary contact — GitHub private vulnerability reporting |
 | `web.security.expires` | String | `"{1year}"` | No | Auto-calculated 1 year from generation |
 ## CLI Flags
@@ -1557,22 +1562,27 @@ caslink:
 ```yaml
 web:
   ui:
-  # dark | light | auto
-  theme: dark
+    # dark | light | auto
+    theme: dark
   # Comma-separated origins; blank = same-origin only.
   cors: ""
   headers:
-  # Honor Sec-GPC: 1 as a privacy opt-out.
-  honor_sec_gpc: true
-  # Honor DNT: 1 as a privacy opt-out.
-  honor_dnt: false
+    # Honor Sec-GPC: 1 as a privacy opt-out.
+    honor_sec_gpc: true
+    # Honor DNT: 1 as a privacy opt-out.
+    honor_dnt: false
+    clear_site_data_on_logout: true
+    clear_site_data_on_account_delete: true
+    clear_site_data_on_consent_withdrawal: true
+    # Opt in to reloading open tabs on token-revocation responses.
+    clear_site_data_execution_contexts: false
   llms:
-  # List public and authenticated API operations.
-  include_endpoints: true
-  # Include request schemas with listed operations.
-  include_schemas: false
-  # Up to 10 {title, content} Markdown sections.
-  custom_sections: []
+    # List public and authenticated API operations.
+    include_endpoints: true
+    # Include request schemas with listed operations.
+    include_schemas: false
+    # Up to 10 {title, content} Markdown sections.
+    custom_sections: []
 ```
 
 `/.well-known/llms.txt` and `/llms.txt` are always enabled. Custom section titles

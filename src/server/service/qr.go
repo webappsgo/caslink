@@ -120,7 +120,7 @@ func (s *QRService) getFromCache(ctx context.Context, urlID int64, opts *QRCodeO
 	var data []byte
 	var format string
 
-	err := s.store.ServerDB.QueryRowContext(ctx, query, urlID, opts.Format, opts.Size, opts.Style).Scan(&data, &format)
+	err := s.store.UsersDB.QueryRowContext(ctx, query, urlID, opts.Format, opts.Size, opts.Style).Scan(&data, &format)
 	if err == sql.ErrNoRows {
 		return nil, "", fmt.Errorf("not cached")
 	}
@@ -143,14 +143,14 @@ func (s *QRService) getFromCache(ctx context.Context, urlID int64, opts *QRCodeO
 // saveToCache saves a generated QR code to cache
 func (s *QRService) saveToCache(ctx context.Context, urlID int64, format string, size int, style string, data []byte) error {
 	query := `INSERT INTO qr_codes (url_id, format, size, style, data) VALUES (?, ?, ?, ?, ?)`
-	_, err := s.store.ServerDB.ExecContext(ctx, query, urlID, format, size, style, data)
+	_, err := s.store.UsersDB.ExecContext(ctx, query, urlID, format, size, style, data)
 	return err
 }
 
 // ClearCache clears cached QR codes for a URL
 func (s *QRService) ClearCache(ctx context.Context, urlID int64) error {
 	query := `DELETE FROM qr_codes WHERE url_id = ?`
-	res, err := s.store.ServerDB.ExecContext(ctx, query, urlID)
+	res, err := s.store.UsersDB.ExecContext(ctx, query, urlID)
 	if err != nil {
 		return err
 	}

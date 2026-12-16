@@ -1,0 +1,26 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{.DisplayName}}</h1>
+    <p class="page-lead">{{t .Lang "auth.login_hint"}}</p>
+  </header>
+  <section class="section-card" aria-labelledby="ldap-login-form-title">
+    <h2 id="ldap-login-form-title">{{t .Lang "common.details"}}</h2>
+    {{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+    <form method="post" action="{{path (printf "/server/auth/ldap/%s" .ProviderName)}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="ldap-username">{{t .Lang "auth.username"}}</label>
+        <input class="input" id="ldap-username" name="username" required autocomplete="username" autofocus>
+      </div>
+      <div class="form-group">
+        <label for="ldap-password">{{t .Lang "auth.password"}}</label>
+        <input class="input" id="ldap-password" name="password" type="password" required autocomplete="current-password">
+      </div>
+      <button class="btn btn-primary btn--block" type="submit">{{t .Lang "auth.login"}}</button>
+    </form>
+    <p><a href="{{path "/server/auth/ldap"}}">{{t .Lang "auth.ldap_choose_provider"}}</a></p>
+    <p><a href="{{path "/server/auth/login"}}">{{t .Lang "auth.login"}}</a></p>
+  </section>
+</div>
+{{end}}

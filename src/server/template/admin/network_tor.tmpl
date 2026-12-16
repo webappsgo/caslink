@@ -1,0 +1,58 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.tor.title"}}</h1><p class="page-lead">{{t .Lang "admin.tor.description"}}</p></header>
+{{if .Notice}}<p class="alert alert-info" role="status">{{.Notice}}</p>{{end}}
+<p class="alert alert-warning" role="status" data-tor-bandwidth-warning{{if not .BandwidthWarning}} hidden{{end}}>{{.BandwidthWarning}}</p>
+<section class="section-card" aria-labelledby="tor-status-heading">
+  <h2 id="tor-status-heading">{{t .Lang "admin.tor.status"}}</h2>
+  <dl class="info-list">
+    <div><dt class="info-label">{{t .Lang "admin.tor.state"}}</dt><dd class="info-value">{{.Status.Status}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.tor.binary_path"}}</dt><dd class="info-value break-anywhere">{{.Status.BinaryPath}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.tor.binary_version"}}</dt><dd class="info-value">{{.Status.BinaryVersion}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.tor.address"}}</dt><dd class="info-value break-anywhere"><code id="tor-hostname" class="copy-value">{{.Status.Hostname}}</code> {{if .Status.Hostname}}<button type="button" class="btn copy-btn" data-js-copy aria-controls="tor-hostname" data-copy="{{.Status.Hostname}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>{{end}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.tor.uptime"}}</dt><dd class="info-value">{{duration .Lang .Status.UptimeSeconds}}</dd></div>
+    <div><dt class="info-label">{{t .Lang "admin.tor.circuits"}}</dt><dd class="info-value">{{.Status.Circuits}}</dd></div>
+    {{if .Status.BandwidthLimitBytes}}<div><dt class="info-label">{{t .Lang "admin.tor.monthly_usage"}}</dt><dd class="info-value" data-tor-bandwidth-progress><progress max="100" value="{{.Status.BandwidthPercent}}" aria-label="{{t .Lang "admin.tor.monthly_usage"}}"></progress> <span>{{.Status.BandwidthPercent}}% ({{size .Lang .Status.BandwidthUsedBytes}} / {{size .Lang .Status.BandwidthLimitBytes}})</span></dd></div>{{end}}
+  </dl>
+  <form method="post" action="{{path .BasePath "/network/tor/regenerate"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><label for="tor-confirm-regenerate">{{t .Lang "admin.tor.confirm_regenerate"}}</label><input id="tor-confirm-regenerate" name="confirm" required class="input"><button class="btn btn-primary" type="submit">{{t .Lang "admin.tor.regenerate"}}</button></form>
+</section>
+<section class="section-card" aria-labelledby="tor-settings-heading"><h2 id="tor-settings-heading">{{t .Lang "common.details"}}</h2>
+<form method="post" action="{{path .BasePath "/network/tor"}}">
+  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  <fieldset><legend>{{t .Lang "admin.tor.settings"}}</legend>
+    <label for="tor-binary">{{t .Lang "admin.tor.binary"}}</label><input id="tor-binary" name="binary" value="{{.Config.Binary}}" autocomplete="off" class="input">
+    <label for="tor-contact-email">{{t .Lang "admin.tor.contact_email"}}</label><input id="tor-contact-email" name="contact_email" type="email" value="{{.Config.ContactEmail}}" autocomplete="email" class="input">
+    <label for="tor-expose">{{t .Lang "admin.tor.expose"}}</label><select id="tor-expose" name="expose" class="input"><option value="true"{{if .Config.Expose}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.Expose}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="tor-network">{{t .Lang "admin.tor.use_network"}}</label><select id="tor-network" name="use_network" class="input"><option value="true"{{if .Config.UseNetwork}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.UseNetwork}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="tor-user-pref">{{t .Lang "admin.tor.allow_user_preference"}}</label><select id="tor-user-pref" name="allow_user_preference" class="input"><option value="true"{{if .Config.AllowUserPreference}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.AllowUserPreference}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="tor-startup-timeout">{{t .Lang "admin.tor.startup_timeout"}}</label><input id="tor-startup-timeout" name="startup_timeout" type="number" min="10" max="300" value="{{.Config.StartupTimeout}}" required class="input">
+    <label for="tor-max-circuits">{{t .Lang "admin.tor.max_circuits"}}</label><input id="tor-max-circuits" name="max_circuits" type="number" min="1" max="128" value="{{.Config.MaxCircuits}}" required class="input">
+    <label for="tor-circuit-timeout">{{t .Lang "admin.tor.circuit_timeout"}}</label><input id="tor-circuit-timeout" name="circuit_timeout" type="number" min="10" max="300" value="{{.Config.CircuitTimeout}}" required class="input">
+    <label for="tor-bootstrap-timeout">{{t .Lang "admin.tor.bootstrap_timeout"}}</label><input id="tor-bootstrap-timeout" name="bootstrap_timeout" type="number" min="30" max="600" value="{{.Config.BootstrapTimeout}}" required class="input">
+    <label for="tor-safe-logging">{{t .Lang "admin.tor.safe_logging"}}</label><select id="tor-safe-logging" name="safe_logging" class="input"><option value="true"{{if .Config.SafeLogging}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.SafeLogging}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="tor-max-streams">{{t .Lang "admin.tor.max_streams"}}</label><input id="tor-max-streams" name="max_streams_per_circuit" type="number" min="10" max="500" value="{{.Config.MaxStreamsPerCircuit}}" required class="input">
+    <label for="tor-close-circuit">{{t .Lang "admin.tor.close_circuit"}}</label><select id="tor-close-circuit" name="close_circuit_on_stream_limit" class="input"><option value="true"{{if .Config.CloseCircuitOnStreamLimit}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Config.CloseCircuitOnStreamLimit}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+    <label for="tor-bandwidth-rate">{{t .Lang "admin.tor.bandwidth_rate"}}</label><input id="tor-bandwidth-rate" name="bandwidth_rate" value="{{.Config.BandwidthRate}}" placeholder="1 MB" class="input">
+    <label for="tor-bandwidth-burst">{{t .Lang "admin.tor.bandwidth_burst"}}</label><input id="tor-bandwidth-burst" name="bandwidth_burst" value="{{.Config.BandwidthBurst}}" placeholder="2 MB" class="input">
+    <label for="tor-monthly">{{t .Lang "admin.tor.monthly_limit"}}</label><input id="tor-monthly" name="max_monthly_bandwidth" value="{{.Config.MaxMonthlyBandwidth}}" placeholder="100 GB or unlimited" class="input">
+    <label for="tor-intro-points">{{t .Lang "admin.tor.intro_points"}}</label><input id="tor-intro-points" name="num_intro_points" type="number" min="3" max="10" value="{{.Config.NumIntroPoints}}" required class="input">
+    <label for="tor-virtual-port">{{t .Lang "admin.tor.virtual_port"}}</label><input id="tor-virtual-port" name="virtual_port" type="number" min="1" max="65535" value="{{.Config.VirtualPort}}" required class="input">
+  </fieldset>
+  {{range $field, $message := .Errors}}<p class="form-group-error" role="alert"><strong>{{$field}}:</strong> {{$message}}</p>{{end}}
+  <button class="btn btn-primary" type="submit">{{t .Lang "admin.tor.save"}}</button>
+</form></section>
+<section class="section-card" aria-labelledby="tor-vanity-heading"><h2 id="tor-vanity-heading">{{t .Lang "admin.tor.vanity"}}</h2>
+  <p data-tor-vanity-progress data-state="{{.Vanity.State}}">{{t .Lang "admin.tor.vanity_status"}}: {{t .Lang (printf "admin.tor.vanity_state_%s" .Vanity.State)}}; {{count64 .Lang .Vanity.Attempts}} {{t .Lang "admin.tor.attempts"}}; {{count64 .Lang .Vanity.Rate}} {{t .Lang "admin.tor.per_second"}}; {{duration .Lang .Vanity.ElapsedSeconds}}</p>
+  <form method="post" action="{{path .BasePath "/network/tor/vanity"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><label for="tor-prefix">{{t .Lang "admin.tor.prefix"}}</label><input id="tor-prefix" name="prefix" minlength="1" maxlength="6" pattern="[a-z2-7]{1,6}" required class="input"><button class="btn btn-primary" type="submit">{{t .Lang "admin.tor.generate"}}</button></form>
+  <form method="post" action="{{path .BasePath "/network/tor/vanity/cancel"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-primary" type="submit">{{t .Lang "admin.tor.cancel"}}</button></form>
+  {{range .Vanity.Candidates}}<form method="post" action="{{path $.BasePath "/network/tor/vanity/apply"}}"><input type="hidden" name="csrf_token" value="{{$.CSRFToken}}"><input type="hidden" name="address" value="{{.}}"><code class="break-anywhere">{{.}}</code><button class="btn btn-primary" type="submit">{{t $.Lang "admin.tor.apply"}}</button></form>{{end}}
+</section>
+<script src="{{asset "js/tor.js"}}" defer></script>
+<section class="section-card" aria-labelledby="tor-import-heading"><h2 id="tor-import-heading">{{t .Lang "admin.tor.import"}}</h2><p>{{t .Lang "admin.tor.import_help"}}</p>
+  <form method="post" enctype="multipart/form-data" action="{{path .BasePath "/network/tor/import"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><label for="tor-key-file">{{t .Lang "admin.tor.key_file"}}</label><input id="tor-key-file" type="file" name="file" accept=".zip,application/zip,application/octet-stream" required class="input"><button class="btn btn-primary" type="submit">{{t .Lang "admin.tor.import_button"}}</button></form>
+  <details><summary>{{t .Lang "admin.tor.external_help"}}</summary><p>{{t .Lang "admin.tor.external_help_text"}}</p><pre tabindex="0"><code>git clone https://github.com/cathugger/mkp224o
+cd mkp224o &amp;&amp; ./autogen.sh &amp;&amp; ./configure &amp;&amp; make
+./mkp224o -d ./keys myapp12</code></pre><p>{{t .Lang "admin.tor.gpu_help"}}</p><pre tabindex="0"><code>./configure --enable-cuda
+make
+./mkp224o -d ./keys myapp12</code></pre><p>{{t .Lang "admin.tor.windows_help"}}</p><p>{{t .Lang "admin.tor.time_estimates"}}</p></details>
+</section>
+{{end}}

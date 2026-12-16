@@ -1,19 +1,24 @@
 // Package backup provides tar.gz backup and restore helpers used by both the
-// offline maintenance commands (package main) and the scheduled backup task
+// offline maintenance commands (package app) and the scheduled backup task
 // (package scheduler). SQLite databases are stored inside dataDir and are
-// included automatically; for external databases the operator must capture a
-// DB dump separately.
+// included automatically; remote database contents need a provider dump, while
+// the shared app_secrets rows are included in every archive.
 package backup
 
 import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,6 +49,19 @@ type Options struct {
 	// a backup is skipped. Zero (or out of range) falls back to the PART 22
 	// default of 90.
 	DiskThreshold int
+	// AppSecrets carries every app_secrets row, including previous-key grace rows.
+	AppSecrets map[string]AppSecret
+	backupType string
+	baseBackup string
+	baseSHA256 string
+	deleted    []string
+}
+
+// AppSecret is the backup representation of one persisted app_secrets row.
+type AppSecret struct {
+	Value     string `json:"value"`
+	Version   int    `json:"version"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 func (o Options) validate() error {
@@ -82,6 +100,38 @@ func precheckDiskSpace(backupDir string, threshold int) error {
 		return fmt.Errorf("%w: free %d bytes < 2x most recent backup (%d bytes)", ErrSkippedDiskFull, free, recent)
 	}
 	return nil
+}
+
+func newestFull(dir, password string) (string, Manifest, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return "", Manifest{}, err
+	}
+	var paths []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "caslink_backup_") || (!strings.HasSuffix(e.Name(), ".tar.gz") && !strings.HasSuffix(e.Name(), ".tar.gz.enc")) {
+			continue
+		}
+		paths = append(paths, filepath.Join(dir, e.Name()))
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		a, _ := os.Stat(paths[i])
+		b, _ := os.Stat(paths[j])
+		if a == nil {
+			return false
+		}
+		if b == nil {
+			return true
+		}
+		return a.ModTime().After(b.ModTime())
+	})
+	for _, p := range paths {
+		m, err := archiveManifest(p, password)
+		if err == nil && m.Type == "full" {
+			return p, m, nil
+		}
+	}
+	return "", Manifest{}, nil
 }
 
 // mostRecentBackupSize returns the byte size of the newest backup archive in
@@ -135,7 +185,6 @@ func RunBackup(configDir, dataDir, backupDir, explicitDst string, opts Options) 
 	}
 	if err := Verify(dst, opts.Password); err != nil {
 		_ = os.Remove(dst)
-		_ = os.Remove(manifestPath(dst))
 		return fmt.Errorf("backup verification failed — deleted corrupt file %s: %w", dst, err)
 	}
 	fmt.Printf("Backup written and verified: %s\n", dst)
@@ -157,44 +206,80 @@ func RunDailyBackup(configDir, dataDir, backupDir string, opts Options) error {
 		return err
 	}
 
-	// Create dated full backup.
+	basePath, baseManifest, err := newestFull(backupDir, opts.Password)
+	if err != nil {
+		return fmt.Errorf("inspect incremental base: %w", err)
+	}
+	dailyPath := filepath.Join(backupDir, "caslink-daily.tar.gz")
+	if opts.Password != "" {
+		dailyPath += ".enc"
+	}
+	if basePath != "" && baseManifest.Encrypted == (opts.Password != "") {
+		iopts := opts
+		iopts.backupType = "incremental"
+		iopts.baseBackup = filepath.Base(basePath)
+		iopts.baseSHA256 = baseManifest.SHA256
+		inc, err := createArchive(configDir, dataDir, backupDir, dailyPath, iopts)
+		if err != nil {
+			return fmt.Errorf("create daily incremental: %w", err)
+		}
+		if err := Verify(inc, opts.Password); err != nil {
+			_ = os.Remove(inc)
+			return fmt.Errorf("daily incremental verification failed: %w", err)
+		}
+	} else if basePath != "" {
+		// A password change makes a cross-password pair unrestorable; retire only
+		// the incremental slot before establishing a new full under the new key.
+		_ = os.Remove(dailyPath)
+	}
 	fullPath, err := createArchive(configDir, dataDir, backupDir, "", opts)
 	if err != nil {
 		return fmt.Errorf("create full backup: %w", err)
 	}
 	if err := Verify(fullPath, opts.Password); err != nil {
 		_ = os.Remove(fullPath)
-		_ = os.Remove(manifestPath(fullPath))
-		return fmt.Errorf("full backup verification failed — deleted %s: %w", fullPath, err)
-	}
-
-	// Create/overwrite the fixed-name daily incremental. createArchive appends
-	// ".enc" itself when opts.Password is set, so the base name stays bare here.
-	dailyBase := filepath.Join(backupDir, "caslink-daily.tar.gz")
-	dailyTmp := dailyBase + ".tmp"
-	dailyPath := dailyBase
-	if opts.Password != "" {
-		dailyPath += ".enc"
-	}
-	createdTmp, err := createArchive(configDir, dataDir, backupDir, dailyTmp, opts)
-	if err != nil {
-		return fmt.Errorf("create daily incremental: %w", err)
-	}
-	if err := Verify(createdTmp, opts.Password); err != nil {
-		_ = os.Remove(createdTmp)
-		_ = os.Remove(manifestPath(createdTmp))
-		return fmt.Errorf("daily incremental verification failed — deleted tmp: %w", err)
-	}
-	if err := os.Rename(createdTmp, dailyPath); err != nil {
-		_ = os.Remove(createdTmp)
-		_ = os.Remove(manifestPath(createdTmp))
-		return fmt.Errorf("rename daily incremental: %w", err)
-	}
-	if err := os.Rename(manifestPath(createdTmp), manifestPath(dailyPath)); err != nil {
-		return fmt.Errorf("rename daily incremental manifest: %w", err)
+		return fmt.Errorf("full backup verification failed: %w", err)
 	}
 
 	fmt.Printf("Backup complete: %s (full) + %s (daily)\n", fullPath, dailyPath)
+	return nil
+}
+
+// RunHourlyBackup writes the single cumulative hourly incremental against the
+// newest full. It skips cleanly until a full exists or when passwords differ.
+func RunHourlyBackup(configDir, dataDir, backupDir string, opts Options) error {
+	if err := opts.validate(); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(backupDir, 0o750); err != nil {
+		return fmt.Errorf("create backup dir: %w", err)
+	}
+	if err := precheckDiskSpace(backupDir, opts.diskThreshold()); err != nil {
+		return err
+	}
+	basePath, baseManifest, err := newestFull(backupDir, opts.Password)
+	if err != nil {
+		return fmt.Errorf("inspect hourly incremental base: %w", err)
+	}
+	if basePath == "" || baseManifest.Encrypted != (opts.Password != "") {
+		return nil
+	}
+	iopts := opts
+	iopts.backupType = "incremental"
+	iopts.baseBackup = filepath.Base(basePath)
+	iopts.baseSHA256 = baseManifest.SHA256
+	dst := filepath.Join(backupDir, "caslink-hourly.tar.gz")
+	if opts.Password != "" {
+		dst += ".enc"
+	}
+	archive, err := createArchive(configDir, dataDir, backupDir, dst, iopts)
+	if err != nil {
+		return fmt.Errorf("create hourly incremental: %w", err)
+	}
+	if err := Verify(archive, opts.Password); err != nil {
+		_ = os.Remove(archive)
+		return fmt.Errorf("hourly incremental verification failed: %w", err)
+	}
 	return nil
 }
 
@@ -203,17 +288,22 @@ func RunDailyBackup(configDir, dataDir, backupDir string, opts Options) error {
 // decrypt test (if encrypted), manifest readable, content extraction test.
 // Password is required to decrypt a ".enc" file; ignored otherwise.
 func Verify(dst, password string) error {
+	return VerifyWithLimits(dst, password, RestoreLimits{})
+}
+
+// VerifyWithLimits verifies an archive while enforcing its configured on-disk
+// size ceiling before reading the archive into memory.
+func VerifyWithLimits(dst, password string, limits RestoreLimits) error {
+	limits = limits.normalized()
 	info, err := os.Stat(dst)
 	if err != nil {
 		return fmt.Errorf("file not found: %w", err)
 	}
+	if info.Size() > limits.MaxArchiveSize {
+		return fmt.Errorf("ERR_RESTORE_LIMIT: archive size exceeded")
+	}
 	if info.Size() == 0 {
 		return fmt.Errorf("file is empty")
-	}
-
-	m, err := readManifest(dst)
-	if err != nil {
-		return fmt.Errorf("manifest not readable: %w", err)
 	}
 
 	raw, err := os.ReadFile(dst)
@@ -222,7 +312,7 @@ func Verify(dst, password string) error {
 	}
 
 	plain := raw
-	if m.Encrypted {
+	if strings.HasSuffix(dst, ".enc") {
 		if password == "" {
 			return fmt.Errorf("decrypt test failed: file is encrypted but no password supplied")
 		}
@@ -232,19 +322,162 @@ func Verify(dst, password string) error {
 		}
 	}
 
-	if got := sha256Hex(plain); got != m.Checksum {
-		return fmt.Errorf("checksum mismatch: manifest says %q, archive is %q", m.Checksum, got)
-	}
-
-	// Content extraction test: fully decompress and walk every tar entry.
 	entries, err := countTarEntries(plain)
 	if err != nil {
 		return err
 	}
-	if entries == 0 {
+	if entries < 1 {
 		return fmt.Errorf("archive contains no entries")
 	}
+	gz, err := gzip.NewReader(bytes.NewReader(plain))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	m, err := readManifestFromTar(tr)
+	if err != nil {
+		return fmt.Errorf("manifest not readable: %w", err)
+	}
+	if m.SHA256 == "" {
+		return fmt.Errorf("manifest sha256 is empty")
+	}
+	if err := validateManifest(m, limits.MaxPathLength); err != nil {
+		return err
+	}
+	if got := manifestChecksum(m.Files); got != m.SHA256 {
+		return fmt.Errorf("manifest checksum mismatch")
+	}
+	if len(m.Files) == 0 && m.Type != "incremental" {
+		return fmt.Errorf("archive contains no content entries")
+	}
+	if err := verifyManifestContents(tr, m); err != nil {
+		return fmt.Errorf("archive content verification failed: %w", err)
+	}
+	if m.Type == "incremental" {
+		if m.BaseBackup == "" || filepath.Base(m.BaseBackup) != m.BaseBackup || strings.ContainsAny(m.BaseBackup, `/\\`) {
+			return fmt.Errorf("ERR_BASE_CORRUPT: invalid base filename")
+		}
+		basePath := filepath.Join(filepath.Dir(dst), filepath.Base(m.BaseBackup))
+		base, baseErr := archiveManifest(basePath, password)
+		if os.IsNotExist(baseErr) {
+			return fmt.Errorf("ERR_BASE_MISSING: %s", m.BaseBackup)
+		}
+		if baseErr != nil || base.Type != "full" || base.SHA256 != m.BaseSHA256 {
+			return fmt.Errorf("ERR_BASE_CORRUPT: %s", m.BaseBackup)
+		}
+		if err := VerifyWithLimits(basePath, password, limits); err != nil {
+			return fmt.Errorf("ERR_BASE_CORRUPT: %s: %w", m.BaseBackup, err)
+		}
+	}
 
+	return nil
+}
+
+func manifestChecksum(files []FileEntry) string {
+	ordered := append([]FileEntry(nil), files...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Path < ordered[j].Path })
+	h := sha256.New()
+	for _, f := range ordered {
+		_, _ = fmt.Fprintf(h, "%s  %s\n", f.SHA256, f.Path)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func validateManifest(manifest Manifest, maxPathLength int) error {
+	if manifest.Type != "full" && manifest.Type != "incremental" {
+		return fmt.Errorf("invalid backup type %q", manifest.Type)
+	}
+	for _, file := range manifest.Files {
+		if err := safeArchivePath(file.Path, maxPathLength); err != nil {
+			return err
+		}
+		if file.Path != "app_secrets.json" && !strings.HasPrefix(file.Path, "config/") && !strings.HasPrefix(file.Path, "data/") {
+			return fmt.Errorf("invalid manifest file path %q", file.Path)
+		}
+		if file.Size < 0 || len(file.SHA256) != sha256.Size*2 {
+			return fmt.Errorf("invalid manifest file metadata for %q", file.Path)
+		}
+		if _, err := hex.DecodeString(file.SHA256); err != nil {
+			return fmt.Errorf("invalid manifest sha256 for %q", file.Path)
+		}
+	}
+	if manifest.Type == "full" {
+		if manifest.BaseBackup != "" || manifest.BaseSHA256 != "" || len(manifest.Deleted) != 0 {
+			return fmt.Errorf("full backup has incremental metadata")
+		}
+		return nil
+	}
+	if manifest.BaseBackup == "" || filepath.Base(manifest.BaseBackup) != manifest.BaseBackup || strings.ContainsAny(manifest.BaseBackup, `/\\`) {
+		return fmt.Errorf("ERR_BASE_CORRUPT: invalid base filename")
+	}
+	if len(manifest.BaseSHA256) != sha256.Size*2 {
+		return fmt.Errorf("ERR_BASE_CORRUPT: invalid base sha256")
+	}
+	if _, err := hex.DecodeString(manifest.BaseSHA256); err != nil {
+		return fmt.Errorf("ERR_BASE_CORRUPT: invalid base sha256")
+	}
+	seen := make(map[string]bool, len(manifest.Deleted))
+	for _, path := range manifest.Deleted {
+		if err := safeArchivePath(path, maxPathLength); err != nil {
+			return err
+		}
+		if !strings.HasPrefix(path, "config/") && !strings.HasPrefix(path, "data/") {
+			return fmt.Errorf("invalid deleted path %q", path)
+		}
+		if seen[path] {
+			return fmt.Errorf("duplicate deleted path %q", path)
+		}
+		seen[path] = true
+	}
+	return nil
+}
+
+func verifyManifestContents(tr *tar.Reader, manifest Manifest) error {
+	want := make(map[string]FileEntry, len(manifest.Files))
+	for _, file := range manifest.Files {
+		if file.Path == "manifest.json" || file.Path == "" {
+			return fmt.Errorf("invalid manifest file path %q", file.Path)
+		}
+		if _, exists := want[file.Path]; exists {
+			return fmt.Errorf("duplicate manifest file path %q", file.Path)
+		}
+		want[file.Path] = file
+	}
+	seen := make(map[string]bool, len(want))
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read archive entry: %w", err)
+		}
+		if err := safeArchivePath(header.Name, 4096); err != nil {
+			return err
+		}
+		if header.Typeflag != tar.TypeReg {
+			return fmt.Errorf("unsupported archive entry %q", header.Name)
+		}
+		file, ok := want[header.Name]
+		if !ok || seen[header.Name] {
+			return fmt.Errorf("unexpected archive entry %q", header.Name)
+		}
+		if header.Size != file.Size {
+			return fmt.Errorf("size mismatch for %q", header.Name)
+		}
+		digest := sha256.New()
+		if _, err := io.Copy(digest, tr); err != nil {
+			return fmt.Errorf("read archive entry %q: %w", header.Name, err)
+		}
+		if hex.EncodeToString(digest.Sum(nil)) != file.SHA256 {
+			return fmt.Errorf("sha256 mismatch for %q", header.Name)
+		}
+		seen[header.Name] = true
+	}
+	if len(seen) != len(want) {
+		return fmt.Errorf("archive has %d of %d manifest files", len(seen), len(want))
+	}
 	return nil
 }
 
@@ -255,7 +488,7 @@ func countTarEntries(gzData []byte) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("gzip reader: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
 
 	var entries int
@@ -274,6 +507,9 @@ func countTarEntries(gzData []byte) (int, error) {
 		}
 		entries++
 	}
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return entries, fmt.Errorf("verify gzip checksum: %w", err)
+	}
 	return entries, nil
 }
 
@@ -281,6 +517,80 @@ func countTarEntries(gzData []byte) (int, error) {
 // written by RunBackup. Path traversal attempts inside the archive are
 // rejected. password decrypts a ".tar.gz.enc" source; ignored otherwise.
 func RunRestore(src, configDir, dataDir, password string) error {
+	return RunRestoreWithLimits(src, configDir, dataDir, password, RestoreLimits{})
+}
+
+// RestoreLimits bounds archive parsing before restore touches target paths.
+type RestoreLimits struct {
+	MaxArchiveSize, MaxExpandedSize int64
+	MaxFiles, MaxPathLength         int
+}
+
+// RestoreLimitsFromValues converts the four server.restore settings to
+// validated limits. Invalid values use the AI.md PART 22 defaults.
+func RestoreLimitsFromValues(maxArchiveSize, maxExpandedSize string, maxFiles, maxPathLength int) RestoreLimits {
+	limits := RestoreLimits{MaxArchiveSize: 20 << 30, MaxExpandedSize: 50 << 30, MaxFiles: 1000000, MaxPathLength: 4096}
+	if size, err := parseRestoreSize(maxArchiveSize); err == nil {
+		limits.MaxArchiveSize = size
+	}
+	if size, err := parseRestoreSize(maxExpandedSize); err == nil {
+		limits.MaxExpandedSize = size
+	}
+	if maxFiles > 0 {
+		limits.MaxFiles = maxFiles
+	}
+	if maxPathLength > 0 {
+		limits.MaxPathLength = maxPathLength
+	}
+	return limits
+}
+
+func parseRestoreSize(value string) (int64, error) {
+	value = strings.TrimSpace(strings.ToUpper(value))
+	if value == "" {
+		return 0, fmt.Errorf("size is empty")
+	}
+	multiplier := int64(1)
+	for suffix, unit := range map[string]int64{"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30, "TB": 1 << 40} {
+		if strings.HasSuffix(value, suffix) {
+			multiplier = unit
+			value = strings.TrimSpace(strings.TrimSuffix(value, suffix))
+			break
+		}
+	}
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 || n > int64(^uint64(0)>>1)/multiplier {
+		return 0, fmt.Errorf("invalid positive size")
+	}
+	return n * multiplier, nil
+}
+
+func (l RestoreLimits) normalized() RestoreLimits {
+	if l.MaxArchiveSize <= 0 {
+		l.MaxArchiveSize = 20 << 30
+	}
+	if l.MaxExpandedSize <= 0 {
+		l.MaxExpandedSize = 50 << 30
+	}
+	if l.MaxFiles <= 0 {
+		l.MaxFiles = 1000000
+	}
+	if l.MaxPathLength <= 0 {
+		l.MaxPathLength = 4096
+	}
+	return l
+}
+
+// RunRestoreWithLimits validates the complete archive and its expansion before extracting.
+func RunRestoreWithLimits(src, configDir, dataDir, password string, limits RestoreLimits) error {
+	limits = limits.normalized()
+	info, err := os.Stat(src)
+	if err != nil {
+		return fmt.Errorf("open %q: %w", src, err)
+	}
+	if info.Size() > limits.MaxArchiveSize {
+		return fmt.Errorf("ERR_RESTORE_LIMIT: archive size exceeded")
+	}
 	raw, err := os.ReadFile(src)
 	if err != nil {
 		return fmt.Errorf("open %q: %w", src, err)
@@ -295,12 +605,91 @@ func RunRestore(src, configDir, dataDir, password string) error {
 			return fmt.Errorf("decrypt %q: %w", src, err)
 		}
 	}
+	if err := preflightRestore(raw, limits); err != nil {
+		return err
+	}
+	if err := VerifyWithLimits(src, password, limits); err != nil {
+		return fmt.Errorf("archive verification failed: %w", err)
+	}
+	archiveStats, err := inspectRestoreArchive(raw, limits)
+	if err != nil {
+		return err
+	}
+	var archiveM Manifest
+	{
+		gz, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		archiveM, err = readManifestFromTar(tar.NewReader(gz))
+		_ = gz.Close()
+		if err != nil {
+			return err
+		}
+	}
+	var basePath string
+	if archiveM.Type == "incremental" {
+		if archiveM.BaseBackup == "" || filepath.Base(archiveM.BaseBackup) != archiveM.BaseBackup || strings.ContainsAny(archiveM.BaseBackup, `/\\`) {
+			return fmt.Errorf("ERR_BASE_CORRUPT: invalid base filename")
+		}
+		basePath = filepath.Join(filepath.Dir(src), filepath.Base(archiveM.BaseBackup))
+		baseM, err := archiveManifest(basePath, password)
+		if os.IsNotExist(err) {
+			return fmt.Errorf("ERR_BASE_MISSING: %s", archiveM.BaseBackup)
+		}
+		if err != nil || baseM.Type != "full" || baseM.SHA256 != archiveM.BaseSHA256 {
+			return fmt.Errorf("ERR_BASE_CORRUPT: %s", archiveM.BaseBackup)
+		}
+		baseInfo, err := os.Stat(basePath)
+		if err != nil {
+			return fmt.Errorf("ERR_BASE_MISSING: %s", archiveM.BaseBackup)
+		}
+		if baseInfo.Size() > limits.MaxArchiveSize {
+			return fmt.Errorf("ERR_RESTORE_LIMIT: base archive size exceeded")
+		}
+		baseRaw, err := os.ReadFile(basePath)
+		if err != nil {
+			return fmt.Errorf("ERR_BASE_MISSING: %s", archiveM.BaseBackup)
+		}
+		if strings.HasSuffix(basePath, ".enc") {
+			baseRaw, err = decryptArchive(baseRaw, password)
+			if err != nil {
+				return fmt.Errorf("ERR_BASE_CORRUPT: %s", archiveM.BaseBackup)
+			}
+		}
+		baseStats, err := inspectRestoreArchive(baseRaw, limits)
+		if err != nil {
+			return fmt.Errorf("ERR_BASE_CORRUPT: %w", err)
+		}
+		if baseStats.expanded+archiveStats.expanded > limits.MaxExpandedSize {
+			return fmt.Errorf("ERR_RESTORE_LIMIT: combined expanded size exceeded")
+		}
+		if baseStats.files+archiveStats.files > limits.MaxFiles {
+			return fmt.Errorf("ERR_RESTORE_LIMIT: combined file count exceeded")
+		}
+	}
+	originalConfigDir, originalDataDir := configDir, dataDir
+	transaction, err := newRestoreTransaction(configDir, dataDir)
+	if err != nil {
+		return err
+	}
+	defer transaction.cleanup()
+	configDir, dataDir = transaction.configStage, transaction.dataStage
+	if archiveM.Type == "incremental" {
+		// Validate the complete pair before either layer is applied.
+		if err := VerifyWithLimits(basePath, password, limits); err != nil {
+			return fmt.Errorf("ERR_BASE_CORRUPT: %w", err)
+		}
+		if err := RunRestore(basePath, configDir, dataDir, password); err != nil {
+			return err
+		}
+	}
 
 	gz, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
 		return fmt.Errorf("gzip: %w", err)
 	}
-	defer gz.Close()
+	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
 
 	prefixDirs := map[string]string{
@@ -317,8 +706,8 @@ func RunRestore(src, configDir, dataDir, password string) error {
 			return fmt.Errorf("read tar: %w", err)
 		}
 		// Reject path traversal.
-		if strings.Contains(hdr.Name, "..") {
-			return fmt.Errorf("refusing entry with traversal: %q", hdr.Name)
+		if err := safeArchivePath(hdr.Name, limits.MaxPathLength); err != nil {
+			return err
 		}
 		parts := strings.SplitN(hdr.Name, "/", 2)
 		if len(parts) < 2 {
@@ -349,8 +738,7 @@ func RunRestore(src, configDir, dataDir, password string) error {
 			if err != nil {
 				return fmt.Errorf("create %q: %w", dst, err)
 			}
-			const maxBytes = 1 << 30 // 1 GiB per file
-			if _, err := io.Copy(outf, io.LimitReader(tr, maxBytes)); err != nil {
+			if _, err := io.CopyN(outf, tr, hdr.Size); err != nil {
 				_ = outf.Close()
 				return fmt.Errorf("write %q: %w", dst, err)
 			}
@@ -358,18 +746,231 @@ func RunRestore(src, configDir, dataDir, password string) error {
 				return err
 			}
 		default:
-			// skip symlinks, devices, etc.
+			return fmt.Errorf("refusing unsupported archive entry %q", hdr.Name)
+		}
+	}
+	if archiveM.Type == "incremental" {
+		for _, p := range archiveM.Deleted {
+			if err := safeArchivePath(p, limits.MaxPathLength); err != nil {
+				return err
+			}
+			parts := strings.SplitN(p, "/", 2)
+			if len(parts) != 2 {
+				return fmt.Errorf("invalid deleted path %q", p)
+			}
+			base := prefixDirs[parts[0]]
+			if base == "" {
+				return fmt.Errorf("invalid deleted path %q", p)
+			}
+			target := filepath.Join(base, filepath.FromSlash(parts[1]))
+			if err := os.RemoveAll(target); err != nil {
+				return fmt.Errorf("delete restored path %q: %w", p, err)
+			}
 		}
 	}
 
-	fmt.Printf("Restore complete: %s → %s, %s\n", src, configDir, dataDir)
+	if err := transaction.commit(); err != nil {
+		return fmt.Errorf("commit restored data: %w", err)
+	}
+	fmt.Printf("Restore complete: %s → %s, %s\n", src, originalConfigDir, originalDataDir)
 	return nil
+}
+
+type restoreRoot struct {
+	target    string
+	stage     string
+	backup    string
+	hadTarget bool
+	movedOld  bool
+	installed bool
+}
+
+type restoreTransaction struct {
+	roots       []*restoreRoot
+	configStage string
+	dataStage   string
+	committed   bool
+}
+
+func newRestoreTransaction(configDir, dataDir string) (*restoreTransaction, error) {
+	tx := &restoreTransaction{}
+	for _, target := range []string{configDir, dataDir} {
+		if target == "" {
+			continue
+		}
+		abs, err := filepath.Abs(target)
+		if err != nil {
+			tx.cleanup()
+			return nil, err
+		}
+		for _, prior := range tx.roots {
+			if prior.target == abs {
+				tx.cleanup()
+				return nil, fmt.Errorf("config and data restore paths must be distinct")
+			}
+		}
+		parent := filepath.Dir(abs)
+		if err := os.MkdirAll(parent, 0o750); err != nil {
+			tx.cleanup()
+			return nil, fmt.Errorf("create restore parent %q: %w", parent, err)
+		}
+		if info, err := os.Lstat(abs); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+			tx.cleanup()
+			return nil, fmt.Errorf("restore target %q is not a directory", abs)
+		} else if err != nil && !os.IsNotExist(err) {
+			tx.cleanup()
+			return nil, fmt.Errorf("inspect restore target %q: %w", abs, err)
+		}
+		stage, err := os.MkdirTemp(parent, ".caslink-restore-stage-*")
+		if err != nil {
+			tx.cleanup()
+			return nil, fmt.Errorf("create restore staging directory: %w", err)
+		}
+		root := &restoreRoot{target: abs, stage: stage}
+		tx.roots = append(tx.roots, root)
+		if target == configDir {
+			tx.configStage = stage
+		} else {
+			tx.dataStage = stage
+		}
+	}
+	return tx, nil
+}
+
+func (tx *restoreTransaction) commit() error {
+	for _, root := range tx.roots {
+		if _, err := os.Lstat(root.target); err == nil {
+			backup, err := os.MkdirTemp(filepath.Dir(root.target), ".caslink-restore-old-*")
+			if err != nil {
+				tx.rollback()
+				return err
+			}
+			if err := os.Remove(backup); err != nil {
+				tx.rollback()
+				return err
+			}
+			root.backup = backup
+			root.hadTarget = true
+			if err := os.Rename(root.target, root.backup); err != nil {
+				tx.rollback()
+				return fmt.Errorf("move existing target %q aside: %w", root.target, err)
+			}
+			root.movedOld = true
+		} else if !os.IsNotExist(err) {
+			tx.rollback()
+			return fmt.Errorf("inspect target %q: %w", root.target, err)
+		}
+		if err := os.Rename(root.stage, root.target); err != nil {
+			tx.rollback()
+			return fmt.Errorf("install staged target %q: %w", root.target, err)
+		}
+		root.installed = true
+	}
+	tx.committed = true
+	for _, root := range tx.roots {
+		if root.movedOld {
+			if err := os.RemoveAll(root.backup); err != nil {
+				return fmt.Errorf("remove replaced target backup %q: %w", root.backup, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (tx *restoreTransaction) rollback() {
+	for i := len(tx.roots) - 1; i >= 0; i-- {
+		root := tx.roots[i]
+		if root.installed {
+			_ = os.Rename(root.target, root.stage)
+			root.installed = false
+		}
+		if root.movedOld {
+			_ = os.Rename(root.backup, root.target)
+			root.movedOld = false
+		}
+	}
+}
+
+func (tx *restoreTransaction) cleanup() {
+	if tx == nil || tx.committed {
+		return
+	}
+	tx.rollback()
+	for _, root := range tx.roots {
+		_ = os.RemoveAll(root.stage)
+		if root.backup != "" && root.movedOld {
+			_ = os.RemoveAll(root.backup)
+		}
+	}
+}
+
+func safeArchivePath(name string, max int) error {
+	if len(name) > max || filepath.IsAbs(name) || strings.Contains(name, "\\") {
+		return fmt.Errorf("ERR_RESTORE_LIMIT: invalid archive path %q", name)
+	}
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(name)))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || clean != strings.TrimSuffix(name, "/") {
+		return fmt.Errorf("refusing path traversal or unsafe archive path %q", name)
+	}
+	return nil
+}
+
+type restoreStats struct {
+	expanded int64
+	files    int
+}
+
+func preflightRestore(plain []byte, limits RestoreLimits) error {
+	_, err := inspectRestoreArchive(plain, limits)
+	return err
+}
+
+func inspectRestoreArchive(plain []byte, limits RestoreLimits) (restoreStats, error) {
+	var stats restoreStats
+	gz, err := gzip.NewReader(bytes.NewReader(plain))
+	if err != nil {
+		return stats, fmt.Errorf("gzip: %w", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return stats, fmt.Errorf("read tar: %w", err)
+		}
+		if err := safeArchivePath(h.Name, limits.MaxPathLength); err != nil {
+			return stats, err
+		}
+		stats.files++
+		if stats.files > limits.MaxFiles {
+			return stats, fmt.Errorf("ERR_RESTORE_LIMIT: file count exceeded")
+		}
+		if h.Size < 0 || h.Size > limits.MaxExpandedSize-stats.expanded {
+			return stats, fmt.Errorf("ERR_RESTORE_LIMIT: expanded size exceeded")
+		}
+		stats.expanded += h.Size
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir {
+			return stats, fmt.Errorf("refusing unsupported archive entry %q", h.Name)
+		}
+		if h.Typeflag == tar.TypeReg {
+			if _, err := io.Copy(io.Discard, tr); err != nil {
+				return stats, err
+			}
+		}
+	}
+	if _, err := io.Copy(io.Discard, gz); err != nil {
+		return stats, fmt.Errorf("verify gzip checksum: %w", err)
+	}
+	return stats, nil
 }
 
 // createArchive packs configDir + dataDir into a tar.gz built entirely in
 // memory, optionally encrypts it (AES-256-GCM, Argon2id-derived key) per
 // AI.md PART 22 ("archive is created in memory... unencrypted archive never
-// touches disk"), then writes the final file plus its manifest.json sidecar.
+// touches disk"), then writes the final archive with its embedded manifest.
 //
 // dst is the output file path; when empty, a dated name is auto-generated.
 // A ".enc" suffix is appended automatically when opts.Password is set.
@@ -381,34 +982,145 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 
 	if dst == "" {
 		// Format per AI.md PART 22: caslink_backup_YYYY-MM-DD.tar.gz
+		extension := ".tar.gz"
+		if opts.Password != "" {
+			extension += ".enc"
+		}
 		date := time.Now().UTC().Format("2006-01-02")
-		dst = filepath.Join(backupDir, fmt.Sprintf("caslink_backup_%s.tar.gz", date))
+		candidate := filepath.Join(backupDir, "caslink_backup_"+date+extension)
+		if _, err := os.Stat(candidate); err == nil {
+			candidate = filepath.Join(backupDir, "caslink_backup_"+time.Now().UTC().Format("2006-01-02_150405")+extension)
+		}
+		dst = candidate
 	}
 	if opts.Password != "" && !strings.HasSuffix(dst, ".enc") {
 		dst += ".enc"
 	}
+	if _, err := os.Stat(dst); err == nil && opts.backupType != "incremental" {
+		return "", fmt.Errorf("backup destination already exists: %s", dst)
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("inspect backup destination %s: %w", dst, err)
+	}
 
+	files := make(map[string][]byte)
+	var entries []FileEntry
+	for _, source := range []struct{ prefix, root string }{{"config", configDir}, {"data", dataDir}} {
+		if source.root == "" {
+			continue
+		}
+		if _, err := os.Stat(source.root); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return "", fmt.Errorf("inspect archive source %s: %w", source.prefix, err)
+		}
+		err := filepath.Walk(source.root, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if info.IsDir() || !info.Mode().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(source.root, path)
+			if err != nil {
+				return err
+			}
+			name := filepath.ToSlash(filepath.Join(source.prefix, rel))
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			digest := sha256.Sum256(data)
+			files[name] = data
+			entries = append(entries, FileEntry{Path: name, Size: int64(len(data)), MTime: info.ModTime().Unix(), SHA256: hex.EncodeToString(digest[:])})
+			return nil
+		})
+		if err != nil {
+			return "", fmt.Errorf("archive %s: %w", source.prefix, err)
+		}
+	}
+	appSecrets := opts.AppSecrets
+	if appSecrets == nil {
+		appSecrets = map[string]AppSecret{}
+	}
+	secretData, err := json.MarshalIndent(appSecrets, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("encode application secrets: %w", err)
+	}
+	secretData = append(secretData, '\n')
+	secretHash := sha256.Sum256(secretData)
+	files["app_secrets.json"] = secretData
+	secretMTime := int64(0)
+	for _, secret := range appSecrets {
+		if updated, err := time.Parse(time.RFC3339Nano, secret.UpdatedAt); err == nil && updated.Unix() > secretMTime {
+			secretMTime = updated.Unix()
+		}
+	}
+	entries = append(entries, FileEntry{Path: "app_secrets.json", Size: int64(len(secretData)), MTime: secretMTime, SHA256: hex.EncodeToString(secretHash[:])})
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	now := time.Now().UTC()
+	createdBy := opts.CreatedBy
+	if createdBy == "" {
+		createdBy = "administrator"
+	}
+	appVersion := opts.AppVersion
+	if appVersion == "" {
+		appVersion = "dev"
+	}
+	encrypted := opts.Password != ""
+	method := ""
+	if encrypted {
+		method = EncryptionMethod
+	}
+	typeName := opts.backupType
+	if typeName == "" {
+		typeName = "full"
+	}
+	if typeName == "incremental" {
+		base, err := archiveManifest(filepath.Join(backupDir, opts.baseBackup), opts.Password)
+		if err != nil {
+			return "", fmt.Errorf("read base manifest: %w", err)
+		}
+		baseFiles := make(map[string]FileEntry, len(base.Files))
+		for _, f := range base.Files {
+			baseFiles[f.Path] = f
+		}
+		changed := make([]FileEntry, 0, len(entries))
+		for _, f := range entries {
+			old, ok := baseFiles[f.Path]
+			if !ok || old.Size != f.Size || old.MTime != f.MTime || old.SHA256 != f.SHA256 {
+				changed = append(changed, f)
+			}
+			delete(baseFiles, f.Path)
+		}
+		for p := range baseFiles {
+			opts.deleted = append(opts.deleted, p)
+		}
+		sort.Strings(opts.deleted)
+		entries = changed
+	}
+	m := Manifest{Version: "1.0.0", CreatedAt: now.Format(time.RFC3339), CreatedBy: createdBy, AppVersion: appVersion, Contents: []string{"config/", "data/", "app_secrets.json"}, Encrypted: encrypted, EncryptionMethod: method, Type: typeName, SnapshotAt: now.Format(time.RFC3339), Files: entries, BaseBackup: opts.baseBackup, BaseSHA256: opts.baseSHA256, Deleted: opts.deleted}
+	m.SHA256 = manifestChecksum(entries)
+	manifest, err := encodeManifest(m)
+	if err != nil {
+		return "", err
+	}
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-
-	// Map each source dir to a stable archive prefix so restore can reverse it.
-	sources := map[string]string{
-		"config": configDir,
-		"data":   dataDir,
+	if err := tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o600, Size: int64(len(manifest)), Typeflag: tar.TypeReg, ModTime: now}); err != nil {
+		return "", err
 	}
-	var contents []string
-	for prefix, root := range sources {
-		if root == "" {
-			continue
+	if _, err := tw.Write(manifest); err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		data := files[entry.Path]
+		if err := tw.WriteHeader(&tar.Header{Name: entry.Path, Mode: 0o600, Size: int64(len(data)), Typeflag: tar.TypeReg, ModTime: time.Unix(entry.MTime, 0)}); err != nil {
+			return "", err
 		}
-		if _, err := os.Stat(root); os.IsNotExist(err) {
-			continue
+		if _, err := tw.Write(data); err != nil {
+			return "", err
 		}
-		if err := addTreeToTar(tw, root, prefix); err != nil {
-			return "", fmt.Errorf("archive %s: %w", prefix, err)
-		}
-		contents = append(contents, prefix+"/")
 	}
 	if err := tw.Close(); err != nil {
 		return "", fmt.Errorf("close tar writer: %w", err)
@@ -418,90 +1130,52 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 	}
 
 	plain := buf.Bytes()
-	checksum := sha256Hex(plain)
 
 	final := plain
-	encrypted := opts.Password != ""
+	encrypted = opts.Password != ""
 	if encrypted {
-		enc, err := encryptArchive(plain, opts.Password)
+		enc, err := encryptArchiveBase(plain, opts.Password, opts.baseBackup)
 		if err != nil {
 			return "", err
 		}
 		final = enc
 	}
 
-	if err := os.WriteFile(dst, final, 0o640); err != nil {
+	if typeName == "incremental" {
+		suffix := ".tar.gz"
+		if encrypted {
+			suffix += ".enc"
+		}
+		tmp, err := os.CreateTemp(backupDir, ".caslink-incremental-*"+suffix)
+		if err != nil {
+			return "", fmt.Errorf("create temporary incremental: %w", err)
+		}
+		tmpPath := tmp.Name()
+		defer func() { _ = os.Remove(tmpPath) }()
+		if err := tmp.Chmod(0o640); err != nil {
+			_ = tmp.Close()
+			return "", err
+		}
+		if _, err := tmp.Write(final); err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("write temporary incremental: %w", err)
+		}
+		if err := tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			return "", err
+		}
+		if err := tmp.Close(); err != nil {
+			return "", err
+		}
+		if err := Verify(tmpPath, opts.Password); err != nil {
+			return "", fmt.Errorf("temporary incremental verification failed: %w", err)
+		}
+		if err := os.Rename(tmpPath, dst); err != nil {
+			return "", fmt.Errorf("replace incremental %q: %w", dst, err)
+		}
+	} else if err := os.WriteFile(dst, final, 0o640); err != nil {
 		return "", fmt.Errorf("write %q: %w", dst, err)
 	}
 
-	createdBy := opts.CreatedBy
-	if createdBy == "" {
-		createdBy = "administrator"
-	}
-	appVersion := opts.AppVersion
-	if appVersion == "" {
-		appVersion = "dev"
-	}
-	method := ""
-	if encrypted {
-		method = EncryptionMethod
-	}
-	m := Manifest{
-		Version:          "1.0.0",
-		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
-		CreatedBy:        createdBy,
-		AppVersion:       appVersion,
-		Contents:         contents,
-		Encrypted:        encrypted,
-		EncryptionMethod: method,
-		Checksum:         checksum,
-	}
-	if err := writeManifest(dst, m); err != nil {
-		_ = os.Remove(dst)
-		return "", err
-	}
-
 	return dst, nil
-}
-
-// addTreeToTar walks root and writes every regular file beneath it into tw,
-// rooted at the archive prefix. Symlinks and special files are skipped to
-// avoid escaping the archive root during restore.
-func addTreeToTar(tw *tar.Writer, root, prefix string) error {
-	return filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if !info.Mode().IsRegular() && !info.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		archiveName := filepath.ToSlash(filepath.Join(prefix, rel))
-		hdr, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		hdr.Name = archiveName
-		if info.IsDir() {
-			hdr.Name += "/"
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			f, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			_, err = io.Copy(tw, f)
-			_ = f.Close()
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	})
 }

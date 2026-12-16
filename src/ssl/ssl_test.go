@@ -60,7 +60,11 @@ func writeSelfSignedCert(t *testing.T, certPath, keyPath, host string, notBefore
 	if err != nil {
 		t.Fatalf("create cert file: %v", err)
 	}
-	defer certOut.Close()
+	defer func() {
+		if err := certOut.Close(); err != nil {
+			t.Errorf("close certificate output: %v", err)
+		}
+	}()
 	if err := pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
 		t.Fatalf("encoding cert PEM: %v", err)
 	}
@@ -69,7 +73,11 @@ func writeSelfSignedCert(t *testing.T, certPath, keyPath, host string, notBefore
 	if err != nil {
 		t.Fatalf("create key file: %v", err)
 	}
-	defer keyOut.Close()
+	defer func() {
+		if err := keyOut.Close(); err != nil {
+			t.Errorf("close key output: %v", err)
+		}
+	}()
 	if err := pem.Encode(keyOut, &pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}); err != nil {
 		t.Fatalf("encoding key PEM: %v", err)
 	}

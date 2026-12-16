@@ -1,0 +1,136 @@
+{{define "content"}}
+<div class="container container-sm stack">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "admin.setup.title"}}</h1>
+    <p>{{t .Lang "admin.setup.nojs_intro"}}</p>
+  </header>
+  {{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+  {{if eq .Step "verify"}}
+  <section class="section-card" aria-labelledby="setup-nojs-verify-title">
+    <h2 id="setup-nojs-verify-title">{{t .Lang "admin.setup.step_admin"}}</h2>
+    <form method="post" action="{{path .AdminPath "/setup"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="step" value="verify">
+      <div class="form-group"><label for="setup-nojs-token">{{t .Lang "admin.setup.title"}}</label><input class="input" id="setup-nojs-token" name="setup_token" type="password" autocomplete="off" required></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+  </section>
+  {{else if eq .Step "account"}}
+  <section class="section-card" aria-labelledby="setup-nojs-account-title">
+    <h2 id="setup-nojs-account-title">{{t .Lang "admin.setup.step_admin"}}</h2>
+    <form method="post" action="{{path .AdminPath "/setup/account"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <input type="hidden" name="step" value="account">
+      <div class="form-group"><label for="setup-nojs-username">{{t .Lang "auth.username"}}</label><input class="input" id="setup-nojs-username" name="username" value="{{.Username}}" minlength="3" maxlength="64" required></div>
+      <div class="form-group"><label for="setup-nojs-email">{{t .Lang "auth.email"}}</label><input class="input" id="setup-nojs-email" name="email" type="email" value="{{.Email}}" autocomplete="email" required></div>
+      <p class="form-group-help">{{t .Lang "admin.setup.password_generated"}}</p>
+      <div class="form-group"><label for="setup-nojs-password">{{t .Lang "auth.password"}}</label><input class="input break-anywhere" id="setup-nojs-password" name="password" type="text" value="{{.Password}}" autocomplete="new-password" required><p class="form-group-help">{{.PasswordHint}}</p></div>
+      <div class="form-group"><label for="setup-nojs-confirm">{{t .Lang "auth.confirm_password"}}</label><input class="input break-anywhere" id="setup-nojs-confirm" name="password_confirm" type="text" value="{{.ConfirmPassword}}" autocomplete="new-password" required></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.create"}}</button>
+    </form>
+  </section>
+  {{else if eq .Step "token"}}
+  <section class="section-card" aria-labelledby="setup-nojs-token-title">
+    <h2 id="setup-nojs-token-title">{{t .Lang "admin.setup.step_api_token"}}</h2>
+    <p>{{t .Lang "admin.setup.token_once"}}</p>
+    {{if .APIToken}}
+    <div class="api-token" tabindex="0" role="region" aria-label="{{t .Lang "admin.setup.step_api_token"}}"><code class="break-anywhere">{{.APIToken}}</code></div>
+    <form method="post" action="{{path .AdminPath "/setup/config"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <div class="form-group"><label class="check"><input name="token_ack" type="checkbox" value="1" required><span class="check-box"></span><span class="check-label">{{t .Lang "admin.setup.token_once"}}</span></label></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+    {{else}}
+    <form method="post" action="{{path .AdminPath "/setup/token"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+    {{end}}
+  </section>
+  {{else if eq .Step "config"}}
+  <section class="section-card" aria-labelledby="setup-nojs-config-title">
+    <h2 id="setup-nojs-config-title">{{t .Lang "admin.setup.step_server"}}</h2>
+    <form method="post" action="{{path .AdminPath "/setup/config"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <input type="hidden" name="step" value="config">
+      <input type="hidden" name="token_ack" value="1">
+      <div class="form-group"><label for="setup-nojs-name">{{t .Lang "admin.setup.app_name"}}</label><input class="input" id="setup-nojs-name" name="app_name" value="{{.AppName}}" maxlength="100"></div>
+      <div class="form-group"><label for="setup-nojs-domain">{{t .Lang "admin.setup.domain_fqdn"}}</label><input class="input" id="setup-nojs-domain" name="domain" value="{{.FQDN}}" maxlength="253"></div>
+      <div class="form-group"><label for="setup-nojs-mode">{{t .Lang "health.mode"}}</label><select class="input" id="setup-nojs-mode" name="mode"><option value="production">{{t .Lang "health.production"}}</option><option value="development">{{t .Lang "health.development"}}</option></select></div>
+      <div class="form-group"><label for="setup-nojs-timezone">{{t .Lang "admin.setup.timezone"}}</label><input class="input" id="setup-nojs-timezone" value="{{.Timezone}}" readonly></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+  </section>
+  {{else if eq .Step "security"}}
+  <section class="section-card" aria-labelledby="setup-nojs-security-title">
+    <h2 id="setup-nojs-security-title">{{t .Lang "admin.setup.step_security"}}</h2>
+    {{if eq .Stage "totp"}}
+    <p>{{t .Lang "auth.2fa_enter_code"}}</p>
+    <div class="api-token" tabindex="0" role="region" aria-label="{{t .Lang "admin.setup.totp_manual_key"}}"><strong>{{t .Lang "admin.setup.totp_manual_key"}}</strong><code class="break-anywhere">{{.TOTPSecret}}</code></div>
+    {{if .QRPayload}}<p><a href="{{.QRPayload}}">{{t .Lang "admin.setup.totp_qr_payload"}}</a></p>{{end}}
+    <form method="post" action="{{path .AdminPath "/setup/totp/verify"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <div class="form-group"><label for="setup-nojs-totp-code">{{t .Lang "auth.2fa_code"}}</label><input class="input" id="setup-nojs-totp-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.confirm"}}</button>
+    </form>
+    {{else if eq .Stage "recovery"}}
+    <h3>{{t .Lang "admin.setup.recovery_keys_title"}}</h3>
+    <p>{{t .Lang "admin.setup.recovery_keys_acknowledged"}}</p>
+    <ul class="break-anywhere">{{range .RecoveryKeys}}<li><code>{{.}}</code></li>{{end}}</ul>
+    <form method="post" action="{{path .AdminPath "/setup/totp/recovery-keys/ack"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <input type="hidden" name="acknowledgement_id" value="{{.AcknowledgementID}}">
+      <div class="form-group"><label for="setup-nojs-backup-password">{{t .Lang "admin.setup.backup_encryption_password"}}</label><input class="input" id="setup-nojs-backup-password" name="backup_encryption_password" type="password" autocomplete="new-password"></div>
+      <div class="form-group"><label for="setup-nojs-backup-password-confirm">{{t .Lang "auth.confirm_password"}}</label><input class="input" id="setup-nojs-backup-password-confirm" name="backup_encryption_password_confirm" type="password" autocomplete="new-password"></div>
+      <div class="form-group"><label class="check"><input id="setup-nojs-recovery-ack" name="recovery_keys_saved" type="checkbox" value="true" required><span class="check-box"></span><span class="check-label">{{t .Lang "admin.setup.recovery_keys_acknowledged"}}</span></label></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+    {{else if eq .Stage "start_totp"}}
+    <p>{{t .Lang "auth.2fa_enter_code"}}</p>
+    <form method="post" action="{{path .AdminPath "/setup/totp/setup"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+    {{else}}
+    <form method="post" action="{{path .AdminPath "/setup/security"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}"><input type="hidden" name="step" value="security"><input type="hidden" name="stage" value="save_security">
+      <div class="form-group"><label for="setup-nojs-backup-password">{{t .Lang "admin.setup.backup_encryption_password"}}</label><input class="input" id="setup-nojs-backup-password" name="backup_encryption_password" type="password" autocomplete="new-password"></div>
+      <div class="form-group"><label for="setup-nojs-backup-password-confirm">{{t .Lang "auth.confirm_password"}}</label><input class="input" id="setup-nojs-backup-password-confirm" name="backup_encryption_password_confirm" type="password" autocomplete="new-password"></div>
+      <div class="form-group"><label for="setup-nojs-enable-2fa">{{t .Lang "auth.2fa_enable"}}</label><select class="input" id="setup-nojs-enable-2fa" name="two_factor"><option value="false">{{t .Lang "common.no"}}</option><option value="true">{{t .Lang "common.yes"}}</option></select></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+    {{end}}
+  </section>
+  {{else if eq .Step "services"}}
+  <section class="section-card" aria-labelledby="setup-nojs-services-title">
+    <h2 id="setup-nojs-services-title">{{t .Lang "admin.setup.step_optional"}}</h2>
+    <form method="post" action="{{path .AdminPath "/setup/services"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}"><input type="hidden" name="step" value="services">
+      <div class="form-group"><label class="check"><input id="setup-nojs-multi-user" name="multi_user" type="checkbox" value="true"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.nav.users"}}</span></label></div>
+      <div class="form-group"><label for="setup-nojs-https">{{t .Lang "admin.ssl.enable_https"}}</label><select class="input" id="setup-nojs-https" name="https_enabled"><option value="false">{{t .Lang "common.no"}}</option><option value="true">{{t .Lang "common.yes"}}</option></select></div>
+      <div class="form-group"><label for="setup-nojs-cert-source">{{t .Lang "admin.ssl.certificate_source"}}</label><select class="input" id="setup-nojs-cert-source" name="certificate_source"><option value="letsencrypt">{{t .Lang "admin.ssl.lets_encrypt"}}</option><option value="manual">{{t .Lang "admin.ssl.manual_certificate"}}</option></select></div>
+      <div class="form-group"><label for="setup-nojs-cert-email">{{t .Lang "admin.ssl.contact_email"}}</label><input class="input" id="setup-nojs-cert-email" name="certificate_email" type="email" autocomplete="email"></div>
+      <div class="form-group"><label for="setup-nojs-challenge">{{t .Lang "admin.ssl.challenge_type"}}</label><select class="input" id="setup-nojs-challenge" name="certificate_challenge"><option value="http-01">{{t .Lang "admin.ssl.http01"}}</option><option value="tls-alpn-01">{{t .Lang "admin.ssl.tls_alpn01"}}</option></select></div>
+      <div class="form-group"><label class="check"><input id="setup-nojs-staging" name="certificate_staging" type="checkbox" value="true"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.ssl.staging_server"}}</span></label></div>
+      <div class="form-group"><label for="setup-nojs-cert-path">{{t .Lang "admin.ssl.certificate"}}</label><input class="input" id="setup-nojs-cert-path" name="certificate_path"></div>
+      <div class="form-group"><label for="setup-nojs-key-path">{{t .Lang "admin.ssl.private_key"}}</label><input class="input" id="setup-nojs-key-path" name="private_key_path"></div>
+      <p class="form-group-help">{{t .Lang "admin.ssl.restart_required"}}</p>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+  </section>
+  {{else}}
+  <section class="section-card" aria-labelledby="setup-nojs-complete-title">
+    <h2 id="setup-nojs-complete-title">{{t .Lang "admin.setup.step_complete"}}</h2>
+    {{if .Complete}}
+    <p>{{t .Lang "admin.setup.step_complete"}}</p>
+    <p><a class="btn btn-primary" href="{{.AdminURL}}">{{t .Lang "admin.nav.dashboard"}}</a></p>
+    {{else}}
+    <form method="post" action="{{path .AdminPath "/setup/complete"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}"><input type="hidden" name="step" value="complete">
+      <button class="btn btn-primary" type="submit">{{t .Lang "admin.setup.mark_complete"}}</button>
+    </form>
+    {{end}}
+  </section>
+  {{end}}
+</div>
+{{end}}

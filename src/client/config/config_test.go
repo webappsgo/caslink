@@ -4,16 +4,35 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
+// projectTempDir creates an isolated temp directory under the project's
+// required OS temp namespace.
+func projectTempDir(t *testing.T) string {
+	t.Helper()
+	parent := filepath.Join(os.TempDir(), "webappsgo")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatalf("create temp parent: %v", err)
+	}
+	dir, err := os.MkdirTemp(parent, "caslink-")
+	if err != nil {
+		t.Fatalf("create project temp dir: %v", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("secure project temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 // withConfigHome points XDG_CONFIG_HOME (or APPDATA on Windows) at a fresh
-// temp directory for the duration of the test, restoring the previous value
-// on cleanup. Uses t.TempDir() rather than a bare /tmp path per repo
-// convention for test-scoped temp dirs.
+// project-scoped temp directory for the duration of the test, restoring the
+// previous value on cleanup.
 func withConfigHome(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir := projectTempDir(t)
 	envVar := "XDG_CONFIG_HOME"
 	if runtime.GOOS == "windows" {
 		envVar = "APPDATA"
@@ -46,6 +65,58 @@ func TestGetConfigDir(t *testing.T) {
 	}
 	if got != want {
 		t.Errorf("GetConfigDir() = %q, want %q", got, want)
+	}
+}
+
+func TestEnsureDirsCreatesPrivateClientDirectories(t *testing.T) {
+	base := projectTempDir(t)
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("APPDATA", filepath.Join(base, "appdata"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata"))
+	if err := EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitializeLogging(nil); err != nil {
+		t.Fatal(err)
+	}
+	configDir, err := GetConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir, err := GetDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir, err := GetCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	logDir, err := GetLogDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{configDir, dataDir, cacheDir, logDir} {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("runtime directory %q unavailable: %v", dir, err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0700 {
+			t.Errorf("directory %q permissions = %04o, want 0700", dir, info.Mode().Perm())
+		}
+	}
+	logFile, err := GetLogFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
+		t.Errorf("log permissions = %04o, want 0600", info.Mode().Perm())
 	}
 }
 
@@ -100,8 +171,8 @@ func TestLoadCLIConfig_MissingFileReturnsDefaults(t *testing.T) {
 	if cfg.Update.Auto != false {
 		t.Errorf("Update.Auto = %v, want false", cfg.Update.Auto)
 	}
-	if cfg.Update.Channel != "stable" {
-		t.Errorf("Update.Channel = %q, want %q", cfg.Update.Channel, "stable")
+	if cfg.Update.CheckInterval != "per_invocation" {
+		t.Errorf("Update.CheckInterval = %q, want %q", cfg.Update.CheckInterval, "per_invocation")
 	}
 	if cfg.Lang != "en" {
 		t.Errorf("Lang = %q, want %q", cfg.Lang, "en")
@@ -112,21 +183,156 @@ func TestLoadCLIConfig_MissingFileReturnsDefaults(t *testing.T) {
 	if cfg.Server != "" {
 		t.Errorf("Server = %q, want empty", cfg.Server)
 	}
+	path, err := configFilePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("default config was not created: %v", err)
+	}
+}
+
+func TestCLIConfigProfilesResolveAndPersistSelectedPath(t *testing.T) {
+	configHome := withConfigHome(t)
+	profile, err := ResolveConfigPath("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(configHome, "webappsgo", "caslink", "dev.yml"); profile != want {
+		t.Fatalf("profile path = %q, want %q", profile, want)
+	}
+	cfg, err := LoadCLIConfig("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ConfigPath != profile {
+		t.Fatalf("selected config path = %q, want %q", cfg.ConfigPath, profile)
+	}
+	cfg.Update.Auto = true
+	if err := SaveCLIConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadCLIConfig("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.Update.Auto {
+		t.Fatal("profile update preference was not persisted")
+	}
+}
+
+func TestLoadCLIConfigUsesNestedPART33Schema(t *testing.T) {
+	dir := withConfigHome(t)
+	path := filepath.Join(dir, "webappsgo", "caslink", "cli.yml")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := "server:\n  primary: https://primary.example.test\n  cluster: [https://node.example.test]\n  api_version: v2\nauth:\n  token: usr_secret\n  token_file: /tmp/token\noutput:\n  format: json\n  color: no\ntui:\n  enabled: false\nupdate:\n  auto: true\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadCLIConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server != "https://primary.example.test" || cfg.APIVersion != "v2" || cfg.Token != "usr_secret" || cfg.TokenFile != "/tmp/token" {
+		t.Fatalf("nested connection/auth fields decoded incorrectly: %+v", cfg)
+	}
+	if len(cfg.Cluster) != 1 || cfg.Cluster[0] != "https://node.example.test" || cfg.OutputFormat != "json" || cfg.Color != "no" || cfg.TUIEnabled || !cfg.Update.Auto {
+		t.Fatalf("nested preference fields decoded incorrectly: %+v", cfg)
+	}
+}
+
+func TestLoadCLIConfigPreservesExplicitOutputPreferences(t *testing.T) {
+	dir := withConfigHome(t)
+	path := filepath.Join(dir, "webappsgo", "caslink", "cli.yml")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := "output:\n  color: yes\n  emoji: false\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadCLIConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Color != "yes" || !cfg.ColorSet || cfg.Emoji == nil || *cfg.Emoji {
+		t.Fatalf("explicit output preferences were not preserved: color=%q set=%t emoji=%v", cfg.Color, cfg.ColorSet, cfg.Emoji)
+	}
+
+	if err := SaveCLIConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadCLIConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Emoji == nil || *reloaded.Emoji {
+		t.Fatalf("explicit emoji preference did not survive save: %v", reloaded.Emoji)
+	}
+}
+
+func TestResolveConfigPathExpandsHomeAndExistingYAMLExtension(t *testing.T) {
+	home := projectTempDir(t)
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "client.yaml")
+	if err := os.WriteFile(path, []byte("server: https://example.test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveConfigPath("~/client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != path {
+		t.Fatalf("resolved path = %q, want %q", got, path)
+	}
+}
+
+func TestLoadCLIConfigIgnoresLegacyUpdateChannel(t *testing.T) {
+	withConfigHome(t)
+	path, err := configFilePath()
+	if err != nil {
+		t.Fatalf("configFilePath(): %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("create CLI config directory: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("update:\n  channel: daily\n"), 0o600); err != nil {
+		t.Fatalf("write CLI config: %v", err)
+	}
+	cfg, err := LoadCLIConfig()
+	if err != nil {
+		t.Fatalf("LoadCLIConfig(): %v", err)
+	}
+	if cfg.Update.CheckInterval != "per_invocation" {
+		t.Fatalf("check interval = %q, want per_invocation", cfg.Update.CheckInterval)
+	}
+	if err := SaveCLIConfig(cfg); err != nil {
+		t.Fatalf("SaveCLIConfig(): %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read saved CLI config: %v", err)
+	}
+	if strings.Contains(string(data), "channel:") {
+		t.Fatalf("legacy channel setting was retained: %s", data)
+	}
 }
 
 func TestSaveThenLoadCLIConfig_RoundTrip(t *testing.T) {
 	withConfigHome(t)
 
 	cfg := &CLIConfig{
-		Server: "https://link.example.com",
+		Server: "https://link.caslink.test",
 		Token:  "adm_supersecret",
 		Lang:   "fr",
 		Color:  "yes",
 	}
 	cfg.Display.Mode = "cli"
 	cfg.Update.Auto = true
-	cfg.Update.Channel = "beta"
-	cfg.Cluster = []string{"https://a.example.com", "https://b.example.com"}
+	cfg.Update.CheckInterval = "per_invocation"
+	cfg.Cluster = []string{"https://a.caslink.test", "https://b.caslink.test"}
 	cfg.ClusterRefreshedAt = 123456
 
 	if err := SaveCLIConfig(cfg); err != nil {
@@ -144,6 +350,9 @@ func TestSaveThenLoadCLIConfig_RoundTrip(t *testing.T) {
 	if got.Token != cfg.Token {
 		t.Errorf("Token = %q, want %q", got.Token, cfg.Token)
 	}
+	if got.CachedToken != cfg.Token {
+		t.Errorf("CachedToken = %q, want loaded token", got.CachedToken)
+	}
 	if got.Lang != cfg.Lang {
 		t.Errorf("Lang = %q, want %q", got.Lang, cfg.Lang)
 	}
@@ -156,14 +365,25 @@ func TestSaveThenLoadCLIConfig_RoundTrip(t *testing.T) {
 	if got.Update.Auto != cfg.Update.Auto {
 		t.Errorf("Update.Auto = %v, want %v", got.Update.Auto, cfg.Update.Auto)
 	}
-	if got.Update.Channel != cfg.Update.Channel {
-		t.Errorf("Update.Channel = %q, want %q", got.Update.Channel, cfg.Update.Channel)
+	if got.Update.CheckInterval != cfg.Update.CheckInterval {
+		t.Errorf("Update.CheckInterval = %q, want %q", got.Update.CheckInterval, cfg.Update.CheckInterval)
 	}
 	if len(got.Cluster) != 2 || got.Cluster[0] != cfg.Cluster[0] || got.Cluster[1] != cfg.Cluster[1] {
 		t.Errorf("Cluster = %v, want %v", got.Cluster, cfg.Cluster)
 	}
-	if got.ClusterRefreshedAt != cfg.ClusterRefreshedAt {
-		t.Errorf("ClusterRefreshedAt = %d, want %d", got.ClusterRefreshedAt, cfg.ClusterRefreshedAt)
+	if got.ClusterRefreshedAt != 0 {
+		t.Errorf("ClusterRefreshedAt = %d, want 0 because refresh time is session-local", got.ClusterRefreshedAt)
+	}
+	path, err := configFilePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "server:\n    primary:") || !strings.Contains(string(data), "auth:\n    token:") || strings.Contains(string(data), "cluster_refreshed_at:") {
+		t.Fatalf("config does not use the PART 33 nested schema: %s", data)
 	}
 }
 
@@ -173,7 +393,7 @@ func TestSaveCLIConfig_FilePermissions(t *testing.T) {
 	}
 	dir := withConfigHome(t)
 
-	cfg := &CLIConfig{Server: "https://link.example.com"}
+	cfg := &CLIConfig{Server: "https://link.caslink.test"}
 	if err := SaveCLIConfig(cfg); err != nil {
 		t.Fatalf("SaveCLIConfig() error = %v", err)
 	}
@@ -199,13 +419,26 @@ func TestLoadCLIConfig_RejectsInsecurePermissions(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 	path := filepath.Join(cfgDir, "cli.yml")
-	if err := os.WriteFile(path, []byte("server: https://link.example.com\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("server: https://link.caslink.test\n"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
 	_, err := LoadCLIConfig()
 	if err == nil {
 		t.Fatal("LoadCLIConfig() with world-readable file expected an error, got nil")
+	}
+}
+
+func TestReadTokenFileRejectsInsecurePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not applicable on Windows")
+	}
+	path := filepath.Join(projectTempDir(t), "token")
+	if err := os.WriteFile(path, []byte("secret-token\n"), 0o644); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+	if _, err := ReadTokenFile(path); err == nil {
+		t.Fatal("ReadTokenFile() accepted a group/world-readable token file")
 	}
 }
 
@@ -235,7 +468,7 @@ func TestSaveCLIConfig_CreatesConfigDir(t *testing.T) {
 		t.Fatalf("expected config dir to not exist yet, stat err = %v", err)
 	}
 
-	if err := SaveCLIConfig(&CLIConfig{Server: "https://link.example.com"}); err != nil {
+	if err := SaveCLIConfig(&CLIConfig{Server: "https://link.caslink.test"}); err != nil {
 		t.Fatalf("SaveCLIConfig() error = %v", err)
 	}
 
@@ -251,7 +484,7 @@ func TestSaveCLIConfig_CreatesConfigDir(t *testing.T) {
 func TestSaveCLIConfig_NoLeftoverTempFile(t *testing.T) {
 	dir := withConfigHome(t)
 
-	if err := SaveCLIConfig(&CLIConfig{Server: "https://link.example.com"}); err != nil {
+	if err := SaveCLIConfig(&CLIConfig{Server: "https://link.caslink.test"}); err != nil {
 		t.Fatalf("SaveCLIConfig() error = %v", err)
 	}
 

@@ -14,15 +14,19 @@ import (
 	"github.com/webappsgo/caslink/src/config"
 )
 
-// TestNew_DefaultDirUsesDataDir verifies that an empty cfg.Dir falls back to
+// TestNew_DefaultDirUsesDataDir verifies that the fixed path is under dataDir
 // {dataDir}/security/geoip and that the directory is created on disk.
 func TestNew_DefaultDirUsesDataDir(t *testing.T) {
 	dataDir := t.TempDir()
-	svc, err := New(config.GeoIPConfig{Enabled: true}, dataDir)
+	svc, err := New(config.GeoIPConfig{}, dataDir)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer svc.Close()
+	defer func() {
+		if err := svc.Close(); err != nil {
+			t.Errorf("close GeoIP service: %v", err)
+		}
+	}()
 
 	want := filepath.Join(dataDir, "security", "geoip")
 	if svc.Dir() != want {
@@ -33,26 +37,29 @@ func TestNew_DefaultDirUsesDataDir(t *testing.T) {
 	}
 }
 
-// TestNew_ExplicitDirWins verifies cfg.Dir overrides the dataDir default.
-func TestNew_ExplicitDirWins(t *testing.T) {
+// TestNew_UsesFixedDir verifies that GeoIP configuration cannot redirect the databases.
+func TestNew_UsesFixedDir(t *testing.T) {
 	dataDir := t.TempDir()
-	explicit := filepath.Join(t.TempDir(), "custom", "geoip")
-	svc, err := New(config.GeoIPConfig{Enabled: true, Dir: explicit}, dataDir)
+	svc, err := New(config.GeoIPConfig{}, dataDir)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer svc.Close()
+	defer func() {
+		if err := svc.Close(); err != nil {
+			t.Errorf("close GeoIP service: %v", err)
+		}
+	}()
 
-	if svc.Dir() != explicit {
-		t.Errorf("Dir() = %q, want %q", svc.Dir(), explicit)
+	want := filepath.Join(dataDir, "security", "geoip")
+	if svc.Dir() != want {
+		t.Errorf("Dir() = %q, want %q", svc.Dir(), want)
 	}
-	if _, err := os.Stat(explicit); err != nil {
-		t.Errorf("expected explicit dir to be created: %v", err)
+	if _, err := os.Stat(want); err != nil {
+		t.Errorf("expected fixed dir to be created: %v", err)
 	}
 }
 
-// TestEnabled covers the nil-safe and enabled/disabled branches — a nil
-// *Service must never panic when treated as "not enabled".
+// TestEnabled verifies the service is always active when initialized.
 func TestEnabled(t *testing.T) {
 	var nilSvc *Service
 	if nilSvc.Enabled() {
@@ -60,52 +67,40 @@ func TestEnabled(t *testing.T) {
 	}
 
 	dataDir := t.TempDir()
-	disabled, err := New(config.GeoIPConfig{Enabled: false}, dataDir)
+	disabled, err := New(config.GeoIPConfig{}, dataDir)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer disabled.Close()
-	if disabled.Enabled() {
-		t.Error("Enabled() should be false when cfg.Enabled is false")
+	defer func() {
+		if err := disabled.Close(); err != nil {
+			t.Errorf("close disabled GeoIP service: %v", err)
+		}
+	}()
+	if !disabled.Enabled() {
+		t.Error("an initialized service must always be enabled")
 	}
 
-	enabled, err := New(config.GeoIPConfig{Enabled: true}, dataDir)
+	enabled, err := New(config.GeoIPConfig{}, dataDir)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer enabled.Close()
+	defer func() {
+		if err := enabled.Close(); err != nil {
+			t.Errorf("close enabled GeoIP service: %v", err)
+		}
+	}()
 	if !enabled.Enabled() {
 		t.Error("Enabled() should be true when cfg.Enabled is true")
 	}
 }
 
-// TestSelected verifies the enabled-databases subset matches config exactly,
-// including the "nothing selected" and "everything selected" edges.
+// TestSelected verifies all four source databases are always updated.
 func TestSelected(t *testing.T) {
-	tests := []struct {
-		name string
-		dbs  config.GeoIPDatabasesConfig
-		want []string
-	}{
-		{"none", config.GeoIPDatabasesConfig{}, nil},
-		{"asn only", config.GeoIPDatabasesConfig{ASN: true}, []string{"asn"}},
-		{"country only", config.GeoIPDatabasesConfig{Country: true}, []string{"country"}},
-		{"city only", config.GeoIPDatabasesConfig{City: true}, []string{"city"}},
-		{"all", config.GeoIPDatabasesConfig{ASN: true, Country: true, City: true}, []string{"asn", "country", "city"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := &Service{cfg: config.GeoIPConfig{Databases: tt.dbs}}
-			got := s.selected()
-			if len(got) != len(tt.want) {
-				t.Fatalf("selected() = %v, want %v", got, tt.want)
-			}
-			for i := range got {
-				if got[i] != tt.want[i] {
-					t.Errorf("selected()[%d] = %q, want %q", i, got[i], tt.want[i])
-				}
-			}
-		})
+	s := &Service{}
+	got := s.selected()
+	want := []string{"asn", "country", "city_ipv4", "city_ipv6"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("selected() = %v, want %v", got, want)
 	}
 
 	// A nil *Service must return a nil slice, never panic.
@@ -115,18 +110,13 @@ func TestSelected(t *testing.T) {
 	}
 }
 
-// TestCountryAllowed_NilAndDisabled covers the fail-open guard clauses: a nil
-// Service or a disabled Service must never block traffic.
+// TestCountryAllowed_NilSafe covers the fail-open nil guard.
 func TestCountryAllowed_NilAndDisabled(t *testing.T) {
 	var nilSvc *Service
 	if !nilSvc.CountryAllowed(net.ParseIP("8.8.8.8")) {
 		t.Error("nil Service must allow all traffic")
 	}
 
-	disabled := &Service{cfg: config.GeoIPConfig{Enabled: false, DenyCountries: []string{"US"}}}
-	if !disabled.CountryAllowed(net.ParseIP("8.8.8.8")) {
-		t.Error("disabled Service must allow all traffic even with a deny list configured")
-	}
 }
 
 // TestCountryAllowed_PrivateIPsBypass verifies loopback/private/link-local
@@ -134,7 +124,7 @@ func TestCountryAllowed_NilAndDisabled(t *testing.T) {
 // internal IPs"), even when the address is nil or the deny list would
 // otherwise reject everything.
 func TestCountryAllowed_PrivateIPsBypass(t *testing.T) {
-	s := &Service{cfg: config.GeoIPConfig{Enabled: true, DenyCountries: []string{"US"}}}
+	s := &Service{cfg: config.GeoIPConfig{DenyCountries: []string{"US"}}}
 
 	tests := []struct {
 		name string
@@ -161,7 +151,7 @@ func TestCountryAllowed_PrivateIPsBypass(t *testing.T) {
 // database is loaded (LookupCountry returns ""), the request is allowed —
 // graceful degradation per spec rather than fail-closed.
 func TestCountryAllowed_UnknownCountryAllows(t *testing.T) {
-	s := &Service{cfg: config.GeoIPConfig{Enabled: true, DenyCountries: []string{"US"}}}
+	s := &Service{cfg: config.GeoIPConfig{DenyCountries: []string{"US"}}}
 	// A public, non-private IP with no countryDB loaded.
 	if !s.CountryAllowed(net.ParseIP("8.8.8.8")) {
 		t.Error("expected unknown country (no DB loaded) to be allowed")
@@ -222,18 +212,25 @@ func TestClose_NilSafeAndIdempotent(t *testing.T) {
 
 // TestUpdate_DisabledIsNoop verifies Update short-circuits (no HTTP calls,
 // no error) when the service is disabled.
-func TestUpdate_DisabledIsNoop(t *testing.T) {
-	s := &Service{cfg: config.GeoIPConfig{Enabled: false}, dir: t.TempDir()}
-	if err := s.Update(context.Background()); err != nil {
-		t.Errorf("Update() on disabled service = %v, want nil", err)
+func TestUpdateSourcesAreCanonical(t *testing.T) {
+	wantFiles := []string{"origin-asn.mmdb", "user-country.mmdb", "dbip-city-ipv4.mmdb", "dbip-city-ipv6.mmdb"}
+	if len(sources) != len(wantFiles) {
+		t.Fatalf("database source count = %d, want %d", len(sources), len(wantFiles))
+	}
+	for index, source := range sources {
+		if source.file != wantFiles[index] {
+			t.Errorf("source %d file = %q, want %q", index, source.file, wantFiles[index])
+		}
+		if !strings.HasPrefix(source.url, "https://github.com/sapics/ip-location-db/releases/download/latest/") {
+			t.Errorf("source %q uses noncanonical URL %q", source.id, source.url)
+		}
 	}
 }
 
-// TestDownloadOne_SuccessWritesAtomically verifies a 200 response is written
-// to {dir}/{name}.mmdb with the expected content and 0640 permissions, and
-// that no leftover temp file remains.
-func TestDownloadOne_SuccessWritesAtomically(t *testing.T) {
-	const body = "fake-mmdb-content"
+// TestDownloadOne_InvalidMMDBPreservesLiveFile verifies corrupt upstream data
+// cannot replace the last usable database.
+func TestDownloadOne_InvalidMMDBPreservesLiveFile(t *testing.T) {
+	const body = "not-an-mmdb"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(body))
 	}))
@@ -241,25 +238,20 @@ func TestDownloadOne_SuccessWritesAtomically(t *testing.T) {
 
 	dir := t.TempDir()
 	s := &Service{dir: dir}
-	if err := s.downloadOne(context.Background(), "country", srv.URL); err != nil {
-		t.Fatalf("downloadOne: %v", err)
+	source := databaseSource{id: "country", file: "user-country.mmdb", databaseType: "Country (compat=GeoLite2-Country)", url: srv.URL, knownIP: net.ParseIP("8.8.8.8")}
+	dst := filepath.Join(dir, source.file)
+	if err := os.WriteFile(dst, []byte("previous-live-file"), 0o640); err != nil {
+		t.Fatal(err)
 	}
-
-	dst := filepath.Join(dir, "country.mmdb")
+	if err := s.downloadOne(context.Background(), source); err == nil {
+		t.Fatal("downloadOne accepted an invalid MMDB")
+	}
 	got, err := os.ReadFile(dst)
 	if err != nil {
 		t.Fatalf("read downloaded file: %v", err)
 	}
-	if string(got) != body {
-		t.Errorf("downloaded content = %q, want %q", got, body)
-	}
-
-	fi, err := os.Stat(dst)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if perm := fi.Mode().Perm(); perm != 0o640 {
-		t.Errorf("file mode = %o, want 0640", perm)
+	if string(got) != "previous-live-file" {
+		t.Errorf("live database was replaced with %q", got)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -283,11 +275,11 @@ func TestDownloadOne_NonOKStatusErrors(t *testing.T) {
 
 	dir := t.TempDir()
 	s := &Service{dir: dir}
-	err := s.downloadOne(context.Background(), "country", srv.URL)
+	err := s.downloadOne(context.Background(), databaseSource{id: "country", file: "user-country.mmdb", url: srv.URL})
 	if err == nil {
 		t.Fatal("expected error for HTTP 404 response, got nil")
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "country.mmdb")); statErr == nil {
+	if _, statErr := os.Stat(filepath.Join(dir, "user-country.mmdb")); statErr == nil {
 		t.Error("expected no file to be written on non-200 response")
 	}
 }
@@ -306,7 +298,7 @@ func TestDownloadOne_ContextTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 
-	if err := s.downloadOne(ctx, "country", srv.URL); err == nil {
+	if err := s.downloadOne(ctx, databaseSource{id: "country", file: "user-country.mmdb", url: srv.URL}); err == nil {
 		t.Fatal("expected error when context deadline is exceeded, got nil")
 	}
 }
@@ -315,7 +307,7 @@ func TestDownloadOne_ContextTimeout(t *testing.T) {
 // construction rather than panicking.
 func TestDownloadOne_InvalidURLErrors(t *testing.T) {
 	s := &Service{dir: t.TempDir()}
-	err := s.downloadOne(context.Background(), "country", "://not-a-valid-url")
+	err := s.downloadOne(context.Background(), databaseSource{id: "country", file: "user-country.mmdb", url: "://not-a-valid-url"})
 	if err == nil {
 		t.Fatal("expected error for malformed URL, got nil")
 	}
@@ -335,8 +327,7 @@ func TestLastUpdate_NoFilesReturnsZero(t *testing.T) {
 	}
 }
 
-// TestLastUpdate_ReturnsNewestModTime verifies LastUpdate picks the most
-// recently modified of the three database files, not just the first found.
+// TestLastUpdate_ReturnsNewestModTime verifies freshness markers are used.
 func TestLastUpdate_ReturnsNewestModTime(t *testing.T) {
 	dir := t.TempDir()
 	s := &Service{dir: dir}
@@ -344,13 +335,13 @@ func TestLastUpdate_ReturnsNewestModTime(t *testing.T) {
 	older := time.Now().Add(-time.Hour)
 	newer := time.Now()
 
-	countryPath := filepath.Join(dir, "country.mmdb")
-	cityPath := filepath.Join(dir, "city.mmdb")
+	countryPath := filepath.Join(dir, "country.last_updated")
+	cityPath := filepath.Join(dir, "city_ipv4.last_updated")
 	if err := os.WriteFile(countryPath, []byte("x"), 0o640); err != nil {
-		t.Fatalf("write country.mmdb: %v", err)
+		t.Fatalf("write country marker: %v", err)
 	}
 	if err := os.WriteFile(cityPath, []byte("x"), 0o640); err != nil {
-		t.Fatalf("write city.mmdb: %v", err)
+		t.Fatalf("write city marker: %v", err)
 	}
 	if err := os.Chtimes(countryPath, older, older); err != nil {
 		t.Fatalf("chtimes country: %v", err)
@@ -394,5 +385,49 @@ func TestOpenReader_InvalidFileErrors(t *testing.T) {
 	}
 	if r != nil {
 		t.Error("expected nil reader on error")
+	}
+}
+
+func TestHealthChecksDegradeMissingDatabasesAndRefreshMarkers(t *testing.T) {
+	now := time.Now().UTC()
+	service := &Service{dir: t.TempDir()}
+	checks := service.HealthChecks(now)
+	if len(checks) != 4 {
+		t.Fatalf("health check count = %d, want 4", len(checks))
+	}
+	for name, status := range checks {
+		if status != "degraded" {
+			t.Errorf("%s = %q, want degraded without its database", name, status)
+		}
+	}
+	if !service.NeedsUpdate(now) {
+		t.Fatal("first-run databases should require a refresh")
+	}
+	for _, source := range sources {
+		if err := writeMarker(filepath.Join(service.dir, source.id+".last_updated"), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if service.DatabaseStale("country", now) {
+		t.Fatal("fresh source marker reported stale")
+	}
+	if service.DatabaseStale("unknown", now) == false {
+		t.Fatal("unknown database identifier must be stale")
+	}
+}
+
+func TestPolicyDefaultsFailOpenAndConfigIsCopied(t *testing.T) {
+	service := &Service{}
+	service.SetConfig(config.GeoIPConfig{DenyCountries: []string{"US"}, UnknownBehavior: "block", TorBehavior: "block"})
+	if !service.CountryAllowed(net.ParseIP("8.8.8.8")) {
+		t.Fatal("missing country database must fail open even when unknown locations are blocked")
+	}
+	if service.TorAllowed() {
+		t.Fatal("configured Tor blocking was not applied")
+	}
+	copy := service.Config()
+	copy.DenyCountries[0] = "CA"
+	if got := service.Config().DenyCountries[0]; got != "US" {
+		t.Fatalf("Config exposed mutable storage: got %q", got)
 	}
 }

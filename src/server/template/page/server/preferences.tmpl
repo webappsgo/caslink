@@ -1,0 +1,61 @@
+{{define "content"}}
+<div class="container container-sm">
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "preferences.title"}}</h1>
+    <p class="page-lead">{{t .Lang "preferences.description"}}</p>
+  </header>
+  {{if .Saved}}<p class="alert alert-success" role="status" aria-live="polite">{{t .Lang "preferences.saved"}}</p>{{end}}
+  {{if .GPCNotice}}<p role="status">{{t .Lang "privacy.gpc_notice"}}</p>{{end}}
+  {{if .DNTNotice}}<p role="status">{{t .Lang "privacy.dnt_notice"}}</p>{{end}}
+  <form id="preferences-form" method="POST" action="{{path "/server/preferences"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="consent_form" value="1">
+    <section class="section-card" aria-labelledby="preferences-appearance">
+      <h2 id="preferences-appearance">{{t .Lang "preferences.appearance"}}</h2>
+      <div class="form-group">
+        <label for="theme">{{t .Lang "preferences.theme"}}</label>
+        <select id="theme" name="theme" class="input">
+          <option value="dark"{{if eq .Theme "dark"}} selected{{end}}>{{t .Lang "theme.dark"}}</option>
+          <option value="light"{{if eq .Theme "light"}} selected{{end}}>{{t .Lang "theme.light"}}</option>
+          <option value="auto"{{if eq .Theme "auto"}} selected{{end}}>{{t .Lang "theme.auto"}}</option>
+        </select>
+      </div>
+    </section>
+    <section class="section-card" id="language" aria-labelledby="preferences-language">
+      <h2 id="preferences-language">{{t .Lang "preferences.language"}}</h2>
+      <div class="form-group">
+        <label for="lang">{{t .Lang "preferences.language"}}</label>
+        <select id="lang" name="lang" class="input">
+          <option value="automatic"{{if not .LanguageCookieSet}} selected{{end}}>{{tf .Lang "preferences.automatic_with_language" "language" .ActiveLanguageName}}</option>
+          {{range .AvailableLanguages}}<option value="{{.Code}}" lang="{{.Code}}"{{if and $.LanguageCookieSet .Active}} selected{{end}}>{{.NativeName}}</option>{{end}}
+        </select>
+      </div>
+    </section>
+    <section class="section-card" aria-labelledby="preferences-cookies">
+      <h2 id="preferences-cookies">{{t .Lang "preferences.cookie_categories"}}</h2>
+      <div class="form-group"><label class="check"><input type="checkbox" id="essential" checked disabled><span class="check-box"></span><span class="check-label">{{t .Lang "cookie_consent.essential_description"}}</span></label></div>
+      {{if .PreferencesEnabled}}<div class="form-group"><label class="check"><input type="checkbox" id="preferences" name="consent_preferences"{{if .PreferenceCookies}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.preference_cookies"}}</span></label></div>{{end}}
+      {{if .AnalyticsEnabled}}<div class="form-group"><label class="check"><input type="checkbox" id="analytics" name="consent_analytics"{{if .AnalyticsCookies}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.analytics_cookies"}}</span></label></div>{{end}}
+      {{if .DataSold}}
+      <div class="form-group"><label class="check"><input type="checkbox" id="ccpa_opt_out" name="ccpa_opt_out"{{if .CCPAOptOut}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "preferences.ccpa_opt_out"}}</span></label></div>
+      {{end}}
+    </section>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary">{{t .Lang "preferences.save"}}</button>
+      <a class="btn btn-secondary" href="{{path "/server/preferences"}}">{{t .Lang "preferences.cancel"}}</a>
+      <button type="button" class="btn btn-secondary" popovertarget="preferences-reset">{{t .Lang "preferences.reset"}}</button>
+    </div>
+    <div id="preferences-reset" popover>
+      <p>{{t .Lang "preferences.reset_warning"}}</p>
+      <button type="submit" name="action" value="reset" class="btn btn-danger">{{t .Lang "preferences.erase_everything"}}</button>
+      <button type="button" class="btn btn-secondary" popovertarget="preferences-reset" popovertargetaction="hide">{{t .Lang "preferences.cancel"}}</button>
+    </div>
+  </form>
+  <section class="section-card" aria-labelledby="preferences-more">
+    <h2 id="preferences-more">{{t .Lang "preferences.more_preferences"}}</h2>
+    <ul class="hub-list">
+      {{range .Pages}}<li class="hub-item"><a class="hub-link" href="{{path .Path}}"><span class="hub-title">{{.Title}}</span><span class="hub-desc">{{.Description}}</span></a></li>{{end}}
+    </ul>
+  </section>
+</div>
+{{end}}

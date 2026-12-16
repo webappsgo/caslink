@@ -1,0 +1,33 @@
+{{define "content"}}
+<div class="container container-md">
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.profile"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+  <section class="section-card" aria-labelledby="profile-details-title">
+    <h2 id="profile-details-title">{{t .Lang "pages.profile"}}</h2>
+    <div class="form-group">
+      <label class="text-muted">{{t .Lang "pages.username"}}</label>
+      <div class="info-value break-anywhere">{{.User.Username}}</div>
+    </div>
+    <div class="form-group">
+      <label class="text-muted">{{t .Lang "pages.email"}}</label>
+      <div class="info-value break-anywhere">{{.User.Email}}
+        {{if .User.EmailVerified}}
+        <span class="status status-ok">{{t .Lang "pages.verified"}}</span>
+        {{else}}
+        <span class="badge badge-neutral">{{t .Lang "pages.unverified"}}</span>
+        {{end}}
+      </div>
+    </div>
+    <div class="form-group">
+      <label class="text-muted">{{t .Lang "pages.member_since"}}</label>
+      <div class="info-value break-anywhere">{{timestamp .Lang .Timezone .DateFormat .TimeFormat .User.CreatedAt}}</div>
+    </div>
+    <div class="mt-3">
+      <a href="{{path "/users/settings"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.edit_settings"}}</a>
+      <a href="{{path "/users/security"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.security"}}</a>
+    </div>
+  </section>
+</div>
+{{end}}

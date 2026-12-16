@@ -7,15 +7,15 @@ import (
 )
 
 // This file implements a minimal, hand-rolled GraphQL query-document parser
-// covering exactly the operations the schema in schema.go exposes (single
-// query/mutation, field selections with arguments, scalar/object/list/
+// covering exactly the query operation the schema in schema.go exposes (single
+// query, field selections with arguments, scalar/object/list/
 // variable argument values, and directives skipped as no-ops). It is not a
 // full GraphQL-spec parser (no fragments, no multi-operation documents) —
 // AI.md PART 14 requires the REQUIRED GraphQL endpoint to actually work
 // against this project's fixed schema, not to be a general-purpose GraphQL
 // engine, and go.mod intentionally carries no GraphQL library dependency.
 
-// astField is one selected field in a query/mutation selection set.
+// astField is one selected field in a query selection set.
 type astField struct {
 	Alias     string
 	Name      string
@@ -23,9 +23,10 @@ type astField struct {
 	Selection []astField
 }
 
-// astDocument is a single parsed operation (query or mutation).
+// astDocument is a single parsed query operation.
 type astDocument struct {
 	operation string
+	name      string
 	selection []astField
 }
 
@@ -230,17 +231,14 @@ func (p *gqlParser) parseDocument() (*astDocument, error) {
 		return doc, nil
 	}
 
-	if t.kind != "name" || (t.val != "query" && t.val != "mutation" && t.val != "subscription") {
-		return nil, fmt.Errorf("expected \"query\" or \"mutation\", got %q", t.val)
+	if t.kind != "name" || t.val != "query" {
+		return nil, fmt.Errorf("expected query operation, got %q", t.val)
 	}
 	p.next()
 	doc.operation = t.val
-	if doc.operation == "subscription" {
-		return nil, fmt.Errorf("subscriptions are not supported")
-	}
 
 	if p.peek().kind == "name" {
-		p.next() // optional operation name
+		doc.name = p.next().val
 	}
 	if p.peek().kind == "punct" && p.peek().val == "(" {
 		if err := p.skipVariableDefinitions(); err != nil {

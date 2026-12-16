@@ -3,6 +3,7 @@ package scheduler
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,15 +11,23 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/webappsgo/caslink/src/backup"
+	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/geoip"
 	appmetrics "github.com/webappsgo/caslink/src/metrics"
+	"github.com/webappsgo/caslink/src/notify"
+	"github.com/webappsgo/caslink/src/paths"
+	"github.com/webappsgo/caslink/src/securitydata"
 	"github.com/webappsgo/caslink/src/server/service"
+	"github.com/webappsgo/caslink/src/server/service/securitykey"
 	"github.com/webappsgo/caslink/src/server/store"
 	"github.com/webappsgo/caslink/src/updater"
 )
@@ -30,30 +39,56 @@ type torHealthChecker interface {
 	Restart() error
 }
 
+type i2pHealthChecker interface {
+	IsRunning() bool
+	Restart() error
+}
+
 // nonSkippableTasks are the critical tasks that must never be disabled via
 // config or the admin panel (AI.md PART 19 "Built-in Tasks" — Skippable = No).
 // addTasks forces them enabled; SetTaskEnabled refuses to disable them.
 var nonSkippableTasks = map[string]bool{
-	"session_cleanup":   true,
-	"token_cleanup":     true,
-	"log_rotation":      true,
-	"ssl_renewal":       true,
-	"healthcheck_self":  true,
-	"tor_health":        true,
-	"cluster_heartbeat": true,
+	"session_cleanup":                true,
+	"token_cleanup":                  true,
+	"log_rotation":                   true,
+	"ssl_renewal":                    true,
+	"healthcheck_self":               true,
+	"health_probe":                   true,
+	"tor_health":                     true,
+	"i2p_health":                     true,
+	"cluster_heartbeat":              true,
+	"cluster_prune":                  true,
+	"saml_cert_rotation":             true,
+	"security_cleanup":               true,
+	"cookie_key_rotation":            true,
+	"ip_block_cleanup":               true,
+	"custom_domain_ssl_renewal":      true,
+	"federation_sync":                true,
+	"billing_provider_health":        true,
+	"billing_reconciliation":         true,
+	"billing_renewals":               true,
+	"billing_manual_renewal_notices": true,
+	"billing_subscription_notices":   true,
+	"billing_usage_hourly":           true,
+	"billing_usage_periods":          true,
+	"privacy_request_worker":         true,
+	"privacy_request_cleanup":        true,
+	"csrf_secret_rotation":           true,
 }
 
 // task is one registered scheduled job, per AI.md PART 19 "Built-in Tasks".
 type task struct {
-	id         string
-	name       string
-	taskType   string // "global" (one node in cluster mode) or "local" (every node)
-	schedule   string
-	cron       *cronSchedule
-	enabled    bool
-	maxRetries int
-	retryDelay time.Duration
-	fn         func(ctx context.Context) error
+	id            string
+	name          string
+	taskType      string // "global" (one node in cluster mode) or "local" (every node)
+	schedule      string
+	cron          *cronSchedule
+	enabled       bool
+	maxRetries    int
+	retryDelay    time.Duration
+	maxRetryDelay time.Duration
+	timeout       time.Duration
+	fn            func(ctx context.Context) error
 
 	mu      sync.Mutex // guards running/nextRun/attempt — one goroutine touches a task at a time
 	running bool
@@ -67,35 +102,96 @@ type task struct {
 // cron-expression matcher (cronexpr.go), and persistent state in
 // scheduler_tasks/scheduler_history (server.db).
 type Scheduler struct {
-	store *store.Store
-	cfg   config.SchedulerConfig
-	tasks []*task
+	store  *store.Store
+	cfg    config.SchedulerConfig
+	tasks  []*task
+	logger *log.Logger
 
 	loc           *time.Location
 	catchUpWindow time.Duration
 	nodeID        string
 
-	logDir             string                       // path to log directory for log_rotation; may be ""
-	geoip              *geoip.Service               // optional; nil → geoip_update is a no-op
-	configDir          string                       // for daily backup; may be ""
-	dataDir            string                       // for daily backup; may be ""
-	backupDir          string                       // for daily backup; "" disables automatic backups
-	torChecker         torHealthChecker             // optional; nil → tor_health is a no-op
-	blocklistSources   []config.BlocklistSource     // empty → blocklist_update is a no-op
-	cveSources         []config.CVESource           // empty → cve_update is a no-op
-	complianceRequired bool                         // true → scheduled backups must be encrypted or are skipped
-	retention          config.BackupRetentionConfig // applied to backupDir after a successful backup_daily run
-	version            string                       // running binary version, for update_check
+	logDir              string // path to log directory for log_rotation; may be ""
+	auditLogFile        string
+	auditLogRotate      func() error
+	geoip               *geoip.Service // optional; nil → geoip_update is a no-op
+	configDir           string         // for daily backup; may be ""
+	dataDir             string         // for daily backup; may be ""
+	backupDir           string         // for daily backup; "" disables automatic backups
+	backupEncryptionKey []byte
+	torChecker          torHealthChecker         // optional; nil → tor_health is a no-op
+	i2pChecker          i2pHealthChecker         // nil → i2p_health is not registered
+	blocklistSources    []config.BlocklistSource // empty → blocklist_update is a no-op
+	blocklistManager    *service.BlocklistManager
+	securityData        *securitydata.Manager
+	complianceRequired  bool // true → scheduled backups must be encrypted or are skipped
+	// disk-usage ceiling from server.maintenance.cleanup.disk_threshold
+	backupDiskThreshold         int
+	logRetentionDays            int
+	retention                   config.BackupRetentionConfig // applied to backupDir after a successful backup_daily run
+	securityRetentionDays       int
+	ipBlockHistoryRetentionDays int
+	version                     string // running binary version, for update_check
+	updateMu                    sync.RWMutex
+	updateBuildEpoch            string
+	startedAt                   time.Time
+	clusterService              *service.ClusterService
+	clusterPruneAfter           time.Duration
+	federationSync              func(context.Context) error
+	billingTask                 func(context.Context, string) error
+	privacyRequestWorker        func(context.Context) error
+	privacyRequestCleanup       func(context.Context) error
+	samlRotation                func(context.Context) error
+	healthProbe                 func(context.Context) error
+	sslRenewer                  func(context.Context) error
+	sslRenewalMu                sync.RWMutex
+	organizationPurge           func(context.Context) error
+	updateRestart               func()
 
-	auditSvc  *service.AuditService  // optional; nil → task runs are not audit-logged
-	metrics   *appmetrics.Metrics    // optional; nil → task runs are not recorded to Prometheus
-	domainSvc *service.DomainService // optional; nil → domain_verification is a no-op
+	auditSvc      *service.AuditService  // optional; nil → task runs are not audit-logged
+	metrics       *appmetrics.Metrics    // optional; nil → task runs are not recorded to Prometheus
+	domainSvc     *service.DomainService // optional; nil → domain_verification is a no-op
+	webhooks      *notify.WebhookDispatcher
+	notifications *service.NotificationService
+	keyservers    *securitykey.KeyserverPublisher
 
-	updateSeenMu sync.Mutex
-	updateSeen   map[string]time.Time // release tag -> first-observed time, for update.defer_days (in-memory; resets on restart)
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	taskCtx    context.Context
+	taskCancel context.CancelFunc
+	forcedStop atomic.Bool
+	stopWait   time.Duration
+}
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+// TaskStatus is a read-only view of a scheduled task for operator diagnostics.
+type TaskStatus struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name"`
+	Type     string    `json:"type"`
+	Schedule string    `json:"schedule"`
+	Enabled  bool      `json:"enabled"`
+	Running  bool      `json:"running"`
+	NextRun  time.Time `json:"next_run,omitempty"`
+	Attempts int       `json:"attempts"`
+}
+
+// Status returns a snapshot of registered task state without exposing task
+// errors, which may contain configuration values from the underlying error.
+func (s *Scheduler) Status() []TaskStatus {
+	if s == nil {
+		return []TaskStatus{}
+	}
+	statuses := make([]TaskStatus, 0, len(s.tasks))
+	for _, task := range s.tasks {
+		task.mu.Lock()
+		statuses = append(statuses, TaskStatus{
+			ID: task.id, Name: task.name, Type: task.taskType,
+			Schedule: task.schedule, Enabled: task.enabled,
+			Running: task.running, NextRun: task.nextRun, Attempts: task.attempt,
+		})
+		task.mu.Unlock()
+	}
+	return statuses
 }
 
 // New creates a new scheduler bound to the given store. logDir is the
@@ -105,14 +201,18 @@ type Scheduler struct {
 // nil the geoip_update task logs and skips. sec carries blocklist and CVE
 // source configuration; pass a zero value to leave both update tasks as
 // no-ops. complianceRequired mirrors cfg.Server.Compliance.Enabled per AI.md
-// PART 22: when true, the scheduled daily backup only runs encrypted
-// (password from CASLINK_BACKUP_PASSWORD) and skips with a logged warning
-// otherwise — it is never stored in config. retention is
+// PART 22: when true, the scheduled daily backup only runs encrypted using
+// the password stored in secrets.yml and skips with a logged warning
+// otherwise. retention is
 // cfg.Server.Backup.Retention, applied after every successful backup_daily
 // run. sched is cfg.Server.Scheduler — the live schedule/enabled source of
 // truth per AI.md PART 19 "Task Configuration". version is the running
 // binary version, used by the update_check task.
-func New(st *store.Store, logDir, configDir, dataDir, backupDir, version string, geoSvc *geoip.Service, sec config.SecurityConfig, complianceRequired bool, retention config.BackupRetentionConfig, sched config.SchedulerConfig) *Scheduler {
+func New(st *store.Store, logDir, configDir, dataDir, backupDir, version string, geoSvc *geoip.Service, sec config.SecurityConfig, complianceRequired bool, retention config.BackupRetentionConfig, sched config.SchedulerConfig, auditLogFiles ...string) *Scheduler {
+	auditLogFile := "audit.log"
+	if len(auditLogFiles) > 0 && strings.TrimSpace(auditLogFiles[0]) != "" {
+		auditLogFile = auditLogFiles[0]
+	}
 	loc, err := time.LoadLocation(sched.Timezone)
 	if err != nil || sched.Timezone == "" {
 		loc = time.UTC
@@ -121,33 +221,135 @@ func New(st *store.Store, logDir, configDir, dataDir, backupDir, version string,
 	if err != nil || catchUp <= 0 {
 		catchUp = time.Hour
 	}
+	ipBlockHistoryRetentionDays := sec.IPBlocks.HistoryRetentionDays
+	if ipBlockHistoryRetentionDays < 1 || ipBlockHistoryRetentionDays > 3650 {
+		ipBlockHistoryRetentionDays = 90
+	}
 
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "localhost"
 	}
 
+	clusterService := service.NewClusterService(st)
+	clusterService.SetConfigDir(configDir)
+	clusterService.SetDataDir(dataDir)
+	taskCtx, taskCancel := context.WithCancel(context.Background())
 	s := &Scheduler{
-		store:              st,
-		cfg:                sched,
-		loc:                loc,
-		catchUpWindow:      catchUp,
-		nodeID:             fmt.Sprintf("%s-%d", hostname, os.Getpid()),
-		logDir:             logDir,
-		geoip:              geoSvc,
-		configDir:          configDir,
-		dataDir:            dataDir,
-		backupDir:          backupDir,
-		blocklistSources:   sec.Blocklist.Sources,
-		cveSources:         sec.CVE.Sources,
-		complianceRequired: complianceRequired,
-		retention:          retention,
-		version:            version,
-		updateSeen:         make(map[string]time.Time),
-		stopCh:             make(chan struct{}),
+		store:                       st,
+		cfg:                         sched,
+		logger:                      log.New(io.Discard, "", 0),
+		loc:                         loc,
+		catchUpWindow:               catchUp,
+		nodeID:                      hostname,
+		startedAt:                   time.Now().UTC(),
+		clusterService:              clusterService,
+		clusterPruneAfter:           time.Hour,
+		logDir:                      logDir,
+		auditLogFile:                auditLogFile,
+		geoip:                       geoSvc,
+		configDir:                   configDir,
+		dataDir:                     dataDir,
+		backupDir:                   backupDir,
+		backupEncryptionKey:         decodeBackupEncryptionKey(sec.EncryptionKey),
+		blocklistSources:            sec.Blocklist.Sources,
+		complianceRequired:          complianceRequired,
+		backupDiskThreshold:         90,
+		logRetentionDays:            7,
+		retention:                   retention,
+		securityRetentionDays:       sec.Reports.RetentionDays,
+		ipBlockHistoryRetentionDays: ipBlockHistoryRetentionDays,
+		version:                     version,
+		updateBuildEpoch:            sched.UpdateBuildEpoch,
+		stopCh:                      make(chan struct{}),
+		taskCtx:                     taskCtx,
+		taskCancel:                  taskCancel,
+		stopWait:                    30 * time.Second,
 	}
 	return s
 }
+
+// SetDataConfig wires the root data configuration after configuration loading.
+func (s *Scheduler) SetDataConfig(data config.DataConfig) {
+	s.securityData = securitydata.New(securitydata.Config{DataDir: s.dataDir,
+		NVD:   securitydata.NVDConfig{Source: data.CVE.Source, APIKey: data.CVE.APIKey, FilterByCPE: data.CVE.FilterByCPE},
+		Trivy: securitydata.TrivyConfig{Enabled: data.Trivy.Enabled, Source: data.Trivy.Source}})
+}
+
+// DataHealthChecks reports freshness for the enabled external security datasets.
+func (s *Scheduler) DataHealthChecks() map[string]string {
+	if s == nil || s.securityData == nil {
+		return map[string]string{"cve_nvd": "error"}
+	}
+	return s.securityData.HealthChecks()
+}
+
+func (s *Scheduler) DataHealthCheckOrder() []string {
+	if s == nil || s.securityData == nil {
+		return []string{"cve_nvd"}
+	}
+	return s.securityData.HealthCheckOrder()
+}
+
+// SetLogger directs scheduler messages to the application's file-only logger.
+// A nil logger disables scheduler messages instead of sending them to console.
+func (s *Scheduler) SetLogger(logger *log.Logger) {
+	if logger == nil {
+		s.logger = log.New(io.Discard, "", 0)
+		return
+	}
+	s.logger = logger
+}
+
+func (s *Scheduler) logf(format string, args ...any) {
+	if s.logger != nil {
+		s.logger.Printf(format, args...)
+	}
+}
+
+func (s *Scheduler) logln(args ...any) {
+	if s.logger != nil {
+		s.logger.Println(args...)
+	}
+}
+
+// SetBackupDiskThreshold configures the disk-usage ceiling for scheduled backups.
+func (s *Scheduler) SetBackupDiskThreshold(threshold int) {
+	if threshold < 1 || threshold > 100 {
+		threshold = 90
+	}
+	s.backupDiskThreshold = threshold
+}
+
+// SetLogRetentionDays configures cleanup retention for rotated non-audit logs.
+func (s *Scheduler) SetLogRetentionDays(days int) {
+	if days < 1 {
+		days = 7
+	}
+	s.logRetentionDays = days
+}
+
+func decodeBackupEncryptionKey(encoded string) []byte {
+	key, err := appcrypto.DecodeKey(encoded)
+	if err != nil {
+		return nil
+	}
+	return key
+}
+
+// SetUpdateSettings replaces the live update policy without restarting the
+// scheduler. Persisted values remain owned by server.update.
+func (s *Scheduler) SetUpdateSettings(branch string, autoInstall bool, deferDays int) {
+	s.updateMu.Lock()
+	s.cfg.UpdateBranch = branch
+	s.cfg.UpdateAutoInstall = autoInstall
+	s.cfg.UpdateDeferDays = deferDays
+	s.updateMu.Unlock()
+}
+
+// SetUpdateRestartCallback requests the graceful service restart after a
+// privileged server update has been staged.
+func (s *Scheduler) SetUpdateRestartCallback(restart func()) { s.updateRestart = restart }
 
 // SetTorChecker wires an optional Tor health-checker after the scheduler has
 // been created but before it is started. Safe to call from any goroutine
@@ -156,11 +358,29 @@ func (s *Scheduler) SetTorChecker(tc torHealthChecker) {
 	s.torChecker = tc
 }
 
+// SetI2PChecker enables the I2P health task for an enabled I2P feature.
+func (s *Scheduler) SetI2PChecker(checker i2pHealthChecker) { s.i2pChecker = checker }
+
+// SetWebhookDispatcher enables summary-only admin notifications for task failures.
+func (s *Scheduler) SetWebhookDispatcher(dispatcher *notify.WebhookDispatcher) {
+	s.webhooks = dispatcher
+}
+
+// SetNotificationService enables account-scoped administrative update events.
+func (s *Scheduler) SetNotificationService(notifications *service.NotificationService) {
+	s.notifications = notifications
+}
+
 // SetAuditService wires the audit-log writer after construction (mirrors
 // SetTorChecker — server.go builds AuditService after the scheduler). When
 // unset, task executions are simply not audit-logged.
 func (s *Scheduler) SetAuditService(a *service.AuditService) {
 	s.auditSvc = a
+}
+
+// SetAuditLogRotator wires the hash-chain-aware audit logger rotation path.
+func (s *Scheduler) SetAuditLogRotator(rotate func() error) {
+	s.auditLogRotate = rotate
 }
 
 // SetMetrics wires an optional Metrics instance after construction (mirrors
@@ -176,6 +396,16 @@ func (s *Scheduler) SetMetrics(m *appmetrics.Metrics) {
 // and skips, so the scheduler stays usable in builds without custom domains.
 func (s *Scheduler) SetDomainService(d *service.DomainService) {
 	s.domainSvc = d
+}
+
+// SetClusterPruneAfter updates the shared stale-node removal threshold.
+func (s *Scheduler) SetClusterPruneAfter(threshold time.Duration) {
+	s.clusterPruneAfter = threshold
+}
+
+// SetHealthProbe wires the cached health snapshot refresh before Start.
+func (s *Scheduler) SetHealthProbe(probe func(context.Context) error) {
+	s.healthProbe = probe
 }
 
 // retryPolicy returns the default (max_retries, retry_delay) from config,
@@ -206,6 +436,50 @@ func (s *Scheduler) addTasks() {
 			schedule: s.cfg.SessionCleanupCron, enabled: s.cfg.SessionCleanupEnabled, fn: s.cleanupSessions}),
 		noRetry(&task{id: "token_cleanup", name: "Token Cleanup", taskType: "local",
 			schedule: s.cfg.TokenCleanupCron, enabled: s.cfg.TokenCleanupEnabled, fn: s.cleanupTokens}),
+		noRetry(&task{id: "security_cleanup", name: "Security Cleanup", taskType: "global",
+			schedule: "30 3 * * *", enabled: true, fn: s.cleanupSecurityReports}),
+		noRetry(&task{id: "cookie_key_rotation", name: "Cookie Key Rotation", taskType: "global",
+			schedule: "20 3 * * *", enabled: true, fn: func(ctx context.Context) error {
+				_, err := s.store.RotateCookieSigningKeyIfDue(ctx, time.Now().UTC(), 90*24*time.Hour, 7*24*time.Hour)
+				return err
+			}}),
+		noRetry(&task{id: "ip_block_cleanup", name: "IP Block Cleanup", taskType: "local",
+			schedule: "@every 1m", enabled: true, fn: s.cleanupExpiredIPBlocks}),
+		noRetry(&task{id: "public_ip_refresh", name: "Public IP Refresh", taskType: "global",
+			schedule: "@every 12h", enabled: true, fn: func(ctx context.Context) error {
+				if s.domainSvc == nil {
+					return nil
+				}
+				return s.domainSvc.RefreshPublicIPs(ctx)
+			}}),
+		noRetry(&task{id: "csrf_secret_rotation", name: "CSRF Secret Rotation", taskType: "global",
+			schedule: "@every 24h", enabled: true, fn: func(ctx context.Context) error {
+				_, err := s.store.RotateCSRFTokenSecretIfDue(ctx, time.Now().UTC(), 180*24*time.Hour, time.Hour)
+				return err
+			}}),
+		noRetry(&task{id: "privacy_request_cleanup", name: "Privacy Request Cleanup", taskType: "global",
+			schedule: "45 3 * * *", enabled: true, fn: func(ctx context.Context) error {
+				if s.privacyRequestCleanup == nil {
+					return nil
+				}
+				return s.privacyRequestCleanup(ctx)
+			}}),
+		noRetry(&task{id: "organization_retention_cleanup", name: "Organization Retention Cleanup", taskType: "global",
+			schedule: "15 4 * * *", enabled: true, fn: func(ctx context.Context) error {
+				if s.organizationPurge == nil {
+					return nil
+				}
+				return s.organizationPurge(ctx)
+			}}),
+		&task{id: "privacy_request_worker", name: "Privacy Request Worker", taskType: "global",
+			schedule: "@every 1m", enabled: true, maxRetries: 100000, retryDelay: time.Minute, maxRetryDelay: 24 * time.Hour, fn: func(ctx context.Context) error {
+				if s.privacyRequestWorker == nil {
+					return nil
+				}
+				return s.privacyRequestWorker(ctx)
+			}},
+		noRetry(&task{id: "keyserver_retry", name: "Security Keyserver Retry", taskType: "global",
+			schedule: "@every 15m", enabled: true, fn: s.retryKeyservers}),
 		noRetry(&task{id: "expire_urls", name: "Expire URLs", taskType: "local",
 			schedule: s.cfg.ExpireURLsCron, enabled: s.cfg.ExpireURLsEnabled, fn: s.expireURLs}),
 		noRetry(&task{id: "log_rotation", name: "Log Rotation", taskType: "local",
@@ -213,7 +487,7 @@ func (s *Scheduler) addTasks() {
 		withRetry(&task{id: "backup_daily", name: "Backup Daily", taskType: "global",
 			schedule: s.cfg.BackupCron, enabled: s.cfg.BackupEnabled, fn: s.runDailyBackup}),
 		noRetry(&task{id: "backup_hourly", name: "Backup Hourly", taskType: "global",
-			schedule: s.cfg.BackupHourlyCron, enabled: s.cfg.BackupHourlyEnabled, fn: s.runDailyBackup}),
+			schedule: s.cfg.BackupHourlyCron, enabled: s.cfg.BackupHourlyEnabled, fn: s.runHourlyBackup}),
 		withRetry(&task{id: "ssl_renewal", name: "SSL Renewal", taskType: "global",
 			schedule: s.cfg.SSLRenewalCron, enabled: s.cfg.SSLRenewalEnabled, fn: s.renewSSL}),
 		withRetry(&task{id: "geoip_update", name: "GeoIP Update", taskType: "global",
@@ -226,20 +500,92 @@ func (s *Scheduler) addTasks() {
 			schedule: s.cfg.UpdateCheckCron, enabled: s.cfg.UpdateCheckEnabled, fn: s.checkForUpdate}),
 		noRetry(&task{id: "healthcheck_self", name: "Self Health Check", taskType: "local",
 			schedule: s.cfg.HealthcheckCron, enabled: s.cfg.HealthcheckEnabled, fn: s.selfHealthCheck}),
+		noRetry(&task{id: "health_probe", name: "Health Probe Refresh", taskType: "local",
+			schedule: "@every 30s", enabled: true, fn: func(ctx context.Context) error {
+				if s.healthProbe == nil {
+					return nil
+				}
+				return s.healthProbe(ctx)
+			}}),
+		noRetry(&task{id: "database_check", name: "Database Connection Check", taskType: "local",
+			schedule: "@every 1m", enabled: true, fn: s.checkDatabase}),
 		noRetry(&task{id: "tor_health", name: "Tor Health", taskType: "local",
 			schedule: s.cfg.TorHealthCron, enabled: s.cfg.TorHealthEnabled, fn: s.checkTorHealth}),
-		noRetry(&task{id: "cluster_heartbeat", name: "Cluster Heartbeat", taskType: "local",
-			schedule: s.cfg.ClusterHeartbeatCron, enabled: s.cfg.ClusterHeartbeatEnabled, fn: s.clusterHeartbeat}),
+		withRetry(&task{id: "federation_sync", name: "Federation Sync", taskType: "global",
+			schedule: "*/5 * * * *", enabled: s.federationSync != nil, fn: s.syncFederation}),
+		withRetry(&task{id: "billing_provider_health", name: "Billing Provider Health", taskType: "global",
+			schedule: "*/5 * * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_provider_health") }}),
+		withRetry(&task{id: "billing_webhook_retry", name: "Billing Webhook Retry", taskType: "global",
+			schedule: "*/15 * * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_webhook_retry") }}),
+		withRetry(&task{id: "billing_reconciliation", name: "Billing Reconciliation", taskType: "global",
+			schedule: "0 2 * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_reconciliation") }}),
+		withRetry(&task{id: "billing_renewals", name: "Billing Renewals", taskType: "global",
+			schedule: "0 0 * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_renewals") }}),
+		withRetry(&task{id: "billing_manual_renewal_notices", name: "Billing Manual Renewal Notices", taskType: "global",
+			schedule: "0 0 * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_manual_renewal_notices") }}),
+		withRetry(&task{id: "billing_subscription_notices", name: "Billing Subscription Notices", taskType: "global",
+			schedule: "0 0 * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_subscription_notices") }}),
+		withRetry(&task{id: "billing_usage_hourly", name: "Billing Hourly Usage Aggregation", taskType: "global",
+			schedule: "0 * * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_usage_hourly") }}),
+		withRetry(&task{id: "billing_usage_periods", name: "Billing Period Usage Aggregation", taskType: "global",
+			schedule: "0 1 * * *", enabled: s.billingTask != nil, fn: func(ctx context.Context) error { return s.runBillingTask(ctx, "billing_usage_periods") }}),
 		withRetry(&task{id: "domain_verification", name: "Domain Verification", taskType: "global",
 			schedule: s.cfg.DomainVerificationCron, enabled: s.cfg.DomainVerificationEnabled, fn: s.verifyDomains}),
+		withRetry(&task{id: "custom_domain_ssl_renewal", name: "Custom Domain SSL Renewal", taskType: "global",
+			schedule: s.cfg.CustomDomainSSLRenewalCron, enabled: s.cfg.CustomDomainSSLRenewalEnabled, fn: s.renewCustomDomainSSL}),
+	}
+	if s.i2pChecker != nil {
+		defs = append(defs, noRetry(&task{id: "i2p_health", name: "I2P Health", taskType: "local", schedule: s.cfg.I2PHealthCron, enabled: s.cfg.I2PHealthEnabled, fn: s.checkI2PHealth}))
+	}
+	if s.samlRotation != nil {
+		defs = append(defs, noRetry(&task{id: "saml_cert_rotation", name: "SAML Certificate Rotation", taskType: "global",
+			schedule: "30 3 * * *", enabled: true, fn: s.runSAMLRotation}))
+	}
+	if s.store != nil && s.store.ClusterEnabled() {
+		defs = append(defs,
+			noRetry(&task{id: "cluster_heartbeat", name: "Cluster Heartbeat", taskType: "local",
+				schedule: s.cfg.ClusterHeartbeatCron, enabled: s.cfg.ClusterHeartbeatEnabled, fn: s.clusterHeartbeat}),
+			noRetry(&task{id: "cluster_prune", name: "Cluster Node Prune", taskType: "global",
+				schedule: "@every 1m", enabled: true, fn: func(ctx context.Context) error {
+					_, err := s.clusterService.PruneStaleNodes(ctx, s.clusterPruneAfter, s.auditSvc)
+					return err
+				}}),
+		)
 	}
 
 	// Critical tasks are non-skippable (AI.md PART 19): they must never be
 	// disabled via config or the admin panel, so force them enabled regardless
-	// of the cfg value. Their schedule stays configurable — only the on/off
-	// switch is locked on.
+	// of the cfg value. Their schedules stay configurable except where a task's
+	// contract fixes its cadence, such as cluster_prune.
 	for _, t := range defs {
-		if nonSkippableTasks[t.id] {
+		if settings, ok := s.cfg.Tasks[t.id]; ok {
+			if settings.Schedule != "" && t.id != "cluster_prune" {
+				t.schedule = settings.Schedule
+			}
+			t.enabled = settings.Enabled
+			if timeout, err := time.ParseDuration(settings.Timeout); err == nil && timeout > 0 {
+				t.timeout = timeout
+			} else {
+				t.timeout = time.Hour
+			}
+			if t.id != "privacy_request_worker" {
+				t.maxRetries = 0
+			}
+			if settings.RetryOnFail {
+				t.maxRetries = 3
+				delay, err := time.ParseDuration(settings.RetryDelay)
+				if err != nil || delay <= 0 {
+					delay = 5 * time.Minute
+				}
+				t.retryDelay = delay
+			}
+		}
+		optionalHandlerMissing := (t.id == "federation_sync" && s.federationSync == nil) ||
+			(strings.HasPrefix(t.id, "billing_") && s.billingTask == nil)
+		if optionalHandlerMissing {
+			t.enabled = false
+		}
+		if nonSkippableTasks[t.id] && !optionalHandlerMissing {
 			t.enabled = true
 		}
 	}
@@ -248,12 +594,153 @@ func (s *Scheduler) addTasks() {
 	for _, t := range defs {
 		cs, err := parseCronSchedule(t.schedule)
 		if err != nil {
-			log.Printf("[scheduler] addTasks: task %q has invalid schedule %q, skipping: %v", t.id, t.schedule, err)
+			if nonSkippableTasks[t.id] {
+				fallback := config.DefaultConfig().Server.Scheduler
+				t.schedule = defaultScheduleForTask(t.id, fallback)
+				cs, err = parseCronSchedule(t.schedule)
+			}
+			if err == nil {
+				t.cron = cs
+				s.tasks = append(s.tasks, t)
+				continue
+			}
+			s.logf("[scheduler] addTasks: task %q has invalid schedule %q, skipping: %v", t.id, t.schedule, err)
 			continue
 		}
 		t.cron = cs
 		s.tasks = append(s.tasks, t)
 	}
+}
+
+// SetKeyserverPublisher enables durable retries for security public-key uploads.
+func (s *Scheduler) SetKeyserverPublisher(publisher *securitykey.KeyserverPublisher) {
+	s.keyservers = publisher
+}
+
+func (s *Scheduler) retryKeyservers(ctx context.Context) error {
+	if s.keyservers == nil || s.configDir == "" {
+		return nil
+	}
+	retryErr := s.keyservers.RetryDue(ctx, filepath.Join(s.configDir, "security", "pgp.pub.asc"))
+	meta, found, err := s.store.GetSecurityPGPMetadata(ctx)
+	if err != nil {
+		return errors.Join(retryErr, fmt.Errorf("load PGP metadata after keyserver retry: %w", err))
+	}
+	if found {
+		encoded, marshalErr := json.Marshal(s.keyservers.Publications(meta.Fingerprint))
+		if marshalErr != nil {
+			return errors.Join(retryErr, marshalErr)
+		}
+		if string(encoded) != meta.KeyserversPublished {
+			meta.KeyserversPublished = string(encoded)
+			if saveErr := s.store.SaveSecurityPGPMetadata(ctx, meta); saveErr != nil {
+				return errors.Join(retryErr, fmt.Errorf("save keyserver publication timestamps: %w", saveErr))
+			}
+		}
+	}
+	return retryErr
+}
+
+func defaultScheduleForTask(id string, cfg config.SchedulerConfig) string {
+	switch id {
+	case "session_cleanup":
+		return cfg.SessionCleanupCron
+	case "token_cleanup":
+		return cfg.TokenCleanupCron
+	case "privacy_request_worker":
+		return "@every 1m"
+	case "privacy_request_cleanup":
+		return "45 3 * * *"
+	case "ip_block_cleanup":
+		return "@every 1m"
+	case "log_rotation":
+		return cfg.LogRotationCron
+	case "ssl_renewal":
+		return cfg.SSLRenewalCron
+	case "healthcheck_self":
+		return cfg.HealthcheckCron
+	case "health_probe":
+		return "@every 30s"
+	case "database_check":
+		return "@every 1m"
+	case "tor_health":
+		return cfg.TorHealthCron
+	case "i2p_health":
+		return cfg.I2PHealthCron
+	case "cluster_heartbeat":
+		return cfg.ClusterHeartbeatCron
+	case "cluster_prune":
+		return "@every 1m"
+	case "saml_cert_rotation":
+		return "30 3 * * *"
+	case "federation_sync":
+		return "*/5 * * * *"
+	case "billing_provider_health":
+		return "*/5 * * * *"
+	case "billing_reconciliation":
+		return "0 2 * * *"
+	case "billing_renewals", "billing_manual_renewal_notices", "billing_subscription_notices":
+		return "0 0 * * *"
+	case "billing_usage_hourly":
+		return "0 * * * *"
+	case "billing_usage_periods":
+		return "0 1 * * *"
+	case "custom_domain_ssl_renewal":
+		return cfg.CustomDomainSSLRenewalCron
+	default:
+		return ""
+	}
+}
+
+// SetFederationSync registers the optional federation sync operation before Start.
+func (s *Scheduler) SetFederationSync(syncFn func(context.Context) error) {
+	s.federationSync = syncFn
+}
+
+func (s *Scheduler) syncFederation(ctx context.Context) error {
+	if s.federationSync == nil {
+		return nil
+	}
+	return s.federationSync(ctx)
+}
+
+// SetBillingTask registers an optional internal billing maintenance handler before Start.
+func (s *Scheduler) SetBillingTask(taskFn func(context.Context, string) error) {
+	s.billingTask = taskFn
+}
+
+// SetPrivacyRequestCleanup wires the daily export and data-request retention task.
+func (s *Scheduler) SetPrivacyRequestCleanup(taskFn func(context.Context) error) {
+	s.privacyRequestCleanup = taskFn
+}
+
+// SetOrganizationPurge wires the retention cleanup for soft-deleted organizations.
+func (s *Scheduler) SetOrganizationPurge(taskFn func(context.Context) error) {
+	s.organizationPurge = taskFn
+}
+
+// SetPrivacyRequestWorker wires the global export and account-deletion worker.
+func (s *Scheduler) SetPrivacyRequestWorker(taskFn func(context.Context) error) {
+	s.privacyRequestWorker = taskFn
+}
+
+// SetSAMLRotation wires the cluster-global daily SAML key rotation task before Start.
+func (s *Scheduler) SetSAMLRotation(taskFn func(context.Context) error) {
+	s.samlRotation = taskFn
+}
+
+func (s *Scheduler) runSAMLRotation(ctx context.Context) error {
+	if s.samlRotation == nil {
+		return nil
+	}
+	return s.samlRotation(ctx)
+}
+
+func (s *Scheduler) runBillingTask(ctx context.Context, taskName string) error {
+	if s.billingTask == nil {
+		return nil
+	}
+	return s.billingTask(ctx, taskName)
 }
 
 // Start loads/persists task state, runs the startup catch-up pass, and
@@ -267,7 +754,7 @@ func (s *Scheduler) Start() {
 
 	s.wg.Add(1)
 	go s.loop()
-	log.Printf("[scheduler] started (node=%s, %d tasks, timezone=%s, catch_up_window=%s)",
+	s.logf("[scheduler] started (node=%s, %d tasks, timezone=%s, catch_up_window=%s)",
 		s.nodeID, len(s.tasks), s.loc, s.catchUpWindow)
 }
 
@@ -285,14 +772,24 @@ func (s *Scheduler) Stop() {
 
 	select {
 	case <-done:
-	case <-time.After(30 * time.Second):
-		log.Println("[scheduler] stop: timed out waiting for running tasks, force-releasing locks")
+	case <-time.After(s.stopWait):
+		s.logln("[scheduler] stop: timed out waiting for running tasks, force-releasing locks")
+		s.forcedStop.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if _, err := s.store.ServerDB.ExecContext(ctx, `UPDATE scheduler_tasks SET last_status = 'interrupted', last_error = 'interrupted by scheduler shutdown' WHERE last_status = 'running'`); err != nil {
+			s.logf("[scheduler] stop: mark running tasks interrupted: %v", err)
+		}
+		if _, err := s.store.ServerDB.ExecContext(ctx, `UPDATE scheduler_tasks SET locked_by = NULL, locked_at = NULL WHERE locked_by = ?`, s.nodeID); err != nil {
+			s.logf("[scheduler] stop: force-release task locks: %v", err)
+		}
+		cancel()
 	}
+	s.taskCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, _ = s.store.ServerDB.ExecContext(ctx, `UPDATE scheduler_tasks SET locked_by = NULL, locked_at = NULL WHERE locked_by = ?`, s.nodeID)
-	log.Println("[scheduler] stopped")
+	s.logln("[scheduler] stopped")
 }
 
 // loop is the ticker-based execution loop — Go's time/ticker per AI.md
@@ -349,15 +846,18 @@ func (s *Scheduler) loadOrInitTaskState(t *task, now time.Time) {
 	defer cancel()
 
 	var nextRunUnix, runCount, failCount, storedEnabled int64
-	var lastStatus, lastErrorS string
+	var lastStatus, lastErrorS, storedSchedule string
 	row := s.store.ServerDB.QueryRowContext(ctx,
-		`SELECT next_run, run_count, fail_count, enabled, COALESCE(last_status,''), COALESCE(last_error,'') FROM scheduler_tasks WHERE id = ?`, t.id)
-	err := row.Scan(&nextRunUnix, &runCount, &failCount, &storedEnabled, &lastStatus, &lastErrorS)
+		`SELECT next_run, run_count, fail_count, enabled, COALESCE(last_status,''), COALESCE(last_error,''), schedule FROM scheduler_tasks WHERE id = ?`, t.id)
+	err := row.Scan(&nextRunUnix, &runCount, &failCount, &storedEnabled, &lastStatus, &lastErrorS, &storedSchedule)
 
 	if err != nil {
 		// New task: insert with next_run computed from now, enabled seeded
 		// from config (first run only).
 		next := t.cron.Next(now, s.loc)
+		if t.id == "cve_update" && t.enabled && s.securityData != nil && s.securityData.NeedsInitialNVDDownload() {
+			next = now
+		}
 		t.nextRun = next
 		_, insErr := s.store.ServerDB.ExecContext(ctx,
 			`INSERT INTO scheduler_tasks (id, name, task_type, enabled, schedule, next_run, run_count, fail_count)
@@ -365,9 +865,32 @@ func (s *Scheduler) loadOrInitTaskState(t *task, now time.Time) {
 			 ON CONFLICT(id) DO UPDATE SET name=excluded.name, task_type=excluded.task_type, schedule=excluded.schedule`,
 			t.id, t.name, t.taskType, boolToInt(t.enabled), t.schedule, next.Unix())
 		if insErr != nil {
-			log.Printf("[scheduler] loadOrInitTaskState: init %s: %v", t.id, insErr)
+			s.logf("[scheduler] loadOrInitTaskState: init %s: %v", t.id, insErr)
 		}
 		return
+	}
+	if t.id == "cluster_prune" {
+		fixedCron, parseErr := parseCronSchedule("@every 1m")
+		if parseErr != nil {
+			s.logf("[scheduler] loadOrInitTaskState: invalid fixed cluster_prune schedule: %v", parseErr)
+			return
+		}
+		t.schedule = "@every 1m"
+		t.cron = fixedCron
+		next := t.cron.Next(now, s.loc)
+		t.nextRun = next
+		_, updErr := s.store.ServerDB.ExecContext(ctx,
+			`UPDATE scheduler_tasks SET name=?, task_type=?, enabled=1, schedule=?, next_run=?, locked_by=NULL, locked_at=NULL WHERE id=?`,
+			t.name, t.taskType, t.schedule, next.Unix(), t.id)
+		if updErr != nil {
+			s.logf("[scheduler] loadOrInitTaskState: sync %s: %v", t.id, updErr)
+		}
+		t.enabled = true
+		return
+	}
+	if parsed, parseErr := parseCronSchedule(storedSchedule); parseErr == nil {
+		t.schedule = storedSchedule
+		t.cron = parsed
 	}
 
 	// Existing row: server.db is authoritative for the enabled bit so admin
@@ -381,10 +904,17 @@ func (s *Scheduler) loadOrInitTaskState(t *task, now time.Time) {
 		t.enabled = true
 	}
 	_, updErr := s.store.ServerDB.ExecContext(ctx,
-		`UPDATE scheduler_tasks SET name=?, task_type=?, schedule=?, enabled=?, locked_by=NULL, locked_at=NULL WHERE id=?`,
-		t.name, t.taskType, t.schedule, boolToInt(t.enabled), t.id)
+		`UPDATE scheduler_tasks SET name=?, task_type=?, enabled=?, locked_by=NULL, locked_at=NULL WHERE id=?`,
+		t.name, t.taskType, boolToInt(t.enabled), t.id)
 	if updErr != nil {
-		log.Printf("[scheduler] loadOrInitTaskState: sync %s: %v", t.id, updErr)
+		s.logf("[scheduler] loadOrInitTaskState: sync %s: %v", t.id, updErr)
+	}
+	if t.id == "cve_update" && t.enabled && s.securityData != nil && s.securityData.NeedsInitialNVDDownload() {
+		t.nextRun = now
+		if _, err := s.store.ServerDB.ExecContext(ctx, `UPDATE scheduler_tasks SET next_run=? WHERE id=?`, now.Unix(), t.id); err != nil {
+			s.logf("[scheduler] loadOrInitTaskState: queue initial cve_update: %v", err)
+		}
+		return
 	}
 
 	stored := time.Unix(nextRunUnix, 0)
@@ -395,11 +925,11 @@ func (s *Scheduler) loadOrInitTaskState(t *task, now time.Time) {
 		t.nextRun = stored
 	case overdue <= s.catchUpWindow:
 		// Missed but within the catch-up window — run immediately.
-		log.Printf("[scheduler] %s: missed run at %s is within catch_up_window, queuing immediate execution", t.id, stored.Format(time.RFC3339))
+		s.logf("[scheduler] %s: missed run at %s is within catch_up_window, queuing immediate execution", t.id, stored.Format(time.RFC3339))
 		t.nextRun = now
 	default:
 		// Missed well outside the window — skip it, resume normal schedule.
-		log.Printf("[scheduler] %s: missed run at %s is outside catch_up_window (%s), skipping and rescheduling", t.id, stored.Format(time.RFC3339), s.catchUpWindow)
+		s.logf("[scheduler] %s: missed run at %s is outside catch_up_window (%s), skipping and rescheduling", t.id, stored.Format(time.RFC3339), s.catchUpWindow)
 		t.nextRun = t.cron.Next(now, s.loc)
 		_, _ = s.store.ServerDB.ExecContext(ctx, `UPDATE scheduler_tasks SET next_run=? WHERE id=?`, t.nextRun.Unix(), t.id)
 	}
@@ -420,8 +950,22 @@ func (s *Scheduler) runTask(t *task) {
 	}()
 
 	if t.taskType == "global" {
+		if s.clusterService != nil {
+			primary, err := s.clusterService.IsPrimary(context.Background(), s.nodeID)
+			if err != nil {
+				s.logf("[scheduler] %s: primary election failed: %v", t.id, err)
+				return
+			}
+			if !primary {
+				s.logf("[scheduler] %s: this node is not cluster primary, skipping this run", t.id)
+				t.mu.Lock()
+				t.nextRun = t.cron.Next(time.Now(), s.loc)
+				t.mu.Unlock()
+				return
+			}
+		}
 		if !s.acquireLock(t) {
-			log.Printf("[scheduler] %s: lock held by another node, skipping this run", t.id)
+			s.logf("[scheduler] %s: lock held by another node, skipping this run", t.id)
 			t.mu.Lock()
 			t.nextRun = t.cron.Next(time.Now(), s.loc)
 			t.mu.Unlock()
@@ -431,7 +975,21 @@ func (s *Scheduler) runTask(t *task) {
 	}
 
 	started := time.Now()
-	err := t.fn(context.Background())
+	_, startErr := s.store.ServerDB.Exec(`UPDATE scheduler_tasks SET last_status = 'running', last_error = NULL WHERE id = ?`, t.id)
+	if startErr != nil {
+		s.logf("[scheduler] %s: mark running: %v", t.id, startErr)
+	}
+	ctx := s.taskCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := t.timeout
+	if timeout <= 0 {
+		timeout = time.Hour
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := t.fn(runCtx)
 	finished := time.Now()
 	duration := finished.Sub(started)
 
@@ -445,17 +1003,20 @@ func (s *Scheduler) runTask(t *task) {
 	t.mu.Lock()
 	if err != nil {
 		t.attempt++
-		if t.maxRetries > 0 && t.attempt <= t.maxRetries {
+		if t.maxRetries > 0 && t.attempt <= t.maxRetries && (t.id != "cve_update" || securitydata.Retryable(err)) {
 			backoff := t.retryDelay
 			for i := 1; i < t.attempt; i++ {
 				backoff *= 2
 			}
+			if t.maxRetryDelay > 0 && backoff > t.maxRetryDelay {
+				backoff = t.maxRetryDelay
+			}
 			t.nextRun = finished.Add(backoff)
 			status = "failed"
-			log.Printf("[scheduler] %s: run failed (attempt %d/%d), retrying in %s: %v", t.id, t.attempt, t.maxRetries, backoff, err)
+			s.logf("[scheduler] %s: run failed (attempt %d/%d), retrying in %s: %v", t.id, t.attempt, t.maxRetries, backoff, err)
 		} else {
 			t.nextRun = t.cron.Next(finished, s.loc)
-			log.Printf("[scheduler] %s: run failed, giving up after %d attempt(s), next run %s: %v", t.id, t.attempt, t.nextRun.Format(time.RFC3339), err)
+			s.logf("[scheduler] %s: run failed, giving up after %d attempt(s), next run %s: %v", t.id, t.attempt, t.nextRun.Format(time.RFC3339), err)
 		}
 	} else {
 		t.attempt = 0
@@ -464,7 +1025,19 @@ func (s *Scheduler) runTask(t *task) {
 	nextRun := t.nextRun
 	t.mu.Unlock()
 
+	if s.forcedStop.Load() {
+		return
+	}
 	s.recordRun(t, started, finished, status, errMsg, nextRun)
+	if err != nil && s.webhooks != nil {
+		if webhookErr := s.webhooks.Dispatch(context.Background(), "admin", notify.WebhookEvent{
+			Event: "scheduler.task_failed", Subject: "Scheduled task failed: " + t.name,
+			Body:     "A scheduled task failed. Task ID: " + t.id + ". The detailed error remains in the server logs.",
+			Severity: "critical", Timestamp: finished,
+		}); webhookErr != nil {
+			s.logf("[scheduler] %s: failed to queue admin webhook notification", t.id)
+		}
+	}
 
 	if s.metrics != nil {
 		s.metrics.SchedulerTasksTotal.WithLabelValues(t.id, status).Inc()
@@ -477,26 +1050,30 @@ func (s *Scheduler) runTask(t *task) {
 		if errMsg != "" {
 			details += " error=" + errMsg
 		}
-		if aerr := s.auditSvc.RecordEvent(context.Background(), nil, "system", "scheduler_task_run", "scheduler:"+t.id, details, "", ""); aerr != nil {
-			log.Printf("[scheduler] %s: failed to audit-log run: %v", t.id, aerr)
+		auditCtx := service.WithAuditSource(context.Background(), "scheduler")
+		if aerr := s.auditSvc.RecordEvent(auditCtx, nil, "system", "scheduler_task_run", "scheduler:"+t.id, details, "", ""); aerr != nil {
+			s.logf("[scheduler] %s: failed to audit-log run: %v", t.id, aerr)
 		}
 	}
 }
 
 // acquireLock attempts to claim the distributed lock for a global task.
-// Lock timeout is 5 minutes (auto-release if the holder died mid-task), per
-// AI.md PART 19 "Task Locking (Cluster Mode)". With no cluster peers
-// configured this always succeeds for the sole node.
+// The lease is twice the task timeout with a 10-minute minimum, per AI.md
+// PART 5 scheduler task configuration. With no cluster peers this succeeds.
 func (s *Scheduler) acquireLock(t *task) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	staleBefore := time.Now().Add(-5 * time.Minute).Unix()
+	lease := 2 * t.timeout
+	if lease < 10*time.Minute {
+		lease = 10 * time.Minute
+	}
+	staleBefore := time.Now().Add(-lease).Unix()
 	res, err := s.store.ServerDB.ExecContext(ctx,
 		`UPDATE scheduler_tasks SET locked_by=?, locked_at=? WHERE id=? AND (locked_by IS NULL OR locked_by='' OR locked_at < ?)`,
 		s.nodeID, time.Now().Unix(), t.id, staleBefore)
 	if err != nil {
-		log.Printf("[scheduler] %s: acquireLock: %v", t.id, err)
+		s.logf("[scheduler] %s: acquireLock: %v", t.id, err)
 		return false
 	}
 	n, _ := res.RowsAffected()
@@ -509,7 +1086,7 @@ func (s *Scheduler) releaseLock(t *task) {
 	_, err := s.store.ServerDB.ExecContext(ctx,
 		`UPDATE scheduler_tasks SET locked_by=NULL, locked_at=NULL WHERE id=? AND locked_by=?`, t.id, s.nodeID)
 	if err != nil {
-		log.Printf("[scheduler] %s: releaseLock: %v", t.id, err)
+		s.logf("[scheduler] %s: releaseLock: %v", t.id, err)
 	}
 }
 
@@ -522,7 +1099,7 @@ func (s *Scheduler) recordRun(t *task, started, finished time.Time, status, errM
 		`INSERT INTO scheduler_history (task_id, started_at, finished_at, status, error, duration_ms) VALUES (?, ?, ?, ?, ?, ?)`,
 		t.id, started.Unix(), finished.Unix(), status, nullIfEmpty(errMsg), durationMs)
 	if err != nil {
-		log.Printf("[scheduler] %s: recordRun: insert history: %v", t.id, err)
+		s.logf("[scheduler] %s: recordRun: insert history: %v", t.id, err)
 	}
 
 	var errArg interface{}
@@ -539,7 +1116,7 @@ func (s *Scheduler) recordRun(t *task, started, finished time.Time, status, errM
 		`UPDATE scheduler_tasks SET last_run=?, last_status=?, last_error=?, next_run=?, run_count=run_count+?, fail_count=fail_count+? WHERE id=?`,
 		finished.Unix(), status, errArg, nextRun.Unix(), runInc, failInc, t.id)
 	if err != nil {
-		log.Printf("[scheduler] %s: recordRun: update state: %v", t.id, err)
+		s.logf("[scheduler] %s: recordRun: update state: %v", t.id, err)
 	}
 }
 
@@ -571,7 +1148,7 @@ func (s *Scheduler) cleanupTokens(ctx context.Context) error {
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
-		log.Printf("[scheduler] cleanupTokens: removed %d expired tokens", n)
+		s.logf("[scheduler] cleanupTokens: removed %d expired tokens", n)
 	}
 
 	// Invites use INTEGER unix-second expiries (see password_resets convention),
@@ -584,9 +1161,82 @@ func (s *Scheduler) cleanupTokens(ctx context.Context) error {
 		return fmt.Errorf("cleanupTokens (invites): %w", err)
 	}
 	if in, _ := invRes.RowsAffected(); in > 0 {
-		log.Printf("[scheduler] cleanupTokens: removed %d expired invites", in)
+		s.logf("[scheduler] cleanupTokens: removed %d expired invites", in)
+	}
+	captchaCount, err := s.store.CleanupCaptchaChallenges(ctx, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("cleanupTokens (captchas): %w", err)
+	}
+	if captchaCount > 0 {
+		s.logf("[scheduler] cleanupTokens: removed %d expired captcha challenges", captchaCount)
 	}
 	return nil
+}
+
+// cleanupSecurityReports applies the PART 11 retention period to closed reports.
+func (s *Scheduler) cleanupSecurityReports(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	removed, err := s.store.CleanupSecurityReports(ctx, s.securityRetentionDays)
+	if err != nil {
+		return fmt.Errorf("cleanupSecurityReports: %w", err)
+	}
+	if removed > 0 {
+		s.logf("[scheduler] security_cleanup: removed %d expired closed reports", removed)
+	}
+	orgRemoved, err := service.NewOrgAuditService(s.store).Cleanup(ctx)
+	if err != nil {
+		return fmt.Errorf("cleanupSecurityReports (organization audit): %w", err)
+	}
+	if orgRemoved > 0 {
+		s.logf("[scheduler] security_cleanup: removed %d expired organization audit entries", orgRemoved)
+	}
+	ipBlocksRemoved, err := service.NewAuthService(s.store).CleanupIPBlockHistory(ctx, time.Now().UTC(), s.ipBlockHistoryRetentionDays)
+	if err != nil {
+		return fmt.Errorf("cleanupSecurityReports (IP block history): %w", err)
+	}
+	if ipBlocksRemoved > 0 {
+		s.logf("[scheduler] security_cleanup: removed %d expired IP block history entries", ipBlocksRemoved)
+	}
+	if s.configDir != "" {
+		oldKeyPath := filepath.Join(s.configDir, "security", "pgp.priv.old.asc.enc")
+		info, statErr := os.Stat(oldKeyPath)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return fmt.Errorf("security_cleanup stat retired key: %w", statErr)
+		}
+		if statErr == nil && time.Since(info.ModTime()) >= 30*24*time.Hour {
+			if err := os.Remove(oldKeyPath); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("security_cleanup remove retired key: %w", err)
+			}
+		}
+	}
+	if _, err := s.store.CleanupExpiredPreviousAppSecrets(ctx, time.Now().UTC()); err != nil {
+		return fmt.Errorf("security_cleanup retire previous application secrets: %w", err)
+	}
+	return nil
+}
+
+func (s *Scheduler) cleanupExpiredIPBlocks(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	released, err := service.NewAuthService(s.store).ReleaseExpiredIPBlocks(ctx, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("cleanup expired IP blocks: %w", err)
+	}
+	if released > 0 {
+		s.logf("[scheduler] ip_block_cleanup: released %d expired blocks", released)
+	}
+	return nil
+}
+
+// checkDatabase probes every read and write database handle.
+func (s *Scheduler) checkDatabase(ctx context.Context) error {
+	if s.store == nil {
+		return errors.New("database check: store is unavailable")
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return s.store.CheckDatabase(checkCtx)
 }
 
 // selfHealthCheck pings both databases.
@@ -613,7 +1263,7 @@ func (s *Scheduler) expireURLs(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	res, err := s.store.ServerDB.ExecContext(ctx,
+	res, err := s.store.UsersDB.ExecContext(ctx,
 		`DELETE FROM urls WHERE expires_at IS NOT NULL AND expires_at < ?`,
 		time.Now().UTC(),
 	)
@@ -622,31 +1272,39 @@ func (s *Scheduler) expireURLs(ctx context.Context) error {
 	}
 	n, _ := res.RowsAffected()
 	if n > 0 {
-		log.Printf("[scheduler] expireURLs: removed %d expired URLs", n)
+		s.logf("[scheduler] expireURLs: removed %d expired URLs", n)
 	}
 	return nil
 }
 
-// rotateLogs compresses log files that are older than 24 hours and removes
-// compressed archives older than 30 days. It operates only on the files
-// created by the logger package: access.log, server.log, error.log,
-// audit.log, security.log, debug.log.
+// rotateLogs rotates ordinary logs and delegates audit.log to its
+// hash-chain-aware logger.
 func (s *Scheduler) rotateLogs(ctx context.Context) error {
 	if s.logDir == "" {
-		log.Println("[scheduler] log_rotation: no log directory configured, skipping")
+		s.logln("[scheduler] log_rotation: no log directory configured, skipping")
 		return nil
 	}
 
-	logFiles := []string{
-		"access.log", "server.log", "error.log",
-		"audit.log", "security.log", "debug.log",
+	logFiles := []string{"access.log", "server.log", "error.log", "security.log", "debug.log"}
+	auditLogFile := s.auditLogFile
+	if auditLogFile == "" {
+		auditLogFile = "audit.log"
 	}
 
 	now := time.Now()
 	rotateAfter := 24 * time.Hour
-	removeAfter := 30 * 24 * time.Hour
+	retentionDays := s.logRetentionDays
+	if retentionDays < 1 {
+		retentionDays = 7
+	}
+	removeAfter := time.Duration(retentionDays) * 24 * time.Hour
 	rotated := 0
 	removed := 0
+	if s.auditLogRotate != nil {
+		if err := s.auditLogRotate(); err != nil {
+			s.logf("[scheduler] log_rotation: %s: %v", auditLogFile, err)
+		}
+	}
 
 	for _, name := range logFiles {
 		path := filepath.Join(s.logDir, name)
@@ -666,7 +1324,7 @@ func (s *Scheduler) rotateLogs(ctx context.Context) error {
 		archivePath := filepath.Join(s.logDir, archiveName)
 
 		if err := compressLog(path, archivePath); err != nil {
-			log.Printf("[scheduler] log_rotation: compress %s: %v", name, err)
+			s.logf("[scheduler] log_rotation: compress %s: %v", name, err)
 			continue
 		}
 		rotated++
@@ -675,6 +1333,9 @@ func (s *Scheduler) rotateLogs(ctx context.Context) error {
 	entries, err := os.ReadDir(s.logDir)
 	if err == nil {
 		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), auditLogFile+".") {
+				continue
+			}
 			if !strings.HasSuffix(e.Name(), ".log.gz") && !strings.HasSuffix(e.Name(), ".gz") {
 				continue
 			}
@@ -690,7 +1351,7 @@ func (s *Scheduler) rotateLogs(ctx context.Context) error {
 	}
 
 	if rotated > 0 || removed > 0 {
-		log.Printf("[scheduler] log_rotation: rotated %d file(s), removed %d old archive(s)", rotated, removed)
+		s.logf("[scheduler] log_rotation: rotated %d file(s), removed %d old archive(s)", rotated, removed)
 	}
 	return nil
 }
@@ -703,7 +1364,7 @@ func compressLog(src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("open source: %w", err)
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 
 	dir := filepath.Dir(dst)
 	tmp, err := os.CreateTemp(dir, ".logrotate-*")
@@ -763,7 +1424,7 @@ func (s *Scheduler) cleanupSessions(ctx context.Context) error {
 	}
 
 	if total > 0 {
-		log.Printf("[scheduler] cleanupSessions: removed %d expired sessions", total)
+		s.logf("[scheduler] cleanupSessions: removed %d expired sessions", total)
 	}
 	return firstErr
 }
@@ -771,11 +1432,19 @@ func (s *Scheduler) cleanupSessions(ctx context.Context) error {
 // renewSSL checks and renews Let's Encrypt certificates expiring within 7 days.
 // Silently skips when no certificates are configured.
 func (s *Scheduler) renewSSL(ctx context.Context) error {
-	// SSL renewal is handled by the ssl package when Let's Encrypt is configured.
-	// The ssl package tracks certs in the database and handles ACME challenges
-	// directly via the server's /.well-known/acme-challenge/ handler.
-	// When no certs are registered, this is a no-op.
-	return nil
+	s.sslRenewalMu.RLock()
+	renewer := s.sslRenewer
+	s.sslRenewalMu.RUnlock()
+	if renewer == nil {
+		return nil
+	}
+	return renewer(ctx)
+}
+
+func (s *Scheduler) SetSSLRenewer(renew func(context.Context) error) {
+	s.sslRenewalMu.Lock()
+	s.sslRenewer = renew
+	s.sslRenewalMu.Unlock()
 }
 
 // verifyDomains runs the custom-domain maintenance sweep (AI.md PART 36): it
@@ -802,9 +1471,18 @@ func (s *Scheduler) verifyDomains(ctx context.Context) error {
 	}
 
 	if retried > 0 || removed > 0 {
-		log.Printf("[scheduler] domain_verification: re-checked %d pending domain(s), removed %d expired", retried, removed)
+		s.logf("[scheduler] domain_verification: re-checked %d pending domain(s), removed %d expired", retried, removed)
 	}
 	return nil
+}
+
+func (s *Scheduler) renewCustomDomainSSL(ctx context.Context) error {
+	if s.domainSvc == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	return s.domainSvc.RenewExpiringDNSCertificates(ctx)
 }
 
 // updateGeoIP downloads the configured GeoIP databases via the geoip
@@ -827,34 +1505,62 @@ func (s *Scheduler) updateGeoIP(ctx context.Context) error {
 // backup_hourly (same underlying routine — see AI.md PART 19's backup task
 // table; both create/verify then apply retention). Silently skips when
 // backupDir is not configured. When compliance mode is enabled, the backup
-// password is read from CASLINK_BACKUP_PASSWORD (never stored in config); if
-// compliance requires encryption and no password is available, the run is
-// skipped with a logged warning rather than failed.
+// password is read from secrets.yml; if compliance requires encryption and
+// no password is available, the run is skipped with a logged warning.
 func (s *Scheduler) runDailyBackup(ctx context.Context) error {
 	if s.backupDir == "" {
 		return nil
 	}
-	password := os.Getenv("CASLINK_BACKUP_PASSWORD")
+	beforeBackup, snapshotErr := snapshotBackupArchives(s.backupDir)
+	if snapshotErr != nil {
+		return fmt.Errorf("backup_daily: inspect existing backups: %w", snapshotErr)
+	}
+	password := ""
+	if s.configDir != "" {
+		stored, found, err := config.GetSecretValue(s.configDir, "backup.encryption_password")
+		if err != nil {
+			s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=read_encryption_password")
+			return fmt.Errorf("backup_daily: read encryption password: %w", err)
+		}
+		if found {
+			password, err = config.DecryptSecretValue(s.backupEncryptionKey, stored)
+			if err != nil {
+				s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=decrypt_encryption_password")
+				return fmt.Errorf("backup_daily: decrypt encryption password: %w", err)
+			}
+		}
+	}
 	if s.complianceRequired && password == "" {
-		log.Printf("[scheduler] backup: skipped — compliance mode requires an encrypted backup and CASLINK_BACKUP_PASSWORD is not set")
+		s.logf("[scheduler] backup: skipped — compliance mode requires an encrypted backup and no backup password is configured")
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=compliance_password_missing")
 		return nil
+	}
+	secrets, err := s.backupAppSecrets(ctx)
+	if err != nil {
+		s.recordBackupFailure(ctx, err)
+		return fmt.Errorf("backup_daily: read application secrets: %w", err)
 	}
 	opts := backup.Options{
 		Password:           password,
 		ComplianceRequired: s.complianceRequired,
 		CreatedBy:          "scheduler",
+		DiskThreshold:      s.backupDiskThreshold,
+		AppSecrets:         secrets,
 	}
 	if err := backup.RunDailyBackup(s.configDir, s.dataDir, s.backupDir, opts); err != nil {
 		// A disk-full skip is an expected, non-error condition (AI.md PART 22):
 		// log backup.skipped_disk_full and leave existing backups untouched
 		// rather than failing the task.
 		if errors.Is(err, backup.ErrSkippedDiskFull) {
-			log.Printf("[scheduler] backup.skipped_disk_full: %v", err)
+			s.logf("[scheduler] backup.skipped_disk_full: %v", err)
+			s.recordBackupAudit(ctx, "backup.skipped_disk_full", "backup", err.Error())
 			return nil
 		}
+		s.recordBackupFailure(ctx, err)
 		return fmt.Errorf("backup_daily: %w", err)
 	}
-	log.Printf("[scheduler] backup: complete (full + daily incremental written and verified)")
+	s.logf("[scheduler] backup: complete (full + daily incremental written and verified)")
+	s.auditBackupChanges(ctx, beforeBackup, password)
 
 	retention := backup.Retention{
 		MaxBackups:   s.retention.MaxBackups,
@@ -863,16 +1569,214 @@ func (s *Scheduler) runDailyBackup(ctx context.Context) error {
 		KeepYearly:   s.retention.KeepYearly,
 		MaxTotalSize: s.retention.MaxTotalSize,
 	}
+	beforeRetention, _ := snapshotBackupArchives(s.backupDir)
 	if err := backup.ApplyRetention(s.backupDir, retention); err != nil {
-		log.Printf("[scheduler] backup: retention sweep failed: %v", err)
+		s.logf("[scheduler] backup: retention sweep failed: %v", err)
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=retention_cleanup_failed")
+	} else {
+		s.auditBackupRetention(ctx, beforeRetention)
 	}
 	return nil
+}
+
+func (s *Scheduler) runHourlyBackup(ctx context.Context) error {
+	if s.backupDir == "" {
+		return nil
+	}
+	password, err := s.backupPassword()
+	if err != nil {
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=read_encryption_password")
+		return err
+	}
+	beforeBackup, err := snapshotBackupArchives(s.backupDir)
+	if err != nil {
+		return fmt.Errorf("backup_hourly: inspect existing backups: %w", err)
+	}
+	if s.complianceRequired && password == "" {
+		s.logf("[scheduler] backup_hourly: skipped — compliance mode requires an encrypted backup and no backup password is configured")
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=compliance_password_missing")
+		return nil
+	}
+	secrets, err := s.backupAppSecrets(ctx)
+	if err != nil {
+		s.recordBackupFailure(ctx, err)
+		return fmt.Errorf("backup_hourly: read application secrets: %w", err)
+	}
+	opts := backup.Options{Password: password, ComplianceRequired: s.complianceRequired, CreatedBy: "scheduler", DiskThreshold: s.backupDiskThreshold, AppSecrets: secrets}
+	if err := backup.RunHourlyBackup(s.configDir, s.dataDir, s.backupDir, opts); err != nil {
+		if errors.Is(err, backup.ErrSkippedDiskFull) {
+			s.logf("[scheduler] backup.skipped_disk_full: %v", err)
+			s.recordBackupAudit(ctx, "backup.skipped_disk_full", "backup", err.Error())
+			return nil
+		}
+		s.recordBackupFailure(ctx, err)
+		return fmt.Errorf("backup_hourly: %w", err)
+	}
+	s.auditBackupChanges(ctx, beforeBackup, password)
+	retention := backup.Retention{
+		MaxBackups: s.retention.MaxBackups, KeepWeekly: s.retention.KeepWeekly,
+		KeepMonthly: s.retention.KeepMonthly, KeepYearly: s.retention.KeepYearly,
+		MaxTotalSize: s.retention.MaxTotalSize,
+	}
+	beforeRetention, _ := snapshotBackupArchives(s.backupDir)
+	if err := backup.ApplyRetention(s.backupDir, retention); err != nil {
+		s.logf("[scheduler] backup_hourly: retention sweep failed: %v", err)
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=retention_cleanup_failed")
+	} else {
+		s.auditBackupRetention(ctx, beforeRetention)
+	}
+	s.logf("[scheduler] backup_hourly: complete (incremental written and verified)")
+	return nil
+}
+
+func (s *Scheduler) backupAppSecrets(ctx context.Context) (map[string]backup.AppSecret, error) {
+	rows, err := s.store.ExportAppSecrets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	secrets := make(map[string]backup.AppSecret, len(rows))
+	for _, row := range rows {
+		secrets[row.Name] = backup.AppSecret{Value: row.Value, Version: row.Version, UpdatedAt: row.UpdatedAt}
+	}
+	return secrets, nil
+}
+
+type backupArchiveState struct {
+	size    int64
+	modTime time.Time
+}
+
+func snapshotBackupArchives(dir string) (map[string]backupArchiveState, error) {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return map[string]backupArchiveState{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	archives := make(map[string]backupArchiveState, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".tar.gz") && !strings.HasSuffix(entry.Name(), ".tar.gz.enc")) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.Mode().IsRegular() {
+			archives[entry.Name()] = backupArchiveState{size: info.Size(), modTime: info.ModTime()}
+		}
+	}
+	return archives, nil
+}
+
+func (s *Scheduler) recordBackupAudit(ctx context.Context, action, resource, details string) {
+	if s.auditSvc == nil {
+		return
+	}
+	if err := s.auditSvc.RecordEvent(service.WithAuditSource(ctx, "scheduler"), nil, "system", action, resource, details, "", ""); err != nil {
+		s.logf("[scheduler] failed to record backup audit event %q: %v", action, err)
+	}
+}
+
+func (s *Scheduler) recordBackupFailure(ctx context.Context, err error) {
+	if errors.Is(err, backup.ErrSkippedDiskFull) {
+		s.recordBackupAudit(ctx, "backup.skipped_disk_full", "backup", err.Error())
+		return
+	}
+	details := "error=" + err.Error()
+	s.recordBackupAudit(ctx, "backup.failed", "backup", details)
+	if strings.Contains(strings.ToLower(err.Error()), "verification failed") {
+		s.recordBackupAudit(ctx, "backup.verification_failed", "backup", details)
+	}
+}
+
+func (s *Scheduler) auditBackupChanges(ctx context.Context, before map[string]backupArchiveState, password string) {
+	after, err := snapshotBackupArchives(s.backupDir)
+	if err != nil {
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=list_created_archives")
+		return
+	}
+	names := make([]string, 0, len(after))
+	for name, current := range after {
+		previous, existed := before[name]
+		if !existed || previous != current {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		manifest, err := backup.ReadManifest(filepath.Join(s.backupDir, name), password)
+		if err != nil {
+			s.recordBackupAudit(ctx, "backup.failed", "backup:"+name, "reason=read_verified_manifest")
+			continue
+		}
+		if strings.HasPrefix(name, "caslink-daily.tar.gz") {
+			details := fmt.Sprintf("filename=%s;files_changed=%d;files_deleted=%d;verified=true", name, len(manifest.Files), len(manifest.Deleted))
+			s.recordBackupAudit(ctx, "backup.daily_updated", "backup:"+name, details)
+			continue
+		}
+		state := after[name]
+		details := fmt.Sprintf("filename=%s;size=%d;encrypted=%t;verification=passed;created_by=%s", name, state.size, manifest.Encrypted, manifest.CreatedBy)
+		s.recordBackupAudit(ctx, "backup.created", "backup:"+name, details)
+	}
+}
+
+func (s *Scheduler) auditBackupRetention(ctx context.Context, before map[string]backupArchiveState) {
+	after, err := snapshotBackupArchives(s.backupDir)
+	if err != nil {
+		s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=list_retained_archives")
+		return
+	}
+	var deleted []string
+	for name := range before {
+		if _, exists := after[name]; !exists {
+			deleted = append(deleted, name)
+		}
+	}
+	if len(deleted) == 0 {
+		return
+	}
+	sort.Strings(deleted)
+	details := fmt.Sprintf("deleted_files=%s;reason=retention_policy;remaining_count=%d", strings.Join(deleted, ","), len(after))
+	s.recordBackupAudit(ctx, "backup.retention_cleanup", "backup", details)
+}
+
+func (s *Scheduler) backupPassword() (string, error) {
+	if s.configDir == "" {
+		return "", nil
+	}
+	stored, found, err := config.GetSecretValue(s.configDir, "backup.encryption_password")
+	if err != nil {
+		return "", fmt.Errorf("backup: read encryption password: %w", err)
+	}
+	if !found {
+		return "", nil
+	}
+	password, err := config.DecryptSecretValue(s.backupEncryptionKey, stored)
+	if err != nil {
+		return "", fmt.Errorf("backup: decrypt encryption password: %w", err)
+	}
+	return password, nil
 }
 
 // updateBlocklist downloads updated IP/domain blocklists from configured
 // sources and stores them under {data_dir}/security/blocklists/.
 // Silently skips when no sources are configured.
 func (s *Scheduler) updateBlocklist(ctx context.Context) error {
+	if s.blocklistManager != nil {
+		policy := s.blocklistManager.Policy()
+		if !policy.AutoUpdate {
+			return nil
+		}
+		results := s.blocklistManager.UpdateAll(ctx, false)
+		for _, result := range results {
+			if result.Status == "error" {
+				return fmt.Errorf("blocklist source %s update failed: %s", result.ID, result.LastError)
+			}
+		}
+		return nil
+	}
 	if len(s.blocklistSources) == 0 {
 		return nil
 	}
@@ -888,95 +1792,125 @@ func (s *Scheduler) updateBlocklist(ctx context.Context) error {
 			continue
 		}
 		if err := s.downloadToFile(src.URL, filepath.Join(dir, sanitizeFilename(src.Name)+".txt")); err != nil {
-			log.Printf("[scheduler] blocklist_update: download %s (%s): %v", src.Name, src.URL, err)
+			s.logf("[scheduler] blocklist_update: download %s (%s): %v", src.Name, src.URL, err)
 			lastErr = err
 		} else {
-			log.Printf("[scheduler] blocklist_update: updated %s", src.Name)
+			s.logf("[scheduler] blocklist_update: updated %s", src.Name)
 		}
 	}
 	return lastErr
+}
+
+func (s *Scheduler) SetBlocklistManager(manager *service.BlocklistManager) {
+	s.blocklistManager = manager
 }
 
 // updateCVE downloads updated CVE/security database feeds from configured
 // sources and stores them under {data_dir}/security/cve/.
 // Silently skips when no sources are configured.
 func (s *Scheduler) updateCVE(ctx context.Context) error {
-	if len(s.cveSources) == 0 {
+	if s.securityData == nil {
 		return nil
 	}
-
-	dir := filepath.Join(s.dataDir, "security", "cve")
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("cve_update: mkdir %s: %w", dir, err)
+	if err := s.securityData.Update(ctx); err != nil {
+		s.logf("[scheduler] cve_update: update failed: %v", err)
+		return err
 	}
-
-	var lastErr error
-	for _, src := range s.cveSources {
-		if !src.Enabled {
-			continue
-		}
-		if err := s.downloadToFile(src.URL, filepath.Join(dir, sanitizeFilename(src.Name)+".json")); err != nil {
-			log.Printf("[scheduler] cve_update: download %s (%s): %v", src.Name, src.URL, err)
-			lastErr = err
-		} else {
-			log.Printf("[scheduler] cve_update: updated %s", src.Name)
-		}
-	}
-	return lastErr
+	s.logf("[scheduler] cve_update: security datasets updated")
+	return nil
 }
 
 // checkForUpdate implements the `update_check` task (AI.md PART 19):
 // notify-only unless update.auto_install is true, and honors
-// update.defer_days. The defer-days clock is tracked in-memory keyed by
-// release tag (resets on restart) since there is no dedicated persistence
-// column for it yet — see TODO.AI.md for the follow-up to persist it.
+// update.defer_days against each release's GitHub publication time. The manual
+// updater intentionally bypasses this scheduled-only age filter.
 func (s *Scheduler) checkForUpdate(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Minute)
 	defer cancel()
 
-	branch := s.cfg.UpdateBranch
+	s.updateMu.RLock()
+	branch, buildEpoch := s.cfg.UpdateBranch, s.updateBuildEpoch
+	autoInstall, deferDays := s.cfg.UpdateAutoInstall, s.cfg.UpdateDeferDays
+	s.updateMu.RUnlock()
 	if branch == "" {
 		branch = "stable"
 	}
-	release, err := updater.CheckForUpdate(ctx, s.version, branch)
+	release, err := updater.CheckForScheduledUpdateWithBuildEpoch(ctx, s.version, buildEpoch, branch, deferDays, time.Now())
 	if err != nil {
 		return fmt.Errorf("update_check: %w", err)
+	}
+	if err := persistScheduledUpdateCheck(ctx, s.store, branch, s.version, release); err != nil {
+		return fmt.Errorf("update_check: persist result: %w", err)
 	}
 	if release == nil {
 		return nil // already up to date
 	}
 
-	log.Printf("[scheduler] update_check: new release available: %s (current: %s)", release.TagName, s.version)
+	s.logf("[scheduler] update_check: new release available: %s (current: %s)", release.TagName, s.version)
+	if s.notifications != nil {
+		title := "Update available: " + release.TagName
+		message := fmt.Sprintf("A newer release is available on the %s channel.", branch)
+		if err := s.notifications.NotifyAdminsEvent(ctx, "update_available", "info", title, message); err != nil {
+			s.logf("[scheduler] update_check: notify update available: %v", err)
+		}
+	}
 
-	if !s.cfg.UpdateAutoInstall {
+	if !autoInstall {
 		return nil
 	}
 
-	s.updateSeenMu.Lock()
-	firstSeen, ok := s.updateSeen[release.TagName]
-	if !ok {
-		firstSeen = time.Now()
-		s.updateSeen[release.TagName] = firstSeen
-	}
-	s.updateSeenMu.Unlock()
-
-	if s.cfg.UpdateDeferDays > 0 && time.Since(firstSeen) < time.Duration(s.cfg.UpdateDeferDays)*24*time.Hour {
-		log.Printf("[scheduler] update_check: %s deferred (update.defer_days=%d)", release.TagName, s.cfg.UpdateDeferDays)
+	if !paths.IsSystemMode() || runtime.GOOS == "windows" {
+		if s.auditSvc != nil {
+			reason := "not_elevated"
+			if runtime.GOOS == "windows" {
+				reason = "windows_service"
+			}
+			details, _ := json.Marshal(map[string]string{"reason": reason, "version": release.TagName})
+			if err := s.auditSvc.RecordEvent(ctx, nil, "system", "update.install_skipped", "server.update", string(details), "", ""); err != nil {
+				s.logf("[scheduler] update_check: audit install-skipped event: %v", err)
+			}
+		}
+		s.logf("[scheduler] update_check: auto-install skipped for %s because the server did not start elevated", release.TagName)
 		return nil
 	}
-
-	// Rolling, node-by-node install for cluster mode (AI.md PART 19 "never
-	// all nodes at once") requires cluster peer coordination that does not
-	// exist yet in this codebase — see TODO.AI.md. On a single node this is
-	// safe: install the binary but do not force-restart the running
-	// process, since that would drop in-flight connections without a
-	// graceful drain. An admin/operator (or the next planned restart)
-	// picks up the new binary.
-	if err := updater.DoUpdate(ctx, release); err != nil {
-		return fmt.Errorf("update_check: auto-install %s: %w", release.TagName, err)
+	if err := updater.StageUpdate(ctx, release, s.dataDir); err != nil {
+		if s.notifications != nil {
+			if notifyErr := s.notifications.NotifyAdminsEvent(ctx, "update_failed", "error", "Update failed: "+release.TagName, "The server could not stage the update. Check the server log for details."); notifyErr != nil {
+				s.logf("[scheduler] update_check: notify staging failure: %v", notifyErr)
+			}
+		}
+		return fmt.Errorf("update_check: stage %s: %w", release.TagName, err)
 	}
-	log.Printf("[scheduler] update_check: installed %s — restart required to run the new version", release.TagName)
+	if s.notifications != nil {
+		message := fmt.Sprintf("Release %s is staged and will be applied after a service restart.", release.TagName)
+		if err := s.notifications.NotifyAdminsEvent(ctx, "update_staged", "warning", "Update staged: "+release.TagName, message); err != nil {
+			s.logf("[scheduler] update_check: notify staged update: %v", err)
+		}
+	}
+	if s.auditSvc != nil {
+		details, _ := json.Marshal(map[string]string{"version": release.TagName})
+		if err := s.auditSvc.RecordEvent(ctx, nil, "system", "update.staged", "server.update", string(details), "", ""); err != nil {
+			s.logf("[scheduler] update_check: audit staged event: %v", err)
+		}
+	}
+	if s.updateRestart != nil {
+		s.updateRestart()
+		s.logf("[scheduler] update_check: staged %s and requested a graceful service restart", release.TagName)
+	} else {
+		s.logf("[scheduler] update_check: staged %s; restart the service to apply it", release.TagName)
+	}
 	return nil
+}
+
+func persistScheduledUpdateCheck(ctx context.Context, st *store.Store, channel, current string, release *updater.Release) error {
+	if st == nil {
+		return errors.New("update check store is unavailable")
+	}
+	latest, available := current, false
+	if release != nil {
+		latest, available = release.TagName, true
+	}
+	return st.PersistUpdateCheck(ctx, channel, current, latest, available, time.Now().UTC())
 }
 
 // downloadToFile fetches url and writes the body to dest atomically (write to
@@ -987,7 +1921,7 @@ func (s *Scheduler) downloadToFile(url, dest string) error {
 	if err != nil {
 		return fmt.Errorf("GET %s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: unexpected status %d", url, resp.StatusCode)
@@ -1000,17 +1934,17 @@ func (s *Scheduler) downloadToFile(url, dest string) error {
 	}
 
 	if _, err = io.Copy(f, resp.Body); err != nil {
-		f.Close()
-		os.Remove(tmp)
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return fmt.Errorf("write to temp file: %w", err)
 	}
 	if err = f.Close(); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return fmt.Errorf("close temp file: %w", err)
 	}
 
 	if err = os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return fmt.Errorf("rename %s → %s: %w", tmp, dest, err)
 	}
 	return nil
@@ -1046,21 +1980,38 @@ func (s *Scheduler) checkTorHealth(ctx context.Context) error {
 		return nil
 	}
 
-	log.Printf("[scheduler] tor_health: Tor process is not running — attempting restart")
+	s.logf("[scheduler] tor_health: Tor process is not running — attempting restart")
 	if err := s.torChecker.Restart(); err != nil {
 		return fmt.Errorf("tor_health: restart failed: %w", err)
 	}
-	log.Printf("[scheduler] tor_health: Tor restarted successfully")
+	s.logf("[scheduler] tor_health: Tor restarted successfully")
 	return nil
 }
 
-// clusterHeartbeat implements the `cluster_heartbeat` local task (AI.md
-// PART 19: "every 30 seconds, cluster mode only"). This codebase does not
-// yet implement real multi-node clustering (see TODO.AI.md) — the admin
-// panel's "Cluster Nodes" page has no persisted peer list — so this is
-// currently always a no-op single-node skip. It is still registered (and
-// scheduled) so the task becomes active without further scheduler changes
-// once cluster peer tracking lands.
-func (s *Scheduler) clusterHeartbeat(ctx context.Context) error {
+// checkI2PHealth verifies the application-owned I2P provider and restarts it when needed.
+func (s *Scheduler) checkI2PHealth(ctx context.Context) error {
+	if s.i2pChecker == nil || s.i2pChecker.IsRunning() {
+		return nil
+	}
+	s.logf("[scheduler] i2p_health: I2P provider is not running — attempting restart")
+	if err := s.i2pChecker.Restart(); err != nil {
+		return fmt.Errorf("i2p_health: restart failed: %w", err)
+	}
+	s.logf("[scheduler] i2p_health: I2P provider restart requested")
 	return nil
+}
+
+// clusterHeartbeat implements the 30-second shared-database cluster heartbeat.
+func (s *Scheduler) clusterHeartbeat(ctx context.Context) error {
+	if s.clusterService == nil {
+		return nil
+	}
+	joined, _, err := config.GetSecretValue(s.configDir, "cluster.joined")
+	if err != nil {
+		return fmt.Errorf("read cluster membership state: %w", err)
+	}
+	if joined == "true" {
+		return s.clusterService.RecordJoinedHeartbeat(ctx, s.nodeID, s.version, "", s.startedAt)
+	}
+	return s.clusterService.RecordHeartbeat(ctx, s.nodeID, s.version, "", s.startedAt)
 }

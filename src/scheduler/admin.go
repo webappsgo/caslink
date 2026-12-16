@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
 // Admin-facing control surface for the scheduler, backing the
-// /server/{admin_path}/config/scheduler admin page and the AI.md PART 19
+// /server/{admin_path}/scheduler admin page and the AI.md PART 19
 // "API Endpoints" (list, run, enable, disable, history). These methods are
 // the only supported way to mutate live task state at runtime — the ticker
 // loop (tick) and these methods coordinate through each task's mutex.
@@ -21,6 +23,10 @@ var (
 	// ErrTaskNotSkippable is returned when disabling a critical task that
 	// AI.md PART 19 marks non-skippable.
 	ErrTaskNotSkippable = errors.New("scheduler: task is critical and cannot be disabled")
+	// ErrInvalidSchedule is returned when a requested task schedule is invalid.
+	ErrInvalidSchedule = errors.New("scheduler: invalid task schedule")
+	// ErrTaskScheduleImmutable is returned when a task has a contract-fixed cadence.
+	ErrTaskScheduleImmutable = errors.New("scheduler: task schedule is fixed")
 )
 
 // TaskView is a read-only snapshot of one task's live and persisted state,
@@ -118,23 +124,80 @@ func (s *Scheduler) TaskByID(ctx context.Context, id string) (TaskView, error) {
 // Disabling a non-skippable critical task returns ErrTaskNotSkippable and makes
 // no change.
 func (s *Scheduler) SetTaskEnabled(ctx context.Context, id string, enabled bool) error {
-	if !enabled && nonSkippableTasks[id] {
-		return ErrTaskNotSkippable
-	}
+	return s.UpdateTaskSettings(ctx, id, &enabled, nil)
+}
+
+// SetTaskSchedule validates, applies and persists a task's new schedule.
+func (s *Scheduler) SetTaskSchedule(ctx context.Context, id, schedule string) error {
+	return s.UpdateTaskSettings(ctx, id, nil, &schedule)
+}
+
+// UpdateTaskSettings validates and persists one or both mutable task settings
+// in one database statement before publishing them to the scheduler loop.
+func (s *Scheduler) UpdateTaskSettings(ctx context.Context, id string, enabled *bool, schedule *string) error {
 	t := s.findTask(id)
 	if t == nil {
 		return ErrTaskNotFound
 	}
-
+	if enabled == nil && schedule == nil {
+		return errors.New("scheduler: no task settings provided")
+	}
+	if enabled != nil && !*enabled && nonSkippableTasks[id] {
+		return ErrTaskNotSkippable
+	}
+	if schedule != nil && id == "cluster_prune" && strings.TrimSpace(*schedule) != "@every 1m" {
+		return ErrTaskScheduleImmutable
+	}
+	if schedule != nil && id == "cluster_prune" && enabled == nil {
+		return nil
+	}
+	var parsed *cronSchedule
+	var normalizedSchedule string
+	var nextRun time.Time
+	if schedule != nil {
+		var err error
+		parsed, err = parseCronSchedule(*schedule)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidSchedule, err)
+		}
+		normalizedSchedule = strings.TrimSpace(*schedule)
+		nextRun = parsed.Next(time.Now(), s.loc)
+	}
+	setClauses := make([]string, 0, 3)
+	args := make([]any, 0, 5)
+	if enabled != nil {
+		setClauses = append(setClauses, "enabled=?")
+		args = append(args, boolToInt(*enabled))
+	}
+	if schedule != nil {
+		setClauses = append(setClauses, "schedule=?", "next_run=?")
+		args = append(args, normalizedSchedule, nextRun.Unix())
+	}
+	args = append(args, id)
 	t.mu.Lock()
-	t.enabled = enabled
-	t.mu.Unlock()
-
+	defer t.mu.Unlock()
 	dbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err := s.store.ServerDB.ExecContext(dbCtx,
-		`UPDATE scheduler_tasks SET enabled=? WHERE id=?`, boolToInt(enabled), id)
-	return err
+	var storedID string
+	if err := s.store.ServerDB.QueryRowContext(dbCtx, `SELECT id FROM scheduler_tasks WHERE id=?`, id).Scan(&storedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrTaskNotFound
+		}
+		return err
+	}
+	if _, err := s.store.ServerDB.ExecContext(dbCtx,
+		`UPDATE scheduler_tasks SET `+strings.Join(setClauses, ",")+` WHERE id=?`, args...); err != nil {
+		return err
+	}
+	if enabled != nil {
+		t.enabled = *enabled
+	}
+	if schedule != nil {
+		t.schedule = normalizedSchedule
+		t.cron = parsed
+		t.nextRun = nextRun
+	}
+	return nil
 }
 
 // RunNow triggers an immediate execution of a task, respecting the same
@@ -187,14 +250,12 @@ func (s *Scheduler) TaskHistory(ctx context.Context, id string, limit int) ([]Hi
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
 	var out []HistoryEntry
 	for rows.Next() {
 		var startedUnix, finishedUnix, durationMs int64
 		var status, errStr string
 		if err := rows.Scan(&startedUnix, &finishedUnix, &status, &errStr, &durationMs); err != nil {
-			return nil, err
+			return nil, errors.Join(err, rows.Close())
 		}
 		e := HistoryEntry{
 			StartedAt:  time.Unix(startedUnix, 0),
@@ -207,5 +268,11 @@ func (s *Scheduler) TaskHistory(ctx context.Context, id string, limit int) ([]Hi
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

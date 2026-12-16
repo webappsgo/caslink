@@ -80,6 +80,7 @@ func ApplyRetention(backupDir string, r Retention) error {
 	sort.Slice(backups, func(i, j int) bool { return backups[i].date.After(backups[j].date) })
 
 	keep := make(map[string]bool, len(backups))
+	protected := retainedIncrementalBases(backupDir)
 
 	// Daily: the N most recent dated backups.
 	maxDaily := r.MaxBackups
@@ -117,6 +118,10 @@ func ApplyRetention(backupDir string, r Retention) error {
 
 	// Delete everything not marked for keeping.
 	for _, b := range backups {
+		if protected[filepath.Base(b.path)] {
+			keep[b.path] = true
+			continue
+		}
 		if keep[b.path] {
 			continue
 		}
@@ -152,6 +157,24 @@ func ApplyRetention(backupDir string, r Retention) error {
 	return nil
 }
 
+func retainedIncrementalBases(dir string) map[string]bool {
+	protected := map[string]bool{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return protected
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".tar.gz") && !strings.HasSuffix(entry.Name(), ".tar.gz.enc")) {
+			continue
+		}
+		baseName, incremental, err := incrementalBaseReference(filepath.Join(dir, entry.Name()))
+		if err == nil && incremental {
+			protected[baseName] = true
+		}
+	}
+	return protected
+}
+
 // keepPeriodic marks up to n backups for keeping, one per distinct bucket
 // value returned by bucketOf (empty string = not a candidate for this
 // period), newest bucket first. backups must already be sorted newest-first.
@@ -173,12 +196,9 @@ func keepPeriodic(backups []datedBackup, keep map[string]bool, n int, bucketOf f
 	}
 }
 
-// deleteBackup removes an archive and its manifest sidecar.
+// deleteBackup removes a backup archive.
 func deleteBackup(path string) error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := os.Remove(manifestPath(path)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

@@ -1,31 +1,23 @@
 package graphql
 
-// GetSchema returns the GraphQL schema
-func GetSchema() string {
-	return `
+import (
+	"fmt"
+
+	"github.com/webappsgo/caslink/src/common/i18n"
+)
+
+// GetSchema returns the GraphQL schema with descriptions in the requested language.
+func GetSchema(lang string) string {
+	return fmt.Sprintf(`
 type Query {
-  # Health check
+  """%s"""
   health: Health!
 
-  # Version information
+  """%s"""
   version: Version!
 
-  # Get URL by short code
+  """%s"""
   url(code: String!): URL
-
-  # List URLs (with pagination)
-  urls(limit: Int = 10, offset: Int = 0): [URL!]!
-}
-
-type Mutation {
-  # Create a new short URL
-  createURL(input: CreateURLInput!): URL!
-
-  # Update an existing URL
-  updateURL(code: String!, input: UpdateURLInput!): URL!
-
-  # Delete a URL
-  deleteURL(code: String!): Boolean!
 }
 
 type Health {
@@ -57,20 +49,9 @@ type URL {
   updated_at: String!
 }
 
-input CreateURLInput {
-  url: String!
-  custom_code: String
-  title: String
-  description: String
-  password: String
-  expire_after: String
-}
-
-input UpdateURLInput {
-  url: String
-  title: String
-  description: String
-  password: String
-}
-`
+`,
+		i18n.T(lang, "graphql.field_descriptions.health"),
+		i18n.T(lang, "graphql.field_descriptions.version"),
+		i18n.T(lang, "graphql.field_descriptions.url"),
+	)
 }

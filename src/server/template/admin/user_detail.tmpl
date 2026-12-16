@@ -1,0 +1,15 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/users"}}">{{t .Lang "admin.user_detail.back"}}</a></nav><h1 class="page-title">{{tf .Lang "admin.user_detail.title" "username" .User.Username}}</h1></header>
+<section class="section-card" aria-labelledby="user-account-details-title"><h2 id="user-account-details-title">{{t .Lang "common.details"}}</h2>
+<dl class="info-list">
+  <div><dt class="info-label">{{t .Lang "admin.user_list.id"}}</dt><dd class="info-value">{{.User.ID}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.user_list.username"}}</dt><dd class="info-value">{{.User.Username}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.user_list.email"}}</dt><dd class="info-value">{{.User.Email}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.user_detail.email_verified"}}</dt><dd class="info-value">{{if .User.EmailVerified}}{{t .Lang "common.yes"}}{{else}}{{t .Lang "common.no"}}{{end}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.user_detail.totp_enabled"}}</dt><dd class="info-value">{{if .User.TOTPEnabled}}{{t .Lang "common.yes"}}{{else}}{{t .Lang "common.no"}}{{end}}</dd></div>
+  <div><dt class="info-label">{{t .Lang "admin.user_list.status"}}</dt><dd class="info-value">{{if .User.Suspended}}{{t .Lang "admin.user_list.suspended"}}{{else}}{{t .Lang "admin.user_list.active"}}{{end}}</dd></div>
+  {{if .User.SuspendReason}}<div><dt class="info-label">{{t .Lang "admin.user_detail.suspend_reason"}}</dt><dd class="info-value break-anywhere">{{.User.SuspendReason}}</dd></div>{{end}}
+  <div><dt class="info-label">{{t .Lang "admin.user_list.created"}}</dt><dd class="info-value"><time datetime="{{.User.CreatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{timestamp .Lang .Timezone .DateFormat .TimeFormat .User.CreatedAt}}</time></dd></div>
+</dl></section>
+<div class="cluster">{{if .User.Suspended}}<form method="post" action="{{path .BasePath "/users/" .User.ID "/activate"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-primary" type="submit">{{t .Lang "admin.user_detail.activate_account"}}</button></form>{{else}}<form method="post" action="{{path .BasePath "/users/" .User.ID "/suspend"}}"><input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><button class="btn btn-danger" type="submit">{{t .Lang "admin.user_detail.suspend_account"}}</button></form>{{end}}</div>
+{{end}}

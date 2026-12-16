@@ -11,8 +11,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/service"
+	"github.com/webappsgo/caslink/src/server/tmpl"
 )
 
 // DomainHandler handles custom domain operations
@@ -21,6 +24,12 @@ type DomainHandler struct {
 	authService   *service.AuthService
 	orgService    *service.OrgService
 	auditService  *service.AuditService
+	renderer      *tmpl.Renderer
+	cfg           *config.ServerConfig
+}
+
+func (h *DomainHandler) SetPageRenderer(renderer *tmpl.Renderer, cfg *config.ServerConfig) {
+	h.renderer, h.cfg = renderer, cfg
 }
 
 // NewDomainHandler creates a new domain handler
@@ -38,13 +47,13 @@ func (h *DomainHandler) ListUserDomains(w http.ResponseWriter, r *http.Request) 
 	ctx := r.Context()
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	domains, err := h.domainService.GetUserDomains(ctx, user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -60,14 +69,14 @@ func (h *DomainHandler) AddUserDomain(w http.ResponseWriter, r *http.Request) {
 	// Get user from session
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	// Parse request
 	var req model.AddDomainRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "Invalid request body")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 
@@ -93,14 +102,14 @@ func (h *DomainHandler) VerifyUserDomain(w http.ResponseWriter, r *http.Request)
 
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	// Resolve domain ID and confirm the caller owns it.
 	domains, err := h.domainService.GetUserDomains(ctx, user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	var domainID int64
@@ -111,7 +120,7 @@ func (h *DomainHandler) VerifyUserDomain(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if domainID == 0 {
-		respondError(w, http.StatusNotFound, "domain not found for this user")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
@@ -132,25 +141,25 @@ func (h *DomainHandler) ListOrgDomains(w http.ResponseWriter, r *http.Request) {
 
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	org, err := h.orgService.GetOrganizationBySlug(ctx, slug)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "Organization not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
 	_, role, err := h.orgService.IsMember(ctx, org.ID, user.ID)
 	if err != nil || role == "" {
-		respondError(w, http.StatusForbidden, "Not a member of this organization")
+		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
 
 	domains, err := h.domainService.GetOrgDomains(ctx, org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -166,25 +175,25 @@ func (h *DomainHandler) AddOrgDomain(w http.ResponseWriter, r *http.Request) {
 
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	org, err := h.orgService.GetOrganizationBySlug(ctx, slug)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "Organization not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
 	_, role, err := h.orgService.IsMember(ctx, org.ID, user.ID)
 	if err != nil || (role != "owner" && role != "admin") {
-		respondError(w, http.StatusForbidden, "Owner or admin role required")
+		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
 
 	var req model.AddDomainRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "Invalid request body")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 
@@ -209,26 +218,26 @@ func (h *DomainHandler) VerifyOrgDomain(w http.ResponseWriter, r *http.Request) 
 
 	user, ok := getUserFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
 	org, err := h.orgService.GetOrganizationBySlug(ctx, slug)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "Organization not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
 	_, role, err := h.orgService.IsMember(ctx, org.ID, user.ID)
 	if err != nil || (role != "owner" && role != "admin") {
-		respondError(w, http.StatusForbidden, "Owner or admin role required")
+		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
 
 	// Resolve domain ID and confirm it belongs to this organization.
 	domains, err := h.domainService.GetOrgDomains(ctx, org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	var domainID int64
@@ -239,7 +248,7 @@ func (h *DomainHandler) VerifyOrgDomain(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if domainID == 0 {
-		respondError(w, http.StatusNotFound, "domain not found for this organization")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
@@ -295,16 +304,16 @@ func domainIDByName(domains []*service.CustomDomain, name string) int64 {
 func (h *DomainHandler) apiOrgForMember(w http.ResponseWriter, ctx context.Context, user *service.User, slug string, requireManage bool) (*service.Organization, bool) {
 	org, err := h.orgService.GetOrganizationBySlug(ctx, slug)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "Organization not found")
+		respondError(w, http.StatusNotFound, i18n.T(i18n.LangFromContext(ctx), "errors.not_found"))
 		return nil, false
 	}
 	_, role, err := h.orgService.IsMember(ctx, org.ID, user.ID)
 	if err != nil || role == "" {
-		respondError(w, http.StatusForbidden, "Not a member of this organization")
+		respondError(w, http.StatusForbidden, i18n.T(i18n.LangFromContext(ctx), "errors.forbidden"))
 		return nil, false
 	}
 	if requireManage && role != "owner" && role != "admin" {
-		respondError(w, http.StatusForbidden, "Owner or admin role required")
+		respondError(w, http.StatusForbidden, i18n.T(i18n.LangFromContext(ctx), "errors.forbidden"))
 		return nil, false
 	}
 	return org, true
@@ -314,12 +323,12 @@ func (h *DomainHandler) apiOrgForMember(w http.ResponseWriter, ctx context.Conte
 func (h *DomainHandler) APIListUserDomains(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	domains, err := h.domainService.GetUserDomains(r.Context(), user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	if domains == nil {
@@ -332,12 +341,12 @@ func (h *DomainHandler) APIListUserDomains(w http.ResponseWriter, r *http.Reques
 func (h *DomainHandler) APIAddUserDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	var req model.AddDomainRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "Invalid request body")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 	domain, err := h.domainService.AddDomain(r.Context(), "user", user.ID, req.Domain)
@@ -355,18 +364,18 @@ func (h *DomainHandler) APIAddUserDomain(w http.ResponseWriter, r *http.Request)
 func (h *DomainHandler) APIVerifyUserDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	domainName := chi.URLParam(r, "domain")
 	domains, err := h.domainService.GetUserDomains(r.Context(), user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	domainID := domainIDByName(domains, domainName)
 	if domainID == 0 {
-		respondError(w, http.StatusNotFound, "domain not found for this user")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	if err := h.domainService.VerifyDomain(r.Context(), domainID); err != nil {
@@ -382,7 +391,7 @@ func (h *DomainHandler) APIVerifyUserDomain(w http.ResponseWriter, r *http.Reque
 func (h *DomainHandler) APIListOrgDomains(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
@@ -391,7 +400,7 @@ func (h *DomainHandler) APIListOrgDomains(w http.ResponseWriter, r *http.Request
 	}
 	domains, err := h.domainService.GetOrgDomains(r.Context(), org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	if domains == nil {
@@ -404,7 +413,7 @@ func (h *DomainHandler) APIListOrgDomains(w http.ResponseWriter, r *http.Request
 func (h *DomainHandler) APIAddOrgDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
@@ -413,7 +422,7 @@ func (h *DomainHandler) APIAddOrgDomain(w http.ResponseWriter, r *http.Request) 
 	}
 	var req model.AddDomainRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "Invalid request body")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 	domain, err := h.domainService.AddDomain(r.Context(), "org", org.ID, req.Domain)
@@ -431,7 +440,7 @@ func (h *DomainHandler) APIAddOrgDomain(w http.ResponseWriter, r *http.Request) 
 func (h *DomainHandler) APIVerifyOrgDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
@@ -441,12 +450,12 @@ func (h *DomainHandler) APIVerifyOrgDomain(w http.ResponseWriter, r *http.Reques
 	domainName := chi.URLParam(r, "domain")
 	domains, err := h.domainService.GetOrgDomains(r.Context(), org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	domainID := domainIDByName(domains, domainName)
 	if domainID == 0 {
-		respondError(w, http.StatusNotFound, "domain not found for this organization")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	if err := h.domainService.VerifyDomain(r.Context(), domainID); err != nil {
@@ -473,17 +482,17 @@ func domainByName(domains []*service.CustomDomain, name string) *service.CustomD
 func (h *DomainHandler) APIGetUserDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	domains, err := h.domainService.GetUserDomains(r.Context(), user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, chi.URLParam(r, "domain"))
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this user")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -496,17 +505,17 @@ func (h *DomainHandler) APIGetUserDomain(w http.ResponseWriter, r *http.Request)
 func (h *DomainHandler) APIUserDomainDNS(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	domains, err := h.domainService.GetUserDomains(r.Context(), user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, chi.URLParam(r, "domain"))
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this user")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -518,18 +527,18 @@ func (h *DomainHandler) APIUserDomainDNS(w http.ResponseWriter, r *http.Request)
 func (h *DomainHandler) APIDeleteUserDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	domainName := chi.URLParam(r, "domain")
 	domains, err := h.domainService.GetUserDomains(r.Context(), user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, domainName)
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this user")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	if err := h.domainService.DeleteOwnedDomain(r.Context(), "user", user.ID, cd.ID); err != nil {
@@ -545,7 +554,7 @@ func (h *DomainHandler) APIDeleteUserDomain(w http.ResponseWriter, r *http.Reque
 func (h *DomainHandler) APIGetOrgDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
@@ -554,12 +563,12 @@ func (h *DomainHandler) APIGetOrgDomain(w http.ResponseWriter, r *http.Request) 
 	}
 	domains, err := h.domainService.GetOrgDomains(r.Context(), org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, chi.URLParam(r, "domain"))
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this organization")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -572,7 +581,7 @@ func (h *DomainHandler) APIGetOrgDomain(w http.ResponseWriter, r *http.Request) 
 func (h *DomainHandler) APIOrgDomainDNS(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
@@ -581,12 +590,12 @@ func (h *DomainHandler) APIOrgDomainDNS(w http.ResponseWriter, r *http.Request) 
 	}
 	domains, err := h.domainService.GetOrgDomains(r.Context(), org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, chi.URLParam(r, "domain"))
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this organization")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -599,7 +608,7 @@ func (h *DomainHandler) APIOrgDomainDNS(w http.ResponseWriter, r *http.Request) 
 func (h *DomainHandler) APIDeleteOrgDomain(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
@@ -609,12 +618,12 @@ func (h *DomainHandler) APIDeleteOrgDomain(w http.ResponseWriter, r *http.Reques
 	domainName := chi.URLParam(r, "domain")
 	domains, err := h.domainService.GetOrgDomains(r.Context(), org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, domainName)
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this organization")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	if err := h.domainService.DeleteOwnedDomain(r.Context(), "org", org.ID, cd.ID); err != nil {
@@ -633,17 +642,17 @@ func (h *DomainHandler) APIDeleteOrgDomain(w http.ResponseWriter, r *http.Reques
 func (h *DomainHandler) APIUserDomainSSL(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	domains, err := h.domainService.GetUserDomains(r.Context(), user.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, chi.URLParam(r, "domain"))
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this user")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -657,7 +666,7 @@ func (h *DomainHandler) APIUserDomainSSL(w http.ResponseWriter, r *http.Request)
 func (h *DomainHandler) APIOrgDomainSSL(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
@@ -666,12 +675,12 @@ func (h *DomainHandler) APIOrgDomainSSL(w http.ResponseWriter, r *http.Request) 
 	}
 	domains, err := h.domainService.GetOrgDomains(r.Context(), org.ID)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	cd := domainByName(domains, chi.URLParam(r, "domain"))
 	if cd == nil {
-		respondError(w, http.StatusNotFound, "domain not found for this organization")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -723,7 +732,7 @@ func (h *DomainHandler) ownerSSLStatus(r *http.Request, ownerType string, ownerI
 func (h *DomainHandler) configureDomainSSL(w http.ResponseWriter, r *http.Request, ownerType string, ownerID int64, domainName string) {
 	var req model.SSLProviderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "Invalid request body")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 	challenge := strings.ToLower(strings.TrimSpace(req.Challenge))
@@ -738,7 +747,7 @@ func (h *DomainHandler) configureDomainSSL(w http.ResponseWriter, r *http.Reques
 	if challenge != "dns-01" {
 		status, ok := h.ownerSSLStatus(r, ownerType, ownerID, domainName)
 		if !ok {
-			respondError(w, http.StatusNotFound, "domain not found")
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 			return
 		}
 		respondJSON(w, http.StatusOK, map[string]interface{}{
@@ -780,7 +789,7 @@ func (h *DomainHandler) renewDomainSSL(w http.ResponseWriter, r *http.Request, o
 func (h *DomainHandler) APIUserDomainSSLConfigure(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	h.configureDomainSSL(w, r, "user", user.ID, chi.URLParam(r, "domain"))
@@ -790,7 +799,7 @@ func (h *DomainHandler) APIUserDomainSSLConfigure(w http.ResponseWriter, r *http
 func (h *DomainHandler) APIUserDomainSSLRenew(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	h.renewDomainSSL(w, r, "user", user.ID, chi.URLParam(r, "domain"))
@@ -801,7 +810,7 @@ func (h *DomainHandler) APIUserDomainSSLRenew(w http.ResponseWriter, r *http.Req
 func (h *DomainHandler) APIOrgDomainSSLConfigure(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
@@ -816,7 +825,7 @@ func (h *DomainHandler) APIOrgDomainSSLConfigure(w http.ResponseWriter, r *http.
 func (h *DomainHandler) APIOrgDomainSSLRenew(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Authentication required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
@@ -856,7 +865,7 @@ func domainStatusFromError(err error) int {
 	return http.StatusBadRequest
 }
 
-// APIAdminListDomains — GET /api/v1/server/{admin_path}/config/domains
+// APIAdminListDomains — GET /api/v1/server/{admin_path}/domains
 // Lists every custom domain across all owners, paginated (default 250).
 func (h *DomainHandler) APIAdminListDomains(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
@@ -871,21 +880,20 @@ func (h *DomainHandler) APIAdminListDomains(w http.ResponseWriter, r *http.Reque
 	}
 	domains, total, err := h.domainService.ListAllDomains(r.Context(), page, limit)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to load domains")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 	if domains == nil {
 		domains = []*service.CustomDomain{}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(APIResponse{
+	_ = writeIndentedJSON(w, http.StatusOK, APIResponse{
 		OK:         true,
 		Data:       domains,
 		Pagination: NewPagination(page, limit, total),
 	})
 }
 
-// APIAdminGetDomain — GET .../config/domains/{domain}
+// APIAdminGetDomain — GET .../domains/{domain}
 func (h *DomainHandler) APIAdminGetDomain(w http.ResponseWriter, r *http.Request) {
 	domainName := chi.URLParam(r, "domain")
 	domain, err := h.domainService.GetDomainByName(r.Context(), domainName)
@@ -896,7 +904,7 @@ func (h *DomainHandler) APIAdminGetDomain(w http.ResponseWriter, r *http.Request
 	respondJSON(w, http.StatusOK, map[string]interface{}{"domain": domain})
 }
 
-// APIAdminDeleteDomain — DELETE .../config/domains/{domain}
+// APIAdminDeleteDomain — DELETE .../domains/{domain}
 // Force-deletes any domain regardless of owner (cascades its audit rows).
 func (h *DomainHandler) APIAdminDeleteDomain(w http.ResponseWriter, r *http.Request) {
 	domainName := chi.URLParam(r, "domain")
@@ -915,7 +923,7 @@ func (h *DomainHandler) APIAdminDeleteDomain(w http.ResponseWriter, r *http.Requ
 	})
 }
 
-// APIAdminSuspendDomain — POST .../config/domains/{domain}/suspend
+// APIAdminSuspendDomain — POST .../domains/{domain}/suspend
 func (h *DomainHandler) APIAdminSuspendDomain(w http.ResponseWriter, r *http.Request) {
 	domainName := chi.URLParam(r, "domain")
 	domain, err := h.domainService.GetDomainByName(r.Context(), domainName)
@@ -933,7 +941,7 @@ func (h *DomainHandler) APIAdminSuspendDomain(w http.ResponseWriter, r *http.Req
 	})
 }
 
-// APIAdminUnsuspendDomain — POST .../config/domains/{domain}/unsuspend
+// APIAdminUnsuspendDomain — POST .../domains/{domain}/unsuspend
 func (h *DomainHandler) APIAdminUnsuspendDomain(w http.ResponseWriter, r *http.Request) {
 	domainName := chi.URLParam(r, "domain")
 	domain, err := h.domainService.GetDomainByName(r.Context(), domainName)
@@ -949,4 +957,21 @@ func (h *DomainHandler) APIAdminUnsuspendDomain(w http.ResponseWriter, r *http.R
 	respondJSON(w, http.StatusOK, map[string]interface{}{
 		"message": fmt.Sprintf("domain %s unsuspended", domain.Domain),
 	})
+}
+
+// APIAdminSSLRenew forces DNS-01 certificate issuance for a domain across owners.
+func (h *DomainHandler) APIAdminSSLRenew(w http.ResponseWriter, r *http.Request) {
+	domainName := chi.URLParam(r, "domain")
+	domain, err := h.domainService.GetDomainByName(r.Context(), domainName)
+	if err != nil {
+		respondError(w, domainStatusFromError(err), err.Error())
+		return
+	}
+	renewed, err := h.domainService.IssueDNS01Cert(r.Context(), domain.OwnerType, domain.OwnerID, domain.Domain)
+	if err != nil {
+		respondError(w, sslStatusFromError(err), err.Error())
+		return
+	}
+	h.recordAdminAudit(r, "domain.ssl_renew", "domain:"+domain.Domain, "forced SSL renewal for "+domain.Domain)
+	respondJSON(w, http.StatusOK, map[string]interface{}{"ssl": h.domainService.SSLStatusFor(r.Context(), renewed)})
 }

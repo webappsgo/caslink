@@ -14,11 +14,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
-// TestMatchesBranch covers the channel-cumulativity rules from PART 23:
-// stable = non-prerelease releases only, beta = tags ending "-beta", daily =
-// bare 14-digit timestamp tags (no dots, no dashes).
+// TestMatchesBranch covers the cumulative release channels from AI.md PART 23.
 func TestMatchesBranch(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -28,17 +27,17 @@ func TestMatchesBranch(t *testing.T) {
 	}{
 		{"stable release matches stable", Release{TagName: "v1.2.3", Prerelease: false}, "stable", true},
 		{"prerelease does not match stable", Release{TagName: "v1.2.3-rc1", Prerelease: true}, "stable", false},
-		{"unrecognized branch falls back to non-prerelease check", Release{TagName: "v1.2.3", Prerelease: false}, "unknown", true},
-		{"unrecognized branch rejects prerelease", Release{TagName: "v1.2.3", Prerelease: true}, "unknown", false},
+		{"unrecognized branch is rejected", Release{TagName: "v1.2.3", Prerelease: false}, "unknown", false},
 
 		{"beta tag matches beta branch", Release{TagName: "20260730060000-beta"}, "beta", true},
-		{"stable tag does not match beta branch", Release{TagName: "v1.2.3"}, "beta", false},
-		{"daily tag does not match beta branch", Release{TagName: "20260730060000"}, "beta", false},
+		{"stable tag matches cumulative beta branch", Release{TagName: "v1.2.3"}, "beta", true},
+		{"devel tag does not match beta branch", Release{TagName: "devel", Prerelease: true}, "beta", false},
 
-		{"14-digit timestamp matches daily", Release{TagName: "20260730060000"}, "daily", true},
-		{"beta tag does not match daily (has dash)", Release{TagName: "20260730060000-beta"}, "daily", false},
-		{"semver does not match daily (has dot)", Release{TagName: "1.2.3"}, "daily", false},
-		{"wrong-length timestamp does not match daily", Release{TagName: "2026073006"}, "daily", false},
+		{"rolling tag matches devel channel", Release{TagName: "devel", Prerelease: true}, "devel", true},
+		{"beta tag matches cumulative devel channel", Release{TagName: "20260730060000-beta", Prerelease: true}, "devel", true},
+		{"stable tag matches cumulative devel channel", Release{TagName: "v1.2.3"}, "devel", true},
+		{"daily alias normalizes to devel semantics", Release{TagName: "devel", Prerelease: true}, "daily", true},
+		{"bare timestamp is not a release tag", Release{TagName: "20260730060000"}, "daily", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -46,6 +45,82 @@ func TestMatchesBranch(t *testing.T) {
 				t.Errorf("matchesBranch(%+v, %q) = %v, want %v", tt.rel, tt.branch, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPublishedAfterBuild(t *testing.T) {
+	published := time.Unix(1_800_000_001, 0)
+	for _, tc := range []struct {
+		name  string
+		epoch string
+		want  bool
+	}{{"newer", "1800000000", true}, {"same", "1800000001", false}, {"older", "1800000002", false}, {"unknown build epoch", "0", true}, {"invalid build epoch", "invalid", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := publishedAfterBuild(published, tc.epoch); got != tc.want {
+				t.Fatalf("publishedAfterBuild(%v, %q) = %t, want %t", published, tc.epoch, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckForScheduledUpdateSelectsNewestEligibleRelease(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/webappsgo/caslink/releases" {
+			t.Errorf("request path = %q, want releases list", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode([]Release{
+			{TagName: "v1.2.4", PublishedAt: now.Add(-5 * 24 * time.Hour)},
+			{TagName: "v1.2.3", PublishedAt: now.Add(-40 * 24 * time.Hour)},
+			{TagName: "v1.2.2", PublishedAt: now.Add(-60 * 24 * time.Hour)},
+			{TagName: "v1.2.1", PublishedAt: now.Add(-90 * 24 * time.Hour)},
+		})
+	})
+
+	release, err := CheckForScheduledUpdate(t.Context(), "v1.2.2", "stable", 30, now)
+	if err != nil {
+		t.Fatalf("CheckForScheduledUpdate() error = %v", err)
+	}
+	if release == nil || release.TagName != "v1.2.3" {
+		t.Fatalf("release = %+v, want newest eligible release v1.2.3", release)
+	}
+}
+
+func TestCheckForScheduledUpdateIgnoresDeferForDevel(t *testing.T) {
+	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: time.Now().UTC()}})
+	})
+	release, err := CheckForScheduledUpdate(t.Context(), "20261123060000", "devel", 365, time.Now())
+	if err != nil {
+		t.Fatalf("CheckForScheduledUpdate() error = %v", err)
+	}
+	if release == nil || release.TagName != "devel" {
+		t.Fatalf("release = %+v, want devel release regardless of defer window", release)
+	}
+}
+
+func TestCheckForUpdateWithBuildEpochRequiresNewerDevelPublication(t *testing.T) {
+	published := time.Date(2026, 11, 28, 6, 0, 0, 0, time.UTC)
+	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: published}})
+	})
+	got, err := CheckForUpdateWithBuildEpoch(t.Context(), "20261127060000", "1795845000", "devel")
+	if err != nil {
+		t.Fatalf("newer devel update check: %v", err)
+	}
+	if got == nil || got.TagName != "devel" {
+		t.Fatalf("newer devel release = %+v, want devel", got)
+	}
+
+	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: published}})
+	})
+	got, err = CheckForUpdateWithBuildEpoch(t.Context(), "20261127060000", "1795845600", "devel")
+	if err != nil {
+		t.Fatalf("same-time devel update check: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("same-time devel release = %+v, want no update", got)
 	}
 }
 
@@ -391,7 +466,7 @@ func TestDoUpdate_NoMatchingAsset(t *testing.T) {
 func TestDoUpdateFor_DownloadRequestCreationError(t *testing.T) {
 	release := &Release{
 		Assets: []Asset{
-			{Name: "caslink-linux-amd64", BrowserDownloadURL: "http://example.com/%zz"},
+			{Name: "caslink-linux-amd64", BrowserDownloadURL: "http://caslink.test/%zz"},
 		},
 	}
 	err := DoUpdateFor(t.Context(), release, "caslink-linux-amd64")

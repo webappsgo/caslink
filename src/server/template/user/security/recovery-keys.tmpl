@@ -1,0 +1,52 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/security"}}">{{t .Lang "pages.back_security"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.save_recovery_keys"}}</h1></header>
+  <div class="alert alert-warning mb-4">
+    <strong>{{t .Lang "pages.keys_not_shown"}}</strong>
+    {{t .Lang "pages.save_keys_securely"}}
+  </div>
+
+  <section class="section-card mb-4" aria-labelledby="saved-recovery-keys-title">
+    <h2 id="saved-recovery-keys-title">{{t .Lang "pages.your_recovery_keys"}}</h2>
+    <p class="text-muted mb-3">
+      {{t .Lang "pages.key_single_use"}}
+    </p>
+    <div class="grid mb-3" id="recovery-keys-list">
+      {{range $i, $key := .Keys}}
+      <div>
+        <code id="key-{{$i}}" class="copy-value">{{inc $i}}. {{$key}}</code>
+      </div>
+      {{end}}
+    </div>
+    <div class="cluster gap-2">
+      <button type="button" class="btn btn-secondary btn-sm" id="download-keys-btn" data-js-download-text aria-controls="recovery-keys-list">
+        {{t .Lang "pages.download_txt"}}
+      </button>
+      <button type="button" class="btn btn-secondary btn-sm copy-btn" id="copy-keys-btn" data-js-copy aria-controls="recovery-keys-list" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}">
+        <span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span>
+      </button>
+    </div>
+  </section>
+
+  {{if .AcknowledgementID}}
+  <section class="section-card" aria-labelledby="confirm-recovery-keys-title">
+    <h2 id="confirm-recovery-keys-title">{{t .Lang "pages.confirm_keys_saved"}}</h2>
+    <p class="text-muted mb-3">
+      {{t .Lang "pages.keys_once"}}
+    </p>
+    <form method="POST" action="{{path "/users/security/recovery-keys/ack"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="acknowledgement_id" value="{{.AcknowledgementID}}">
+      <div class="form-group">
+        <label class="check"><input type="checkbox" name="acknowledged" value="true" id="confirmed" required><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label>
+      </div>
+      <button type="submit" class="btn btn-primary" id="continue-btn">
+        {{t .Lang "pages.continue_security"}}
+      </button>
+    </form>
+  </section>
+  {{end}}
+</div>
+
+{{end}}

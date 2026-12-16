@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -45,13 +46,16 @@ func TestBulkExportUnauthenticated(t *testing.T) {
 func TestBulkExportInvalidFormat(t *testing.T) {
 	h, user := newBulkTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/users/urls/export?format=xml", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/users/urls/export?format=xml&lang=fr", nil)
 	r = withUser(r, user)
 	w := httptest.NewRecorder()
-	h.Export(w, r)
+	i18n.LanguageMiddleware(http.HandlerFunc(h.Export)).ServeHTTP(w, r)
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), i18n.T("fr", "errors.invalid_format")) {
+		t.Fatalf("unsupported format response is not localized: %s", w.Body.String())
 	}
 }
 
@@ -113,7 +117,7 @@ func TestBulkImportUnauthenticated(t *testing.T) {
 func TestBulkImportJSONRawBody(t *testing.T) {
 	h, user := newBulkTestHandler(t)
 
-	body := `[{"url":"https://example.com/one"},{"url":"https://example.com/two"}]`
+	body := `[{"url":"https://caslink.test/one"},{"url":"https://caslink.test/two"}]`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/urls/import", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r = withUser(r, user)
@@ -142,7 +146,7 @@ func TestBulkImportJSONRawBody(t *testing.T) {
 func TestBulkImportCSVRawBody(t *testing.T) {
 	h, user := newBulkTestHandler(t)
 
-	body := "url,custom_code,title\nhttps://example.com/three,,My Link\n"
+	body := "url,custom_code,title\nhttps://caslink.test/three,,My Link\n"
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/urls/import", strings.NewReader(body))
 	r.Header.Set("Content-Type", "text/csv")
 	r = withUser(r, user)
@@ -187,7 +191,7 @@ func TestBulkImportInvalidJSONBody(t *testing.T) {
 func TestBulkImportFormatOverride(t *testing.T) {
 	h, user := newBulkTestHandler(t)
 
-	body := `[{"url":"https://example.com/four"}]`
+	body := `[{"url":"https://caslink.test/four"}]`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/urls/import?format=json", strings.NewReader(body))
 	r.Header.Set("Content-Type", "text/plain")
 	r = withUser(r, user)

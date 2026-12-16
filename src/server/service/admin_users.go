@@ -15,6 +15,21 @@ import (
 
 // ErrAdminUserNotFound indicates the requested user account does not exist.
 var ErrAdminUserNotFound = errors.New("user not found")
+var ErrAdminUserDeleted = errors.New("user already deleted")
+var ErrAdminUserMFAInactive = errors.New("user MFA is not enabled")
+var ErrOrgOwnershipTransferRequired = errors.New("organization ownership transfer required")
+
+type OrgOwnershipTransferRequiredError struct {
+	Slugs []string
+}
+
+func (e *OrgOwnershipTransferRequiredError) Error() string {
+	return ErrOrgOwnershipTransferRequired.Error()
+}
+
+func (e *OrgOwnershipTransferRequiredError) Is(target error) bool {
+	return target == ErrOrgOwnershipTransferRequired
+}
 
 // escapeLikePattern escapes SQL LIKE wildcard characters (% and _) plus the
 // escape character itself, so a raw search term never behaves like a
@@ -36,15 +51,17 @@ func NewUserAdminService(st *store.Store) *UserAdminService {
 
 // AdminUser is the admin view of a user account, including moderation state.
 type AdminUser struct {
-	ID            int64      `json:"id"`
-	Username      string     `json:"username"`
-	Email         string     `json:"email"`
-	EmailVerified bool       `json:"email_verified"`
-	TOTPEnabled   bool       `json:"totp_enabled"`
-	Suspended     bool       `json:"suspended"`
-	SuspendReason string     `json:"suspend_reason,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	LastLogin     *time.Time `json:"last_login,omitempty"`
+	ID                int64      `json:"id"`
+	Username          string     `json:"username"`
+	Email             string     `json:"email"`
+	EmailVerified     bool       `json:"email_verified"`
+	TOTPEnabled       bool       `json:"totp_enabled"`
+	Suspended         bool       `json:"suspended"`
+	Deleted           bool       `json:"deleted"`
+	PendingActivation bool       `json:"pending_activation"`
+	SuspendReason     string     `json:"suspend_reason,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	LastLogin         *time.Time `json:"last_login,omitempty"`
 }
 
 // ListUsers returns a paginated (and optionally searched) list of users.
@@ -74,8 +91,9 @@ func (s *UserAdminService) ListUsers(ctx context.Context, page, limit int, searc
 			return nil, 0, fmt.Errorf("failed to count users: %w", err)
 		}
 		rows, err = s.store.UsersDB.QueryContext(ctx,
-			`SELECT id, username, email, email_verified, totp_enabled,
-			        COALESCE(suspended, 0), COALESCE(suspend_reason,''), created_at, last_login
+			`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END,
+			        COALESCE(suspended, 0), COALESCE(suspend_reason,''),
+			        CASE WHEN password_hash = '' THEN 1 ELSE 0 END, created_at, last_login, deleted_at IS NOT NULL
 			 FROM users
 			 WHERE username LIKE ? ESCAPE '\' OR email LIKE ? ESCAPE '\'
 			 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
@@ -88,8 +106,9 @@ func (s *UserAdminService) ListUsers(ctx context.Context, page, limit int, searc
 			return nil, 0, fmt.Errorf("failed to count users: %w", err)
 		}
 		rows, err = s.store.UsersDB.QueryContext(ctx,
-			`SELECT id, username, email, email_verified, totp_enabled,
-			        COALESCE(suspended, 0), COALESCE(suspend_reason,''), created_at, last_login
+			`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END,
+			        COALESCE(suspended, 0), COALESCE(suspend_reason,''),
+			        CASE WHEN password_hash = '' THEN 1 ELSE 0 END, created_at, last_login, deleted_at IS NOT NULL
 			 FROM users
 			 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
 			limit, offset,
@@ -98,7 +117,7 @@ func (s *UserAdminService) ListUsers(ctx context.Context, page, limit int, searc
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to query users: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var users []*AdminUser
 	for rows.Next() {
@@ -121,14 +140,15 @@ func (s *UserAdminService) GetUser(ctx context.Context, id int64) (*AdminUser, e
 	defer cancel()
 
 	rows, err := s.store.UsersDB.QueryContext(ctx,
-		`SELECT id, username, email, email_verified, totp_enabled,
-		        COALESCE(suspended, 0), COALESCE(suspend_reason,''), created_at, last_login
+		`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END,
+		        COALESCE(suspended, 0), COALESCE(suspend_reason,''),
+		        CASE WHEN password_hash = '' THEN 1 ELSE 0 END, created_at, last_login, deleted_at IS NOT NULL
 		 FROM users WHERE id = ?`, id,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query user: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	if !rows.Next() {
 		return nil, fmt.Errorf("user not found")
@@ -138,6 +158,115 @@ func (s *UserAdminService) GetUser(ctx context.Context, id int64) (*AdminUser, e
 		return nil, err
 	}
 	return u, rows.Err()
+}
+
+func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, reason string) (time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	now := time.Now().UTC().Truncate(time.Second)
+	purgeAfter := now.Add(30 * 24 * time.Hour)
+	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var storedName string
+		var deletedAt sql.NullTime
+		if err := tx.QueryRowContext(ctx, `SELECT username, deleted_at FROM users WHERE id=?`, id).Scan(&storedName, &deletedAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrAdminUserNotFound
+			}
+			return fmt.Errorf("read user for deletion: %w", err)
+		}
+		if storedName != username {
+			return ErrAdminUserNotFound
+		}
+		if deletedAt.Valid {
+			return ErrAdminUserDeleted
+		}
+		orgRows, queryErr := tx.QueryContext(ctx, `SELECT slug FROM organizations WHERE owner_id=? ORDER BY slug`, id)
+		if queryErr != nil {
+			return fmt.Errorf("find organizations owned by user: %w", queryErr)
+		}
+		var ownedOrgSlugs []string
+		for orgRows.Next() {
+			var slug string
+			if err := orgRows.Scan(&slug); err != nil {
+				_ = orgRows.Close()
+				return fmt.Errorf("read owned organization slug: %w", err)
+			}
+			ownedOrgSlugs = append(ownedOrgSlugs, slug)
+		}
+		if err := orgRows.Err(); err != nil {
+			_ = orgRows.Close()
+			return fmt.Errorf("iterate owned organization slugs: %w", err)
+		}
+		if err := orgRows.Close(); err != nil {
+			return fmt.Errorf("close owned organization list: %w", err)
+		}
+		if len(ownedOrgSlugs) > 0 {
+			return &OrgOwnershipTransferRequiredError{Slugs: ownedOrgSlugs}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET suspended=1, suspend_reason=?, deleted_at=?, purge_after=? WHERE id=? AND deleted_at IS NULL`, reason, now, purgeAfter, id); err != nil {
+			return fmt.Errorf("mark user deleted: %w", err)
+		}
+		requestID := uuid.NewString()
+		subjectID := uuid.NewString()
+		createdAt := now.Format(time.RFC3339Nano)
+		coolingUntil := purgeAfter.Format(time.RFC3339Nano)
+		updated, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET deletion_source='moderation',status='queued',updated_at=?,cooling_until=?,retry_after=NULL,status_capability_hash='',status_capability_expires_at=NULL,status_capability_consumed_at=NULL WHERE user_id=? AND kind='deletion' AND status IN ('queued','processing')`, createdAt, coolingUntil, id)
+		if err != nil {
+			return fmt.Errorf("schedule moderator account purge: %w", err)
+		}
+		active, err := updated.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check existing account deletion request: %w", err)
+		}
+		if active == 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO user_data_requests(id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,deletion_source) VALUES(?,?,?,'deletion','queued',?,?,?,'moderation')`, requestID, subjectID, id, createdAt, createdAt, coolingUntil); err != nil {
+				return fmt.Errorf("create moderator account purge: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id=?`, id); err != nil {
+			return fmt.Errorf("revoke user sessions: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=? AND user_type='user'`, id); err != nil {
+			return fmt.Errorf("revoke legacy user sessions: %w", err)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT token_hash, token_prefix FROM tokens WHERE owner_type='user' AND owner_id=?`, id)
+		if err != nil {
+			return fmt.Errorf("list user tokens: %w", err)
+		}
+		type tokenHash struct{ hash, prefix string }
+		var userTokens []tokenHash
+		for rows.Next() {
+			var token tokenHash
+			if err := rows.Scan(&token.hash, &token.prefix); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("read user token: %w", err)
+			}
+			userTokens = append(userTokens, token)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate user tokens: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close user token list: %w", err)
+		}
+		for _, token := range userTokens {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_tokens(token_hash, token_prefix) VALUES(?, ?) ON CONFLICT(token_hash) DO NOTHING`, token.hash, token.prefix); err != nil {
+				return fmt.Errorf("revoke user token: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='user' AND owner_id=?`, id); err != nil {
+			return fmt.Errorf("delete user tokens: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE user_type='user' AND user_id=?`, id); err != nil {
+			return fmt.Errorf("delete legacy user tokens: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return purgeAfter, nil
 }
 
 // SuspendUser marks a user as suspended with an optional reason.
@@ -177,6 +306,164 @@ func (s *UserAdminService) ActivateUser(ctx context.Context, id int64) error {
 	return nil
 }
 
+// DisableUser marks a regular-user account disabled and revokes every active
+// session in the same transaction.
+func (s *UserAdminService) DisableUser(ctx context.Context, id int64) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx,
+			`UPDATE users SET suspended = 1, suspend_reason = '' WHERE id = ? AND deleted_at IS NULL`, id)
+		if err != nil {
+			return fmt.Errorf("failed to disable user: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to verify disabled user: %w", err)
+		}
+		if changed == 0 {
+			return adminUserStateError(ctx, tx, id)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id = ?`, id); err != nil {
+			return fmt.Errorf("failed to revoke user sessions: %w", err)
+		}
+		return nil
+	})
+}
+
+// EnableUser clears the disabled state and reports whether email verification
+// is still pending for the account.
+func (s *UserAdminService) EnableUser(ctx context.Context, id int64) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	status := "active"
+	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx,
+			`UPDATE users SET suspended = 0, suspend_reason = '' WHERE id = ? AND deleted_at IS NULL`, id)
+		if err != nil {
+			return fmt.Errorf("failed to enable user: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("failed to verify enabled user: %w", err)
+		}
+		if changed == 0 {
+			return adminUserStateError(ctx, tx, id)
+		}
+		var pending int
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM email_verifications
+			WHERE user_type = 'user' AND user_id = ? AND verified_at IS NULL`, id).Scan(&pending)
+		if err != nil {
+			return fmt.Errorf("failed to determine email verification state: %w", err)
+		}
+		if pending > 0 {
+			status = "pending_verification"
+		}
+		return nil
+	})
+	return status, err
+}
+
+func adminUserStateError(ctx context.Context, tx *sql.Tx, id int64) error {
+	var deletedAt sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT deleted_at FROM users WHERE id=?`, id).Scan(&deletedAt); errors.Is(err, sql.ErrNoRows) {
+		return ErrAdminUserNotFound
+	} else if err != nil {
+		return fmt.Errorf("check moderated user state: %w", err)
+	}
+	if deletedAt.Valid {
+		return ErrAdminUserDeleted
+	}
+	return nil
+}
+
+// RevokeUserSessions removes all active sessions for one moderated user.
+func (s *UserAdminService) RevokeUserSessions(ctx context.Context, userID int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var revoked int64
+	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM users WHERE id=?`, userID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return ErrAdminUserNotFound
+		} else if err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id=?`, userID)
+		if err != nil {
+			return err
+		}
+		revoked, err = result.RowsAffected()
+		return err
+	})
+	return revoked, err
+}
+
+// DisableUserMFA removes the user's TOTP and recovery keys and revokes every
+// active session in one transaction.
+func (s *UserAdminService) DisableUserMFA(ctx context.Context, userID int64) (string, string, int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var username, email string
+	var revoked int64
+	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var deletedAt sql.NullTime
+		var mfaEnabled bool
+		if err := tx.QueryRowContext(ctx, `SELECT username,email,deleted_at,EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=users.id AND enabled=1) FROM users WHERE id=?`, userID).Scan(&username, &email, &deletedAt, &mfaEnabled); errors.Is(err, sql.ErrNoRows) {
+			return ErrAdminUserNotFound
+		} else if err != nil {
+			return fmt.Errorf("load user MFA state: %w", err)
+		}
+		if deletedAt.Valid {
+			return ErrAdminUserDeleted
+		}
+		if !mfaEnabled {
+			return ErrAdminUserMFAInactive
+		}
+		if err := disableTOTPInTx(ctx, tx, "user", userID); err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id=?`, userID)
+		if err != nil {
+			return fmt.Errorf("revoke user sessions: %w", err)
+		}
+		revoked, err = result.RowsAffected()
+		return err
+	})
+	return username, email, revoked, err
+}
+
+// AssignUserRole assigns an existing regular-user role without changing any
+// Server Admin account or account profile field.
+func (s *UserAdminService) AssignUserRole(ctx context.Context, userID int64, roleName string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	roleName = strings.TrimSpace(roleName)
+	var previous string
+	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var deletedAt sql.NullTime
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(r.name, ''), u.deleted_at FROM users u LEFT JOIN server_roles r ON r.id=u.role_id WHERE u.id=?`, userID).Scan(&previous, &deletedAt); errors.Is(err, sql.ErrNoRows) {
+			return ErrAdminUserNotFound
+		} else if err != nil {
+			return err
+		}
+		if deletedAt.Valid {
+			return ErrAdminUserDeleted
+		}
+		var roleID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM server_roles WHERE name=?`, roleName).Scan(&roleID); errors.Is(err, sql.ErrNoRows) {
+			return ErrRoleNotFound
+		} else if err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE users SET role_id=?, role=? WHERE id=?`, roleID, roleName, userID)
+		return err
+	})
+	return previous, err
+}
+
 // ForceRegenerateRecoveryKeys replaces all unused recovery keys for the given
 // user with a fresh set. This is the admin-override path described in PART 17/34.
 // The plain-text keys are returned exactly once; subsequent calls produce a new set.
@@ -204,32 +491,18 @@ func (s *UserAdminService) ForceRegenerateRecoveryKeys(ctx context.Context, user
 
 	userIDStr := fmt.Sprintf("%d", userID)
 
-	tx, err := s.store.UsersDB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer tx.Rollback()
-
-	// Remove existing unused keys for this user.
-	if _, err = tx.ExecContext(ctx,
-		`DELETE FROM recovery_keys WHERE user_id = ? AND used = 0`,
-		userIDStr,
-	); err != nil {
-		return nil, fmt.Errorf("failed to clear recovery keys: %w", err)
-	}
-
-	for _, key := range plainKeys {
-		hash := hashRecoveryKey(key)
-		if _, err = tx.ExecContext(ctx,
-			`INSERT INTO recovery_keys (id, user_id, key_hash, used, created_at) VALUES (?, ?, ?, 0, CURRENT_TIMESTAMP)`,
-			uuid.New().String(), userIDStr, hash,
-		); err != nil {
-			return nil, fmt.Errorf("failed to insert recovery key: %w", err)
+	if err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_id = ? AND used = 0`, userIDStr); err != nil {
+			return fmt.Errorf("failed to clear recovery keys: %w", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit recovery keys: %w", err)
+		for _, key := range plainKeys {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys (id, user_id, key_hash, used, created_at) VALUES (?, ?, ?, 0, CURRENT_TIMESTAMP)`, uuid.New().String(), userIDStr, hashRecoveryKey(key)); err != nil {
+				return fmt.Errorf("failed to insert recovery key: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	return plainKeys, nil
@@ -241,7 +514,7 @@ func scanAdminUser(rows *sql.Rows) (*AdminUser, error) {
 	var lastLogin sql.NullTime
 	if err := rows.Scan(
 		&u.ID, &u.Username, &u.Email, &u.EmailVerified, &u.TOTPEnabled,
-		&u.Suspended, &u.SuspendReason, &u.CreatedAt, &lastLogin,
+		&u.Suspended, &u.SuspendReason, &u.PendingActivation, &u.CreatedAt, &lastLogin, &u.Deleted,
 	); err != nil {
 		return nil, fmt.Errorf("failed to scan user row: %w", err)
 	}
@@ -249,5 +522,24 @@ func scanAdminUser(rows *sql.Rows) (*AdminUser, error) {
 		t := lastLogin.Time
 		u.LastLogin = &t
 	}
+	u.Email = maskAdminUserEmail(u.Email)
 	return &u, nil
+}
+
+func maskAdminUserEmail(email string) string {
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" {
+		return "***"
+	}
+	localRunes := []rune(local)
+	if len(localRunes) > 1 {
+		local = string(localRunes[:1]) + "***" + string(localRunes[len(localRunes)-1:])
+	} else {
+		local += "***"
+	}
+	labels := strings.Split(domain, ".")
+	if labels[0] != "" {
+		labels[0] = string([]rune(labels[0])[:1]) + "***"
+	}
+	return local + "@" + strings.Join(labels, ".")
 }

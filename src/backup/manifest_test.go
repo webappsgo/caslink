@@ -1,28 +1,43 @@
 package backup
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
 
-// TestManifestPath covers the sidecar naming convention.
-func TestManifestPath(t *testing.T) {
-	got := manifestPath("/backups/caslink_backup_2026-01-01.tar.gz")
-	want := "/backups/caslink_backup_2026-01-01.tar.gz.manifest.json"
-	if got != want {
-		t.Fatalf("manifestPath() = %q, want %q", got, want)
+func writeManifestArchive(t *testing.T, path string, manifest []byte) {
+	t.Helper()
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(file)
+	tarWriter := tar.NewWriter(gz)
+	if err := tarWriter.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0600, Size: int64(len(manifest)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tarWriter.Write(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// TestWriteReadManifestRoundTrip covers the write/read sidecar pair: every
-// field written must come back unchanged.
-func TestWriteReadManifestRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "archive.tar.gz")
-
+func TestReadEmbeddedManifestRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive.tar.gz")
 	want := Manifest{
 		Version:          "1.0.0",
 		CreatedAt:        "2026-01-01T00:00:00Z",
@@ -31,67 +46,77 @@ func TestWriteReadManifestRoundTrip(t *testing.T) {
 		Contents:         []string{"config/", "data/"},
 		Encrypted:        true,
 		EncryptionMethod: EncryptionMethod,
-		Checksum:         "deadbeef",
+		Type:             "full",
+		SnapshotAt:       "2026-01-01T00:00:00Z",
+		Files:            []FileEntry{{Path: "config/server.yml", Size: 5, MTime: 1767225600, SHA256: strings.Repeat("a", 64)}},
 	}
-	if err := writeManifest(archive, want); err != nil {
-		t.Fatalf("writeManifest failed: %v", err)
-	}
-
-	got, err := readManifest(archive)
+	want.SHA256 = manifestChecksum(want.Files)
+	raw, err := encodeManifest(want)
 	if err != nil {
-		t.Fatalf("readManifest failed: %v", err)
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, want) {
+	writeManifestArchive(t, path, raw)
+
+	got, err := readManifest(path)
+	if err != nil {
+		t.Fatalf("read embedded manifest: %v", err)
+	}
+	if got.Version != want.Version || got.CreatedBy != want.CreatedBy || got.SHA256 != want.SHA256 || !bytes.Equal(mustJSON(t, got), mustJSON(t, want)) {
 		t.Fatalf("readManifest() = %+v, want %+v", got, want)
 	}
-
-	// The sidecar must live next to the archive with the documented suffix.
-	if _, err := os.Stat(archive + ".manifest.json"); err != nil {
-		t.Fatalf("expected manifest sidecar on disk: %v", err)
+	if _, err := os.Stat(path + ".manifest.json"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected sidecar manifest: err=%v", err)
 	}
 }
 
-// TestReadManifestMissing covers reading a manifest that was never written.
-func TestReadManifestMissing(t *testing.T) {
-	dir := t.TempDir()
-	if _, err := readManifest(filepath.Join(dir, "no-archive.tar.gz")); err == nil {
-		t.Fatal("expected readManifest to fail for a missing sidecar")
-	}
-}
-
-// TestReadManifestCorruptJSON covers reading a sidecar that exists but is
-// not valid JSON.
-func TestReadManifestCorruptJSON(t *testing.T) {
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "archive.tar.gz")
-	if err := os.WriteFile(manifestPath(archive), []byte("{not json"), 0o640); err != nil {
-		t.Fatalf("write corrupt manifest: %v", err)
-	}
-	if _, err := readManifest(archive); err == nil {
-		t.Fatal("expected readManifest to fail on corrupt JSON")
-	}
-}
-
-// TestManifestEncryptionMethodOmittedWhenUnencrypted covers the
-// `omitempty` field: an unencrypted manifest must round-trip with an empty
-// EncryptionMethod, never a stale/leftover value.
-func TestManifestEncryptionMethodOmittedWhenUnencrypted(t *testing.T) {
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "archive.tar.gz")
-
-	m := Manifest{
-		Version:   "1.0.0",
-		Encrypted: false,
-		Checksum:  "abc123",
-	}
-	if err := writeManifest(archive, m); err != nil {
-		t.Fatalf("writeManifest failed: %v", err)
-	}
-	raw, err := os.ReadFile(manifestPath(archive))
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
 	if err != nil {
-		t.Fatalf("read manifest file: %v", err)
+		t.Fatal(err)
 	}
-	if got := string(raw); strings.Contains(got, `"encryption_method"`) {
-		t.Fatalf("expected encryption_method to be omitted when unencrypted, got: %s", got)
+	return data
+}
+
+func TestReadManifestMissingArchive(t *testing.T) {
+	if _, err := readManifest(filepath.Join(t.TempDir(), "missing.tar.gz")); err == nil {
+		t.Fatal("expected missing archive error")
+	}
+}
+
+func TestReadEmbeddedManifestRejectsInvalidJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "archive.tar.gz")
+	writeManifestArchive(t, path, []byte("{not json"))
+	if _, err := readManifest(path); err == nil {
+		t.Fatal("expected invalid embedded JSON to fail")
+	}
+}
+
+func TestManifestUsesOnlyCanonicalSHA256Field(t *testing.T) {
+	manifest := Manifest{Type: "full", SnapshotAt: "2026-01-01T00:00:00Z", SHA256: manifestChecksum(nil)}
+	raw, err := encodeManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "checksum") {
+		t.Fatalf("manifest serialized a noncanonical checksum field: %s", raw)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["sha256"]; !ok {
+		t.Fatalf("canonical sha256 field is absent: %s", raw)
+	}
+}
+
+func TestManifestEncryptionMethodOmittedWhenUnencrypted(t *testing.T) {
+	manifest := Manifest{Type: "full", SnapshotAt: "2026-01-01T00:00:00Z", SHA256: manifestChecksum(nil)}
+	raw, err := encodeManifest(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"encryption_method"`) {
+		t.Fatalf("expected encryption_method omitted for unencrypted backup: %s", raw)
 	}
 }

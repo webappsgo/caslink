@@ -1,0 +1,8 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{.BackURL}}">{{t .Lang "admin.recovery.back"}}</a></nav><h1 class="page-title">{{t .Lang "admin.recovery.title"}}</h1><p class="page-lead">{{t .Lang "admin.recovery.intro"}}</p></header>
+<section class="section-card" aria-labelledby="recovery-codes-heading">
+  <h2 id="recovery-codes-heading">{{t .Lang "admin.recovery.list_title"}}</h2>
+  <p>{{tf .Lang "admin.recovery.user_id" "id" (printf "%d" .UserID)}}</p>
+  <ol>{{range .Keys}}<li><code class="break-anywhere">{{.}}</code></li>{{end}}</ol>
+</section>
+{{end}}

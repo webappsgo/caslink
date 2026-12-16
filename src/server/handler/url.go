@@ -6,13 +6,16 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/geoip"
 	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/tmpl"
@@ -27,14 +30,120 @@ var clickRecordWorkers = make(chan struct{}, 64)
 
 // URLHandler handles URL shortening endpoints
 type URLHandler struct {
-	urlService       *service.URLService
-	analyticsService *service.AnalyticsService
-	renderer         *tmpl.Renderer
-	cfg              *config.Config
+	urlService          *service.URLService
+	analyticsService    *service.AnalyticsService
+	renderer            *tmpl.Renderer
+	cfg                 *config.ServerConfig
+	authService         *service.AuthService
+	orgService          *service.OrgService
+	federationService   *service.FederationService
+	notificationService *service.NotificationService
+}
+
+func (h *URLHandler) SetFederationService(svc *service.FederationService) { h.federationService = svc }
+
+func (h *URLHandler) SetNotificationService(notifications *service.NotificationService) {
+	h.notificationService = notifications
+}
+
+// SetResourceResolvers supplies the account services used to authorize URL-scoped API paths.
+func (h *URLHandler) SetResourceResolvers(auth *service.AuthService, orgs *service.OrgService) {
+	h.authService, h.orgService = auth, orgs
+}
+
+// ScopeUserURLs enforces that the bearer token owns the username named in a URL-scoped route.
+func (h *URLHandler) ScopeUserURLs(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := getBearerFromRequest(r)
+		if !ok || !strings.EqualFold(rec.OwnerType, "user") || h.authService == nil {
+			respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
+			return
+		}
+		user, err := h.authService.GetUserByID(r.Context(), rec.OwnerID)
+		name := chi.URLParam(r, "username")
+		if name == "" || name == "me" || name == "@me" {
+			name = userName(user)
+		}
+		if err != nil || !strings.EqualFold(user.Username, name) {
+			respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// userName safely returns a resolved account name.
+func userName(user *service.User) string {
+	if user == nil {
+		return ""
+	}
+	return user.Username
+}
+
+// ScopeOrgURLs checks membership and narrows the token context to the requested organization.
+func (h *URLHandler) ScopeOrgURLs(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec, ok := getBearerFromRequest(r)
+		if !ok || h.orgService == nil || (!strings.EqualFold(rec.OwnerType, "user") && !strings.EqualFold(rec.OwnerType, "org")) {
+			respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
+			return
+		}
+		org, err := h.orgService.GetOrganizationBySlug(r.Context(), chi.URLParam(r, "slug"))
+		if err != nil {
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
+			return
+		}
+		if strings.EqualFold(rec.OwnerType, "org") {
+			if rec.OwnerID != org.ID {
+				respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
+				return
+			}
+		} else if _, role, memberErr := h.orgService.IsMember(r.Context(), org.ID, rec.OwnerID); memberErr != nil || role == "" {
+			respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
+			return
+		}
+		scoped := *rec
+		scoped.OwnerType, scoped.OwnerID = "org", org.ID
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), BearerContextKey, &scoped)))
+	})
+}
+
+// ResolveResourceName identifies an accessible user or organization for CLI --user auto-detection.
+func (h *URLHandler) ResolveResourceName(w http.ResponseWriter, r *http.Request) {
+	rec, ok := getBearerFromRequest(r)
+	if !ok || h.authService == nil || h.orgService == nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	name := strings.TrimSpace(chi.URLParam(r, "name"))
+	if name == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	if strings.EqualFold(rec.OwnerType, "user") {
+		user, err := h.authService.GetUserByID(r.Context(), rec.OwnerID)
+		if err == nil && strings.EqualFold(user.Username, name) {
+			respondJSON(w, http.StatusOK, map[string]string{"type": "user", "name": user.Username})
+			return
+		}
+		if org, err := h.orgService.GetOrganizationBySlug(r.Context(), name); err == nil {
+			if _, role, memberErr := h.orgService.IsMember(r.Context(), org.ID, rec.OwnerID); memberErr == nil && role != "" {
+				respondJSON(w, http.StatusOK, map[string]string{"type": "org", "name": org.Slug})
+				return
+			}
+		}
+	} else if strings.EqualFold(rec.OwnerType, "org") {
+		org, err := h.orgService.GetOrganizationByID(r.Context(), rec.OwnerID)
+		if err == nil && strings.EqualFold(org.Slug, name) {
+			respondJSON(w, http.StatusOK, map[string]string{"type": "org", "name": org.Slug})
+			return
+		}
+	}
+	respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 }
 
 // NewURLHandler creates a new URL handler
-func NewURLHandler(urlService *service.URLService, analyticsService *service.AnalyticsService, renderer *tmpl.Renderer, cfg *config.Config) *URLHandler {
+func NewURLHandler(urlService *service.URLService, analyticsService *service.AnalyticsService, renderer *tmpl.Renderer, cfg *config.ServerConfig) *URLHandler {
 	return &URLHandler{
 		urlService:       urlService,
 		analyticsService: analyticsService,
@@ -54,7 +163,7 @@ func (h *URLHandler) CreateURL(w http.ResponseWriter, r *http.Request) {
 	if ct == "application/x-www-form-urlencoded" || ct == "multipart/form-data" ||
 		(len(ct) > 33 && ct[:33] == "application/x-www-form-urlencoded") {
 		if err := r.ParseForm(); err != nil {
-			respondError(w, http.StatusBadRequest, "Invalid form data")
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		// Accept both "url" (short) and "long_url" (form field name in dashboard).
@@ -78,7 +187,7 @@ func (h *URLHandler) CreateURL(w http.ResponseWriter, r *http.Request) {
 		req.TabletURL = r.FormValue("tablet_url")
 	} else {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			respondError(w, http.StatusBadRequest, "Invalid request body")
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 	}
@@ -98,22 +207,22 @@ func (h *URLHandler) CreateURL(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if err == model.ErrCodeAlreadyExists {
-			respondError(w, http.StatusConflict, "Short code already exists")
+			respondError(w, http.StatusConflict, i18n.Tr(r, "errors.conflict"))
 			return
 		}
 		if err == model.ErrReservedWord {
-			respondError(w, http.StatusBadRequest, "Short code is a reserved word")
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		if err == model.ErrInvalidCustomCode {
-			respondError(w, http.StatusBadRequest, "Invalid custom code")
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
 		if errors.Is(err, model.ErrInvalidURL) {
-			respondError(w, http.StatusBadRequest, "Invalid URL")
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
-		respondError(w, http.StatusInternalServerError, "Failed to create URL")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -126,7 +235,7 @@ func (h *URLHandler) CreateURL(w http.ResponseWriter, r *http.Request) {
 // This makes core URL creation work without JavaScript (PART 16 PRE).
 func (h *URLHandler) WebCreateURL(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
 	longURL := r.FormValue("long_url")
@@ -134,7 +243,7 @@ func (h *URLHandler) WebCreateURL(w http.ResponseWriter, r *http.Request) {
 		longURL = r.FormValue("url")
 	}
 	if longURL == "" {
-		http.Error(w, "URL is required", http.StatusBadRequest)
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
 	req := &model.CreateURLRequest{
@@ -144,20 +253,82 @@ func (h *URLHandler) WebCreateURL(w http.ResponseWriter, r *http.Request) {
 	}
 	// Associate the link with the signed-in user so it shows up on their
 	// dashboard (ListByUser) and so they can edit/delete it later.
-	var url *model.URL
+	var createdURL *model.URL
 	var err error
-	if user, ok := getUserFromRequest(r); ok {
-		url, err = h.urlService.CreateURLForUser(r.Context(), user.ID, req)
+	user, authenticated := getUserFromRequest(r)
+	if !authenticated && h.cfg != nil && !h.cfg.Caslink.URL.AllowAnonymousCreation {
+		http.Redirect(w, r, "/server/auth/login", http.StatusSeeOther)
+		return
+	}
+	if authenticated {
+		createdURL, err = h.urlService.CreateURLForUser(r.Context(), user.ID, req)
 	} else {
-		url, err = h.urlService.CreateURL(r.Context(), req)
+		createdURL, err = h.urlService.CreateURL(r.Context(), req)
 	}
 	if err != nil {
 		// Redirect back to root with an error query param.
 		http.Redirect(w, r, "/?error="+http.StatusText(http.StatusBadRequest), http.StatusSeeOther)
 		return
 	}
-	// PRG: redirect to the dashboard with the new code highlighted.
-	http.Redirect(w, r, "/users/dashboard?created="+url.ShortCode, http.StatusSeeOther)
+	if authenticated {
+		http.Redirect(w, r, "/users/dashboard?created="+createdURL.ShortCode, http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/?created="+url.QueryEscape(createdURL.ShortCode), http.StatusSeeOther)
+}
+
+// WebCreateOrgURL creates an organization-owned link from the no-JavaScript
+// organization dashboard form and returns to that dashboard using PRG.
+func (h *URLHandler) WebCreateOrgURL(w http.ResponseWriter, r *http.Request) {
+	user, ok := getUserFromRequest(r)
+	if !ok || user == nil {
+		http.Redirect(w, r, "/server/auth/login", http.StatusSeeOther)
+		return
+	}
+	slug := chi.URLParam(r, "slug")
+	dashboard := "/orgs/" + url.PathEscape(slug) + "/"
+	org, err := h.orgService.GetOrganizationBySlug(r.Context(), slug)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	member, _, err := h.orgService.IsMember(r.Context(), org.ID, user.ID)
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	if !member {
+		http.NotFound(w, r)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, dashboard+"?error=invalid_form", http.StatusSeeOther)
+		return
+	}
+	longURL := strings.TrimSpace(r.FormValue("long_url"))
+	if longURL == "" {
+		longURL = strings.TrimSpace(r.FormValue("url"))
+	}
+	if longURL == "" {
+		http.Redirect(w, r, dashboard+"?error=missing_url", http.StatusSeeOther)
+		return
+	}
+	req := &model.CreateURLRequest{
+		LongURL: longURL, CustomCode: strings.TrimSpace(r.FormValue("custom_code")),
+		Password: r.FormValue("password"), Visibility: r.FormValue("visibility"),
+		Tags: splitFormList(r.FormValue("tags")), UTMSource: r.FormValue("utm_source"),
+		UTMMedium: r.FormValue("utm_medium"), UTMCampaign: r.FormValue("utm_campaign"),
+		UTMTerm: r.FormValue("utm_term"), UTMContent: r.FormValue("utm_content"),
+		GeoMode: r.FormValue("geo_mode"), GeoCountries: splitFormList(r.FormValue("geo_countries")),
+		MobileURL: r.FormValue("mobile_url"), DesktopURL: r.FormValue("desktop_url"),
+		TabletURL: r.FormValue("tablet_url"),
+	}
+	created, err := h.urlService.CreateURLForOrg(r.Context(), org.ID, req)
+	if err != nil {
+		http.Redirect(w, r, dashboard+"?error=create_failed", http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, dashboard+"?created="+url.QueryEscape(created.ShortCode), http.StatusSeeOther)
 }
 
 // urlListResponse is the paginated envelope for GET /api/v1/urls.
@@ -175,8 +346,8 @@ type urlListResponse struct {
 // admins list all links via the admin config API instead.
 func (h *URLHandler) ListURLs(w http.ResponseWriter, r *http.Request) {
 	rec, ok := getBearerFromRequest(r)
-	if !ok || !(strings.EqualFold(rec.OwnerType, "user") || strings.EqualFold(rec.OwnerType, "org")) {
-		respondError(w, http.StatusUnauthorized, "Bearer user or org token required")
+	if !ok || (!strings.EqualFold(rec.OwnerType, "user") && !strings.EqualFold(rec.OwnerType, "org")) {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
 
@@ -209,7 +380,7 @@ func (h *URLHandler) ListURLs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "Failed to list URLs")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -225,25 +396,29 @@ func (h *URLHandler) ListURLs(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) GetURL(w http.ResponseWriter, r *http.Request) {
 	code := chi.URLParam(r, "code")
 	if code == "" {
-		respondError(w, http.StatusBadRequest, "Short code required")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 
 	url, err := h.urlService.GetURLByCode(r.Context(), code)
 	if err != nil {
 		if err == model.ErrURLNotFound {
-			respondError(w, http.StatusNotFound, "URL not found")
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 			return
 		}
 		if err == model.ErrURLExpired {
-			respondError(w, http.StatusGone, "URL has expired")
+			respondError(w, http.StatusGone, i18n.Tr(r, "errors.not_found"))
 			return
 		}
-		respondError(w, http.StatusInternalServerError, "Failed to get URL")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+		return
+	}
+	if !h.urlService.GeoIPContentAllowed(realClientIP(r), "url:"+strconv.FormatInt(url.ID, 10), geoip.IsTorRequest(r.Context())) {
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	if !h.canViewURL(r, url) {
-		respondError(w, http.StatusNotFound, "URL not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
@@ -269,7 +444,7 @@ func (h *URLHandler) canViewURL(r *http.Request, url *model.URL) bool {
 func (h *URLHandler) RedirectURL(w http.ResponseWriter, r *http.Request) {
 	code := chi.URLParam(r, "code")
 	if code == "" {
-		http.NotFound(w, r)
+		h.renderNotFound(w, r)
 		return
 	}
 
@@ -285,10 +460,15 @@ func (h *URLHandler) RedirectURL(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if err == model.ErrURLNotFound || err == model.ErrURLExpired {
-			http.NotFound(w, r)
+			h.renderNotFound(w, r)
 			return
 		}
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	ipAddress := realClientIP(r)
+	if !h.urlService.GeoIPContentAllowed(ipAddress, "url:"+strconv.FormatInt(url.ID, 10), geoip.IsTorRequest(r.Context())) {
+		h.renderNotFound(w, r)
 		return
 	}
 
@@ -302,7 +482,6 @@ func (h *URLHandler) RedirectURL(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ipAddress := realClientIP(r)
 	userAgent := r.UserAgent()
 	referrer := r.Referer()
 
@@ -312,7 +491,7 @@ func (h *URLHandler) RedirectURL(w http.ResponseWriter, r *http.Request) {
 	if url.GeoMode != "" && url.GeoMode != "none" {
 		country := h.urlService.LookupCountry(ipAddress)
 		if !service.GeoAllowed(url, country) {
-			http.NotFound(w, r)
+			h.renderNotFound(w, r)
 			return
 		}
 	}
@@ -342,6 +521,24 @@ func (h *URLHandler) RedirectURL(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, dest, http.StatusFound)
 }
 
+func (h *URLHandler) renderNotFound(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		respondError(w, http.StatusNotFound, i18n.T(i18n.LangFromContext(r.Context()), "errors.not_found"))
+		return
+	}
+	title := i18n.T(i18n.LangFromContext(r.Context()), "errors.not_found")
+	if h.renderer == nil {
+		http.Error(w, title, http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
+	data := newPageData(h.cfg, r, title, nil)
+	data.OnionLocation = ""
+	h.renderer.Render(w, "template/page/error.tmpl", themedErrorData{
+		Data: data, Code: http.StatusNotFound, Title: title, Message: title,
+	})
+}
+
 // unlockURLOrPrompt gates a password-protected redirect. It returns true only
 // when the caller supplied the correct password (via a POSTed form field or a
 // ?password= query param). Otherwise it responds — a JSON 401 for API clients,
@@ -365,7 +562,7 @@ func (h *URLHandler) unlockURLOrPrompt(w http.ResponseWriter, r *http.Request, u
 	}
 
 	if r.Header.Get("Accept") == "application/json" {
-		respondError(w, http.StatusUnauthorized, "This link is password protected")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return false
 	}
 
@@ -380,7 +577,7 @@ func (h *URLHandler) unlockURLOrPrompt(w http.ResponseWriter, r *http.Request, u
 	if submitted {
 		data.Error = "Incorrect password. Please try again."
 	}
-	h.renderer.Render(w, "template/page/link/password.html", data)
+	h.renderer.Render(w, "template/page/link/password.tmpl", data)
 	return false
 }
 
@@ -394,7 +591,7 @@ func (h *URLHandler) unlockURLOrPrompt(w http.ResponseWriter, r *http.Request, u
 func (h *URLHandler) checkURLOwnership(w http.ResponseWriter, r *http.Request, code string) bool {
 	rec, ok := getBearerFromRequest(r)
 	if !ok {
-		respondError(w, http.StatusUnauthorized, "Bearer token required")
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return false
 	}
 	if strings.EqualFold(rec.OwnerType, "admin") {
@@ -404,21 +601,21 @@ func (h *URLHandler) checkURLOwnership(w http.ResponseWriter, r *http.Request, c
 	existing, err := h.urlService.GetURLByCodeAny(r.Context(), code)
 	if err != nil {
 		if err == model.ErrURLNotFound {
-			respondError(w, http.StatusNotFound, "URL not found")
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 			return false
 		}
-		respondError(w, http.StatusInternalServerError, "Failed to load URL")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return false
 	}
 	if strings.EqualFold(rec.OwnerType, "org") {
 		if existing.OrgID == nil || *existing.OrgID != rec.OwnerID {
-			respondError(w, http.StatusNotFound, "URL not found")
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 			return false
 		}
 		return true
 	}
 	if existing.UserID == nil || *existing.UserID != rec.OwnerID {
-		respondError(w, http.StatusNotFound, "URL not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return false
 	}
 	return true
@@ -431,7 +628,7 @@ func (h *URLHandler) checkURLOwnership(w http.ResponseWriter, r *http.Request, c
 func (h *URLHandler) UpdateURL(w http.ResponseWriter, r *http.Request) {
 	code := chi.URLParam(r, "code")
 	if code == "" {
-		respondError(w, http.StatusBadRequest, "Short code required")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 	if !h.checkURLOwnership(w, r, code) {
@@ -440,17 +637,17 @@ func (h *URLHandler) UpdateURL(w http.ResponseWriter, r *http.Request) {
 
 	var req model.UpdateURLRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondError(w, http.StatusBadRequest, "Invalid request body")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 
 	url, err := h.urlService.UpdateURL(r.Context(), code, &req)
 	if err != nil {
 		if err == model.ErrURLNotFound {
-			respondError(w, http.StatusNotFound, "URL not found")
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 			return
 		}
-		respondError(w, http.StatusBadRequest, "Failed to update URL")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 
@@ -463,7 +660,7 @@ func (h *URLHandler) UpdateURL(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) DeleteURL(w http.ResponseWriter, r *http.Request) {
 	code := chi.URLParam(r, "code")
 	if code == "" {
-		respondError(w, http.StatusBadRequest, "Short code required")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 	if !h.checkURLOwnership(w, r, code) {
@@ -472,10 +669,10 @@ func (h *URLHandler) DeleteURL(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.urlService.DeleteURL(r.Context(), code); err != nil {
 		if err == model.ErrURLNotFound {
-			respondError(w, http.StatusNotFound, "URL not found")
+			respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 			return
 		}
-		respondError(w, http.StatusInternalServerError, "Failed to delete URL")
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
 
@@ -486,23 +683,23 @@ func (h *URLHandler) DeleteURL(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) Stats(w http.ResponseWriter, r *http.Request) {
 	code := chi.URLParam(r, "code")
 	if code == "" {
-		respondError(w, http.StatusBadRequest, "Short code required")
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
 
 	url, err := h.urlService.GetURLByCodeAny(r.Context(), code)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "URL not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 	if !h.canViewURL(r, url) {
-		respondError(w, http.StatusNotFound, "URL not found")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
 	stats, err := h.analyticsService.GetURLStats(r.Context(), code)
 	if err != nil {
-		respondError(w, http.StatusNotFound, "URL not found or no stats available")
+		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
 
@@ -548,7 +745,7 @@ func (h *URLHandler) WebURLManage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "Invalid form data", http.StatusBadRequest)
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 			return
 		}
 		switch r.PostFormValue("action") {
@@ -633,6 +830,44 @@ func (h *URLHandler) WebURLManage(w http.ResponseWriter, r *http.Request) {
 	h.renderURLManage(w, r, user, code, nil)
 }
 
+// WebFederationPublish is the cookie-authenticated, progressive-enhancement
+// control for explicit link publication.
+func (h *URLHandler) WebFederationPublish(w http.ResponseWriter, r *http.Request) {
+	user, ok := getUserFromRequest(r)
+	if !ok {
+		http.Redirect(w, r, "/server/auth/login", http.StatusFound)
+		return
+	}
+	code := chi.URLParam(r, "code")
+	u, ok := h.ownedURLForUser(w, r, code, user.ID)
+	if !ok {
+		return
+	}
+	lang := i18n.LangFromContext(r.Context())
+	if h.federationService == nil {
+		http.Error(w, i18n.T(lang, "federation.error_unavailable"), http.StatusServiceUnavailable)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+		return
+	}
+	var err error
+	if r.PostFormValue("action") == "publish" {
+		err = h.federationService.PublishURL(r.Context(), u.ID, user.ID)
+	} else if r.PostFormValue("action") == "unpublish" {
+		err = h.federationService.UnpublishURL(r.Context(), u.ID, user.ID)
+	} else {
+		http.Error(w, i18n.T(lang, "federation.error_action"), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		h.renderURLManage(w, r, user, code, &tmpl.Flash{Type: "danger", Message: i18n.T(lang, "federation.flash_publish_error")})
+		return
+	}
+	h.renderURLManage(w, r, user, code, &tmpl.Flash{Type: "success", Message: i18n.T(lang, "federation.flash_publish_success")})
+}
+
 // renderURLManage loads the URL (with an ownership check), its stats, and
 // renders the manage page. Writes 404 itself when the link does not exist
 // or is not owned by user.
@@ -643,18 +878,24 @@ func (h *URLHandler) renderURLManage(w http.ResponseWriter, r *http.Request, use
 	}
 	stats, _ := h.analyticsService.GetURLStats(r.Context(), code)
 
-	base := newPageData(h.cfg, r, "Manage "+code, user)
+	base := notificationPageData(h.cfg, r, "Manage "+code, user, h.notificationService)
 	base.Flash = flash
 	data := struct {
 		tmpl.Data
-		URL   *model.URL
-		Stats *service.URLStats
+		APIBase             string
+		URL                 *model.URL
+		Stats               *service.URLStats
+		FederationEnabled   bool
+		FederationPublished bool
 	}{
-		Data:  base,
-		URL:   url,
-		Stats: stats,
+		Data:                base,
+		APIBase:             h.cfg.Server.APIBasePath(),
+		URL:                 url,
+		Stats:               stats,
+		FederationEnabled:   h.federationService != nil && h.federationService.Enabled(),
+		FederationPublished: h.federationService != nil && h.federationService.IsPublished(r.Context(), url.ID),
 	}
-	h.renderer.Render(w, "template/page/url_manage.html", data)
+	h.renderer.Render(w, "template/page/url_manage.tmpl", data)
 }
 
 // respondJSON and respondError are defined in helpers.go and shared across

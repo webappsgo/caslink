@@ -1,15 +1,162 @@
 package store
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/webappsgo/caslink/src/config"
 )
 
+func TestParseSQLiteConnectionPaths(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.db")
+	for _, input := range []string{path, "file://" + path, "sqlite://" + path} {
+		t.Run(input, func(t *testing.T) {
+			parsed, err := parseDatabaseURL(input)
+			if err != nil {
+				t.Fatalf("parse SQLite path: %v", err)
+			}
+			if parsed.driver != "sqlite" || parsed.host != path {
+				t.Fatalf("parsed connection = %+v, want sqlite path %q", parsed, path)
+			}
+		})
+	}
+}
+
+func TestParseNativeDatabaseConnectionStrings(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  databaseURL
+	}{
+		{name: "PostgreSQL", input: "host=db.example port=5434 dbname=app user=svc password='p@ss word' sslmode=verify-full", want: databaseURL{driver: "postgres", host: "db.example", port: 5434, name: "app", username: "svc", password: "p@ss word", sslMode: "verify-full"}},
+		{name: "SQL Server", input: "Server=db.example,1444;Database=app;User Id=svc;Password={p;ss};Encrypt=True;TrustServerCertificate=False", want: databaseURL{driver: "mssql", host: "db.example", port: 1444, name: "app", username: "svc", password: "p;ss", sslMode: "verify-full"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parseDatabaseURL(test.input)
+			if err != nil {
+				t.Fatalf("parse native connection: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("parsed connection = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestSQLServerDatabaseRolesUseCanonicalPrefixes(t *testing.T) {
+	for _, test := range []struct {
+		role   string
+		prefix string
+	}{{role: "server", prefix: "srv_"}, {role: "users", prefix: "usr_"}} {
+		t.Run(test.role, func(t *testing.T) {
+			db, err := openDBRole("sqlserver", "127.0.0.1", 1433, "caslink", "user", "password", "", "", test.role)
+			if err != nil {
+				t.Fatalf("open SQL Server role: %v", err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			driver, ok := db.Driver().(rebindingDriver)
+			if !ok || driver.prefix != test.prefix {
+				t.Fatalf("SQL Server %s driver prefix = %q, want %q", test.role, driver.prefix, test.prefix)
+			}
+		})
+	}
+}
+
+func TestParseLibSQLURLs(t *testing.T) {
+	for _, input := range []string{"libsql://db.example.test", "https://db.example.test", "http://127.0.0.1:8080", "http://10.1.2.3:8080"} {
+		t.Run(input, func(t *testing.T) {
+			parsed, err := parseDatabaseURL(input)
+			if err != nil {
+				t.Fatalf("parse libSQL URL: %v", err)
+			}
+			if parsed.driver != "libsql" || parsed.host != input {
+				t.Fatalf("parsed URL = %+v, want libsql URL %q", parsed, input)
+			}
+		})
+	}
+	for _, input := range []string{"http://203.0.113.1:8080", "https://db.example.test?tls=true", "libsql://db.example.test#fragment"} {
+		t.Run("reject_"+input, func(t *testing.T) {
+			if _, err := parseDatabaseURL(input); err == nil {
+				t.Fatalf("accepted invalid libSQL URL %q", input)
+			}
+		})
+	}
+}
+
+func TestOpenStoreWithSQLiteConnectionPath(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "custom.db")
+	store, err := OpenStoreWithRuntimeConfig(config.DatabaseConfig{URL: path}, config.CacheConfig{Type: "memory"}, "", directory)
+	if err != nil {
+		t.Fatalf("open store from SQLite file URL: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("SQLite connection file was not created: %v", err)
+	}
+}
+
+func TestParseUnixCacheURL(t *testing.T) {
+	options, err := parseUnixCacheURL("unix://cache-user:cache-pass@/run/valkey/valkey.sock?db=4")
+	if err != nil {
+		t.Fatalf("parse Unix cache URL: %v", err)
+	}
+	if options.Network != "unix" || options.Addr != "/run/valkey/valkey.sock" || options.Username != "cache-user" || options.Password != "cache-pass" || options.DB != 4 {
+		t.Fatalf("Unix cache options = %+v", options)
+	}
+}
+
+func TestCacheHostUnixSocketUsesSeparateSettings(t *testing.T) {
+	options, err := cacheHostOptions(config.CacheConfig{
+		Host: "unix:///run/valkey/valkey.sock", Port: 6399, Username: "cache-user",
+		Password: "cache-password", DB: 4, TLS: true,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("build Unix cache host options: %v", err)
+	}
+	if options.Network != "unix" || options.Addr != "/run/valkey/valkey.sock" || options.Username != "cache-user" || options.Password != "cache-password" || options.DB != 4 {
+		t.Fatalf("Unix cache host options = %+v", options)
+	}
+	if options.TLSConfig != nil {
+		t.Fatal("Unix cache sockets must not use TLS")
+	}
+}
+
+func TestCacheHostUnixSocketRequiresAbsoluteSocketPath(t *testing.T) {
+	for _, host := range []string{"unix://relative.sock", "unix:///"} {
+		t.Run(host, func(t *testing.T) {
+			if _, err := cacheHostOptions(config.CacheConfig{Host: host}, t.TempDir()); err == nil {
+				t.Fatalf("cache host %q accepted an invalid Unix socket path", host)
+			}
+		})
+	}
+}
+
+func TestBuildMySQLDSNForUnixSocket(t *testing.T) {
+	dsn := buildMySQLDSN("unix:///run/mysqld/mysqld.sock", 3306, "caslink", "app", "secret")
+	cfg, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		t.Fatalf("parse MySQL Unix socket DSN: %v", err)
+	}
+	if cfg.Net != "unix" || cfg.Addr != "/run/mysqld/mysqld.sock" {
+		t.Fatalf("MySQL socket DSN = network %q address %q", cfg.Net, cfg.Addr)
+	}
+}
+
 func TestBuildPostgresDSNEscapesSpecialCharacters(t *testing.T) {
-	dsn := buildPostgresDSN("db.example.com", 5432, "caslink", "app_user", `p@ss w'ord\`, "require")
+	dsn := buildPostgresDSN("db.caslink.test", 5432, "caslink", "app_user", `p@ss w'ord\`, "require")
 
 	// The raw password must never appear unescaped, since the single quote
 	// and backslash would otherwise terminate the quoted value early.
@@ -19,7 +166,7 @@ func TestBuildPostgresDSNEscapesSpecialCharacters(t *testing.T) {
 	if !strings.Contains(dsn, `password='p@ss w\'ord\\'`) {
 		t.Fatalf("expected escaped password segment, got: %s", dsn)
 	}
-	if !strings.Contains(dsn, "host='db.example.com'") {
+	if !strings.Contains(dsn, "host='db.caslink.test'") {
 		t.Fatalf("expected quoted host, got: %s", dsn)
 	}
 	if !strings.Contains(dsn, "dbname='caslink'") {
@@ -38,7 +185,7 @@ func TestBuildPostgresDSNDefaults(t *testing.T) {
 }
 
 func TestBuildMySQLDSNEscapesSpecialCharacters(t *testing.T) {
-	dsn := buildMySQLDSN("db.example.com", 3306, "caslink", "app_user", "p@ss:w/ord")
+	dsn := buildMySQLDSN("db.caslink.test", 3306, "caslink", "app_user", "p@ss:w/ord")
 
 	cfg, err := mysqldriver.ParseDSN(dsn)
 	if err != nil {
@@ -63,7 +210,7 @@ func TestBuildMySQLDSNDefaultPort(t *testing.T) {
 }
 
 func TestBuildSQLServerDSNEscapesSpecialCharacters(t *testing.T) {
-	dsn := buildSQLServerDSN("db.example.com", 1433, "caslink", "app_user", "p@ss w:ord/x")
+	dsn := buildSQLServerDSN("db.caslink.test", 1433, "caslink", "app_user", "p@ss w:ord/x")
 
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -88,5 +235,49 @@ func TestBuildSQLServerDSNDefaultPort(t *testing.T) {
 	dsn := buildSQLServerDSN("localhost", 0, "caslink", "app", "secret")
 	if !strings.Contains(dsn, "localhost:1433") {
 		t.Fatalf("expected default port 1433, got: %s", dsn)
+	}
+}
+
+func TestCacheTLSVerifiesCertificatesWhenCustomCAIsConfigured(t *testing.T) {
+	configDir := t.TempDir()
+	sslDir := filepath.Join(configDir, "ssl")
+	if err := os.MkdirAll(sslDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &certificate, &certificate, publicKey, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(filepath.Join(sslDir, "cache-ca.pem"), ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	settings, err := cacheTLS(config.CacheConfig{TLS: true, TLSSkipVerify: true, TLSCA: "cache-ca.pem"}, configDir)
+	if err != nil {
+		t.Fatalf("cacheTLS() with a configured CA: %v", err)
+	}
+	if settings.InsecureSkipVerify || settings.RootCAs == nil {
+		t.Fatalf("cache TLS settings = %+v, want certificate verification with the custom CA", settings)
+	}
+
+	settings, err = cacheTLS(config.CacheConfig{TLS: true, TLSSkipVerify: true}, configDir)
+	if err != nil {
+		t.Fatalf("cacheTLS() without a configured CA: %v", err)
+	}
+	if !settings.InsecureSkipVerify {
+		t.Fatal("cache TLS without a custom CA did not preserve the configured skip-verify mode")
 	}
 }

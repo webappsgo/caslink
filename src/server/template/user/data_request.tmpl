@@ -1,0 +1,14 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/data/export"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "users.data_requests.status_page"}}</h1></header>
+  <section class="section-card" aria-labelledby="data-request-status">
+    <h2 id="data-request-status">{{if eq .Request.Kind "export"}}{{t .Lang "users.data_requests.export"}}{{else}}{{t .Lang "users.data_requests.deletion"}}{{end}}</h2>
+    <dl class="info-list">
+      <dt class="info-label">{{t .Lang "users.data_requests.request_id"}}</dt><dd class="info-value"><code>{{.Request.ID}}</code></dd>
+      <dt class="info-label">{{t .Lang "admin.compliance_dashboard.request_status"}}</dt><dd class="info-value">{{.StatusLabel}}</dd>
+      <dt class="info-label">{{t .Lang "common.created"}}</dt><dd class="info-value">{{timestamp .Lang .Timezone .DateFormat .TimeFormat .Request.CreatedAt}}</dd>
+    </dl>
+  </section>
+</div>
+{{end}}

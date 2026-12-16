@@ -1,51 +1,21 @@
-# Docker ignore file for caslink
-# See AI.md PART 27 for Docker rules
-
-# Build outputs
-binaries/
-releases/
-
-# Runtime volumes (never commit)
-volumes/
-
-# AI tool config (regenerated)
-.claude/
-.cursor/
-.aider/
-.ai/
-.windsurf/
-
-# Development files
+# Git
 .git/
 .gitignore
 .gitattributes
-.editorconfig
 
-# Documentation (not needed in image)
-docs/
-*.md
-!README.md
-
-# Test scripts
-tests/
-
-# CI/CD
+# CI/CD workflows (not needed in container)
 .github/
 .gitea/
 .forgejo/
+.gitlab-ci.yml
 Jenkinsfile
 
-# OS files
-.DS_Store
-.DS_Store?
-._*
-.Spotlight-V100
-.TemporaryItems
-.Trashes
-ehthumbs.db
-Thumbs.db
-*~
+# Runtime volume data (NEVER include in image)
+volumes/
 
-# Go build artifacts
-*.test
-*.prof
+# Build output (container builds from source)
+binaries/
+releases/
+
+# Tests (not needed in production image)
+tests/

@@ -1,264 +1,741 @@
 package handler
 
 import (
-	"fmt"
+	"encoding/json"
+	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
+	"github.com/webappsgo/caslink/src/server/tmpl"
 )
 
 // TwoFactorHandler handles 2FA verification during login per PART 23
 type TwoFactorHandler struct {
-	authService *service.AuthService
-	totpService *service.TOTPService
+	authService     *service.AuthService
+	totpService     *service.TOTPService
+	tokenService    *service.TokenService
+	config          *config.ServerConfig
+	webauthnService *service.WebAuthnService
+	renderer        *tmpl.Renderer
+	notifications   *service.NotificationService
+	emailService    *service.EmailService
+	loginLocation   func(string) string
+	adminHandler    *AdminHandler
+}
+
+func (h *TwoFactorHandler) SetAdminHandler(adminHandler *AdminHandler) {
+	h.adminHandler = adminHandler
+}
+
+func (h *TwoFactorHandler) SetNotificationService(notifications *service.NotificationService) {
+	h.notifications = notifications
+}
+
+func (h *TwoFactorHandler) SetEmailService(email *service.EmailService) {
+	h.emailService = email
+}
+
+func (h *TwoFactorHandler) SetLoginLocationLookup(lookup func(string) string) {
+	h.loginLocation = lookup
 }
 
 // NewTwoFactorHandler creates a new 2FA handler
-func NewTwoFactorHandler(authService *service.AuthService, totpService *service.TOTPService) *TwoFactorHandler {
-	return &TwoFactorHandler{
+func NewTwoFactorHandler(authService *service.AuthService, totpService *service.TOTPService, extras ...any) *TwoFactorHandler {
+	h := &TwoFactorHandler{
 		authService: authService,
 		totpService: totpService,
 	}
+	for _, extra := range extras {
+		switch value := extra.(type) {
+		case *service.TokenService:
+			h.tokenService = value
+		case *config.ServerConfig:
+			h.config = value
+		case *service.WebAuthnService:
+			h.webauthnService = value
+		case *tmpl.Renderer:
+			h.renderer = value
+		}
+	}
+	return h
 }
 
 // VerifyPage renders the 2FA verification page per PART 23 line 20217-20229
 func (h *TwoFactorHandler) VerifyPage(w http.ResponseWriter, r *http.Request) {
-	// Check if user has pending 2FA session
-	cookie, err := r.Cookie("2fa_pending")
+	cookie, err := r.Cookie("partial_session")
 	if err != nil || cookie.Value == "" {
-		http.Error(w, "No pending 2FA session. Please log in first.", http.StatusUnauthorized)
+		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		return
+	}
+	if _, _, _, err := h.authService.LookupPartialSession(r.Context(), cookie.Value); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprint(w, `
-		<h1>Two-Factor Authentication</h1>
-		<p>Enter the 6-digit code from your authenticator app:</p>
-		<form method="POST" action="/server/auth/2fa">
-			<div>
-				<input type="text" name="code" maxlength="6" pattern="[0-9]{6}" required autofocus />
-			</div>
-			<button type="submit">Verify</button>
-		</form>
-		<hr>
-		<p>Lost access to your authenticator?</p>
-		<a href="/server/auth/2fa/recovery">Use Recovery Key</a>
-	`)
+	if h.renderer == nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	data := struct {
+		tmpl.Data
+		PasskeysEnabled bool
+		PartialToken    string
+	}{
+		Data:            newPageData(h.config, r, "Two-Factor Authentication", nil),
+		PasskeysEnabled: h.webauthnService != nil,
+		PartialToken:    cookie.Value,
+	}
+	h.renderer.Render(w, "template/auth/two_factor.tmpl", data)
 }
 
 // Verify handles 2FA code verification per PART 23 line 20217-20229
 func (h *TwoFactorHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, i18n.Tr(r, "errors.method_not_allowed"), http.StatusMethodNotAllowed)
 		return
 	}
 
 	ctx := r.Context()
 
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
-		return
+	var code, partialToken string
+	isAPI := strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json")
+	if isAPI {
+		var request struct {
+			Code         string `json:"code"`
+			PartialToken string `json:"partial_token"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&request); err != nil {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+			return
+		}
+		code, partialToken = request.Code, request.PartialToken
+	} else {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+			return
+		}
+		code = r.FormValue("code")
+		partialToken = r.FormValue("partial_token")
 	}
-
-	code := strings.TrimSpace(r.FormValue("code"))
+	code = strings.TrimSpace(code)
 	if code == "" || len(code) != 6 {
-		http.Error(w, "Invalid code format. Must be 6 digits.", http.StatusBadRequest)
+		if isAPI {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+		}
 		return
 	}
-
-	// Get pending 2FA session from cookie
-	cookie, err := r.Cookie("2fa_pending")
-	if err != nil || cookie.Value == "" {
-		http.Error(w, "No pending 2FA session. Please log in again.", http.StatusUnauthorized)
+	if partialToken == "" {
+		if isAPI {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		}
 		return
 	}
-
-	// Validate temporary session and get user
-	user, err := h.authService.ValidateUserSession(ctx, cookie.Value)
+	accountType, accountID, _, err := h.authService.LookupPartialSession(ctx, partialToken)
 	if err != nil {
-		http.Error(w, "Invalid or expired 2FA session. Please log in again.", http.StatusUnauthorized)
+		if isAPI {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		}
 		return
 	}
-
-	// Get TOTP secret
-	secret, err := h.totpService.GetTOTPSecret(user.ID)
+	sessionAuthMethod, err := h.authService.PartialSessionAuthMethod(ctx, partialToken)
 	if err != nil {
-		http.Error(w, "Failed to verify 2FA code", http.StatusInternalServerError)
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-
-	// Verify TOTP code
+	if h.rejectLockedAccount(w, r, accountType, accountID, isAPI) {
+		return
+	}
+	secret, err := h.totpService.GetTOTPSecretFor(accountType, accountID)
+	if err != nil {
+		h.failFactor(w, r, accountType, accountID, isAPI, "invalid_2fa_code")
+		return
+	}
 	if !h.totpService.VerifyTOTPCode(secret, code) {
-		http.Error(w, "Invalid verification code. Please try again.", http.StatusUnauthorized)
+		h.failFactor(w, r, accountType, accountID, isAPI, "invalid_2fa_code")
 		return
 	}
-
-	// Code is valid! Revoke the temp session and create a full session.
-	// cookie.Value is a user_sessions row (created via CreateUserSession),
-	// not an admin_sessions row, so RevokeSession (not DeleteSession, which
-	// only targets admin_sessions) is required to actually invalidate it.
-	_ = h.authService.RevokeSession(ctx, cookie.Value)
-
-	// Create full session (7 days default)
-	sessionID, err := h.authService.CreateUserSession(ctx, user.ID, false)
+	oidcProvider, oidcSID, oidcSub, oidcIDToken, err := h.authService.OIDCPartialSessionIdentity(ctx, partialToken)
 	if err != nil {
-		http.Error(w, "2FA verification succeeded but session creation failed", http.StatusInternalServerError)
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-
-	// Clear 2FA pending cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "2fa_pending",
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-	})
-
-	// Set full session cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "user_session",
-		Value:    sessionID,
-		Path:     "/",
-		MaxAge:   7 * 24 * 60 * 60, // 7 days
-		HttpOnly: true,
-		Secure:   r.TLS != nil,
-		SameSite: http.SameSiteLaxMode,
-	})
-
-	// Redirect to user dashboard
-	http.Redirect(w, r, "/users/profile", http.StatusSeeOther)
+	if _, _, err := h.authService.ConsumePartialSession(ctx, partialToken); err != nil {
+		if isAPI {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		}
+		return
+	}
+	h.completeLogin(w, r, accountType, accountID, isAPI, -1, "totp", sessionAuthMethod, oidcProvider, oidcSID, oidcSub, oidcIDToken)
 }
 
-// RecoveryPage renders the recovery key entry page per PART 23 line 20233-20243
-func (h *TwoFactorHandler) RecoveryPage(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprint(w, `
-		<h1>Use Recovery Key</h1>
-		<p>Enter one of your recovery keys:</p>
-		<form method="POST" action="/server/auth/2fa/recovery">
-			<div>
-				<input type="text" name="recovery_key" placeholder="a1b2c3d4-e5f6" required autofocus />
-			</div>
-			<p><strong>⚠️ This key will be invalidated after use.</strong></p>
-			<button type="submit">Submit</button>
-		</form>
-		<p><a href="/server/auth/2fa">Back to 2FA</a></p>
-	`)
+// PasskeyChallenge starts a WebAuthn assertion for primary login or binds it
+// to the account recorded in the short-lived partial session.
+func (h *TwoFactorHandler) PasskeyChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "errors.method_not_allowed"))
+		return
+	}
+	if h.webauthnService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
+		return
+	}
+	var request struct {
+		PartialToken string `json:"partial_token"`
+		Identifier   string `json:"identifier"`
+	}
+	if strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&request); err != nil {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+			return
+		}
+	}
+	apiBase := ""
+	if h.config != nil {
+		apiBase = strings.TrimRight(h.config.Server.APIBasePath(), "/") + "/"
+	}
+	apiFlow := strings.HasPrefix(r.URL.Path, apiBase) && apiBase != ""
+	partialToken := request.PartialToken
+	if !apiFlow {
+		if cookie, err := r.Cookie("partial_session"); err == nil {
+			partialToken = cookie.Value
+		}
+	}
+	issuedPartial := false
+	passkeyLoginError := i18n.T(i18n.LangFromContext(r.Context()), "pages.passkey_sign_in_failed")
+	if partialToken == "" && strings.TrimSpace(request.Identifier) != "" {
+		blocked, err := h.authService.IPBlocked(r.Context(), realClientIP(r))
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		if blocked {
+			respondError(w, http.StatusTooManyRequests, passkeyLoginError)
+			return
+		}
+		accountType, accountID, _, err := h.authService.ResolvePasskeyLoginAccount(r.Context(), request.Identifier)
+		if err != nil {
+			respondError(w, http.StatusUnauthorized, passkeyLoginError)
+			return
+		}
+		lockout, err := h.authService.AuthenticationLockoutForIP(r.Context(), accountType, accountID, realClientIP(r))
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		if lockout.Locked {
+			respondError(w, http.StatusUnauthorized, passkeyLoginError)
+			return
+		}
+		hasPasskey, err := h.authService.HasPasskeyCredentials(r.Context(), accountType, accountID)
+		if err != nil || !hasPasskey {
+			respondError(w, http.StatusUnauthorized, passkeyLoginError)
+			return
+		}
+		partialToken, err = h.authService.IssuePartialSession(r.Context(), accountType, accountID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		issuedPartial = true
+	}
+	accountType, accountID, _, err := h.authService.LookupPartialSession(r.Context(), partialToken)
+	if err != nil {
+		if issuedPartial {
+			_, _, _ = h.authService.ConsumePartialSession(r.Context(), partialToken)
+		}
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	if !issuedPartial && h.rejectLockedAccount(w, r, accountType, accountID, true) {
+		return
+	}
+	accountKey, username, err := h.passkeyAccount(r, accountType, accountID)
+	if err != nil {
+		if issuedPartial {
+			_, _, _ = h.authService.ConsumePartialSession(r.Context(), partialToken)
+		}
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	options, sessionData, err := h.webauthnService.BeginLogin(accountKey, username)
+	if err != nil {
+		if issuedPartial {
+			_, _, _ = h.authService.ConsumePartialSession(r.Context(), partialToken)
+		}
+		h.failFactor(w, r, accountType, accountID, true, "invalid_passkey_assertion")
+		return
+	}
+	challengeID, err := h.webauthnService.StoreSession(accountKey, sessionData)
+	if err != nil {
+		if issuedPartial {
+			_, _, _ = h.authService.ConsumePartialSession(r.Context(), partialToken)
+		}
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+		return
+	}
+	if apiFlow {
+		response := map[string]any{"options": options, "challenge_id": challengeID}
+		if issuedPartial {
+			response["partial_token"] = partialToken
+		}
+		respondJSON(w, http.StatusOK, response)
+		return
+	}
+	if issuedPartial {
+		http.SetCookie(w, &http.Cookie{Name: "partial_session", Value: partialToken, Path: "/", MaxAge: 300, HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteLaxMode})
+	}
+	configuredBase := ""
+	if h.config != nil {
+		configuredBase = h.config.Server.BaseURL
+	}
+	challengePath := config.PathWithBaseURL(r, configuredBase, "/server/auth/passkey")
+	http.SetCookie(w, &http.Cookie{Name: "wa_partial_login", Value: challengeID, Path: challengePath, MaxAge: service.WebAuthnSessionCookieAge, HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteStrictMode})
+	respondJSON(w, http.StatusOK, map[string]any{"options": options})
 }
 
-// Recovery handles recovery key verification per PART 23 line 20244-20259
+// PasskeyVerify validates the assertion, consumes both one-use flow values,
+// and promotes the account to its normal browser session or API bearer token.
+func (h *TwoFactorHandler) PasskeyVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "errors.method_not_allowed"))
+		return
+	}
+	if h.webauthnService == nil {
+		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
+		return
+	}
+	apiFlow := r.Header.Get("X-Partial-Token") != "" && r.Header.Get("X-Passkey-Challenge") != ""
+	partialToken, challengeID := "", ""
+	if apiFlow {
+		partialToken, challengeID = r.Header.Get("X-Partial-Token"), r.Header.Get("X-Passkey-Challenge")
+	} else {
+		if cookie, err := r.Cookie("partial_session"); err == nil {
+			partialToken = cookie.Value
+		}
+		if cookie, err := r.Cookie("wa_partial_login"); err == nil {
+			challengeID = cookie.Value
+		}
+	}
+	accountType, accountID, _, err := h.authService.LookupPartialSession(r.Context(), partialToken)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessionAuthMethod, err := h.authService.PartialSessionAuthMethod(r.Context(), partialToken)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	if h.rejectLockedAccount(w, r, accountType, accountID, true) {
+		return
+	}
+	accountKey, _, err := h.passkeyAccount(r, accountType, accountID)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessionData, storedAccount, err := h.webauthnService.LoadSession(challengeID)
+	if err != nil || sessionData == nil || storedAccount != accountKey {
+		h.failFactor(w, r, accountType, accountID, true, "invalid_passkey_assertion")
+		return
+	}
+	if err := h.webauthnService.FinishLogin(accountKey, sessionData, r); err != nil {
+		h.failFactor(w, r, accountType, accountID, true, "invalid_passkey_assertion")
+		return
+	}
+	oidcProvider, oidcSID, oidcSub, oidcIDToken, err := h.authService.OIDCPartialSessionIdentity(r.Context(), partialToken)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	if _, _, err := h.authService.ConsumePartialSession(r.Context(), partialToken); err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	if !apiFlow {
+		configuredBase := ""
+		if h.config != nil {
+			configuredBase = h.config.Server.BaseURL
+		}
+		challengePath := config.PathWithBaseURL(r, configuredBase, "/server/auth/passkey")
+		http.SetCookie(w, &http.Cookie{Name: "wa_partial_login", Value: "", Path: challengePath, MaxAge: -1, HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteStrictMode})
+	}
+	h.completeLogin(w, r, accountType, accountID, apiFlow, -1, "passkey", sessionAuthMethod, oidcProvider, oidcSID, oidcSub, oidcIDToken)
+}
+
+func (h *TwoFactorHandler) rejectLockedAccount(w http.ResponseWriter, r *http.Request, userType string, userID int64, isAPI bool) bool {
+	status, err := h.authService.AuthenticationLockoutForIP(r.Context(), userType, userID, realClientIP(r))
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+		return true
+	}
+	if status.Locked {
+		writeLockoutError(w, status, isAPI)
+		return true
+	}
+	return false
+}
+
+func (h *TwoFactorHandler) failFactor(w http.ResponseWriter, r *http.Request, userType string, userID int64, isAPI bool, reason string) {
+	status, err := h.authService.RecordAuthenticationFailure(r.Context(), userType, userID, realClientIP(r), r.UserAgent(), reason)
+	if err != nil {
+		log.Printf("[auth] unable to record authentication failure: %v", err)
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+		return
+	}
+	if h.adminHandler != nil {
+		identifier := ""
+		if userType == "admin" {
+			if admin, lookupErr := h.authService.GetAdminByID(r.Context(), userID); lookupErr == nil {
+				identifier = admin.Username
+			}
+		}
+		recordLoginFailureAudit(r, h.adminHandler.auditService, userType, identifier, reason)
+	}
+	if status.Locked {
+		writeLockoutError(w, status, isAPI)
+		return
+	}
+	if isAPI {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+	} else {
+		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+	}
+}
+
+func writeLockoutError(w http.ResponseWriter, status service.AccountLockoutStatus, isAPI bool) {
+	message := "Too many attempts. Try again later."
+	if status.Permanent {
+		message = "Too many failed attempts. Reset the password to unlock this account."
+	} else {
+		seconds := int64((status.RetryAfter + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	}
+	if isAPI {
+		respondError(w, http.StatusTooManyRequests, message)
+	} else {
+		http.Error(w, message, http.StatusTooManyRequests)
+	}
+}
+
+func (h *TwoFactorHandler) passkeyAccount(r *http.Request, accountType string, accountID int64) (string, string, error) {
+	if accountType == "admin" {
+		admin, err := h.authService.GetAdminByID(r.Context(), accountID)
+		if err != nil {
+			return "", "", err
+		}
+		return "admin:" + strconv.FormatInt(accountID, 10), admin.Username, nil
+	}
+	user, err := h.authService.GetUserByID(r.Context(), accountID)
+	if err != nil {
+		return "", "", err
+	}
+	return strconv.FormatInt(accountID, 10), user.Username, nil
+}
+
+func (h *TwoFactorHandler) completeLogin(w http.ResponseWriter, r *http.Request, accountType string, accountID int64, isAPI bool, remainingKeys int, mfaMethod, sessionAuthMethod, oidcProvider, oidcSID, oidcSub, oidcIDToken string) {
+	if !isAPI {
+		http.SetCookie(w, &http.Cookie{Name: "partial_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteLaxMode})
+	}
+	if isAPI {
+		required, err := h.authService.PasswordChangeRequired(r.Context(), accountType, accountID)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		if required {
+			if accountType == "admin" {
+				sessionID, err := h.authService.CreateSessionWithAuthMethod(r.Context(), accountID, realClientIP(r), r.UserAgent(), sessionAuthMethod)
+				if err != nil {
+					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+					return
+				}
+				if err := h.recordOIDCSessionIdentity(r, "admin", sessionID, oidcProvider, oidcSID, oidcSub, oidcIDToken); err != nil {
+					_ = h.authService.DeleteSession(r.Context(), sessionID)
+					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+					return
+				}
+				if h.adminHandler != nil {
+					recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, sessionAuthMethod, mfaMethod)
+				}
+				if !writeSignedSessionCookie(w, r, h.authService, "admin", &http.Cookie{Name: h.authService.SessionCookieName("admin"), Value: sessionID, Path: "/", MaxAge: int(h.authService.SessionMaxAge("admin").Seconds()), HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteLaxMode}) {
+					return
+				}
+			} else {
+				sessionID, _, err := h.authService.CreateUserSessionWithMetadata(r.Context(), accountID, false, realClientIP(r), r.UserAgent())
+				if err != nil {
+					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+					return
+				}
+				if err := h.recordOIDCSessionIdentity(r, "user", sessionID, oidcProvider, oidcSID, oidcSub, oidcIDToken); err != nil {
+					_ = h.authService.RevokeSession(r.Context(), sessionID)
+					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+					return
+				}
+				if h.adminHandler != nil {
+					recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, "mfa", mfaMethod)
+				}
+				if !writeSignedSessionCookie(w, r, h.authService, "user", &http.Cookie{Name: h.authService.SessionCookieName("user"), Value: sessionID, Path: "/", MaxAge: int(h.authService.SessionMaxAge("user").Seconds()), HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteLaxMode}) {
+					return
+				}
+			}
+			respondJSON(w, http.StatusOK, map[string]bool{"must_change_password": true})
+			return
+		}
+		if h.tokenService == nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		expires := time.Now().UTC().Add(24 * time.Hour)
+		token, err := h.tokenService.CreateToken(r.Context(), accountID, accountType, "login", []string{"global"}, &expires)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		if h.adminHandler != nil {
+			recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, sessionAuthMethod, mfaMethod)
+		}
+		data := map[string]any{"token": token}
+		if remainingKeys >= 0 {
+			data["remaining_keys"] = remainingKeys
+		}
+		respondJSON(w, http.StatusOK, data)
+		return
+	}
+	if accountType == "admin" {
+		sessionID, err := h.authService.CreateSessionWithAuthMethod(r.Context(), accountID, realClientIP(r), r.UserAgent(), sessionAuthMethod)
+		if err != nil {
+			http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+			return
+		}
+		if err := h.recordOIDCSessionIdentity(r, "admin", sessionID, oidcProvider, oidcSID, oidcSub, oidcIDToken); err != nil {
+			_ = h.authService.DeleteSession(r.Context(), sessionID)
+			http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+			return
+		}
+		if h.adminHandler != nil {
+			recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, sessionAuthMethod, mfaMethod)
+		}
+		secure, httpOnly, sameSite := sessionCookieSettings(r, h.config.Server.Session)
+		if !writeSignedSessionCookie(w, r, h.authService, "admin", &http.Cookie{Name: h.authService.SessionCookieName("admin"), Value: sessionID, Path: "/", MaxAge: int(h.authService.SessionMaxAge("admin").Seconds()), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite}) {
+			return
+		}
+		admin, err := h.authService.GetAdminByID(r.Context(), accountID)
+		if err != nil {
+			http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+			return
+		}
+		adminPath := "administration"
+		if h.config != nil && h.config.Server.AdminPath != "" {
+			adminPath = h.config.Server.AdminPath
+		}
+		notifyOtherAdminsLogin(r, h.notifications, admin.ID, "/server/"+adminPath+"/"+admin.Username+"/notifications")
+		destination := "/server/" + adminPath + "/" + admin.Username + "/profile/security"
+		if remainingKeys >= 0 {
+			destination += "?recovery=1"
+		}
+		configuredBase := ""
+		if h.config != nil {
+			configuredBase = h.config.Server.BaseURL
+		}
+		w.Header().Set("X-Auth-Redirect", config.PathWithBaseURL(r, configuredBase, destination))
+		http.Redirect(w, r, destination, http.StatusSeeOther)
+		return
+	}
+	sessionID, isNewLogin, err := h.authService.CreateUserSessionWithMetadata(r.Context(), accountID, false, realClientIP(r), r.UserAgent())
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	if err := h.recordOIDCSessionIdentity(r, "user", sessionID, oidcProvider, oidcSID, oidcSub, oidcIDToken); err != nil {
+		_ = h.authService.RevokeSession(r.Context(), sessionID)
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	if h.adminHandler != nil {
+		recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, sessionAuthMethod, mfaMethod)
+	}
+	if isNewLogin {
+		notifyNewUserLogin(r, h.authService, h.notifications, h.emailService, h.loginLocation, accountID, realClientIP(r), r.UserAgent())
+	}
+	secure, httpOnly, sameSite := sessionCookieSettings(r, h.config.Server.Session)
+	if !writeSignedSessionCookie(w, r, h.authService, "user", &http.Cookie{Name: h.authService.SessionCookieName("user"), Value: sessionID, Path: "/", MaxAge: int(h.authService.SessionMaxAge("user").Seconds()), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite}) {
+		return
+	}
+	destination := "/users/security"
+	if remainingKeys < 0 {
+		destination = "/users/dashboard"
+	} else {
+		destination += "?recovery=1"
+	}
+	configuredBase := ""
+	if h.config != nil {
+		configuredBase = h.config.Server.BaseURL
+	}
+	w.Header().Set("X-Auth-Redirect", config.PathWithBaseURL(r, configuredBase, destination))
+	http.Redirect(w, r, destination, http.StatusSeeOther)
+}
+
+func (h *TwoFactorHandler) recordOIDCSessionIdentity(r *http.Request, accountType, sessionID, provider, sid, sub, encryptedIDToken string) error {
+	if provider == "" {
+		return nil
+	}
+	return h.authService.SetOIDCSessionIdentity(r.Context(), accountType, sessionID, provider, sid, sub, encryptedIDToken)
+}
+
+// Recovery handles recovery key verification during the shared login flow.
 func (h *TwoFactorHandler) Recovery(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		if isJSONRequest(r) {
+			respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "errors.method_not_allowed"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.method_not_allowed"), http.StatusMethodNotAllowed)
+		}
 		return
 	}
-
-	ctx := r.Context()
-
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "Invalid form data", http.StatusBadRequest)
-		return
+	isAPI := isJSONRequest(r)
+	var recoveryKey, partialToken string
+	if isAPI {
+		var request struct {
+			RecoveryKey  string `json:"recovery_key"`
+			PartialToken string `json:"partial_token"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&request); err != nil {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+			return
+		}
+		recoveryKey, partialToken = request.RecoveryKey, request.PartialToken
+	} else {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+			return
+		}
+		recoveryKey = r.FormValue("recovery_key")
+		partialToken = r.FormValue("partial_token")
 	}
-
-	recoveryKey := strings.TrimSpace(r.FormValue("recovery_key"))
+	recoveryKey = strings.TrimSpace(recoveryKey)
 	if recoveryKey == "" {
-		http.Error(w, "Recovery key is required", http.StatusBadRequest)
+		if isAPI {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.required"), http.StatusBadRequest)
+		}
 		return
 	}
-
-	// Get pending 2FA session from cookie
-	cookie, err := r.Cookie("2fa_pending")
-	if err != nil || cookie.Value == "" {
-		http.Error(w, "No pending 2FA session. Please log in again.", http.StatusUnauthorized)
-		return
-	}
-
-	// Validate temporary session and get user
-	user, err := h.authService.ValidateUserSession(ctx, cookie.Value)
+	accountType, accountID, _, err := h.authService.LookupPartialSession(r.Context(), partialToken)
 	if err != nil {
-		http.Error(w, "Invalid or expired 2FA session. Please log in again.", http.StatusUnauthorized)
+		if isAPI {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		}
 		return
 	}
-
-	// Verify and use recovery key (single-use per PART 23 line 20029)
-	err = h.totpService.UseRecoveryKey(user.ID, recoveryKey)
+	sessionAuthMethod, err := h.authService.PartialSessionAuthMethod(r.Context(), partialToken)
 	if err != nil {
-		http.Error(w, "Invalid or already used recovery key.", http.StatusUnauthorized)
+		if isAPI {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		}
 		return
 	}
-
-	// Get remaining key count
-	remainingKeys, _ := h.totpService.GetRemainingRecoveryKeyCount(user.ID)
-
-	// Recovery key accepted! Show options per PART 23 line 20247-20259
-	h.renderRecoveryOptionsPageWithKeys(w, r, user, remainingKeys)
+	if h.rejectLockedAccount(w, r, accountType, accountID, isAPI) {
+		return
+	}
+	if err := h.totpService.UseRecoveryKeyFor(accountType, accountID, recoveryKey); err != nil {
+		h.failFactor(w, r, accountType, accountID, isAPI, "invalid_recovery_key")
+		return
+	}
+	oidcProvider, oidcSID, oidcSub, oidcIDToken, err := h.authService.OIDCPartialSessionIdentity(r.Context(), partialToken)
+	if err != nil {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	if _, _, err := h.authService.ConsumePartialSession(r.Context(), partialToken); err != nil {
+		if isAPI {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		} else {
+			http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
+		}
+		return
+	}
+	remainingKeys, _ := h.totpService.GetRemainingRecoveryKeyCountFor(accountType, accountID)
+	if accountType == "user" && h.adminHandler != nil {
+		recordUserEvent(r, h.adminHandler.auditService, accountID, "user.recovery_key_used", "user:"+strconv.FormatInt(accountID, 10), "keys_remaining="+strconv.Itoa(remainingKeys))
+	}
+	h.notifyRecoveryKeyEvents(r, accountType, accountID, remainingKeys)
+	h.completeLogin(w, r, accountType, accountID, isAPI, remainingKeys, "recovery_key", sessionAuthMethod, oidcProvider, oidcSID, oidcSub, oidcIDToken)
 }
 
-// renderRecoveryOptionsPageWithKeys shows options with actual key count
-func (h *TwoFactorHandler) renderRecoveryOptionsPageWithKeys(w http.ResponseWriter, r *http.Request, user *service.User, remainingKeys int) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, `
-		<h1>✅ Recovery Key Accepted</h1>
-		<p>Recovery key accepted and invalidated.</p>
-		<p>You have %d recovery keys remaining.</p>
-		<h2>What would you like to do?</h2>
-		<form method="POST" action="/server/auth/2fa/recovery/action">
-			<div>
-				<input type="radio" name="action" value="disable" id="disable" />
-				<label for="disable">Disable 2FA temporarily (login with password only)</label>
-			</div>
-			<div>
-				<input type="radio" name="action" value="setup" id="setup" checked />
-				<label for="setup">Set up new 2FA device now</label>
-			</div>
-			<div>
-				<input type="radio" name="action" value="continue" id="continue" />
-				<label for="continue">Continue to dashboard (keep 2FA enabled)</label>
-			</div>
-			<button type="submit">Continue</button>
-		</form>
-	`, remainingKeys)
+func (h *TwoFactorHandler) notifyRecoveryKeyEvents(r *http.Request, accountType string, accountID int64, remaining int) {
+	lang := i18n.LangFromContext(r.Context())
+	remainingText := strconv.Itoa(remaining)
+	used := i18n.Tf(lang, "notifications.recovery_key_used", "remaining", remainingText)
+	securityPath := "/users/security/recovery"
+	var email, username string
+	switch accountType {
+	case "user":
+		if h.notifications != nil {
+			_, _ = h.notifications.CreateUserNotification(r.Context(), accountID, "security", used, used, "")
+		}
+		if user, err := h.authService.GetUserByID(r.Context(), accountID); err == nil {
+			email, username = user.Email, user.Username
+		}
+	case "admin":
+		if h.notifications != nil {
+			_, _ = h.notifications.CreateAdminNotification(r.Context(), accountID, "security", used, used, "")
+		}
+		if admin, err := h.authService.GetAdminByID(r.Context(), accountID); err == nil {
+			email, username = admin.Email, admin.Username
+			adminPath := h.config.Server.AdminPath
+			if adminPath == "" {
+				adminPath = "administration"
+			}
+			securityPath = "/server/" + adminPath + "/" + url.PathEscape(username) + "/profile/security"
+		}
+	}
+	securityURL := config.PathWithBaseURL(r, h.config.Server.BaseURL, securityPath)
+	if h.emailService != nil {
+		if err := h.emailService.SendRecoveryKeyUsed(email, username, remaining, securityURL); err != nil {
+			log.Printf("WARN required recovery security email delivery failed: event=recovery_key_used")
+		}
+	}
+	if remaining > 3 {
+		return
+	}
+	low := i18n.Tf(lang, "notifications.recovery_keys_low", "remaining", remainingText)
+	switch accountType {
+	case "user":
+		if h.notifications != nil {
+			_, _ = h.notifications.CreateUserNotification(r.Context(), accountID, "security", low, low, securityURL)
+		}
+	case "admin":
+		if h.notifications != nil {
+			_, _ = h.notifications.CreateAdminNotification(r.Context(), accountID, "security", low, low, securityURL)
+		}
+	}
+	if h.emailService != nil {
+		if err := h.emailService.SendRecoveryKeysLow(email, username, remaining, securityURL); err != nil {
+			log.Printf("WARN required recovery security email delivery failed: event=recovery_keys_low")
+		}
+	}
 }
 
-// RecoveryOptionsPage shows options after recovery key is validated per PART 23 line 20247-20259
-func (h *TwoFactorHandler) RecoveryOptionsPage(w http.ResponseWriter, r *http.Request) {
-	// Get user from pending 2FA session
-	cookie, err := r.Cookie("2fa_pending")
-	if err != nil || cookie.Value == "" {
-		http.Error(w, "No pending session", http.StatusUnauthorized)
-		return
-	}
-
-	user, err := h.authService.ValidateUserSession(r.Context(), cookie.Value)
-	if err != nil {
-		http.Error(w, "Invalid session", http.StatusUnauthorized)
-		return
-	}
-
-	remainingKeys, _ := h.totpService.GetRemainingRecoveryKeyCount(user.ID)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprintf(w, `
-		<h1>✅ Recovery Key Accepted</h1>
-		<p>Recovery key accepted and invalidated.</p>
-		<p>You have %d recovery keys remaining.</p>
-		<h2>What would you like to do?</h2>
-		<form method="POST" action="/server/auth/2fa/recovery/action">
-			<div>
-				<input type="radio" name="action" value="disable" id="disable" />
-				<label for="disable">Disable 2FA temporarily (login with password only)</label>
-			</div>
-			<div>
-				<input type="radio" name="action" value="setup" id="setup" checked />
-				<label for="setup">Set up new 2FA device now</label>
-			</div>
-			<button type="submit">Continue</button>
-		</form>
-	`, remainingKeys)
+func isJSONRequest(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json")
 }

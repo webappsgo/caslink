@@ -1,0 +1,101 @@
+{{define "content"}}
+<div class="container container-sm stack" data-setup-wizard data-api-base="{{path .APISetupPath}}" data-admin-path="{{path .AdminPath}}" data-loading-label="{{t .Lang "common.loading"}}" data-request-failed-label="{{t .Lang "admin.setup.request_failed"}}" data-token-invalid-label="{{t .Lang "admin.setup.invalid_or_expired_token"}}" data-complete-label="{{t .Lang "admin.setup.setup_complete"}}" data-password-min="{{.PasswordMin}}" hidden>
+  <header class="page-header">
+    <h1 class="page-title">{{t .Lang "admin.setup.title"}}</h1>
+    <p class="page-lead">{{t .Lang "admin.setup.step_admin"}}</p>
+  </header>
+  <ol class="stack" aria-label="{{t .Lang "admin.setup.title"}}">
+    <li aria-current="step">{{t .Lang "admin.setup.step_admin"}}</li>
+    <li>{{t .Lang "admin.setup.step_api_token"}}</li>
+    <li>{{t .Lang "admin.setup.step_server"}}</li>
+    <li>{{t .Lang "admin.setup.step_security"}}</li>
+    <li>{{t .Lang "admin.setup.step_optional"}}</li>
+    <li>{{t .Lang "admin.setup.step_complete"}}</li>
+  </ol>
+  <p class="alert alert-error" data-setup-error role="alert" hidden></p>
+  {{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+  <p class="alert alert-success" data-setup-status role="status" aria-live="polite" hidden></p>
+  <section class="section-card" data-setup-step="1" aria-labelledby="setup-account-title">
+    <h2 id="setup-account-title">{{t .Lang "admin.setup.step_admin"}}</h2>
+    <form data-setup-action="verify">
+      <div class="form-group">
+        <label for="setup-token">{{t .Lang "admin.setup.title"}}</label>
+        <input class="input" id="setup-token" name="token" type="password" autocomplete="off" required>
+      </div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+    <form data-setup-action="account" hidden>
+      <div class="form-group"><label for="setup-username">{{t .Lang "auth.username"}}</label><input class="input" id="setup-username" name="username" value="{{if .Username}}{{.Username}}{{else}}steward{{end}}" minlength="3" maxlength="64" required></div>
+      <div class="form-group"><label for="setup-email">{{t .Lang "auth.email"}}</label><input class="input" id="setup-email" name="email" type="email" autocomplete="email" required></div>
+      <div class="form-group"><label for="setup-password">{{t .Lang "auth.password"}}</label><input class="input" id="setup-password" name="password" type="password" autocomplete="new-password" required><p class="form-group-help">{{.PasswordHint}}</p></div>
+      <div class="form-group"><label for="setup-confirm">{{t .Lang "auth.confirm_password"}}</label><input class="input" id="setup-confirm" name="confirm_password" type="password" autocomplete="new-password" required></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+  </section>
+  <section class="section-card" data-setup-step="2" aria-labelledby="setup-token-title" hidden>
+    <h2 id="setup-token-title">{{t .Lang "admin.setup.step_api_token"}}</h2>
+    <p>{{t .Lang "admin.setup.token_once"}}</p>
+    <div class="api-token" tabindex="0" role="region" aria-label="{{t .Lang "admin.setup.step_api_token"}}"><code id="setup-api-token" data-setup-api-token class="copy-value break-anywhere"></code></div>
+    <button class="btn btn-secondary copy-btn" type="button" data-js-copy aria-controls="setup-api-token" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    <button class="btn btn-primary" type="button" data-setup-next>{{t .Lang "common.next"}}</button>
+  </section>
+  <section class="section-card" data-setup-step="3" aria-labelledby="setup-config-title" hidden>
+    <h2 id="setup-config-title">{{t .Lang "admin.setup.step_server"}}</h2>
+    <form data-setup-action="config">
+      <div class="form-group"><label for="setup-app-name">{{t .Lang "admin.setup.app_name"}}</label><input class="input" id="setup-app-name" name="app_name" value="{{.AppName}}" maxlength="100"></div>
+      <div class="form-group"><label for="setup-domain">{{t .Lang "admin.setup.domain_fqdn"}}</label><input class="input" id="setup-domain" name="domain" value=""></div>
+      <div class="form-group"><label for="setup-mode">{{t .Lang "health.mode"}}</label><select class="input" id="setup-mode" name="mode"><option value="production">{{t .Lang "health.production"}}</option><option value="development">{{t .Lang "health.development"}}</option></select></div>
+      <div class="form-group"><label for="setup-timezone">{{t .Lang "admin.setup.timezone"}}</label><input class="input" id="setup-timezone" name="timezone" value="UTC" list="setup-timezones"><datalist id="setup-timezones"><option value="UTC"></datalist></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
+    </form>
+  </section>
+  <section class="section-card" data-setup-step="4" aria-labelledby="setup-security-title" hidden>
+    <h2 id="setup-security-title">{{t .Lang "admin.setup.step_security"}}</h2>
+    <div class="form-group"><label for="setup-backup-password">{{t .Lang "auth.password"}} ({{t .Lang "common.optional"}})</label><input class="input" id="setup-backup-password" name="backup_encryption_password" type="password" autocomplete="new-password"></div>
+    <div class="form-group"><label for="setup-enable-2fa">{{t .Lang "auth.2fa_enable"}}</label><select class="input" id="setup-enable-2fa"><option value="false">{{t .Lang "common.no"}}</option><option value="true">{{t .Lang "common.yes"}}</option></select></div>
+    <section data-setup-totp-enrollment hidden aria-labelledby="setup-totp-title">
+      <h3 id="setup-totp-title">{{t .Lang "auth.2fa_enable"}}</h3>
+      <p>{{t .Lang "auth.2fa_enter_code"}}</p>
+      <div class="api-token" tabindex="0" role="region" aria-label="{{t .Lang "admin.setup.totp_manual_key"}}"><strong>{{t .Lang "admin.setup.totp_manual_key"}}</strong><code id="setup-totp-secret" class="break-anywhere"></code></div>
+      <p><a data-setup-totp-payload target="_blank" rel="noopener noreferrer">{{t .Lang "admin.setup.totp_qr_payload"}}</a></p>
+      <form data-setup-totp-verify>
+        <div class="form-group"><label for="setup-totp-code">{{t .Lang "auth.2fa_code"}}</label><input class="input" id="setup-totp-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></div>
+        <button class="btn btn-secondary" type="submit">{{t .Lang "common.confirm"}}</button>
+      </form>
+      <div data-setup-recovery-keys hidden>
+        <h3>{{t .Lang "admin.setup.recovery_keys_title"}}</h3>
+        <p>{{t .Lang "admin.setup.recovery_keys_acknowledged"}}</p>
+        <ul data-setup-recovery-key-list class="break-anywhere"></ul>
+        <div class="form-group"><label class="check"><input id="setup-recovery-keys-saved" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.setup.recovery_keys_acknowledged"}}</span></label></div>
+      </div>
+    </section>
+    <button class="btn btn-primary" type="button" data-setup-action="security">{{t .Lang "common.next"}}</button>
+  </section>
+  <section class="section-card" data-setup-step="5" aria-labelledby="setup-services-title" hidden>
+    <h2 id="setup-services-title">{{t .Lang "admin.setup.step_optional"}}</h2>
+    <div class="form-group"><label class="check"><input id="setup-multi-user" name="multi_user" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.nav.users"}}</span></label></div>
+    <div class="form-group"><label for="setup-enable-https">{{t .Lang "admin.ssl.enable_https"}}</label><select class="input" id="setup-enable-https" name="https_enabled"><option value="false">{{t .Lang "common.no"}}</option><option value="true">{{t .Lang "common.yes"}}</option></select></div>
+    <div class="form-group"><label for="setup-certificate-source">{{t .Lang "admin.ssl.certificate_source"}}</label><select class="input" id="setup-certificate-source" name="certificate_source"><option value="letsencrypt">{{t .Lang "admin.ssl.lets_encrypt"}}</option><option value="manual">{{t .Lang "admin.ssl.manual_certificate"}}</option></select></div>
+    <div class="form-group"><label for="setup-certificate-email">{{t .Lang "admin.ssl.contact_email"}}</label><input class="input" id="setup-certificate-email" name="certificate_email" type="email" autocomplete="email"></div>
+    <div class="form-group"><label for="setup-certificate-challenge">{{t .Lang "admin.ssl.challenge_type"}}</label><select class="input" id="setup-certificate-challenge" name="certificate_challenge"><option value="http-01">{{t .Lang "admin.ssl.http01"}}</option><option value="tls-alpn-01">{{t .Lang "admin.ssl.tls_alpn01"}}</option></select></div>
+    <div class="form-group"><label class="check"><input id="setup-certificate-staging" name="certificate_staging" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.ssl.staging_server"}}</span></label></div>
+    <div class="form-group"><label for="setup-certificate-path">{{t .Lang "admin.ssl.certificate"}}</label><input class="input" id="setup-certificate-path" name="certificate_path" autocomplete="off"></div>
+    <div class="form-group"><label for="setup-private-key-path">{{t .Lang "admin.ssl.private_key"}}</label><input class="input" id="setup-private-key-path" name="private_key_path" autocomplete="off"></div>
+    <p class="form-group-help">{{t .Lang "admin.ssl.restart_required"}}</p>
+    <button class="btn btn-primary" type="button" data-setup-action="services">{{t .Lang "common.next"}}</button>
+  </section>
+  <section class="section-card" data-setup-step="6" aria-labelledby="setup-complete-title" hidden>
+    <h2 id="setup-complete-title">{{t .Lang "admin.setup.step_complete"}}</h2>
+    <p>{{t .Lang "admin.setup.mark_complete"}}</p>
+    <button class="btn btn-primary" type="button" data-setup-action="complete">{{t .Lang "admin.setup.mark_complete"}}</button>
+  </section>
+</div>
+<noscript>
+  <div class="container container-sm stack">
+    <section class="section-card" aria-labelledby="setup-nojs-title">
+      <h2 id="setup-nojs-title">{{t .Lang "admin.setup.nojs_intro"}}</h2>
+      <p><a href="{{path .AdminPath "/setup?nojs=1"}}">{{t .Lang "common.continue"}}</a></p>
+    </section>
+  </div>
+</noscript>
+{{end}}

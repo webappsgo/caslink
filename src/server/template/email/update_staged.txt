@@ -1,0 +1,10 @@
+Subject: Update Staged - {app_name}
+---
+An update for {app_name} has been staged.
+
+Version: {version}
+A restart is required to apply it.
+
+--
+{app_name}
+{app_url}

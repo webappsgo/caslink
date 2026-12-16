@@ -1,0 +1,11 @@
+{{define "title"}}Verify organization email{{end}}
+{{define "content"}}
+<main class="container page-container">
+  <h1>{{t .Lang "pages.org_email_verify_title"}}</h1>
+  <p>{{t .Lang "pages.org_email_verify_description"}}</p>
+  <form method="POST" action="">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <button class="btn btn-primary" type="submit">{{t .Lang "pages.org_email_confirm"}}</button>
+  </form>
+</main>
+{{end}}

@@ -1,15 +1,296 @@
 package i18n
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
 	"testing"
 )
 
-// TestSupportedLanguagesMatchesSpec verifies the exact 7-language set required
+func TestLocaleKeysAndPlaceholdersMatchEnglish(t *testing.T) {
+	english := flattenLocale(translations["en"], "")
+	placeholder := regexp.MustCompile(`\{[^{}]+\}`)
+	for _, lang := range SupportedLanguages() {
+		locale := flattenLocale(translations[lang], "")
+		for key, source := range english {
+			if strings.HasPrefix(key, "plurals.") {
+				continue
+			}
+			translated, ok := locale[key]
+			if !ok {
+				t.Errorf("locale %s is missing key %s", lang, key)
+				continue
+			}
+			sourceVars := placeholder.FindAllString(source, -1)
+			translatedVars := placeholder.FindAllString(translated, -1)
+			sort.Strings(sourceVars)
+			sort.Strings(translatedVars)
+			if strings.Join(sourceVars, "\x00") != strings.Join(translatedVars, "\x00") {
+				t.Errorf("locale %s key %s placeholders %v do not match English %v", lang, key, translatedVars, sourceVars)
+			}
+		}
+		for key := range locale {
+			if strings.HasPrefix(key, "plurals.") {
+				continue
+			}
+			if _, ok := english[key]; !ok {
+				t.Errorf("locale %s has extra key %s", lang, key)
+			}
+		}
+		for _, key := range pluralMessageKeys(translations["en"], "plurals") {
+			want := expectedPluralCategories(lang)
+			got := pluralMessage(translations[lang], key)
+			if got == nil {
+				t.Errorf("locale %s is missing plural message %s", lang, key)
+				continue
+			}
+			if !sameStringSet(mapKeys(got), want) {
+				t.Errorf("locale %s plural message %s categories = %v, want %v", lang, key, mapKeys(got), want)
+			}
+			var messagePlaceholders []string
+			for category, text := range got {
+				placeholders := placeholder.FindAllString(text, -1)
+				filtered := placeholders[:0]
+				for _, variable := range placeholders {
+					if variable != "{count}" {
+						filtered = append(filtered, variable)
+					}
+				}
+				sort.Strings(filtered)
+				if messagePlaceholders == nil {
+					messagePlaceholders = filtered
+				} else if strings.Join(filtered, "\x00") != strings.Join(messagePlaceholders, "\x00") {
+					t.Errorf("locale %s plural message %s category %s placeholders = %v, want %v", lang, key, category, filtered, messagePlaceholders)
+				}
+			}
+		}
+		if got := pluralMessageKeys(translations[lang], "plurals"); !sameStringSet(got, pluralMessageKeys(translations["en"], "plurals")) {
+			t.Errorf("locale %s plural message keys = %v, want English messages", lang, got)
+		}
+	}
+}
+
+func expectedPluralCategories(lang string) []string {
+	switch lang {
+	case "ar":
+		return []string{"few", "many", "one", "other", "two", "zero"}
+	case "it":
+		return []string{"many", "one", "other"}
+	case "zh", "ja":
+		return []string{"other"}
+	default:
+		return []string{"one", "other"}
+	}
+}
+
+func pluralMessageKeys(locale map[string]any, prefix string) []string {
+	value, ok := locale[prefix]
+	if !ok {
+		return nil
+	}
+	messages := []string{}
+	var visit func(any, string)
+	visit = func(value any, key string) {
+		children, ok := value.(map[string]any)
+		if !ok {
+			return
+		}
+		isMessage := true
+		for _, child := range children {
+			if _, ok := child.(string); !ok {
+				isMessage = false
+				break
+			}
+		}
+		if isMessage {
+			messages = append(messages, key)
+			return
+		}
+		for childKey, child := range children {
+			visit(child, key+"."+childKey)
+		}
+	}
+	visit(value, prefix)
+	sort.Strings(messages)
+	return messages
+}
+
+func mapKeys(values map[string]string) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sameStringSet(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	leftCopy, rightCopy := append([]string(nil), left...), append([]string(nil), right...)
+	sort.Strings(leftCopy)
+	sort.Strings(rightCopy)
+	return strings.Join(leftCopy, "\x00") == strings.Join(rightCopy, "\x00")
+}
+
+func TestPrivacyDefaultsMatchPaymentInformationPolicy(t *testing.T) {
+	want := map[string]string{
+		"ar": "معلومات الدفع (ما لم تكن مطلوبة صراحةً للخدمة)",
+		"de": "Zahlungsinformationen (sofern der Dienst sie nicht ausdrücklich benötigt)",
+		"en": "Payment information (unless explicitly required by the service)",
+		"es": "Información de pago (salvo que el servicio la requiera explícitamente)",
+		"fr": "Informations de paiement (sauf si le service les exige explicitement)",
+		"it": "Informazioni di pagamento (salvo se espressamente richieste dal servizio)",
+		"ja": "支払い情報（サービスで明示的に必要な場合を除く）",
+		"zh": "支付信息（除非服务明确需要）",
+	}
+	for _, lang := range SupportedLanguages() {
+		copy := T(lang, "privacy.data_collection_default")
+		if !strings.Contains(copy, want[lang]) {
+			t.Errorf("locale %s privacy copy does not match the payment information policy", lang)
+		}
+	}
+}
+
+func TestStaticTranslationReferencesExistInEnglish(t *testing.T) {
+	_, testFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve i18n test location")
+	}
+	projectRoot := filepath.Clean(filepath.Join(filepath.Dir(testFile), "../../.."))
+	english := flattenLocale(translations["en"], "")
+	templateKey := regexp.MustCompile(`\bt\s+(?:\.[A-Za-z0-9_.]+|[A-Za-z][A-Za-z0-9_]*)?\s*"([^"]+)"`)
+	javascriptKey := regexp.MustCompile(`(?:i18n(?:\.t)?|translate)\s*\(\s*['"]([^'"]+)['"]`)
+	var failures []string
+	err := filepath.WalkDir(filepath.Join(projectRoot, "src"), func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if path == filepath.Join(projectRoot, "src", "swagger", "static") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		ext := filepath.Ext(path)
+		if ext != ".go" && ext != ".html" && ext != ".js" {
+			return nil
+		}
+		if ext == ".js" && !strings.Contains(filepath.ToSlash(path), "/server/tmpl/static/js/") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		references := map[string]bool{}
+		if ext == ".go" {
+			fileSet := token.NewFileSet()
+			file, parseErr := parser.ParseFile(fileSet, path, data, parser.ParseComments)
+			if parseErr != nil {
+				return parseErr
+			}
+			aliases := map[string]bool{}
+			for _, spec := range file.Imports {
+				importPath, unquoteErr := strconv.Unquote(spec.Path.Value)
+				if unquoteErr != nil || !strings.HasSuffix(importPath, "/common/i18n") {
+					continue
+				}
+				alias := filepath.Base(importPath)
+				if spec.Name != nil {
+					alias = spec.Name.Name
+				}
+				aliases[alias] = true
+			}
+			ast.Inspect(file, func(node ast.Node) bool {
+				call, isCall := node.(*ast.CallExpr)
+				if !isCall || len(call.Args) < 2 {
+					return true
+				}
+				selector, isSelector := call.Fun.(*ast.SelectorExpr)
+				if !isSelector {
+					return true
+				}
+				switch selector.Sel.Name {
+				case "T", "Tf", "Tr", "Trf":
+				default:
+					return true
+				}
+				pkg, isIdent := selector.X.(*ast.Ident)
+				if !isIdent || !aliases[pkg.Name] {
+					return true
+				}
+				literal, isLiteral := call.Args[1].(*ast.BasicLit)
+				if isLiteral && literal.Kind == token.STRING {
+					if key, unquoteErr := strconv.Unquote(literal.Value); unquoteErr == nil {
+						references[key] = true
+					}
+				}
+				return true
+			})
+		}
+		for _, match := range templateKey.FindAllSubmatch(data, -1) {
+			references[string(match[1])] = true
+		}
+		if ext == ".js" {
+			for _, match := range javascriptKey.FindAllSubmatch(data, -1) {
+				references[string(match[1])] = true
+			}
+		}
+		relative, _ := filepath.Rel(projectRoot, path)
+		for key := range references {
+			if _, exists := english[key]; !exists {
+				failures = append(failures, relative+":"+key)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan source translation references: %v", err)
+	}
+	if len(failures) > 0 {
+		sort.Strings(failures)
+		t.Fatalf("translation references missing from en.json:\n%s", strings.Join(failures, "\n"))
+	}
+}
+
+func flattenLocale(values map[string]any, prefix string) map[string]string {
+	flat := make(map[string]string)
+	for key, value := range values {
+		fullKey := key
+		if prefix != "" {
+			fullKey = prefix + "." + key
+		}
+		if nested, ok := value.(map[string]any); ok {
+			for child, text := range flattenLocale(nested, fullKey) {
+				flat[child] = text
+			}
+			continue
+		}
+		if text, ok := value.(string); ok {
+			flat[fullKey] = text
+		}
+	}
+	return flat
+}
+
+// TestSupportedLanguagesMatchesSpec verifies the exact 8-language set required
 // by AI.md PART 31 / testing-rules.md is what actually ships in the binary.
 func TestSupportedLanguagesMatchesSpec(t *testing.T) {
-	want := map[string]bool{"en": true, "es": true, "zh": true, "fr": true, "ar": true, "de": true, "ja": true}
+	want := map[string]bool{"en": true, "es": true, "zh": true, "fr": true, "ar": true, "de": true, "it": true, "ja": true}
 	got := SupportedLanguages()
 	if len(got) != len(want) {
 		t.Fatalf("expected %d supported languages, got %d: %v", len(want), len(got), got)
@@ -42,6 +323,28 @@ func TestTResolvesPerLanguage(t *testing.T) {
 	for lang, want := range cases {
 		if got := T(lang, "common.save"); got != want {
 			t.Errorf("T(%s, common.save) = %q, want %q", lang, got, want)
+		}
+	}
+}
+
+func TestPluralizeUsesCLDRFormsAndLocalizedCounts(t *testing.T) {
+	cases := []struct {
+		lang, key string
+		count     int
+		want      string
+	}{
+		{"en", "plurals.duration.seconds", 1, "1 second"},
+		{"en", "plurals.duration.seconds", 2, "2 seconds"},
+		{"fr", "plurals.duration.seconds", 0, "0 seconde"},
+		{"it", "plurals.duration.seconds", 1_000_000, "1.000.000 secondi"},
+		{"ar", "plurals.duration.seconds", 2, "ثانيتان"},
+		{"ar", "plurals.duration.seconds", 5, "٥ ثوانٍ"},
+		{"ar", "plurals.duration.seconds", 11, "١١ ثانية"},
+		{"zh", "plurals.duration.seconds", 4, "4 秒"},
+	}
+	for _, test := range cases {
+		if got := Pluralize(test.lang, test.key, test.count); got != test.want {
+			t.Errorf("Pluralize(%q, %q, %d) = %q, want %q", test.lang, test.key, test.count, got, test.want)
 		}
 	}
 }
@@ -145,6 +448,7 @@ func TestLanguageMiddlewareQueryParamWins(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/?lang=fr", nil)
 	req.Header.Set("Accept-Language", "de-DE,de;q=0.9")
 	req.AddCookie(&http.Cookie{Name: "lang", Value: "es"})
+	req.AddCookie(&http.Cookie{Name: "cookie_consent", Value: `%7B%22preferences%22%3Atrue%7D`})
 	rec := httptest.NewRecorder()
 
 	handler.ServeHTTP(rec, req)
@@ -175,6 +479,7 @@ func TestLanguageMiddlewareCookieWinsOverHeader(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Language", "de-DE,de;q=0.9")
 	req.AddCookie(&http.Cookie{Name: "lang", Value: "es"})
+	req.AddCookie(&http.Cookie{Name: "cookie_consent", Value: `%7B%22preferences%22%3Atrue%7D`})
 	rec := httptest.NewRecorder()
 
 	handler.ServeHTTP(rec, req)

@@ -1,0 +1,14 @@
+Subject: Maintenance Started - {app_name}
+---
+SERVER ENTERED MAINTENANCE MODE
+
+{app_name} ({fqdn}) entered read-only maintenance mode.
+
+Reason: {reason}
+Started: {since}
+
+The server health page has current status and recovery guidance:
+{app_url}/server/healthz
+
+--
+{app_name}

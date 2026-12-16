@@ -21,7 +21,7 @@ func typeText(m model, s string) model {
 }
 
 func TestInitialModel_PrefillsServerFromConfig(t *testing.T) {
-	cfg := &config.CLIConfig{Server: "https://existing.example.com"}
+	cfg := &config.CLIConfig{Server: "https://existing.caslink.test"}
 	m := initialModel(cfg)
 	if got := m.serverInput.Value(); got != cfg.Server {
 		t.Errorf("serverInput prefilled = %q, want %q", got, cfg.Server)
@@ -49,7 +49,7 @@ func TestUpdate_EmptyServerRejected(t *testing.T) {
 func TestUpdate_ServerMissingSchemeRejected(t *testing.T) {
 	cfg := &config.CLIConfig{}
 	m := initialModel(cfg)
-	m = typeText(m, "link.example.com")
+	m = typeText(m, "link.caslink.test")
 
 	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	got := newM.(model)
@@ -65,7 +65,7 @@ func TestUpdate_ServerMissingSchemeRejected(t *testing.T) {
 func TestUpdate_ValidServerAdvancesToToken(t *testing.T) {
 	cfg := &config.CLIConfig{}
 	m := initialModel(cfg)
-	m = typeText(m, "https://link.example.com/")
+	m = typeText(m, "https://link.caslink.test/")
 
 	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	got := newM.(model)
@@ -77,7 +77,7 @@ func TestUpdate_ValidServerAdvancesToToken(t *testing.T) {
 		t.Errorf("err = %q, want empty", got.err)
 	}
 	// Trailing slash must be stripped before being persisted to cfg.
-	if cfg.Server != "https://link.example.com" {
+	if cfg.Server != "https://link.caslink.test" {
 		t.Errorf("cfg.Server = %q, want trailing slash stripped", cfg.Server)
 	}
 }
@@ -128,7 +128,7 @@ func TestUpdate_CtrlCQuits(t *testing.T) {
 }
 
 func TestUpdate_TokenStepEnterTriggersConnectionTest(t *testing.T) {
-	cfg := &config.CLIConfig{Server: "https://link.example.com"}
+	cfg := &config.CLIConfig{Server: "https://link.caslink.test"}
 	m := initialModel(cfg)
 	// Advance to token step first.
 	newM, _ := m.Update(tea.KeyMsg{Type: tea.KeyTab})
@@ -173,7 +173,7 @@ func TestUpdate_ConnResultMsg_SuccessSavesConfig(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 
-	cfg := &config.CLIConfig{Server: "https://link.example.com"}
+	cfg := &config.CLIConfig{Server: "https://link.caslink.test"}
 	m := initialModel(cfg)
 	m.step = stepToken
 
@@ -200,7 +200,7 @@ func TestUpdate_ConnResultMsg_SuccessSavesConfig(t *testing.T) {
 }
 
 func TestView_DoneAndSavedShowsSummary(t *testing.T) {
-	cfg := &config.CLIConfig{Server: "https://link.example.com"}
+	cfg := &config.CLIConfig{Server: "https://link.caslink.test"}
 	m := initialModel(cfg)
 	m.done = true
 	m.saved = true

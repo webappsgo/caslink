@@ -1,0 +1,10 @@
+Subject: API Token Regenerated - {app_name}
+---
+An API token was regenerated for your {app_name} account.
+
+Time: {timestamp}
+If you did not do this, secure your account immediately: {security_url}
+
+--
+{app_name}
+{app_url}

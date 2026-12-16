@@ -1,0 +1,132 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.nav.security"}}</h1></header>
+<section class="section-card" aria-labelledby="admin-active-sessions-title">
+  <h2 id="admin-active-sessions-title">{{t .Lang "pages.active_sessions"}}</h2>
+  {{if .Flash}}<p role="status">{{.Flash}}</p>{{end}}
+  <p>{{t .Lang "pages.sessions_description"}}</p>
+  {{if .Sessions}}
+  <div class="table-wrapper"><table class="data-table">
+    <thead><tr><th scope="col">{{t .Lang "pages.session"}}</th><th scope="col">{{t .Lang "pages.ip_address"}}</th><th scope="col">{{t .Lang "pages.last_active"}}</th><th scope="col">{{t .Lang "pages.user_agent"}}</th><th scope="col">{{t .Lang "common.actions"}}</th></tr></thead>
+    <tbody>{{range .Sessions}}
+      <tr><td>{{if .Current}}{{t $.Lang "pages.this_session"}}{{else}}{{.CreatedDisplay}}{{end}}</td><td class="break-anywhere">{{.IPAddress}}</td><td>{{.LastSeenDisplay}}</td><td class="break-anywhere">{{.UserAgent}}</td><td>{{if not .Current}}<form method="post" action="{{path $.BasePath "/" $.Admin.Username "/profile/security/sessions/" .ID "/revoke"}}"><input type="hidden" name="csrf_token" value="{{$.CSRFToken}}"><div class="form-actions"><button type="button" class="btn btn-secondary" popovertarget="revoke-session-{{.ID}}">{{t $.Lang "pages.revoke_session"}}</button></div><div id="revoke-session-{{.ID}}" popover><p>{{t $.Lang "pages.revoke_session"}}</p><div class="form-actions"><button type="submit" class="btn btn-danger">{{t $.Lang "pages.revoke_session"}}</button><button type="button" class="btn btn-secondary" popovertarget="revoke-session-{{.ID}}" popovertargetaction="hide">{{t $.Lang "common.cancel"}}</button></div></div></form>{{end}}</td></tr>
+    {{end}}</tbody>
+  </table></div>
+  {{else}}
+  <p>{{t .Lang "pages.no_sessions"}}</p>
+  {{end}}
+</section>
+<section class="section-card" aria-labelledby="admin-personal-security-key-title">
+  <h2 id="admin-personal-security-key-title">{{t .Lang "admin.security_keypair.personal_key"}}</h2>
+  <p>{{t .Lang "admin.security_keypair.personal_key_help"}}</p>
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="admin-personal-security-key">{{t .Lang "admin.security_keypair.personal_key"}}</label><textarea class="input break-anywhere" id="admin-personal-security-key" name="public_key" maxlength="16384" rows="8">{{.SecurityPublicKey}}</textarea></div>
+    <div class="form-actions"><button type="submit" class="btn btn-primary">{{t .Lang "common.save"}}</button></div>
+  </form>
+</section>
+<section class="section-card" aria-labelledby="admin-totp-title">
+  <h2 id="admin-totp-title">{{t .Lang "pages.authenticator_app"}}</h2>
+  <dl class="info-list"><dt>{{t .Lang "pages.authenticator_app"}}</dt><dd>{{if .Admin.TOTPEnabled}}{{t .Lang "common.enabled"}}{{else}}{{t .Lang "common.disabled"}}{{end}}</dd></dl>
+  {{if .Admin.TOTPEnabled}}
+  {{if .RecoveryKeys}}
+  <h3>{{t .Lang "pages.your_recovery_keys"}}</h3><p>{{t .Lang "pages.save_keys_securely"}}</p>
+  <pre tabindex="0" id="admin-recovery-key-values" class="break-anywhere">{{range $i, $key := .RecoveryKeys}}<code class="copy-value">{{inc $i}}. {{$key}}</code>
+{{end}}</pre>
+  <div class="form-actions">
+    <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="admin-recovery-key-values">{{t .Lang "pages.download_txt"}}</button>
+    <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+  </div>
+  {{else}}
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/totp/recovery-keys"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="recovery-keys-current-password">{{t .Lang "pages.current_password"}}</label><input id="recovery-keys-current-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    <div class="form-group"><label for="recovery-keys-code">{{t .Lang "pages.current_totp_or_recovery"}}</label><input id="recovery-keys-code" name="totp_code" inputmode="numeric" autocomplete="one-time-code" class="input"></div>
+    <div class="form-group"><label for="recovery-keys-recovery-key">{{t .Lang "pages.recovery_keys"}}</label><input id="recovery-keys-recovery-key" name="recovery_key" autocomplete="off" class="input"></div>
+    <div class="form-actions"><button type="button" class="btn btn-secondary" popovertarget="regenerate-recovery-keys">{{t .Lang "pages.regenerate_recovery_keys"}}</button></div>
+    <div id="regenerate-recovery-keys" popover><p>{{t .Lang "pages.regenerate_explain"}}</p><div class="form-actions"><button type="submit" class="btn btn-danger">{{t .Lang "pages.regenerate_recovery_keys"}}</button><button type="button" class="btn btn-secondary" popovertarget="regenerate-recovery-keys" popovertargetaction="hide">{{t .Lang "common.cancel"}}</button></div></div>
+  </form>
+  {{end}}
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/totp/disable"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="disable-totp-current-password">{{t .Lang "pages.current_password"}}</label><input id="disable-totp-current-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    <div class="form-group"><label for="disable-totp-code">{{t .Lang "pages.current_totp_or_recovery"}}</label><input id="disable-totp-code" name="totp_code" inputmode="numeric" autocomplete="one-time-code" class="input"></div>
+    <div class="form-group"><label for="disable-totp-recovery-key">{{t .Lang "pages.recovery_keys"}}</label><input id="disable-totp-recovery-key" name="recovery_key" autocomplete="off" class="input"></div>
+    <div class="form-actions"><button type="button" class="btn btn-secondary" popovertarget="disable-totp">{{t .Lang "pages.disable_totp"}}</button></div>
+    <div id="disable-totp" popover><p>{{t .Lang "pages.disable_2fa_explain"}}</p><div class="form-actions"><button type="submit" class="btn btn-danger">{{t .Lang "pages.disable_totp"}}</button><button type="button" class="btn btn-secondary" popovertarget="disable-totp" popovertargetaction="hide">{{t .Lang "common.cancel"}}</button></div></div>
+  </form>
+  {{else if .RecoveryKeys}}
+  <h3>{{t .Lang "pages.save_recovery_keys"}}</h3><p>{{t .Lang "pages.keys_once"}} {{t .Lang "pages.save_keys_securely"}}</p>
+  <pre tabindex="0" id="admin-recovery-key-values" class="break-anywhere">{{range $i, $key := .RecoveryKeys}}<code class="copy-value">{{inc $i}}. {{$key}}</code>
+{{end}}</pre>
+  <div class="form-actions">
+    <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="admin-recovery-key-values">{{t .Lang "pages.download_txt"}}</button>
+    <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+  </div>
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/recovery-keys/ack"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="acknowledgement_id" value="{{.AcknowledgementID}}">
+    <div class="form-group"><label class="check"><input type="checkbox" name="acknowledged" value="true" required><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label></div>
+    <div class="form-actions"><button type="submit" class="btn btn-primary">{{t .Lang "pages.confirm_totp_activation"}}</button></div>
+  </form>
+  {{else if .TOTPSecret}}
+  <p>{{t .Lang "pages.scan_totp_qr"}} <code id="admin-totp-secret" class="copy-value break-anywhere">{{.TOTPSecret}}</code> <button type="button" class="btn btn-secondary btn-sm copy-btn" data-js-copy aria-controls="admin-totp-secret" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></p>
+  <img src="{{.TOTPQR}}" alt="{{t .Lang "pages.totp_setup_qr_alt"}}" width="200" height="200">
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/totp/verify"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="admin-totp-verification-code">{{t .Lang "pages.totp_verification_code"}}</label><input id="admin-totp-verification-code" name="code" inputmode="numeric" autocomplete="one-time-code" required class="input"></div>
+    <div class="form-actions"><button type="submit" class="btn btn-primary">{{t .Lang "pages.verify_and_enable_totp"}}</button></div>
+  </form>
+  {{else}}
+  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/totp/setup"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="admin-totp-current-password">{{t .Lang "pages.confirm_current_password"}}</label><input id="admin-totp-current-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    <div class="form-actions"><button type="submit" class="btn btn-primary">{{t .Lang "pages.setup_totp"}}</button></div>
+  </form>
+  {{end}}
+</section>
+<section class="section-card" aria-labelledby="admin-registered-passkeys-title">
+  <h2 id="admin-registered-passkeys-title">{{t .Lang "pages.registered_passkeys"}}</h2>
+  {{if .Credentials}}
+  <ul class="hub-list">
+    {{range .Credentials}}
+    <li class="hub-item cluster gap-2">
+      <span>{{.Name}} <span class="text-muted">{{t $.Lang "pages.added"}} {{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</span></span>
+      <form method="post" action="{{path $.BasePath "/" $.Admin.Username "/profile/security/passkey/" .ID "/rename"}}">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <div class="form-group"><label for="admin-passkey-name-{{.ID}}">{{t $.Lang "pages.passkey_name"}}</label><input id="admin-passkey-name-{{.ID}}" name="name" value="{{.Name}}" maxlength="64" required class="input"></div>
+        <div class="form-actions"><button type="submit" class="btn btn-secondary">{{t $.Lang "pages.save"}}</button></div>
+      </form>
+      <form method="post" action="{{path $.BasePath "/" $.Admin.Username "/profile/security/passkey/" .ID "/delete"}}">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <div class="form-group"><label for="admin-passkey-delete-password-{{.ID}}">{{t $.Lang "pages.current_password"}}</label><input id="admin-passkey-delete-password-{{.ID}}" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+        <div class="form-actions"><button type="button" class="btn btn-secondary" popovertarget="remove-passkey-{{.ID}}">{{t $.Lang "pages.remove"}}</button></div>
+        <div id="remove-passkey-{{.ID}}" popover><p>{{t $.Lang "pages.remove_passkey"}}</p><div class="form-actions"><button type="submit" class="btn btn-danger">{{t $.Lang "pages.remove"}}</button><button type="button" class="btn btn-secondary" popovertarget="remove-passkey-{{.ID}}" popovertargetaction="hide">{{t $.Lang "common.cancel"}}</button></div></div>
+      </form>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p>{{t .Lang "pages.passkeys_help"}}</p>
+  {{end}}
+</section>
+<section class="section-card" id="admin-passkey-section" aria-labelledby="admin-add-passkey-title" data-setup-url="{{path .BasePath "/" .Admin.Username "/profile/security/passkey/setup"}}" data-register-url="{{path .BasePath "/" .Admin.Username "/profile/security/passkey/register"}}" data-confirm-url="{{path .BasePath "/" .Admin.Username "/profile/security/recovery-keys/ack"}}" data-csrf-token="{{.CSRFToken}}" data-error-label="{{t .Lang "pages.passkey_register_failed"}}" data-success-label="{{t .Lang "pages.passkey_registered"}}" data-confirm-error-label="{{t .Lang "pages.recovery_confirmation_failed"}}" data-passkey-default-name="{{t .Lang "pages.passkey_default_name"}}" data-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}">
+  <h2 id="admin-add-passkey-title">{{t .Lang "pages.add_passkey"}}</h2>
+  <form id="admin-passkey-form" method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/passkey/setup"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="current-password">{{t .Lang "pages.current_password"}}</label><input id="current-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
+    <div class="form-group"><label for="passkey-name">{{t .Lang "pages.passkey_name"}}</label><input id="passkey-name" type="text" maxlength="64" value="{{t .Lang "pages.passkeys"}}" required class="input"></div>
+    <div class="form-actions"><button id="admin-passkey-register" type="submit" class="btn btn-primary">{{t .Lang "pages.register_passkey"}}</button></div>
+  </form>
+  <div id="admin-passkey-status" class="mt-3" role="status" aria-live="polite"></div>
+  <div id="admin-recovery-keys" class="mt-3" hidden>
+    <h3>{{t .Lang "pages.your_recovery_keys"}}</h3>
+    <p>{{t .Lang "pages.save_keys_securely"}}</p>
+    <pre tabindex="0" id="admin-recovery-key-values" class="break-anywhere"></pre>
+    <div class="form-actions">
+      <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="admin-recovery-key-values">{{t .Lang "pages.download_txt"}}</button>
+      <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    </div>
+    <div class="form-group"><label class="check"><input id="admin-recovery-confirm" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label></div>
+  </div>
+</section>
+{{end}}

@@ -1,0 +1,30 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.security_thanks.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_thanks.description"}}</p></header>
+<section class="section-card" aria-labelledby="security-researcher-acknowledgments-title">
+<h2 id="security-researcher-acknowledgments-title">{{t .Lang "admin.security_thanks.entries_title"}}</h2>
+<nav aria-label="{{t .Lang "admin.security_thanks.sort_label"}}">
+  <a href="{{.BasePath}}/security/thanks?sort=disclosed_on">{{t .Lang "admin.security_thanks.sort_date"}}</a>
+  <span aria-hidden="true"> · </span>
+  <a href="{{.BasePath}}/security/thanks?sort=severity">{{t .Lang "admin.security_thanks.sort_severity"}}</a>
+</nav>
+{{if .Entries}}
+<div class="table-wrapper"><table class="data-table">
+  <caption>{{t .Lang "admin.security_thanks.title"}}</caption>
+  <thead><tr><th scope="col">{{t .Lang "admin.security_thanks.tracking_id"}}</th><th scope="col">{{t .Lang "admin.security_thanks.disclosed_on"}}</th><th scope="col">{{t .Lang "admin.security_thanks.severity"}}</th><th scope="col">{{t .Lang "admin.security_thanks.visible"}}</th><th scope="col">{{t .Lang "admin.security_thanks.credit"}}</th><th scope="col">{{t .Lang "admin.security_thanks.handle"}}</th><th scope="col">{{t .Lang "common.actions"}}</th></tr></thead>
+  <tbody>{{range .Entries}}
+  <tr>
+    <td class="break-anywhere">{{.TrackingID}}</td><td>{{.DisclosedOn}}</td><td>{{.Severity}}</td>
+    <td><label class="check"><input type="checkbox" form="thanks-{{.TrackingID}}" name="visible" value="true"{{if .Visible}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t $.Lang "admin.security_thanks.visible"}}</span></label></td>
+    <td><label for="credit-{{.TrackingID}}">{{t $.Lang "admin.security_thanks.credit"}}</label><input class="input" type="text" form="thanks-{{.TrackingID}}" id="credit-{{.TrackingID}}" name="credit" maxlength="100" value="{{.Credit}}"></td>
+    <td><label for="handle-{{.TrackingID}}">{{t $.Lang "admin.security_thanks.handle"}}</label><input class="input" type="text" form="thanks-{{.TrackingID}}" id="handle-{{.TrackingID}}" name="handle" maxlength="100" value="{{.Handle}}"></td>
+    <td><form id="thanks-{{.TrackingID}}" method="post" action="{{$.BasePath}}/security/thanks?sort={{$.SortBy}}">
+      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}"><input type="hidden" name="tracking_id" value="{{.TrackingID}}"><input type="hidden" name="visible" value="false">
+      <button class="btn btn-secondary btn-sm" type="submit" aria-label="{{t $.Lang "admin.security_thanks.update_entry"}}">{{t $.Lang "admin.security_thanks.save"}}</button>
+    </form></td>
+  </tr>{{end}}</tbody>
+</table></div>
+{{else}}
+<p class="text-muted">{{t .Lang "admin.security_thanks.empty"}}</p>
+{{end}}
+</section>
+{{end}}

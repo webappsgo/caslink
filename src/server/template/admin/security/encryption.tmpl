@@ -1,0 +1,21 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.security_encryption.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_encryption.intro"}}</p></header>
+<section class="section-card" aria-labelledby="encryption-key-status">
+  <h2 id="encryption-key-status">{{t .Lang "admin.security_encryption.status_title"}}</h2>
+  {{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
+  {{if .Success}}<p class="alert alert-success" role="status">{{.Success}}</p>{{end}}
+  <dl class="info-list"><dt>{{t .Lang "admin.security_encryption.version"}}</dt><dd>{{.Version}}</dd><dt>{{t .Lang "admin.security_encryption.fingerprint"}}</dt><dd><code>{{if .Fingerprint}}{{.Fingerprint}}{{else}}{{t .Lang "admin.security_encryption.unavailable"}}{{end}}</code></dd></dl>
+</section>
+<section class="section-card" aria-labelledby="rotate-encryption-key">
+  <h2 id="rotate-encryption-key">{{t .Lang "admin.security_encryption.rotate_title"}}</h2>
+  <p>{{t .Lang "admin.security_encryption.rotate_warning"}}</p>
+  <form method="post" action="{{path .BasePath "/security/secrets/encryption_key/rotate"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="encryption-password">{{t .Lang "admin.security_encryption.password"}}</label><input id="encryption-password" type="password" name="password" autocomplete="current-password" required class="input"></div>
+    {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="encryption-totp">{{t .Lang "admin.security_encryption.totp"}}</label><input id="encryption-totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code" required class="input"></div>{{end}}
+    <div class="form-group"><label for="encryption-reason">{{t .Lang "admin.security_encryption.reason"}}</label><textarea id="encryption-reason" name="reason" minlength="10" maxlength="500" required class="input" rows="3"></textarea></div>
+    <div class="form-group"><label for="encryption-confirm">{{t .Lang "admin.security_encryption.confirm"}}</label><input id="encryption-confirm" name="confirm" autocomplete="off" pattern="ROTATE" required class="input"></div>
+    <div class="form-actions"><button type="submit" class="btn btn-danger">{{t .Lang "admin.security_encryption.rotate"}}</button></div>
+  </form>
+</section>
+{{end}}

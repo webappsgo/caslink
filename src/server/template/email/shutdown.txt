@@ -1,0 +1,13 @@
+Subject: {app_name} Stopped - {app_name}
+---
+SERVER STOPPED
+
+Host: {hostname}
+Version: {version}
+Mode: {mode}
+Time: {timestamp}
+Reason: {reason}
+
+--
+{app_name}
+{app_url}

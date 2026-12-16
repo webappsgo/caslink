@@ -1,0 +1,30 @@
+{{define "title"}}Organization email{{end}}
+{{define "content"}}
+<main class="container page-container">
+  <h1>{{t .Lang "pages.org_email_title"}}</h1>
+  <p>{{t .Lang "pages.org_email_description"}}</p>
+  {{if .Verified}}<p role="status">{{.Email}} — {{t .Lang "pages.org_email_verified"}}</p>{{else if .Email}}<p role="status">{{.Email}} — {{t .Lang "pages.org_email_unverified"}}</p>{{else}}<p>{{t .Lang "pages.org_email_default_owner"}}</p>{{end}}
+  {{if .Pending}}<p role="status">{{t .Lang "pages.org_email_pending"}}</p>{{end}}
+  <form method="POST" action="{{path "/orgs/" .Org.Slug "/email"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <label for="org-email">{{t .Lang "pages.org_email_label"}}</label>
+    <input class="input" type="email" id="org-email" name="email" maxlength="254" required autocomplete="email">
+    <button class="btn btn-primary" type="submit">{{t .Lang "pages.org_email_send_verification"}}</button>
+  </form>
+  <section class="section-card mt-4" aria-labelledby="org-email-preferences-title">
+    <h2 id="org-email-preferences-title">{{t .Lang "pages.org_email_preferences"}}</h2>
+    <form method="POST" action="{{path "/orgs/" .Org.Slug "/email/preferences"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <label class="check" for="use-owner-email"><input type="checkbox" id="use-owner-email" name="use_owner_email" value="1"{{if .Preferences.UseOwnerEmail}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_use_owner"}}</span></label>
+      <label class="check" for="notify-new-member"><input type="checkbox" id="notify-new-member" name="notify_new_member" value="1"{{if .Preferences.NotifyNewMember}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_new_member"}}</span></label>
+      <label class="check" for="notify-member-leave"><input type="checkbox" id="notify-member-leave" name="notify_member_leave" value="1"{{if .Preferences.NotifyMemberLeave}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_member_leave"}}</span></label>
+      <label class="check" for="notify-role-change"><input type="checkbox" id="notify-role-change" name="notify_role_change" value="1"{{if .Preferences.NotifyRoleChange}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_role_change"}}</span></label>
+      <label class="check" for="notify-token-activity"><input type="checkbox" id="notify-token-activity" name="notify_token_activity" value="1"{{if .Preferences.NotifyTokenActivity}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_token_activity"}}</span></label>
+      <label class="check" for="notify-activity-summary"><input type="checkbox" id="notify-activity-summary" name="notify_activity_summary" value="1"{{if .Preferences.NotifyActivitySummary}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_activity_summary"}}</span></label>
+      <label class="check" for="notify-billing"><input type="checkbox" id="notify-billing" name="notify_billing" value="1"{{if .Preferences.NotifyBilling}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "pages.org_email_billing"}}</span></label>
+      <p>{{t .Lang "pages.org_email_security_locked"}}</p>
+      <button class="btn btn-primary" type="submit">{{t .Lang "pages.org_email_save_preferences"}}</button>
+    </form>
+  </section>
+</main>
+{{end}}

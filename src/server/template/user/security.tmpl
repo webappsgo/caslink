@@ -1,0 +1,73 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/dashboard"}}">{{t .Lang "pages.back_dashboard"}}</a></nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.security_settings"}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+
+  <section class="section-card mb-3" aria-labelledby="security-password-title">
+    <div class="cluster">
+      <div>
+        <h2 id="security-password-title">{{t .Lang "auth.password"}}</h2>
+        <p class="text-muted mt-1">{{t .Lang "pages.change_password_help"}}</p>
+      </div>
+      <a href="{{path "/users/security/password"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.change_password"}}</a>
+    </div>
+  </section>
+
+  <section class="section-card mb-3" aria-labelledby="security-totp-title">
+    <div class="cluster">
+      <div>
+        <h2 id="security-totp-title">{{t .Lang "pages.two_factor_authentication"}}</h2>
+        <p class="text-muted mt-1">
+          {{if .TOTPEnabled}}
+          <span class="status status-ok">{{t .Lang "common.enabled"}}</span> {{t .Lang "pages.account_protected_totp"}}
+          {{else}}
+          {{t .Lang "pages.authenticator_extra_layer"}}
+          {{end}}
+        </p>
+      </div>
+      <a href="{{path "/users/security/2fa"}}" class="btn btn-secondary btn-sm">
+        {{if .TOTPEnabled}}{{t .Lang "pages.manage"}}{{else}}{{t .Lang "pages.enable_two_factor"}}{{end}}
+      </a>
+    </div>
+  </section>
+
+  <section class="section-card mb-3" aria-labelledby="security-sessions-title">
+    <div class="cluster">
+      <div>
+        <h2 id="security-sessions-title">{{t .Lang "pages.active_sessions"}}</h2>
+        <p class="text-muted mt-1">{{t .Lang "pages.sessions_help"}}</p>
+      </div>
+      <a href="{{path "/users/security/sessions"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.manage"}}</a>
+    </div>
+  </section>
+
+  <section class="section-card mb-3" aria-labelledby="security-recovery-title">
+    <div class="cluster">
+      <div>
+        <h2 id="security-recovery-title">{{t .Lang "pages.recovery_keys"}}</h2>
+        <p class="text-muted mt-1">
+          {{if .RecoveryKeyCount}}
+          {{tf .Lang "pages.remaining_count" "count" (count .Lang .RecoveryKeyCount)}}
+          {{else}}
+          {{t .Lang "pages.recovery_created_mfa"}}
+          {{end}}
+        </p>
+      </div>
+      <a href="{{path "/users/security/recovery"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.view"}}</a>
+    </div>
+  </section>
+
+  <section class="section-card" aria-labelledby="security-passkeys-title">
+    <div class="cluster">
+      <div>
+        <h2 id="security-passkeys-title">{{t .Lang "pages.passkeys"}}</h2>
+        <p class="text-muted mt-1">{{t .Lang "pages.passkeys_help"}}</p>
+      </div>
+      <a href="{{path "/users/security/passkeys"}}" class="btn btn-secondary btn-sm">{{t .Lang "pages.manage"}}</a>
+    </div>
+  </section>
+</div>
+{{end}}

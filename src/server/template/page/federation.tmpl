@@ -1,0 +1,18 @@
+{{define "content"}}
+<div class="container container-lg">
+  <header class="page-header"><h1 class="page-title">{{t .Lang "federation.public_title"}}</h1><p class="page-lead">{{t .Lang "federation.public_intro"}}</p></header>
+  {{if .Announcements}}
+  <div class="stack">
+    {{range .Announcements}}
+    <article class="section-card" aria-labelledby="announcement-{{.ID}}">
+      <h2 id="announcement-{{.ID}}"><a class="break-anywhere" href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{if .Title}}{{.Title}}{{else}}{{.URL}}{{end}}</a></h2>
+      {{if .Description}}<p class="break-anywhere">{{.Description}}</p>{{end}}
+      <p class="text-muted">{{t $.Lang "federation.public_origin"}} <code class="break-anywhere">{{.OriginNodeID}}</code> · {{t $.Lang "federation.public_updated"}} <time datetime="{{.UpdatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .UpdatedAt}}</time></p>
+    </article>
+    {{end}}
+  </div>
+  {{else}}
+  <section class="section-card" aria-labelledby="federation-announcements-heading"><h2 id="federation-announcements-heading">{{t .Lang "federation.public_announcements"}}</h2><p>{{t .Lang "federation.public_empty"}}</p></section>
+  {{end}}
+</div>
+{{end}}

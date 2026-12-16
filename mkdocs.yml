@@ -1,7 +1,7 @@
 site_name: Caslink
-site_description: Self-Hosted URL Shortener
+site_description: Caslink is a secure, mobile-first, fully self-hosted URL shortener written in Go that ships as a single static binary with zero external dependencies.
 site_author: webappsgo
-site_url: https://caslink.casapps.us
+site_url: https://webappsgo-caslink.readthedocs.io
 
 repo_name: webappsgo/caslink
 repo_url: https://github.com/webappsgo/caslink
@@ -65,6 +65,8 @@ markdown_extensions:
   - toc:
       permalink: true
       toc_depth: 3
+  - pymdownx.arithmatex:
+      generic: true
   - pymdownx.betterem:
       smart_enable: all
   - pymdownx.caret
@@ -78,6 +80,10 @@ markdown_extensions:
       pygments_lang_class: true
   - pymdownx.inlinehilite
   - pymdownx.keys
+  - pymdownx.magiclink:
+      repo_url_shorthand: true
+      user: webappsgo
+      repo: caslink
   - pymdownx.mark
   - pymdownx.smartsymbols
   - pymdownx.superfences:
@@ -102,5 +108,7 @@ nav:
     - Admin Panel: admin.md
     - Security: security.md
     - Integrations: integrations.md
+    - Billing: billing.md
   - Development:
     - Contributing: development.md
+    - Translating: translating.md

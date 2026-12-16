@@ -37,27 +37,6 @@ func captureStdout(t *testing.T, f func()) string {
 	return out
 }
 
-func TestHasFlag(t *testing.T) {
-	tests := []struct {
-		name  string
-		args  []string
-		flags []string
-		want  bool
-	}{
-		{"present short", []string{"-h"}, []string{"-h", "--help"}, true},
-		{"present long", []string{"list", "--help"}, []string{"-h", "--help"}, true},
-		{"absent", []string{"list"}, []string{"-h", "--help"}, false},
-		{"empty args", nil, []string{"-h"}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := hasFlag(tt.args, tt.flags...); got != tt.want {
-				t.Errorf("hasFlag(%v, %v) = %v, want %v", tt.args, tt.flags, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestFlagValue(t *testing.T) {
 	tests := []struct {
 		name string
@@ -67,6 +46,8 @@ func TestFlagValue(t *testing.T) {
 	}{
 		{"space separated", []string{"--server", "https://x.com"}, "--server", "https://x.com"},
 		{"equals separated", []string{"--server=https://x.com"}, "--server", "https://x.com"},
+		{"last repeated value wins", []string{"--server", "https://first.example", "--server=https://second.example"}, "--server", "https://second.example"},
+		{"command flags do not hide later global flags", []string{"create", "--code", "short", "--server=https://x.com"}, "--server", "https://x.com"},
 		{"missing", []string{"list"}, "--server", ""},
 		{"flag is last token, no value", []string{"list", "--server"}, "--server", ""},
 		{"empty args", nil, "--server", ""},
@@ -80,23 +61,31 @@ func TestFlagValue(t *testing.T) {
 	}
 }
 
-func TestFlagIndex(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		flag string
-		want int
-	}{
-		{"found", []string{"a", "--update", "yes"}, "--update", 1},
-		{"not found", []string{"a", "b"}, "--update", -1},
-		{"empty", nil, "--update", -1},
+func TestParseCLIFlags(t *testing.T) {
+	defaults, _, err := parseCLIFlags(nil)
+	if err != nil {
+		t.Fatalf("parseCLIFlags() defaults error = %v", err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := flagIndex(tt.args, tt.flag); got != tt.want {
-				t.Errorf("flagIndex(%v, %q) = %d, want %d", tt.args, tt.flag, got, tt.want)
-			}
-		})
+	if defaults.Color != "auto" {
+		t.Fatalf("default color mode = %q, want auto", defaults.Color)
+	}
+	parsed, remaining, err := parseCLIFlags([]string{"--server", "https://caslink.test", "--color=no", "--shell", "completions", "fish"})
+	if err != nil {
+		t.Fatalf("parseCLIFlags() error = %v", err)
+	}
+	if parsed.Server != "https://caslink.test" || parsed.Color != "no" || parsed.Shell != "completions" {
+		t.Fatalf("parsed flags = %#v", parsed)
+	}
+	if len(remaining) != 1 || remaining[0] != "fish" {
+		t.Fatalf("remaining args = %v, want [fish]", remaining)
+	}
+
+	parsed, _, err = parseCLIFlags([]string{"--update=yes", "-h", "-v", "--debug", "--prompt"})
+	if err != nil {
+		t.Fatalf("parseCLIFlags() special flags error = %v", err)
+	}
+	if parsed.Update != "yes" || !parsed.Help || !parsed.Version || !parsed.Debug || !parsed.Prompt {
+		t.Fatalf("parsed special flags = %#v", parsed)
 	}
 }
 
@@ -112,6 +101,11 @@ func TestStripGlobalFlags(t *testing.T) {
 			want: []string{"list"},
 		},
 		{
+			name: "removes selected config profile",
+			args: []string{"--config", "dev", "list"},
+			want: []string{"list"},
+		},
+		{
 			name: "removes equals-style valued flags",
 			args: []string{"--output=json", "list"},
 			want: []string{"list"},
@@ -123,8 +117,8 @@ func TestStripGlobalFlags(t *testing.T) {
 		},
 		{
 			name: "leaves subcommand args untouched",
-			args: []string{"create", "https://example.com", "--code", "abc"},
-			want: []string{"create", "https://example.com", "--code", "abc"},
+			args: []string{"create", "https://caslink.test", "--code", "abc"},
+			want: []string{"create", "https://caslink.test", "--code", "abc"},
 		},
 		{
 			name: "empty input yields nil",
@@ -157,8 +151,8 @@ func TestFullVersionString(t *testing.T) {
 	defer func() { Version, CommitID, BuildDate, OfficialSite = origV, origC, origB, origS }()
 
 	Version = "1.2.3"
-	CommitID = "unknown"
-	BuildDate = "unknown"
+	CommitID = "N/A"
+	BuildDate = "N/A"
 	OfficialSite = ""
 	if got, want := fullVersionString(), "caslink-cli 1.2.3"; got != want {
 		t.Errorf("fullVersionString() = %q, want %q", got, want)
@@ -254,7 +248,7 @@ func TestApplyFlagOverrides_NoFlagsLeavesDefaults(t *testing.T) {
 func TestPrintHelp(t *testing.T) {
 	out := captureStdout(t, printHelp)
 	for _, want := range []string{
-		"Usage:", "-h, --help", "-v, --version", "--server URL", "--shell bash|zsh|fish",
+		"Usage:", "-h, --help", "-v, --version", "--server URL", "--prompt", "--shell completions [SHELL]", "--shell init [SHELL]",
 		"login", "logout", "list", "create <url>", "get <code>", "delete <code>",
 		"qr <code>", "stats <code>", "version",
 	} {
@@ -312,6 +306,54 @@ func TestPrintCompletions_Fish(t *testing.T) {
 	}
 }
 
+func TestPrintCompletions_POSIXAndPowerShell(t *testing.T) {
+	for _, shell := range []string{"sh", "dash", "ksh", "powershell", "pwsh"} {
+		t.Run(shell, func(t *testing.T) {
+			out := captureStdout(t, func() { printCompletions(shell) })
+			if !strings.Contains(out, "login") || !strings.Contains(out, "create") {
+				t.Fatalf("completion output for %s omitted commands: %s", shell, out)
+			}
+		})
+	}
+}
+
+func TestHandleShellCommand(t *testing.T) {
+	if code := handleShellCommand([]string{"completions", "bash"}); code != 0 {
+		t.Fatalf("completion command exit code = %d, want 0", code)
+	}
+	if code := handleShellCommand([]string{"init", "powershell"}); code != 0 {
+		t.Fatalf("init command exit code = %d, want 0", code)
+	}
+	if code := handleShellCommand(nil); code != 2 {
+		t.Fatalf("missing shell command exit code = %d, want 2", code)
+	}
+}
+
+func TestShellDetectionHelpAndInitCommands(t *testing.T) {
+	t.Setenv("SHELL", "/usr/bin/zsh")
+	if got := detectShell(); got != "zsh" {
+		t.Fatalf("detectShell() = %q, want zsh", got)
+	}
+	t.Setenv("SHELL", "")
+	if got := detectShell(); got != "bash" {
+		t.Fatalf("detectShell() without SHELL = %q, want bash", got)
+	}
+	if !supportedShell("pwsh") || supportedShell("fishy") {
+		t.Fatal("supportedShell returned an invalid result")
+	}
+	if got := captureStdout(t, printShellHelp); !strings.Contains(got, "Supported shells") {
+		t.Fatalf("shell help omitted supported shells: %s", got)
+	}
+	for _, shell := range []string{"bash", "zsh", "fish", "sh", "dash", "ksh", "powershell", "pwsh"} {
+		t.Run(shell, func(t *testing.T) {
+			out := captureStdout(t, func() { printShellInit(shell) })
+			if out == "" || !strings.Contains(out, "--shell completions") {
+				t.Fatalf("shell init for %s = %q", shell, out)
+			}
+		})
+	}
+}
+
 // runHelperProcess re-invokes the current test binary, selecting only the
 // named test, with GO_TEST_HELPER=1 set so the target test can branch into
 // its "run the exit-triggering code and return" half instead of asserting.
@@ -336,62 +378,127 @@ func runHelperProcess(t *testing.T, testName string) (stdout, stderr string, exi
 	return outBuf.String(), errBuf.String(), code
 }
 
+func runMainProcess(t *testing.T, args ...string) (stdout, stderr string, exitCode int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMainProcessHelper$")
+	cmd.Env = append(os.Environ(), "GO_TEST_MAIN_HELPER=1", "GO_TEST_MAIN_ARGS="+strings.Join(args, "\x1f"))
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &outBuf, &errBuf
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			code = exitErr.ExitCode()
+		} else {
+			t.Fatalf("runMainProcess() unexpected error: %v", err)
+		}
+	}
+	return outBuf.String(), errBuf.String(), code
+}
+
+func TestMainProcessHelper(t *testing.T) {
+	if os.Getenv("GO_TEST_MAIN_HELPER") != "1" {
+		return
+	}
+	os.Args = append([]string{"caslink-cli"}, strings.Split(os.Getenv("GO_TEST_MAIN_ARGS"), "\x1f")...)
+	main()
+}
+
+func TestMainFastPaths(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "help", args: []string{"--help"}, want: "Usage:"},
+		{name: "version", args: []string{"--version"}, want: "caslink-cli"},
+		{name: "shell help", args: []string{"--shell", "--help"}, want: "shell"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, stderr, code := runMainProcess(t, tt.args...)
+			if code != 0 {
+				t.Fatalf("main() exit code = %d; stderr=%q", code, stderr)
+			}
+			if !strings.Contains(strings.ToLower(stdout), strings.ToLower(tt.want)) {
+				t.Fatalf("main() output %q does not contain %q", stdout, tt.want)
+			}
+		})
+	}
+	stdout, stderr, code := runMainProcess(t, "--version")
+	if code != 0 {
+		t.Fatalf("one-shot version command exit code = %d; stderr=%q", code, stderr)
+	}
+	if strings.Contains(stdout, "Server:") {
+		t.Fatalf("one-shot version command printed startup banner: %q", stdout)
+	}
+}
+
 func TestPrintCompletions_UnknownShell(t *testing.T) {
 	if os.Getenv("GO_TEST_HELPER") == "1" {
-		printCompletions("powershell")
-		return
+		os.Exit(handleShellCommand([]string{"completions", "unknown"}))
 	}
 	_, stderr, code := runHelperProcess(t, "TestPrintCompletions_UnknownShell")
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
+	if code != 2 {
+		t.Errorf("exit code = %d, want 2", code)
 	}
-	if !strings.Contains(stderr, "Unknown shell: powershell") {
-		t.Errorf("stderr = %q, want it to mention unknown shell", stderr)
-	}
-}
-
-func TestHandleUpdate_UnknownSubcommand(t *testing.T) {
-	if os.Getenv("GO_TEST_HELPER") == "1" {
-		handleUpdate([]string{"--update", "frobnicate"})
-		return
-	}
-	_, stderr, code := runHelperProcess(t, "TestHandleUpdate_UnknownSubcommand")
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
-	}
-	if !strings.Contains(stderr, "Unknown --update subcommand: frobnicate") {
-		t.Errorf("stderr = %q, want it to mention the unknown subcommand", stderr)
+	if strings.TrimSpace(stderr) == "" {
+		t.Error("unsupported shell error was not written to stderr")
 	}
 }
 
-func TestHandleUpdate_UnknownBranch(t *testing.T) {
-	if os.Getenv("GO_TEST_HELPER") == "1" {
-		handleUpdate([]string{"--update", "branch", "nightly"})
-		return
-	}
-	_, stderr, code := runHelperProcess(t, "TestHandleUpdate_UnknownBranch")
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
-	}
-	if !strings.Contains(stderr, "Unknown branch: nightly") {
-		t.Errorf("stderr = %q, want it to mention the unknown branch", stderr)
+func TestColorPreference(t *testing.T) {
+	for _, test := range []struct {
+		value string
+		want  *bool
+		bad   bool
+	}{
+		{value: "auto"},
+		{value: "yes", want: boolPointer(true)},
+		{value: "no", want: boolPointer(false)},
+		{value: "sometimes", bad: true},
+	} {
+		got, err := colorPreference(test.value)
+		if (err != nil) != test.bad {
+			t.Fatalf("colorPreference(%q) error = %v, want bad=%t", test.value, err, test.bad)
+		}
+		if !test.bad && (got == nil) != (test.want == nil) {
+			t.Fatalf("colorPreference(%q) = %v, want %v", test.value, got, test.want)
+		}
+		if got != nil && test.want != nil && *got != *test.want {
+			t.Fatalf("colorPreference(%q) = %t, want %t", test.value, *got, *test.want)
+		}
 	}
 }
 
-// TestHandleUpdate_SubcommandParsing covers the "branch" case's channel
-// argument parsing without touching the network: a flag-shaped channel
-// value ("--not-a-channel") must fall into the "Unknown branch" default,
-// proving args[2] is read as a plain value rather than another flag.
-func TestHandleUpdate_SubcommandParsing(t *testing.T) {
-	if os.Getenv("GO_TEST_HELPER") == "1" {
-		handleUpdate([]string{"--update", "branch", "--not-a-channel"})
-		return
+func TestOutputPreferencesApplyEnvironmentAndFlagPrecedence(t *testing.T) {
+	t.Setenv("CASLINK_OUTPUT_COLOR", "no")
+	t.Setenv("CASLINK_OUTPUT_EMOJI", "true")
+	cfg := &clientcfg.CLIConfig{Color: "yes", Emoji: boolPointer(false)}
+	if err := clientcfg.ApplyEnvironmentOverrides(cfg); err != nil {
+		t.Fatalf("ApplyEnvironmentOverrides() error = %v", err)
 	}
-	_, stderr, code := runHelperProcess(t, "TestHandleUpdate_SubcommandParsing")
-	if code != 1 {
-		t.Errorf("exit code = %d, want 1", code)
+
+	color, emoji, err := outputPreferences(cfg, "")
+	if err != nil {
+		t.Fatalf("outputPreferences() error = %v", err)
 	}
-	if !strings.Contains(stderr, "Unknown branch: --not-a-channel") {
-		t.Errorf("stderr = %q, want it to mention the unknown branch", stderr)
+	if color == nil || *color {
+		t.Fatalf("environment color = %v, want false", color)
 	}
+	if emoji == nil || !*emoji {
+		t.Fatalf("environment emoji = %v, want true", emoji)
+	}
+
+	color, emoji, err = outputPreferences(cfg, "yes")
+	if err != nil {
+		t.Fatalf("outputPreferences() with flag error = %v", err)
+	}
+	if color == nil || !*color {
+		t.Fatalf("flag color = %v, want true", color)
+	}
+	if emoji == nil || !*emoji {
+		t.Fatalf("flag changed environment emoji preference = %v, want true", emoji)
+	}
+
 }

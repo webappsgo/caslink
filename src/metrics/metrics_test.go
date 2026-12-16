@@ -31,6 +31,10 @@ func TestNewRegistersWithoutPanicAndServesMetrics(t *testing.T) {
 		"caslink_ratelimit_requests_total",
 		"caslink_app_info",
 		"caslink_go_goroutines",
+		"caslink_system_cpu_usage_percent",
+		"caslink_system_memory_usage_percent",
+		"caslink_system_memory_used_bytes",
+		"caslink_system_memory_total_bytes",
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/metrics response missing %q", want)
@@ -51,5 +55,10 @@ func TestNewWithoutSystemOrRuntime(t *testing.T) {
 	}
 	if strings.Contains(body, "caslink_system_disk_usage_percent") {
 		t.Errorf("/metrics response should not contain disk metrics when includeSystem is false")
+	}
+	for _, metric := range []string{"caslink_system_cpu_usage_percent", "caslink_system_memory_usage_percent", "caslink_system_memory_used_bytes", "caslink_system_memory_total_bytes"} {
+		if strings.Contains(body, metric) {
+			t.Errorf("/metrics response should not contain %s when includeSystem is false", metric)
+		}
 	}
 }

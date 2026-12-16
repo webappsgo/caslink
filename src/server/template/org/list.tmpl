@@ -1,0 +1,56 @@
+{{define "content"}}
+<div class="container container-md">
+  <header class="page-header cluster mb-4">
+    <h1 class="page-title">{{t .Lang "pages.organizations"}}</h1>
+    <a href="{{path "/orgs/new"}}" class="btn btn-primary btn-sm">{{t .Lang "pages.create_organization"}}</a>
+  </header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" data-autohide="5000">{{.Flash.Message}}</div>
+  {{end}}
+  {{if .Orgs}}
+  <section class="section-card" aria-labelledby="organizations-table-title">
+    <h2 id="organizations-table-title">{{t .Lang "pages.organizations"}}</h2>
+    <div class="table-wrapper">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th scope="col">{{t .Lang "pages.name"}}</th>
+            <th scope="col">{{t .Lang "pages.slug"}}</th>
+            <th scope="col">{{t .Lang "pages.members"}}</th>
+            <th scope="col">{{t .Lang "pages.your_role"}}</th>
+            <th scope="col" aria-label="{{t .Lang "pages.view"}}"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Orgs}}
+          <tr>
+            <td><a href="{{path "/orgs/" .Slug "/"}}">{{.Name}}</a></td>
+            <td class="text-muted">{{.Slug}}</td>
+            <td class="text-muted">{{count $.Lang .MemberCount}}</td>
+            <td>
+              {{if eq .Role "owner"}}
+              <span class="status status-ok">{{t $.Lang "pages.owner"}}</span>
+              {{else if eq .Role "admin"}}
+              <span class="badge badge-info">{{t $.Lang "pages.admin"}}</span>
+              {{else}}
+              <span class="badge badge-neutral">{{t $.Lang "pages.member"}}</span>
+              {{end}}
+            </td>
+            <td>
+              <a href="{{path "/orgs/" .Slug "/"}}" class="btn btn-secondary btn-sm">{{t $.Lang "pages.view"}}</a>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{else}}
+  <section class="section-card" aria-labelledby="no-organizations-title">
+    <h2 id="no-organizations-title">{{t .Lang "pages.organizations"}}</h2>
+    <p class="text-muted">{{t .Lang "pages.no_organizations"}}</p>
+    <a href="{{path "/orgs/new"}}" class="btn btn-primary btn-sm mt-2">{{t .Lang "pages.create_first_organization"}}</a>
+  </section>
+  {{end}}
+</div>
+{{end}}

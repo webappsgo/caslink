@@ -1,0 +1,98 @@
+{{define "content"}}
+<div class="container container-md">
+  <article>
+    <header class="page-header mb-4">
+      <h1 class="page-title">{{if .ContactType}}{{t .Lang (printf "contact.type_%s" .ContactType)}}{{else}}{{t .Lang "contact.title"}}{{end}}</h1>
+      <p class="page-lead">{{t .Lang "contact.intro"}}</p>
+    </header>
+
+    <section class="section-card" aria-labelledby="contact-scope-heading">
+      <h2 id="contact-scope-heading">{{t .Lang "contact.scope_heading"}}</h2>
+      <p>{{t .Lang "contact.scope_note"}}</p>
+    </section>
+    {{if .Chooser}}
+    <section class="section-card" aria-labelledby="contact-types"><h2 id="contact-types">{{t .Lang "contact.choose_type"}}</h2><ul>{{range .Types}}<li><a href="{{path "/server/contact?type=" .Value}}">{{.Label}}</a></li>{{end}}</ul></section>
+    <section class="section-card" aria-labelledby="contact-security"><h2 id="contact-security">{{t .Lang "contact.security_issues"}}</h2><p><a href="{{path "/server/security"}}">{{t .Lang "contact.security_policy_link"}}</a></p></section>
+    <section class="section-card" aria-labelledby="contact-abuse"><h2 id="contact-abuse">{{t .Lang "contact.abuse_reports"}}</h2><p>{{t .Lang "contact.abuse_report_guidance"}}</p>{{if .AbuseEmail}}<p>{{tf .Lang "contact.abuse_email" "email" .AbuseEmail}}</p>{{end}}</section>
+    {{end}}
+
+    {{if .Sent}}
+    <div class="alert alert-success mb-4">
+      {{if .SuccessMessage}}{{.SuccessMessage}}{{else if .SecurityMode}}{{.SuccessMessage}}{{else}}{{t .Lang "contact.sent"}}{{end}}
+    </div>
+    {{end}}
+
+    {{if .Errors}}
+    <div class="alert alert-error mb-4">
+      <ul class="mb-0">
+        {{range .Errors}}<li>{{.}}</li>{{end}}
+      </ul>
+    </div>
+    {{end}}
+
+    {{if and (not .Sent) (not .Chooser)}}
+    <section class="section-card" aria-labelledby="{{if .Review}}review-heading{{else}}contact-form-heading{{end}}">
+      <form method="POST" action="{{path "/server/contact"}}">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        {{if .SecurityMode}}<input type="hidden" name="security_id" value="{{.SecurityID}}">{{end}}
+        {{if not .SecurityMode}}<input type="hidden" name="type" value="{{.ContactType}}">{{end}}
+        {{if .FormToken}}<input type="hidden" name="form_token" value="{{.FormToken}}">{{if and .HoneypotEnabled (not .Review)}}<div class="visually-hidden" aria-hidden="true"><label>{{t .Lang "contact.honeypot_label"}}<input name="website" tabindex="-1" autocomplete="off" class="input"></label></div>{{end}}{{end}}
+
+        {{if .Review}}
+        {{range $name, $value := .ReviewFields}}<input type="hidden" name="{{$name}}" value="{{$value}}">{{end}}
+        <input type="hidden" name="review_token" value="{{.ReviewToken}}">
+          <h2 id="review-heading">{{t .Lang "contact.security_review"}}</h2>
+          <p>{{t .Lang "contact.email"}}: <strong>{{.Fields.email}}</strong></p>
+          {{if .SecurityMode}}<p>{{t .Lang "contact.security_summary"}}: <strong>{{.Fields.summary}}</strong></p>{{else}}<p>{{t .Lang "contact.title"}}: <strong>{{t .Lang (printf "contact.type_%s" .Fields.type)}}</strong></p><p>{{t .Lang "contact.subject"}}: <strong>{{.Fields.subject}}</strong></p>{{end}}
+          <label class="check"><input type="checkbox" name="confirmed" required><span class="check-box"></span><span class="check-label">{{t .Lang "contact.security_confirm_genuine"}}</span></label>
+          <div class="cluster gap-2 mt-3">
+            <button type="submit" class="btn btn-primary" name="step" value="confirm">{{t .Lang "contact.security_confirm_send"}}</button>
+            <button type="submit" class="btn btn-secondary" name="step" value="edit" formnovalidate>{{t .Lang "contact.security_edit"}}</button>
+          </div>
+        {{else}}
+
+        <h2 id="contact-form-heading">{{t .Lang "contact.form_details"}}</h2>
+
+        {{if .SecurityMode}}
+        <div class="form-group"><label for="name">{{t .Lang "contact.name"}} *</label><input class="input" type="text" id="name" name="name" value="{{.Fields.name}}" maxlength="255" required autocomplete="name"></div>
+        <div class="form-group"><label for="email">{{t .Lang "contact.email"}} *</label><input class="input" type="email" id="email" name="email" value="{{.Fields.email}}" maxlength="320" required autocomplete="email"></div>
+        <div class="form-group"><label for="component">{{t .Lang "contact.security_component"}} *</label><input class="input" id="component" name="component" value="{{.Fields.component}}" maxlength="255" required></div>
+        <div class="form-group"><label for="endpoint">{{t .Lang "contact.security_endpoint"}}</label><input class="input" id="endpoint" name="endpoint" value="{{.Fields.endpoint}}" maxlength="2048"></div>
+        <div class="form-group"><label for="severity">{{t .Lang "contact.security_severity"}} *</label><select class="input" id="severity" name="severity" required><option value="critical" {{if eq .Fields.severity "critical"}}selected{{end}}>{{t .Lang "contact.security_critical"}}</option><option value="high" {{if eq .Fields.severity "high"}}selected{{end}}>{{t .Lang "contact.security_high"}}</option><option value="medium" {{if eq .Fields.severity "medium"}}selected{{end}}>{{t .Lang "contact.security_medium"}}</option><option value="low" {{if eq .Fields.severity "low"}}selected{{end}}>{{t .Lang "contact.security_low"}}</option><option value="informational" {{if eq .Fields.severity "informational"}}selected{{end}}>{{t .Lang "contact.security_informational"}}</option></select></div>
+        <div class="form-group"><label for="summary">{{t .Lang "contact.security_summary"}} *</label><input class="input" id="summary" name="summary" value="{{.Fields.summary}}" maxlength="200" required></div>
+        <div class="form-group"><label for="steps">{{t .Lang "contact.security_steps"}} *</label><textarea class="input" id="steps" name="steps" maxlength="10000" required>{{.Fields.steps}}</textarea></div>
+        <div class="form-group"><label for="impact">{{t .Lang "contact.security_impact"}} *</label><textarea class="input" id="impact" name="impact" maxlength="5000" required>{{.Fields.impact}}</textarea></div>
+        <div class="form-group"><label for="suggested_fix">{{t .Lang "contact.security_suggested_fix"}}</label><textarea class="input" id="suggested_fix" name="suggested_fix" maxlength="5000">{{.Fields.suggested_fix}}</textarea></div>
+        <div class="form-group"><label for="researcher_gpg">{{t .Lang "contact.security_researcher_gpg"}}</label><textarea class="input" id="researcher_gpg" name="researcher_gpg" maxlength="16384">{{.Fields.researcher_gpg}}</textarea></div>
+        <div class="form-group"><label for="credit_preference">{{t .Lang "contact.security_credit_preference"}} *</label><select class="input" id="credit_preference" name="credit_preference" required><option value="real_name" {{if eq .Fields.credit_preference "real_name"}}selected{{end}}>{{t .Lang "contact.security_yes_real_name"}}</option><option value="handle" {{if eq .Fields.credit_preference "handle"}}selected{{end}}>{{t .Lang "contact.security_yes_handle"}}</option><option value="no" {{if eq .Fields.credit_preference "no"}}selected{{end}}>{{t .Lang "contact.security_no"}}</option><option value="anonymous" {{if eq .Fields.credit_preference "anonymous"}}selected{{end}}>{{t .Lang "contact.security_anonymous"}}</option></select></div>
+        <div class="form-group"><label for="credit_handle">{{t .Lang "contact.security_credit_handle"}}</label><input class="input" id="credit_handle" name="credit_handle" value="{{.Fields.credit_handle}}" maxlength="100"></div>
+        <label class="check"><input type="checkbox" name="cve_requested" value="on" {{if eq .Fields.cve_requested "on"}}checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "contact.security_request_cve"}}</span></label>
+        <div class="form-group"><label for="disclosure_timeline">{{t .Lang "contact.security_disclosure_timeline"}}</label><input class="input" type="number" id="disclosure_timeline" name="disclosure_timeline" value="{{.Fields.disclosure_timeline}}" min="1" max="365"></div>
+        <label class="check"><input type="checkbox" name="coordinated_disclosure" required {{if eq .Fields.coordinated_disclosure "on"}}checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "contact.security_coordinated_disclosure"}} *</span></label>
+        {{else}}
+        <div class="form-group"><label for="name">{{t .Lang "contact.name"}} *</label><input class="input" type="text" id="name" name="name" value="{{.Fields.name}}" maxlength="100" required autocomplete="name"></div>
+        <div class="form-group"><label for="email">{{t .Lang "contact.email"}} *</label><input class="input" type="email" id="email" name="email" value="{{.Fields.email}}" maxlength="254" required autocomplete="email"></div>
+        {{if or (eq .ContactType "abuse") (eq .ContactType "dmca")}}<div class="form-group"><label for="reported_url">{{t .Lang "contact.reported_url"}} *</label><input class="input" type="url" id="reported_url" name="reported_url" value="{{.Fields.reported_url}}" maxlength="2048" required><small>{{tf .Lang "contact.reported_url_example" "host" .FQDN}}</small></div>{{end}}
+        {{if eq .ContactType "abuse"}}<div class="form-group"><label for="reason">{{t .Lang "contact.reason"}} *</label><select class="input" id="reason" name="reason" required><option value="">{{t .Lang "contact.choose_reason"}}</option><option value="illegal_content">{{t .Lang "contact.reason_illegal_content"}}</option><option value="terms_violation">{{t .Lang "contact.reason_terms_violation"}}</option><option value="harassment">{{t .Lang "contact.reason_harassment"}}</option><option value="malware_phishing">{{t .Lang "contact.reason_malware_phishing"}}</option><option value="other">{{t .Lang "common.other"}}</option></select></div>{{end}}
+        {{if eq .ContactType "dmca"}}<div class="form-group"><label for="copyrighted_work">{{t .Lang "contact.copyrighted_work"}} *</label><textarea class="input" id="copyrighted_work" name="copyrighted_work" maxlength="2000" required>{{.Fields.copyrighted_work}}</textarea></div><label class="check"><input type="checkbox" name="good_faith" required><span class="check-box"></span><span class="check-label">{{t .Lang "contact.dmca_good_faith"}} *</span></label><label class="check"><input type="checkbox" name="accuracy" required><span class="check-box"></span><span class="check-label">{{t .Lang "contact.dmca_accuracy"}} *</span></label><div class="form-group"><label for="signature">{{t .Lang "contact.signature"}} *</label><input class="input" id="signature" name="signature" maxlength="100" required></div>{{end}}
+        {{if eq .ContactType "privacy"}}<div class="form-group"><label for="request_kind">{{t .Lang "contact.request_kind"}} *</label><select class="input" id="request_kind" name="request_kind" required><option value="">{{t .Lang "contact.choose_request"}}</option><option value="access">{{t .Lang "privacy.right_access"}}</option><option value="export">{{t .Lang "privacy.right_export"}}</option><option value="deletion">{{t .Lang "privacy.right_deletion"}}</option><option value="correction">{{t .Lang "privacy.right_correction"}}</option><option value="opt_out">{{t .Lang "contact.request_opt_out"}}</option><option value="other">{{t .Lang "common.other"}}</option></select></div>{{end}}
+        <div class="form-group"><label for="subject">{{t .Lang "contact.subject"}} *</label><input class="input" type="text" id="subject" name="subject" value="{{.Fields.subject}}" maxlength="200" required></div>
+        <div class="form-group"><label for="message">{{t .Lang "contact.message"}} *</label><textarea class="input" id="message" name="message" rows="6" maxlength="5000" required>{{.Fields.message}}</textarea></div>
+        {{end}}
+
+        {{if eq .CaptchaProvider "simple"}}
+        <div class="form-group"><label for="captcha_answer">{{t .Lang "contact.security_captcha"}} {{.CaptchaQuestion}} *</label><input class="input" id="captcha_answer" name="captcha_answer" inputmode="numeric" autocomplete="off" required><input type="hidden" name="captcha_id" value="{{.CaptchaID}}"></div>
+        {{else if eq .CaptchaProvider "recaptcha"}}
+        <div class="g-recaptcha form-group" data-sitekey="{{.CaptchaSiteKey}}"></div><script src="https://www.google.com/recaptcha/api.js" async defer></script><noscript><div class="form-group"><label for="captcha_answer">{{t .Lang "contact.security_captcha"}} {{.CaptchaQuestion}} *</label><input class="input" id="captcha_answer" name="captcha_answer" inputmode="numeric" autocomplete="off" required><input type="hidden" name="captcha_id" value="{{.CaptchaID}}"></div></noscript>
+        {{else if eq .CaptchaProvider "hcaptcha"}}
+        <div class="h-captcha form-group" data-sitekey="{{.CaptchaSiteKey}}"></div><script src="https://js.hcaptcha.com/1/api.js" async defer></script><noscript><div class="form-group"><label for="captcha_answer">{{t .Lang "contact.security_captcha"}} {{.CaptchaQuestion}} *</label><input class="input" id="captcha_answer" name="captcha_answer" inputmode="numeric" autocomplete="off" required><input type="hidden" name="captcha_id" value="{{.CaptchaID}}"></div></noscript>
+        {{end}}
+        <button type="submit" class="btn btn-primary">{{t .Lang "contact.send"}}</button>
+        {{end}}
+      </form>
+    </section>
+    {{if and (not .SecurityMode) (not .Review) (not .Chooser) (not .Sent)}}<p><a href="{{path "/server/security"}}">{{t .Lang "contact.security_policy_link"}}</a></p>{{end}}
+    {{end}}
+  </article>
+</div>
+{{end}}

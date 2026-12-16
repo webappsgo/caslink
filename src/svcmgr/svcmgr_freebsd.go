@@ -10,6 +10,9 @@ import (
 
 const rcdPath = "/usr/local/etc/rc.d/caslink"
 
+// RestartsAfterExit75 reports daemon(8)'s restart policy used by the rc.d service.
+func RestartsAfterExit75() bool { return true }
+
 const rcdScript = `#!/bin/sh
 
 # PROVIDE: caslink
@@ -20,7 +23,16 @@ const rcdScript = `#!/bin/sh
 
 name="caslink"
 rcvar="caslink_enable"
-command="/usr/local/bin/caslink"
+# daemon(8)'s PID is distinct from the server's own PID file.
+pidfile="/var/run/webappsgo-caslink.pid"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -r -f /usr/local/bin/caslink"
+start_precmd="caslink_prestart"
+
+caslink_prestart()
+{
+    install -d -m 0755 /var/run/webappsgo/caslink /var/log/webappsgo/caslink
+}
 
 load_rc_config $name
 run_rc_command "$1"

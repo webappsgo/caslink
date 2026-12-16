@@ -1,0 +1,20 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.locked_accounts.title"}}</h1><p class="page-lead">{{t .Lang "admin.locked_accounts.description"}}</p></header>
+<section class="section-card" aria-labelledby="locked-accounts-list-title">
+<h2 id="locked-accounts-list-title">{{t .Lang "admin.locked_accounts.list_title"}}</h2>
+{{if .Accounts}}
+<div class="table-wrapper"><table class="data-table">
+  <thead><tr><th scope="col">{{t .Lang "admin.locked_accounts.account"}}</th><th scope="col">{{t .Lang "admin.locked_accounts.type"}}</th><th scope="col">{{t .Lang "admin.locked_accounts.lock"}}</th><th scope="col">{{t .Lang "admin.locked_accounts.action"}}</th></tr></thead>
+  <tbody>{{range .Accounts}}
+  <tr>
+    <td>{{.Username}}</td><td>{{.AccountType}}</td>
+    <td>{{if .Permanent}}{{t $.Lang "admin.locked_accounts.permanent"}}{{else}}{{.LockedUntilDisplay}}{{end}}</td>
+    <td><form method="post" action="{{path $.BasePath "/security/locked-accounts/" .AccountType "/" .AccountID "/unlock"}}" data-confirm="{{t $.Lang "admin.locked_accounts.confirm_unlock"}}"><input type="hidden" name="csrf_token" value="{{$.CSRFToken}}"><button type="submit" class="btn btn-primary">{{t $.Lang "admin.locked_accounts.unlock"}}</button></form></td>
+  </tr>
+  {{end}}</tbody>
+</table></div>
+{{else}}
+<p>{{t .Lang "admin.locked_accounts.none"}}</p>
+{{end}}
+</section>
+{{end}}

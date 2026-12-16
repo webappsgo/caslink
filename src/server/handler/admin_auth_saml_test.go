@@ -1,0 +1,185 @@
+package handler
+
+import (
+	"bytes"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/server/service/extauth"
+	"gopkg.in/yaml.v3"
+)
+
+func TestReadSAMLProviderFileRejectsSymlinksAndDirectories(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular.pem")
+	if err := os.WriteFile(regular, []byte("certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "linked.pem")
+	if err := os.Symlink(regular, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, path := range []string{link, dir} {
+		if _, err := readSAMLProviderFile(path); err == nil {
+			t.Errorf("readSAMLProviderFile(%q) succeeded; want unsafe path rejected", path)
+		}
+	}
+	if got, err := readSAMLProviderFile(regular); err != nil || string(got) != "certificate" {
+		t.Fatalf("read regular file = %q, %v", got, err)
+	}
+}
+
+func createSAMLProviderForTest(t *testing.T, h *AdminHandler) {
+	t.Helper()
+	withEncryptionKey(t, h)
+	h.cfg.Server.Auth.SAML.Enabled = true
+	body := `{"name":"saml-test","idp_metadata_url":"https://idp.caslink.test/metadata","sp_entity_id":"https://caslink.test/server/auth/saml/saml-test/metadata","acs_url":"https://caslink.test/server/auth/saml/saml-test/acs","auto_generate_cert":true}`
+	response := httptest.NewRecorder()
+	h.APIAuthProviderCreate(response, newAuthReq(http.MethodPost, "/x", map[string]string{"type": "saml"}, body))
+	if response.Code != http.StatusOK {
+		t.Fatalf("create SAML provider: status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSAMLMetadataPublishesGeneratedCertificateWithoutPrivateKey(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	createSAMLProviderForTest(t, h)
+	provider := h.cfg.Server.Auth.SAML.Providers[0]
+	if !strings.HasPrefix(provider.SPPrivateKey, "enc:") || provider.SPCertificate == "" {
+		t.Fatal("created SAML provider did not persist an encrypted key and public certificate")
+	}
+	configBytes, err := os.ReadFile(filepath.Join(h.configDir, "server.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted struct {
+		Server struct {
+			Auth config.AuthConfig `yaml:"auth"`
+		} `yaml:"server"`
+	}
+	if err := yaml.Unmarshal(configBytes, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if got := persisted.Server.Auth.SAML.Providers[0]; got.SPCertificate != provider.SPCertificate || got.SPPrivateKey != "" {
+		t.Fatal("persisted SAML configuration did not retain only the public certificate")
+	}
+	request := withChiParam(httptest.NewRequest(http.MethodGet, "/server/auth/saml/saml-test/metadata", nil), "provider", "saml-test")
+	response := httptest.NewRecorder()
+	h.SAMLMetadata(response, request)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, "EntityDescriptor") || !strings.Contains(body, "X509Certificate") || strings.Contains(body, "PRIVATE KEY") {
+		t.Fatalf("SAML metadata status=%d body=%s", response.Code, body)
+	}
+	if response.Header().Get("Content-Type") != "application/samlmetadata+xml; charset=utf-8" {
+		t.Fatalf("SAML metadata content type=%q", response.Header().Get("Content-Type"))
+	}
+	h.cfg.Server.Auth.SAML.Enabled = false
+	disabled := httptest.NewRecorder()
+	h.SAMLMetadata(disabled, request)
+	if disabled.Code != http.StatusNotFound {
+		t.Fatalf("disabled public metadata status=%d", disabled.Code)
+	}
+}
+
+func TestAPIRegeneratesAndUploadsSAMLServiceProviderCertificate(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	createSAMLProviderForTest(t, h)
+	oldCertificate := h.cfg.Server.Auth.SAML.Providers[0].SPCertificate
+	request := samlCertificateRequest(t, "saml-test", "generate", "", "")
+	regenerated := httptest.NewRecorder()
+	h.APIUpdateSAMLCertificate(regenerated, request)
+	if regenerated.Code != http.StatusOK || !strings.Contains(regenerated.Body.String(), "fingerprint") || !strings.Contains(regenerated.Body.String(), "expires_at") {
+		t.Fatalf("regenerate certificate status=%d body=%s", regenerated.Code, regenerated.Body.String())
+	}
+	provider := h.cfg.Server.Auth.SAML.Providers[0]
+	if provider.SPCertificate == oldCertificate || !strings.HasPrefix(provider.SPPrivateKey, "enc:") {
+		t.Fatal("certificate regeneration did not rotate material and encrypt the private key")
+	}
+
+	operatorCertificate, operatorKey, err := extauth.GenerateSAMLSPKeyPair(provider.Name, provider.SPEntityID, provider.CertExpiryDays)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := samlCertificateRequest(t, "saml-test", "upload", operatorCertificate, operatorKey)
+	uploadResponse := httptest.NewRecorder()
+	h.APIUpdateSAMLCertificate(uploadResponse, upload)
+	if uploadResponse.Code != http.StatusOK {
+		t.Fatalf("upload certificate status=%d body=%s", uploadResponse.Code, uploadResponse.Body.String())
+	}
+	provider = h.cfg.Server.Auth.SAML.Providers[0]
+	if provider.UsesAutoGeneratedCertificate() || provider.SPCertificate != operatorCertificate || !strings.HasPrefix(provider.SPPrivateKey, "enc:") {
+		t.Fatal("uploaded certificate was not persisted with an encrypted private key")
+	}
+}
+
+func TestAPIRejectsMismatchedSAMLServiceProviderCertificate(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	createSAMLProviderForTest(t, h)
+	firstCert, _, err := extauth.GenerateSAMLSPKeyPair("first", "https://caslink.test/metadata", 3650)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secondKey, err := extauth.GenerateSAMLSPKeyPair("second", "https://caslink.test/metadata", 3650)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := samlCertificateRequest(t, "saml-test", "upload", firstCert, secondKey)
+	response := httptest.NewRecorder()
+	h.APIUpdateSAMLCertificate(response, request)
+	if response.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched key pair status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSAMLProviderEditPageShowsNoJavaScriptCertificateControls(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	createSAMLProviderForTest(t, h)
+	adminCookie := seedAdminSession(t, h, auth)
+	request := withChiParam(httptest.NewRequest(http.MethodGet, "/server/admin/security/auth/saml/saml-test", nil), "provider", "saml-test")
+	request.AddCookie(adminCookie)
+	response := httptest.NewRecorder()
+	h.ConfigAuthProvidersForType("saml", "{provider}")(response, request)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, `enctype="multipart/form-data"`) || !strings.Contains(body, `/security/auth/saml/saml-test/certificate`) || !strings.Contains(body, `/security/auth/saml/saml-test/metadata`) {
+		t.Fatalf("SAML certificate controls status=%d body=%s", response.Code, body)
+	}
+}
+
+func samlCertificateRequest(t *testing.T, provider, mode, certificate, key string) *http.Request {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("mode", mode); err != nil {
+		t.Fatal(err)
+	}
+	if certificate != "" {
+		part, err := writer.CreateFormFile("certificate", "sp.crt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write([]byte(certificate)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if key != "" {
+		part, err := writer.CreateFormFile("private_key", "sp.key")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write([]byte(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request := withChiParam(httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/security/auth/saml/providers/"+provider+"/certificate", &body), "provider", provider)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	return request
+}

@@ -1,0 +1,16 @@
+{{define "content"}}
+<div class="container container-md">
+  <header class="page-header"><h1 class="page-title">{{t .Lang "users.data_requests.status_page"}}</h1></header>
+  <p>{{t .Lang "users.data_requests.status_page_help"}}</p>
+  <p>{{t .Lang "users.data_requests.request_id"}}: <code>{{.RequestID}}</code></p>
+  {{if .StatusLabel}}
+  <p class="alert alert-info" role="status">{{.StatusLabel}}</p>
+  {{else}}
+  <form method="POST" action="{{path "/users/data/requests/" .RequestID "/status"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label>{{t .Lang "users.data_requests.capability_label"}}<input class="input" type="text" name="status_capability" autocomplete="off" autocapitalize="none" spellcheck="false" required></label></div>
+    <button type="submit" class="btn btn-primary">{{t .Lang "users.data_requests.status_submit"}}</button>
+  </form>
+  {{end}}
+</div>
+{{end}}

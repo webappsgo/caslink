@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,36 @@ import (
 	"github.com/webappsgo/caslink/src/server/service/acmedns"
 	"github.com/webappsgo/caslink/src/server/store"
 )
+
+func TestDomainEncryptionKeySnapshotIsConcurrentSafe(t *testing.T) {
+	service := NewDomainService(nil, config.CustomDomainsConfig{})
+	service.encryptionKey = make([]byte, 32)
+	var group sync.WaitGroup
+	for worker := 0; worker < 6; worker++ {
+		group.Add(1)
+		go func(worker int) {
+			defer group.Done()
+			for iteration := 0; iteration < 200; iteration++ {
+				if worker == 0 {
+					key := make([]byte, 32)
+					for index := range key {
+						key[index] = byte(iteration%255 + 1)
+					}
+					if err := service.SetEncryptionKey(key, iteration+1); err != nil {
+						t.Errorf("SetEncryptionKey: %v", err)
+						return
+					}
+					continue
+				}
+				if key := service.encryptionKeySnapshot(); len(key) != 32 {
+					t.Errorf("encryptionKeySnapshot() length = %d, want 32", len(key))
+					return
+				}
+			}
+		}(worker)
+	}
+	group.Wait()
+}
 
 // genSelfSignedPEM returns a valid self-signed cert/key PEM pair for host, so
 // CertificateFor's tls.X509KeyPair parse succeeds in tests.
@@ -76,10 +107,10 @@ func insertActiveSSLDomain(t *testing.T, st *store.Store, host string, certPEM, 
 // decrypts, parses, and memoises an active domain's certificate.
 func TestCertificateForReturnsDecryptedCert(t *testing.T) {
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	certPEM, keyPEM := genSelfSignedPEM(t, "cert.example.com")
-	insertActiveSSLDomain(t, st, "cert.example.com", certPEM, keyPEM)
+	certPEM, keyPEM := genSelfSignedPEM(t, "cert.caslink.test")
+	insertActiveSSLDomain(t, st, "cert.caslink.test", certPEM, keyPEM)
 
-	cert, err := s.CertificateFor(context.Background(), "cert.example.com")
+	cert, err := s.CertificateFor(context.Background(), "cert.caslink.test")
 	if err != nil {
 		t.Fatalf("CertificateFor: %v", err)
 	}
@@ -88,7 +119,7 @@ func TestCertificateForReturnsDecryptedCert(t *testing.T) {
 	}
 
 	// Second call must hit the in-memory cache and return the same pointer.
-	cert2, err := s.CertificateFor(context.Background(), "cert.example.com")
+	cert2, err := s.CertificateFor(context.Background(), "cert.caslink.test")
 	if err != nil {
 		t.Fatalf("CertificateFor (cached): %v", err)
 	}
@@ -101,10 +132,10 @@ func TestCertificateForReturnsDecryptedCert(t *testing.T) {
 // and a port still resolve (normalizeResolveHost strips them).
 func TestCertificateForCaseInsensitiveAndPort(t *testing.T) {
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	certPEM, keyPEM := genSelfSignedPEM(t, "case.example.com")
-	insertActiveSSLDomain(t, st, "case.example.com", certPEM, keyPEM)
+	certPEM, keyPEM := genSelfSignedPEM(t, "case.caslink.test")
+	insertActiveSSLDomain(t, st, "case.caslink.test", certPEM, keyPEM)
 
-	cert, err := s.CertificateFor(context.Background(), "CASE.Example.COM:443")
+	cert, err := s.CertificateFor(context.Background(), "CASE.CASLINK.TEST:443")
 	if err != nil {
 		t.Fatalf("CertificateFor: %v", err)
 	}
@@ -117,7 +148,7 @@ func TestCertificateForCaseInsensitiveAndPort(t *testing.T) {
 // so the caller falls through to the autocert manager.
 func TestCertificateForNoRowReturnsNil(t *testing.T) {
 	s, _ := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	cert, err := s.CertificateFor(context.Background(), "unknown.example.com")
+	cert, err := s.CertificateFor(context.Background(), "unknown.caslink.test")
 	if err != nil {
 		t.Fatalf("CertificateFor: %v", err)
 	}
@@ -130,17 +161,17 @@ func TestCertificateForNoRowReturnsNil(t *testing.T) {
 // lookup to re-read from the database.
 func TestCertificateForPurgeEvictsCache(t *testing.T) {
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	certPEM, keyPEM := genSelfSignedPEM(t, "purge.example.com")
-	insertActiveSSLDomain(t, st, "purge.example.com", certPEM, keyPEM)
+	certPEM, keyPEM := genSelfSignedPEM(t, "purge.caslink.test")
+	insertActiveSSLDomain(t, st, "purge.caslink.test", certPEM, keyPEM)
 
-	first, err := s.CertificateFor(context.Background(), "purge.example.com")
+	first, err := s.CertificateFor(context.Background(), "purge.caslink.test")
 	if err != nil || first == nil {
 		t.Fatalf("first CertificateFor: cert=%v err=%v", first, err)
 	}
 
-	s.purgeCachedCert("purge.example.com")
+	s.purgeCachedCert("purge.caslink.test")
 
-	second, err := s.CertificateFor(context.Background(), "purge.example.com")
+	second, err := s.CertificateFor(context.Background(), "purge.caslink.test")
 	if err != nil || second == nil {
 		t.Fatalf("second CertificateFor: cert=%v err=%v", second, err)
 	}
@@ -153,9 +184,9 @@ func TestCertificateForPurgeEvictsCache(t *testing.T) {
 // SSL domain does not resolve a certificate.
 func TestCertificateForInactiveDomainReturnsNil(t *testing.T) {
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	insertVerifiedDomain(t, st, "user", 1, "inactive.example.com", false)
+	insertVerifiedDomain(t, st, "user", 1, "inactive.caslink.test", false)
 
-	cert, err := s.CertificateFor(context.Background(), "inactive.example.com")
+	cert, err := s.CertificateFor(context.Background(), "inactive.caslink.test")
 	if err != nil {
 		t.Fatalf("CertificateFor: %v", err)
 	}
@@ -201,8 +232,37 @@ func newSSLDomainService(t *testing.T, issuer acmedns.Issuer, onChange func(stri
 	t.Helper()
 	st := newTestDomainStore(t)
 	s := NewDomainService(st, config.CustomDomainsConfig{})
-	s.EnableDNS01SSL(issuer, testSSLKey(), 1, "admin@example.com", true, onChange)
+	s.EnableDNS01SSL(issuer, testSSLKey(), 1, "admin@caslink.test", true, onChange)
 	return s, st
+}
+
+func TestSSLStatusForWildcardDNS01(t *testing.T) {
+	prov := "status-wildcard-provider"
+	registerTestProvider(prov)
+	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
+	insertVerifiedDomain(t, st, "user", 1, "*.caslink.test", true)
+	ctx := context.Background()
+
+	cd, err := s.getOwnedDomainByName(ctx, "user", 1, "*.caslink.test")
+	if err != nil {
+		t.Fatalf("load wildcard domain: %v", err)
+	}
+	status := s.SSLStatusFor(ctx, cd)
+	if status.ChallengeType != "dns-01" || status.AutoManaged || status.Eligible {
+		t.Fatalf("unconfigured wildcard SSL status = %+v, want DNS-01 and ineligible", status)
+	}
+
+	if err := s.SetDNSProvider(ctx, "user", 1, "*.caslink.test", prov, map[string]string{"api_token": "test-token"}); err != nil {
+		t.Fatalf("configure DNS provider: %v", err)
+	}
+	cd, err = s.getOwnedDomainByName(ctx, "user", 1, "*.caslink.test")
+	if err != nil {
+		t.Fatalf("reload wildcard domain: %v", err)
+	}
+	status = s.SSLStatusFor(ctx, cd)
+	if status.ChallengeType != "dns-01" || !status.AutoManaged || !status.Eligible {
+		t.Fatalf("configured wildcard SSL status = %+v, want DNS-01 and eligible", status)
+	}
 }
 
 func TestEnableDNS01SSLGuards(t *testing.T) {
@@ -229,18 +289,18 @@ func TestSetDNSProviderStoresEncryptedCredentials(t *testing.T) {
 	prov := "unit-set-provider"
 	registerTestProvider(prov)
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	insertVerifiedDomain(t, st, "user", 1, "example.com", false)
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", false)
 	ctx := context.Background()
 
 	creds := map[string]string{"api_token": "secret-value"}
-	if err := s.SetDNSProvider(ctx, "user", 1, "example.com", prov, creds); err != nil {
+	if err := s.SetDNSProvider(ctx, "user", 1, "caslink.test", prov, creds); err != nil {
 		t.Fatalf("SetDNSProvider: %v", err)
 	}
 
 	var storedProvider, storedCreds, challenge string
 	err := st.UsersDB.QueryRow(
 		`SELECT ssl_provider, ssl_credentials, ssl_challenge FROM custom_domains WHERE domain = ?`,
-		"example.com").Scan(&storedProvider, &storedCreds, &challenge)
+		"caslink.test").Scan(&storedProvider, &storedCreds, &challenge)
 	if err != nil {
 		t.Fatalf("read back: %v", err)
 	}
@@ -271,23 +331,23 @@ func TestSetDNSProviderErrors(t *testing.T) {
 	prov := "unit-err-provider"
 	registerTestProvider(prov)
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
-	insertVerifiedDomain(t, st, "user", 1, "example.com", false)
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", false)
 	ctx := context.Background()
 
 	// Unknown provider -> ErrSSLProviderInvalid
-	if err := s.SetDNSProvider(ctx, "user", 1, "example.com", "no-such-provider", map[string]string{"api_token": "x"}); !errors.Is(err, model.ErrSSLProviderInvalid) {
+	if err := s.SetDNSProvider(ctx, "user", 1, "caslink.test", "no-such-provider", map[string]string{"api_token": "x"}); !errors.Is(err, model.ErrSSLProviderInvalid) {
 		t.Errorf("unknown provider err = %v, want ErrSSLProviderInvalid", err)
 	}
 	// Bad credentials -> ErrSSLCredentialsInvalid
-	if err := s.SetDNSProvider(ctx, "user", 1, "example.com", prov, map[string]string{}); !errors.Is(err, model.ErrSSLCredentialsInvalid) {
+	if err := s.SetDNSProvider(ctx, "user", 1, "caslink.test", prov, map[string]string{}); !errors.Is(err, model.ErrSSLCredentialsInvalid) {
 		t.Errorf("bad creds err = %v, want ErrSSLCredentialsInvalid", err)
 	}
 	// Unknown domain -> ErrDomainNotFound
-	if err := s.SetDNSProvider(ctx, "user", 1, "nope.example.com", prov, map[string]string{"api_token": "x"}); !errors.Is(err, model.ErrDomainNotFound) {
+	if err := s.SetDNSProvider(ctx, "user", 1, "nope.caslink.test", prov, map[string]string{"api_token": "x"}); !errors.Is(err, model.ErrDomainNotFound) {
 		t.Errorf("unknown domain err = %v, want ErrDomainNotFound", err)
 	}
 	// Cross-owner isolation: org 9 cannot touch user 1's domain.
-	if err := s.SetDNSProvider(ctx, "org", 9, "example.com", prov, map[string]string{"api_token": "x"}); !errors.Is(err, model.ErrDomainNotFound) {
+	if err := s.SetDNSProvider(ctx, "org", 9, "caslink.test", prov, map[string]string{"api_token": "x"}); !errors.Is(err, model.ErrDomainNotFound) {
 		t.Errorf("cross-owner err = %v, want ErrDomainNotFound", err)
 	}
 }
@@ -295,9 +355,46 @@ func TestSetDNSProviderErrors(t *testing.T) {
 func TestSetDNSProviderRequiresSSLConfigured(t *testing.T) {
 	st := newTestDomainStore(t)
 	s := NewDomainService(st, config.CustomDomainsConfig{})
-	insertVerifiedDomain(t, st, "user", 1, "example.com", false)
-	if err := s.SetDNSProvider(context.Background(), "user", 1, "example.com", "x", nil); !errors.Is(err, model.ErrSSLNotConfigured) {
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", false)
+	if err := s.SetDNSProvider(context.Background(), "user", 1, "caslink.test", "x", nil); !errors.Is(err, model.ErrSSLNotConfigured) {
 		t.Errorf("err = %v, want ErrSSLNotConfigured", err)
+	}
+}
+
+func TestRenewExpiringDNSCertificates(t *testing.T) {
+	prov := "renewal-provider"
+	registerTestProvider(prov)
+	notAfter := time.Now().Add(90 * 24 * time.Hour)
+	issuer := &acmedns.MockIssuer{Result: &acmedns.CertResult{
+		CertPEM: []byte("CERT"), KeyPEM: []byte("KEY"), NotAfter: notAfter,
+	}}
+	s, st := newSSLDomainService(t, issuer, nil)
+	insertVerifiedDomain(t, st, "user", 7, "renew.caslink.test", false)
+	ctx := context.Background()
+	if err := s.SetDNSProvider(ctx, "user", 7, "renew.caslink.test", prov, map[string]string{"api_token": "test-token"}); err != nil {
+		t.Fatalf("SetDNSProvider: %v", err)
+	}
+	if _, err := s.IssueDNS01Cert(ctx, "user", 7, "renew.caslink.test"); err != nil {
+		t.Fatalf("initial IssueDNS01Cert: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx,
+		`UPDATE custom_domains SET ssl_expires_at = ? WHERE domain = ?`, time.Now().Add(20*24*time.Hour), "renew.caslink.test"); err != nil {
+		t.Fatalf("expire certificate soon: %v", err)
+	}
+
+	if err := s.RenewExpiringDNSCertificates(ctx); err != nil {
+		t.Fatalf("RenewExpiringDNSCertificates: %v", err)
+	}
+	if got := issuer.Domains(); len(got) != 1 || got[0] != "renew.caslink.test" {
+		t.Fatalf("renewed domains = %v, want the expiring domain", got)
+	}
+	var expiry time.Time
+	if err := st.UsersDB.QueryRowContext(ctx,
+		`SELECT ssl_expires_at FROM custom_domains WHERE domain = ?`, "renew.caslink.test").Scan(&expiry); err != nil {
+		t.Fatalf("read renewed expiry: %v", err)
+	}
+	if !expiry.After(time.Now().Add(80 * 24 * time.Hour)) {
+		t.Fatalf("renewed expiry = %s, want a renewed certificate", expiry)
 	}
 }
 
@@ -312,25 +409,25 @@ func TestIssueDNS01CertSuccess(t *testing.T) {
 	}}
 	var changed string
 	s, st := newSSLDomainService(t, mock, func(host string) { changed = host })
-	insertVerifiedDomain(t, st, "user", 1, "example.com", false)
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", false)
 	ctx := context.Background()
 
-	if err := s.SetDNSProvider(ctx, "user", 1, "example.com", prov, map[string]string{"api_token": "x"}); err != nil {
+	if err := s.SetDNSProvider(ctx, "user", 1, "caslink.test", prov, map[string]string{"api_token": "x"}); err != nil {
 		t.Fatalf("SetDNSProvider: %v", err)
 	}
 
-	cd, err := s.IssueDNS01Cert(ctx, "user", 1, "example.com")
+	cd, err := s.IssueDNS01Cert(ctx, "user", 1, "caslink.test")
 	if err != nil {
 		t.Fatalf("IssueDNS01Cert: %v", err)
 	}
 	if cd.SSLStatus != "active" || !cd.SSLEnabled {
 		t.Errorf("status=%q enabled=%v, want active/true", cd.SSLStatus, cd.SSLEnabled)
 	}
-	if changed != "example.com" {
-		t.Errorf("onCertChange host = %q, want example.com", changed)
+	if changed != "caslink.test" {
+		t.Errorf("onCertChange host = %q, want caslink.test", changed)
 	}
-	if d := mock.Domains(); len(d) != 1 || d[0] != "example.com" {
-		t.Errorf("issuer called with %v, want [example.com]", d)
+	if d := mock.Domains(); len(d) != 1 || d[0] != "caslink.test" {
+		t.Errorf("issuer called with %v, want [caslink.test]", d)
 	}
 
 	// Cert and key must be stored encrypted, not plaintext.
@@ -339,7 +436,7 @@ func TestIssueDNS01CertSuccess(t *testing.T) {
 	var issuedAt, expiresAt time.Time
 	err = st.UsersDB.QueryRow(
 		`SELECT ssl_cert_pem, ssl_key_pem, ssl_status, ssl_enabled, ssl_last_error, ssl_issued_at, ssl_expires_at
-		 FROM custom_domains WHERE domain = ?`, "example.com").
+		 FROM custom_domains WHERE domain = ?`, "caslink.test").
 		Scan(&certEnc, &keyEnc, &status, &enabled, &lastErr, &issuedAt, &expiresAt)
 	if err != nil {
 		t.Fatalf("read back cert: %v", err)
@@ -373,17 +470,17 @@ func TestIssueDNS01CertWildcardSAN(t *testing.T) {
 		CertPEM: []byte("c"), KeyPEM: []byte("k"), NotAfter: time.Now().Add(time.Hour),
 	}}
 	s, st := newSSLDomainService(t, mock, nil)
-	insertVerifiedDomain(t, st, "user", 1, "example.com", true)
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", true)
 	ctx := context.Background()
-	if err := s.SetDNSProvider(ctx, "user", 1, "example.com", prov, map[string]string{"api_token": "x"}); err != nil {
+	if err := s.SetDNSProvider(ctx, "user", 1, "caslink.test", prov, map[string]string{"api_token": "x"}); err != nil {
 		t.Fatalf("SetDNSProvider: %v", err)
 	}
-	if _, err := s.IssueDNS01Cert(ctx, "user", 1, "example.com"); err != nil {
+	if _, err := s.IssueDNS01Cert(ctx, "user", 1, "caslink.test"); err != nil {
 		t.Fatalf("IssueDNS01Cert: %v", err)
 	}
 	d := mock.Domains()
-	if len(d) != 2 || d[0] != "example.com" || d[1] != "*.example.com" {
-		t.Errorf("wildcard SAN = %v, want [example.com *.example.com]", d)
+	if len(d) != 2 || d[0] != "caslink.test" || d[1] != "*.caslink.test" {
+		t.Errorf("wildcard SAN = %v, want [caslink.test *.caslink.test]", d)
 	}
 }
 
@@ -392,20 +489,20 @@ func TestIssueDNS01CertIssuerFailureRecorded(t *testing.T) {
 	registerTestProvider(prov)
 	mock := &acmedns.MockIssuer{Err: errors.New("dns propagation timeout")}
 	s, st := newSSLDomainService(t, mock, nil)
-	insertVerifiedDomain(t, st, "user", 1, "example.com", false)
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", false)
 	ctx := context.Background()
-	if err := s.SetDNSProvider(ctx, "user", 1, "example.com", prov, map[string]string{"api_token": "x"}); err != nil {
+	if err := s.SetDNSProvider(ctx, "user", 1, "caslink.test", prov, map[string]string{"api_token": "x"}); err != nil {
 		t.Fatalf("SetDNSProvider: %v", err)
 	}
 
-	_, err := s.IssueDNS01Cert(ctx, "user", 1, "example.com")
+	_, err := s.IssueDNS01Cert(ctx, "user", 1, "caslink.test")
 	if !errors.Is(err, model.ErrSSLIssuanceFailed) {
 		t.Errorf("err = %v, want ErrSSLIssuanceFailed", err)
 	}
 
 	var status, lastErr string
 	if err := st.UsersDB.QueryRow(
-		`SELECT ssl_status, ssl_last_error FROM custom_domains WHERE domain = ?`, "example.com").
+		`SELECT ssl_status, ssl_last_error FROM custom_domains WHERE domain = ?`, "caslink.test").
 		Scan(&status, &lastErr); err != nil {
 		t.Fatalf("read back: %v", err)
 	}
@@ -424,20 +521,20 @@ func TestIssueDNS01CertRequiresVerified(t *testing.T) {
 	// Insert a pending (unverified) domain directly.
 	if _, err := st.UsersDB.Exec(
 		`INSERT INTO custom_domains (owner_type, owner_id, domain, verification_status, status, ssl_status, ssl_provider, ssl_credentials, ssl_challenge)
-		 VALUES ('user', 1, 'example.com', 'pending', 'pending', 'none', ?, ?, 'dns-01')`,
+		 VALUES ('user', 1, 'caslink.test', 'pending', 'pending', 'none', ?, ?, 'dns-01')`,
 		prov, "enc"); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
-	if _, err := s.IssueDNS01Cert(context.Background(), "user", 1, "example.com"); !errors.Is(err, model.ErrDomainNotVerified) {
+	if _, err := s.IssueDNS01Cert(context.Background(), "user", 1, "caslink.test"); !errors.Is(err, model.ErrDomainNotVerified) {
 		t.Errorf("err = %v, want ErrDomainNotVerified", err)
 	}
 }
 
 func TestIssueDNS01CertRequiresProvider(t *testing.T) {
 	s, st := newSSLDomainService(t, &acmedns.MockIssuer{Result: &acmedns.CertResult{NotAfter: time.Now()}}, nil)
-	insertVerifiedDomain(t, st, "user", 1, "example.com", false)
+	insertVerifiedDomain(t, st, "user", 1, "caslink.test", false)
 	// No SetDNSProvider call -> no provider configured.
-	if _, err := s.IssueDNS01Cert(context.Background(), "user", 1, "example.com"); !errors.Is(err, model.ErrSSLNotConfigured) {
+	if _, err := s.IssueDNS01Cert(context.Background(), "user", 1, "caslink.test"); !errors.Is(err, model.ErrSSLNotConfigured) {
 		t.Errorf("err = %v, want ErrSSLNotConfigured", err)
 	}
 }

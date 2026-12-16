@@ -1,0 +1,28 @@
+{{define "content"}}
+<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{tf .Lang "admin.user_list.title" "count" (count .Lang .Total)}}</h1></header>
+<section class="section-card" aria-labelledby="create-user-title">
+  <h2 id="create-user-title">{{t .Lang "admin.user_list.create_user"}}</h2>
+  {{if .CreateError}}<div class="alert alert-error" role="alert">{{.CreateError}}</div>{{end}}
+  {{if .ActivationURL}}<div class="alert alert-success" role="status"><p>{{t .Lang "admin.user_list.activation_unavailable"}}</p><p>{{t .Lang "admin.user_list.activation_link"}}</p><code class="break-anywhere">{{.ActivationURL}}</code></div>{{else if eq .Delivery "sent"}}<div class="alert alert-success" role="status">{{t .Lang "admin.user_list.activation_sent"}}</div>{{end}}
+  <form method="post" action="{{path .BasePath "/users"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <div class="form-group"><label for="create-username">{{t .Lang "admin.user_list.username"}}</label><input class="input" id="create-username" name="username" required autocomplete="off" value="{{.CreateUsername}}"></div>
+    <div class="form-group"><label for="create-email">{{t .Lang "admin.user_list.email"}}</label><input class="input" id="create-email" name="email" type="email" required autocomplete="email" value="{{.CreateEmail}}"></div>
+    <div class="form-group"><label for="create-role">{{t .Lang "admin.user_detail.role"}}</label><select class="input" id="create-role" name="role"><option value="user" {{if or (eq .CreateRole "") (eq .CreateRole "user")}}selected{{end}}>{{t .Lang "admin.user_list.role_user"}}</option>{{if .AllowAdmin}}<option value="admin" {{if eq .CreateRole "admin"}}selected{{end}}>{{t .Lang "admin.user_list.role_admin"}}</option>{{end}}{{if .AllowModerator}}<option value="moderator" {{if eq .CreateRole "moderator"}}selected{{end}}>{{t .Lang "admin.user_list.role_moderator"}}</option>{{end}}</select></div>
+    <button class="btn btn-primary" type="submit">{{t .Lang "common.create"}}</button>
+  </form>
+</section>
+<section class="section-card" aria-labelledby="user-directory-title">
+<h2 id="user-directory-title">{{t .Lang "admin.user_list.directory_title"}}</h2>
+<form method="get" role="search">
+  <label for="user-search">{{t .Lang "admin.user_list.search_placeholder"}}</label>
+  <input id="user-search" type="search" name="q" value="{{.Search}}" class="input">
+  <button class="btn btn-primary" type="submit">{{t .Lang "common.search"}}</button>
+</form>
+{{if .Users}}
+<div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">{{t .Lang "admin.user_list.id"}}</th><th scope="col">{{t .Lang "admin.user_list.username"}}</th><th scope="col">{{t .Lang "admin.user_list.email"}}</th><th scope="col">{{t .Lang "admin.user_list.status"}}</th><th scope="col">{{t .Lang "admin.user_list.created"}}</th><th scope="col">{{t .Lang "admin.user_list.actions"}}</th></tr></thead><tbody>
+{{range .Users}}<tr><td>{{.ID}}</td><td>{{.Username}}</td><td>{{.Email}}</td><td>{{if .PendingActivation}}<span class="badge">{{t $.Lang "admin.user_list.pending_activation"}}</span>{{else if .Suspended}}<span class="badge badge-error">{{t $.Lang "admin.user_list.disabled"}}</span>{{else}}<span class="status status-ok">{{t $.Lang "admin.user_list.active"}}</span>{{end}}</td><td><time datetime="{{.CreatedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</time></td><td><a class="btn btn-ghost" href="{{path $.BasePath "/moderation/users/" .ID}}">{{t $.Lang "admin.user_list.view"}}</a></td></tr>{{end}}
+</tbody></table></div>
+{{else}}<p>{{t .Lang "admin.user_list.empty"}}</p>{{end}}
+</section>
+{{end}}

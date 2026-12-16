@@ -70,14 +70,14 @@ func TestExportCSVAndJSONHappyPath(t *testing.T) {
 	bulkSvc, urlSvc, _ := newBulkServices(t)
 	ctx := context.Background()
 
-	if _, err := urlSvc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://example.com/one", CustomCode: "one"}); err != nil {
+	if _, err := urlSvc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://caslink.test/one", CustomCode: "one"}); err != nil {
 		t.Fatalf("seed CreateURLForUser failed: %v", err)
 	}
-	if _, err := urlSvc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://example.com/two", CustomCode: "two"}); err != nil {
+	if _, err := urlSvc.CreateURLForUser(ctx, 7, &model.CreateURLRequest{LongURL: "https://caslink.test/two", CustomCode: "two"}); err != nil {
 		t.Fatalf("seed CreateURLForUser failed: %v", err)
 	}
 	// Owned by a different user — must not appear in user 7's export.
-	if _, err := urlSvc.CreateURLForUser(ctx, 8, &model.CreateURLRequest{LongURL: "https://example.com/other", CustomCode: "other"}); err != nil {
+	if _, err := urlSvc.CreateURLForUser(ctx, 8, &model.CreateURLRequest{LongURL: "https://caslink.test/other", CustomCode: "other"}); err != nil {
 		t.Fatalf("seed CreateURLForUser failed: %v", err)
 	}
 
@@ -119,8 +119,8 @@ func TestImportCSVHappyPath(t *testing.T) {
 	ctx := context.Background()
 
 	csvData := "url,custom_code,title\n" +
-		"https://example.com/a,codea,Title A\n" +
-		"https://example.com/b,codeb,Title B\n"
+		"https://caslink.test/a,codea,Title A\n" +
+		"https://caslink.test/b,codeb,Title B\n"
 
 	success, errRows, err := bulkSvc.ImportCSV(ctx, 1, []byte(csvData))
 	if err != nil {
@@ -141,7 +141,7 @@ func TestImportCSVWithoutHeader(t *testing.T) {
 	bulkSvc, _, _ := newBulkServices(t)
 	ctx := context.Background()
 
-	csvData := "https://example.com/a,codea\nhttps://example.com/b,codeb\n"
+	csvData := "https://caslink.test/a,codea\nhttps://caslink.test/b,codeb\n"
 
 	success, errRows, err := bulkSvc.ImportCSV(ctx, 1, []byte(csvData))
 	if err != nil {
@@ -181,7 +181,7 @@ func TestImportCSVSkipsBlankURLRows(t *testing.T) {
 
 	csvData := "url,custom_code,title\n" +
 		",skipme,Should Be Skipped\n" +
-		"https://example.com/kept,keepme,Kept\n"
+		"https://caslink.test/kept,keepme,Kept\n"
 
 	success, errRows, err := bulkSvc.ImportCSV(ctx, 1, []byte(csvData))
 	if err != nil {
@@ -204,7 +204,7 @@ func TestImportCSVInvalidURLGoesToErrorRows(t *testing.T) {
 
 	csvData := "url,custom_code,title\n" +
 		"not-a-valid-url,badone,Bad\n" +
-		"https://example.com/good,goodone,Good\n"
+		"https://caslink.test/good,goodone,Good\n"
 
 	success, errRows, err := bulkSvc.ImportCSV(ctx, 1, []byte(csvData))
 	if err != nil {
@@ -228,7 +228,7 @@ func TestImportCSVDuplicateCustomCodeGoesToErrorRows(t *testing.T) {
 	bulkSvc, _, _ := newBulkServices(t)
 	ctx := context.Background()
 
-	first := "url,custom_code\nhttps://example.com/first,dupcode\n"
+	first := "url,custom_code\nhttps://caslink.test/first,dupcode\n"
 	success, errRows, err := bulkSvc.ImportCSV(ctx, 1, []byte(first))
 	if err != nil {
 		t.Fatalf("first ImportCSV failed: %v", err)
@@ -237,7 +237,7 @@ func TestImportCSVDuplicateCustomCodeGoesToErrorRows(t *testing.T) {
 		t.Fatalf("first import: success=%d errRows=%v, want success=1 errRows=empty", success, errRows)
 	}
 
-	second := "url,custom_code\nhttps://example.com/second,dupcode\n"
+	second := "url,custom_code\nhttps://caslink.test/second,dupcode\n"
 	success, errRows, err = bulkSvc.ImportCSV(ctx, 1, []byte(second))
 	if err != nil {
 		t.Fatalf("second ImportCSV failed: %v", err)
@@ -273,7 +273,7 @@ func TestImportCSVExceedsRowLimit(t *testing.T) {
 	var buf bytes.Buffer
 	buf.WriteString("url\n")
 	for i := 0; i < bulkMaxRows+1; i++ {
-		buf.WriteString("https://example.com/row\n")
+		buf.WriteString("https://caslink.test/row\n")
 	}
 
 	success, errRows, err := bulkSvc.ImportCSV(ctx, 1, buf.Bytes())
@@ -306,8 +306,8 @@ func TestImportJSONHappyPath(t *testing.T) {
 	ctx := context.Background()
 
 	rows := []BulkRow{
-		{URL: "https://example.com/j1", CustomCode: "j1code", Title: "JSON One"},
-		{URL: "https://example.com/j2", CustomCode: "j2code"},
+		{URL: "https://caslink.test/j1", CustomCode: "j1code", Title: "JSON One"},
+		{URL: "https://caslink.test/j2", CustomCode: "j2code"},
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {
@@ -379,7 +379,7 @@ func TestImportJSONExceedsRowLimit(t *testing.T) {
 
 	rows := make([]BulkRow, bulkMaxRows+1)
 	for i := range rows {
-		rows[i] = BulkRow{URL: "https://example.com/row"}
+		rows[i] = BulkRow{URL: "https://caslink.test/row"}
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {
@@ -403,7 +403,7 @@ func TestImportJSONSkipsBlankURLRows(t *testing.T) {
 
 	rows := []BulkRow{
 		{URL: "   "},
-		{URL: "https://example.com/kept", CustomCode: "keptjson"},
+		{URL: "https://caslink.test/kept", CustomCode: "keptjson"},
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {

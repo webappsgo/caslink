@@ -1,0 +1,38 @@
+{{define "content"}}
+<div class="container container-md">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}">
+    <a href="{{path "/orgs/" .Org.Slug "/members"}}">{{t .Lang "pages.members"}}</a>
+  </nav>
+  <header class="page-header"><h1 class="page-title">{{t .Lang "pages.invite_member"}} — {{.Org.Name}}</h1></header>
+  {{if .Flash}}
+  <div class="alert {{if eq .Flash.Type "success"}}alert-success{{else if eq .Flash.Type "warn"}}alert-warning{{else}}alert-error{{end}}" role="status">{{.Flash.Message}}</div>
+  {{end}}
+  <section class="section-card" aria-labelledby="invite-member-title">
+    <h2 id="invite-member-title">{{t .Lang "pages.invite_member"}}</h2>
+    <form method="POST" action="{{path "/orgs/" .Org.Slug "/invites"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="form-group">
+        <label for="email">{{t .Lang "pages.email_address"}} <span aria-hidden="true">*</span></label>
+        <input class="input" type="email" id="email" name="email" autocomplete="email" required>
+      </div>
+      <div class="form-group">
+        <label for="expires-in-days">{{t .Lang "common.expires_in_days"}}</label>
+        <select class="input" id="expires-in-days" name="expires_in_days">
+          <option value="1"{{if eq .ExpirationDays 1}} selected{{end}}>1</option>
+          <option value="7"{{if eq .ExpirationDays 7}} selected{{end}}>7</option>
+          <option value="14"{{if eq .ExpirationDays 14}} selected{{end}}>14</option>
+          <option value="30"{{if eq .ExpirationDays 30}} selected{{end}}>30</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="role">{{t .Lang "pages.role"}}</label>
+        <select class="input" id="role" name="role">
+          <option value="member"{{if eq .DefaultRole "member"}} selected{{end}}>{{t .Lang "pages.member"}}</option>
+          {{if .CanGrantAdmin}}<option value="admin"{{if eq .DefaultRole "admin"}} selected{{end}}>{{t .Lang "pages.admin"}}</option>{{end}}
+        </select>
+      </div>
+      <button type="submit" class="btn btn-primary">{{t .Lang "pages.send_invitation"}}</button>
+    </form>
+  </section>
+</div>
+{{end}}
