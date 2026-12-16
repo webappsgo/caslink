@@ -2797,6 +2797,8 @@
       "log_dir": "Directorio de registros",
       "log_files": "Archivos de registro",
       "log_files_help": "Los archivos de registro se escriben en el directorio configurado.",
+      "empty_title": "Todavía no hay archivos de registro",
+      "empty_message": "Los archivos aparecerán aquí cuando el servidor registre eventos.",
       "view_audit_log": "Ver registro de auditoría →",
       "failed_load_audit": "No se pudo cargar el registro de auditoría.",
       "page_of": "Página {current} de {total}",

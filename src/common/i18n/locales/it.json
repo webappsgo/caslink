@@ -2812,6 +2812,8 @@
       "log_dir": "Directory log",
       "log_files": "File di log",
       "log_files_help": "I file di log vengono scritti nella directory configurata.",
+      "empty_title": "Nessun file di log ancora",
+      "empty_message": "I file di log appariranno qui quando il server registrerà degli eventi.",
       "view_audit_log": "Visualizza registro di audit →",
       "failed_load_audit": "Impossibile caricare il registro di audit.",
       "page_of": "Pagina {current} di {total}",

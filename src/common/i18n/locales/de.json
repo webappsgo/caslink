@@ -2797,6 +2797,8 @@
       "log_dir": "Protokollverzeichnis",
       "log_files": "Protokolldateien",
       "log_files_help": "Protokolldateien werden in das konfigurierte Verzeichnis geschrieben.",
+      "empty_title": "Noch keine Protokolldateien",
+      "empty_message": "Protokolldateien erscheinen hier, sobald der Server Ereignisse protokolliert.",
       "view_audit_log": "Audit-Protokoll anzeigen →",
       "failed_load_audit": "Audit-Protokoll konnte nicht geladen werden.",
       "page_of": "Seite {current} von {total}",

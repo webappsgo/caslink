@@ -110,6 +110,34 @@ func TestAdminLogFilesRenderHumanReadableSizeAndTimestamp(t *testing.T) {
 	}
 }
 
+func TestAdminLogFilesRenderLocalizedEmptyState(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	cookie := seedAdminSession(t, h, authService)
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/logs?lang=fr", nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.AdminLogFiles)).ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("empty log index status = %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("fr", "admin.logs.empty_title"),
+		i18n.T("fr", "admin.logs.empty_message"),
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("French empty log index missing %q: %s", expected, body)
+		}
+	}
+	if strings.Contains(body, `class="data-table"`) || strings.Contains(body, `name="type"`) {
+		t.Fatal("empty log index rendered an empty table or unusable file filter")
+	}
+}
+
 func TestAdminLogPagesRenderInEveryLocale(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	h.cfg.Paths.Log = t.TempDir()

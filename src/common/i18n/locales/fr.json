@@ -2797,6 +2797,8 @@
       "log_dir": "Répertoire des journaux",
       "log_files": "Fichiers journaux",
       "log_files_help": "Les fichiers journaux sont écrits dans le répertoire configuré.",
+      "empty_title": "Aucun fichier journal pour le moment",
+      "empty_message": "Les fichiers journaux apparaîtront ici lorsque le serveur enregistrera des événements.",
       "view_audit_log": "Voir le journal d’audit →",
       "failed_load_audit": "Impossible de charger le journal d’audit.",
       "page_of": "Page {current} sur {total}",

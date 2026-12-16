@@ -2782,6 +2782,8 @@
       "log_dir": "日志目录",
       "log_files": "日志文件",
       "log_files_help": "日志文件写入配置的目录。",
+      "empty_title": "暂时没有日志文件",
+      "empty_message": "服务器记录事件后，日志文件会显示在这里。",
       "view_audit_log": "查看审计日志 →",
       "failed_load_audit": "无法加载审计日志。",
       "page_of": "第 {current} 页，共 {total} 页",

@@ -2782,6 +2782,8 @@
       "log_dir": "ログディレクトリ",
       "log_files": "ログファイル",
       "log_files_help": "ログファイルは設定されたディレクトリに書き込まれます。",
+      "empty_title": "ログファイルはまだありません",
+      "empty_message": "サーバーがイベントを記録すると、ログファイルがここに表示されます。",
       "view_audit_log": "監査ログを表示 →",
       "failed_load_audit": "監査ログを読み込めません。",
       "page_of": "{total} ページ中 {current} ページ",

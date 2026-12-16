@@ -2797,6 +2797,8 @@
       "log_dir": "Log Dir",
       "log_files": "Log Files",
       "log_files_help": "Log files are written to the configured log directory.",
+      "empty_title": "No log files yet",
+      "empty_message": "Log files will appear here after the server writes log events.",
       "view_audit_log": "View Audit Log →",
       "failed_load_audit": "Failed to load audit log.",
       "page_of": "Page {current} of {total}",
