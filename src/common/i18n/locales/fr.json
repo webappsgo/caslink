@@ -1720,6 +1720,9 @@
       "primary": "Administrateur principal",
       "totp": "TOTP activé",
       "existing_token": "Jeton API existant",
+      "no_tokens_title": "Aucun jeton API pour le moment",
+      "no_tokens_message": "Créez un jeton API avec le formulaire ci-dessous pour gérer ce serveur via l’API.",
+      "create_token": "Créer un jeton API",
       "existing_token_adopted": "Le jeton existant est maintenant votre jeton de profil."
     },
     "agents": {

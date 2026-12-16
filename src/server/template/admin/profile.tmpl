@@ -36,8 +36,8 @@
 <section class="section-card" aria-labelledby="admin-api-tokens-title">
   <h2 id="admin-api-tokens-title">{{t .Lang "pages.api_tokens"}}</h2>
   {{if .NewToken}}<p role="status">{{t .Lang "pages.save_token_warning"}}</p><pre tabindex="0" class="break-anywhere">{{.NewToken}}</pre>{{end}}
-  {{if .Tokens}}<ul class="hub-list">{{range .Tokens}}<li class="hub-item">{{.Name}} — {{.Masked}} ({{.Scope}})</li>{{end}}</ul>{{end}}
-  <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/token"}}">
+  {{if .Tokens}}<ul class="hub-list">{{range .Tokens}}<li class="hub-item">{{.Name}} — {{.Masked}} ({{.Scope}})</li>{{end}}</ul>{{else}}<div class="empty-state" aria-labelledby="admin-profile-tokens-empty-title"><svg class="empty-state-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path fill="currentColor" d="M7 14a5 5 0 1 1 4.6-3H22v4h-3v3h-4v-3h-3.4A5 5 0 0 1 7 14zm0-3a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/></svg><h3 class="empty-state-title" id="admin-profile-tokens-empty-title">{{t .Lang "admin.profile.no_tokens_title"}}</h3><p class="empty-state-message">{{t .Lang "admin.profile.no_tokens_message"}}</p><a class="btn btn-secondary" href="#admin-token-creation-form">{{t .Lang "admin.profile.create_token"}}</a></div>{{end}}
+  <form id="admin-token-creation-form" method="post" action="{{path .BasePath "/" .Admin.Username "/profile/token"}}">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <div class="form-group"><label for="admin-token-password">{{t .Lang "pages.current_password"}}</label><input id="admin-token-password" type="password" name="current_password" autocomplete="current-password" required class="input"></div>
     {{if .Admin.TOTPEnabled}}<div class="form-group"><label for="admin-token-code">{{t .Lang "pages.six_digit_code"}}</label><input id="admin-token-code" name="code" inputmode="numeric" autocomplete="one-time-code" class="input"></div><div class="form-group"><label for="admin-token-recovery">{{t .Lang "auth.recovery_key"}}</label><input id="admin-token-recovery" name="recovery_key" autocomplete="off" class="input"></div>{{end}}

@@ -1780,6 +1780,9 @@
       "primary": "المسؤول الأساسي",
       "totp": "تم تفعيل TOTP",
       "existing_token": "رمز API موجود",
+      "no_tokens_title": "لا توجد رموز API بعد",
+      "no_tokens_message": "أنشئ رمز API من النموذج أدناه لإدارة هذا الخادم عبر API.",
+      "create_token": "إنشاء رمز API",
       "existing_token_adopted": "أصبح الرمز الحالي الآن رمز ملفك الشخصي."
     },
     "agents": {

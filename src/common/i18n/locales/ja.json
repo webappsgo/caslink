@@ -1705,6 +1705,9 @@
       "primary": "プライマリ管理者",
       "totp": "TOTP有効",
       "existing_token": "既存のAPIトークン",
+      "no_tokens_title": "APIトークンはまだありません",
+      "no_tokens_message": "下のフォームでAPIトークンを作成すると、このサーバーをAPI経由で管理できます。",
+      "create_token": "APIトークンを作成",
       "existing_token_adopted": "既存のトークンがプロフィールトークンになりました。"
     },
     "agents": {

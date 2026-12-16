@@ -1705,6 +1705,9 @@
       "primary": "主管理员",
       "totp": "已启用 TOTP",
       "existing_token": "现有 API 令牌",
+      "no_tokens_title": "暂时没有 API 令牌",
+      "no_tokens_message": "使用下方表单创建 API 令牌，以通过 API 管理此服务器。",
+      "create_token": "创建 API 令牌",
       "existing_token_adopted": "现有令牌现已成为您的个人资料令牌。"
     },
     "agents": {

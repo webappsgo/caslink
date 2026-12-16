@@ -1735,6 +1735,9 @@
       "primary": "Amministratore principale",
       "totp": "TOTP abilitato",
       "existing_token": "Token API esistente",
+      "no_tokens_title": "Nessun token API ancora",
+      "no_tokens_message": "Crea un token API con il modulo qui sotto per gestire questo server tramite API.",
+      "create_token": "Crea token API",
       "existing_token_adopted": "Il token esistente è ora il token del tuo profilo."
     },
     "agents": {

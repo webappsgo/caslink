@@ -1762,6 +1762,9 @@
       "primary": "Primary admin",
       "totp": "TOTP enabled",
       "existing_token": "Existing API token",
+      "no_tokens_title": "No API tokens yet",
+      "no_tokens_message": "Create an API token with the form below to manage this server through the API.",
+      "create_token": "Create API token",
       "existing_token_adopted": "The existing token is now your profile token."
     },
     "locked_accounts": {

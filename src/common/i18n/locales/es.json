@@ -1720,6 +1720,9 @@
       "primary": "Administrador principal",
       "totp": "TOTP habilitado",
       "existing_token": "Token API existente",
+      "no_tokens_title": "Todavía no hay tokens API",
+      "no_tokens_message": "Crea un token API con el formulario de abajo para administrar este servidor mediante la API.",
+      "create_token": "Crear token API",
       "existing_token_adopted": "El token existente ahora es tu token de perfil."
     },
     "agents": {

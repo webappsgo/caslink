@@ -82,6 +82,31 @@ func TestAdminSelfProfileAPIIsOwnerScoped(t *testing.T) {
 	})
 }
 
+func TestAdminSelfProfileShowsLocalizedEmptyTokenInventory(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	request := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/profile?lang=fr", "steward", nil, cookie)
+	response := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.AdminSelfProfile)).ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("empty admin token inventory status = %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("fr", "admin.profile.no_tokens_title"),
+		i18n.T("fr", "admin.profile.no_tokens_message"),
+		`href="#admin-token-creation-form"`,
+		i18n.T("fr", "admin.profile.create_token"),
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("French empty admin token inventory missing %q: %s", expected, body)
+		}
+	}
+}
+
 func TestAdminNotificationCenterClearNoJSAndAPI(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cookie := seedAdminSessionWithPassword(t, h, auth, "SuperSecret123!")
@@ -629,7 +654,7 @@ func TestAdminSelfTokenExistingAdoptsOwnedTokenWithoutEchoingIt(t *testing.T) {
 	profilePage := httptest.NewRecorder()
 	profileRequest := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/profile?token_adopted=1", "steward", nil, cookie)
 	h.AdminSelfToken(profilePage, profileRequest)
-	if profilePage.Code != http.StatusOK || !strings.Contains(profilePage.Body.String(), `aria-labelledby="admin-profile-flash-title"`) || !strings.Contains(profilePage.Body.String(), `role="status"`) {
+	if profilePage.Code != http.StatusOK || !strings.Contains(profilePage.Body.String(), `aria-labelledby="admin-profile-flash-title"`) || !strings.Contains(profilePage.Body.String(), `role="status"`) || strings.Contains(profilePage.Body.String(), `class="empty-state"`) {
 		t.Fatalf("profile adoption feedback missing or unstructured: status=%d body=%s", profilePage.Code, profilePage.Body.String())
 	}
 }
