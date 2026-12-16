@@ -2368,6 +2368,8 @@
     },
     "compliance_breaches": {
       "report": "الإبلاغ عن خرق",
+      "empty_title": "لم يتم الإبلاغ عن أي خروقات",
+      "empty_message": "أبلغ عن خرق لإضافة أول سجل.",
       "severity": "الخطورة",
       "critical": "حرج",
       "high": "مرتفع",

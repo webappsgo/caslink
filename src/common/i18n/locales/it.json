@@ -2323,6 +2323,8 @@
     },
     "compliance_breaches": {
       "report": "Segnala una violazione",
+      "empty_title": "Nessuna violazione segnalata",
+      "empty_message": "Segnala una violazione per aggiungere il primo record.",
       "severity": "Gravità",
       "critical": "Critica",
       "high": "Alta",

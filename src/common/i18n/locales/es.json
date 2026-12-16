@@ -2308,6 +2308,8 @@
     },
     "compliance_breaches": {
       "report": "Informar de una brecha",
+      "empty_title": "No se han informado brechas",
+      "empty_message": "Informa de una brecha para añadir el primer registro.",
       "severity": "Gravedad",
       "critical": "Crítica",
       "high": "Alta",

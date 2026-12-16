@@ -2308,6 +2308,8 @@
     },
     "compliance_breaches": {
       "report": "Verletzung melden",
+      "empty_title": "Keine Datenschutzverletzungen gemeldet",
+      "empty_message": "Melden Sie eine Datenschutzverletzung, um den ersten Eintrag hinzuzufügen.",
       "severity": "Schweregrad",
       "critical": "Kritisch",
       "high": "Hoch",

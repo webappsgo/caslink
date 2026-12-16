@@ -2308,6 +2308,8 @@
     },
     "compliance_breaches": {
       "report": "Report breach",
+      "empty_title": "No breaches reported",
+      "empty_message": "Report a breach to add the first record.",
       "severity": "Severity",
       "critical": "Critical",
       "high": "High",

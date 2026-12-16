@@ -13,6 +13,36 @@ import (
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
+func TestAdminComplianceBreachesRendersLocalizedEmptyState(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/compliance/breaches?lang=fr", nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.AdminComplianceBreaches)).ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK {
+		t.Fatalf("empty compliance breach list status = %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, expected := range []string{
+		`class="empty-state"`,
+		`class="empty-state-icon"`,
+		i18n.T("fr", "admin.compliance_breaches.empty_title"),
+		i18n.T("fr", "admin.compliance_breaches.empty_message"),
+		`href="#breach-report"`,
+		i18n.T("fr", "admin.compliance_breaches.report"),
+		`id="breach-report"`,
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("French empty compliance breach list missing %q: %s", expected, body)
+		}
+	}
+	if strings.Contains(body, `class="data-table"`) {
+		t.Fatal("empty compliance breach list rendered a blank table")
+	}
+}
+
 func TestAdminComplianceBreachPagesLocalizeFormsAndStates(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)

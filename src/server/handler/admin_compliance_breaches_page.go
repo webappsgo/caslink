@@ -33,7 +33,7 @@ type breachPageRow struct {
 const complianceBreachesTemplate = `
 <div class="admin-page"><header class="page-header"><h1 class="page-title">{{.Title}}</h1></header>
 {{if .Error}}<p class="status status-error" role="alert">{{.Error}}</p>{{end}}
-<section class="section-card"><h2>{{index .Text "report"}}</h2><form method="post" action="{{.Action}}">
+<section class="section-card" id="breach-report"><h2>{{index .Text "report"}}</h2><form method="post" action="{{.Action}}">
 <input type="hidden" name="csrf_token" value="{{.CSRF}}">
 <label>{{index .Text "severity"}}<select name="severity" required><option value="critical">{{index .Text "critical"}}</option><option value="high">{{index .Text "high"}}</option><option value="medium">{{index .Text "medium"}}</option><option value="low">{{index .Text "low"}}</option></select></label>
 <label>{{index .Text "type"}}<input name="type" maxlength="120" required></label>
@@ -46,7 +46,7 @@ const complianceBreachesTemplate = `
 <label>{{index .Text "affected_count"}}<input type="number" name="affected_count" min="0"></label>
 <label>{{index .Text "containment_notes"}}<textarea name="containment" maxlength="5000"></textarea></label>
 <button class="btn btn-primary" type="submit">{{.Save}}</button></form></section>
-{{if .Breaches}}<section class="section-card"><h2>{{index .Text "breaches"}}</h2><div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">{{index .Text "id"}}</th><th scope="col">{{index .Text "status"}}</th><th scope="col">{{index .Text "severity"}}</th><th scope="col">{{index .Text "discovered"}}</th></tr></thead><tbody>{{range .Breaches}}<tr><th scope="row"><a href="{{$.Action}}/{{.ID}}">{{.ID}}</a></th><td>{{.Status}}</td><td>{{.Severity}}</td><td>{{.Discovered}}</td></tr>{{end}}</tbody></table></div></section>{{end}}
+<section class="section-card"><h2>{{index .Text "breaches"}}</h2>{{if .Breaches}}<div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">{{index .Text "id"}}</th><th scope="col">{{index .Text "status"}}</th><th scope="col">{{index .Text "severity"}}</th><th scope="col">{{index .Text "discovered"}}</th></tr></thead><tbody>{{range .Breaches}}<tr><th scope="row"><a href="{{$.Action}}/{{.ID}}">{{.ID}}</a></th><td>{{.Status}}</td><td>{{.Severity}}</td><td>{{.Discovered}}</td></tr>{{end}}</tbody></table></div>{{else}}<div class="empty-state" aria-labelledby="compliance-breaches-empty-title"><svg class="empty-state-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 2 21h20L12 2zm0 5.2 6.1 11.3H5.9L12 7.2zm-1 3.3v4h2v-4h-2zm0 5v2h2v-2h-2z"/></svg><h3 class="empty-state-title" id="compliance-breaches-empty-title">{{index .Text "empty_title"}}</h3><p class="empty-state-message">{{index .Text "empty_message"}}</p><a class="btn btn-secondary" href="#breach-report">{{index .Text "report"}}</a></div>{{end}}</section>
 </div>`
 
 const complianceBreachDetailTemplate = `
@@ -57,7 +57,7 @@ const complianceBreachDetailTemplate = `
 <section class="section-card"><h2>{{index .Text "timeline"}}</h2><ol>{{range .Events}}<li>{{.CreatedAt}} — {{.Event}} {{.OldStatus}} → {{.NewStatus}}</li>{{end}}</ol></section></div>`
 
 func complianceBreachText(r *http.Request) map[string]string {
-	keys := []string{"report", "severity", "critical", "high", "medium", "low", "type", "summary", "description", "affected_data", "detection_method", "automated", "manual", "external_report", "occurred_at", "discovered_at", "affected_count", "containment_notes", "save", "breaches", "id", "status", "discovered", "occurred", "affected_estimate", "categories", "notifications_queued", "notifications_sent", "notifications_failed", "root_cause", "remediation", "investigating", "contained", "notifying", "remediated", "resolved", "breach_actions", "timeline", "title", "detail_title", "investigate_title", "save_changes", "action_investigate", "action_contain", "action_notify", "action_resolve", "status_detected", "status_open", "status_investigating", "status_contained", "status_notifying", "status_remediated", "status_resolved", "severity_critical", "severity_high", "severity_medium", "severity_low"}
+	keys := []string{"report", "severity", "critical", "high", "medium", "low", "type", "summary", "description", "affected_data", "detection_method", "automated", "manual", "external_report", "occurred_at", "discovered_at", "affected_count", "containment_notes", "save", "breaches", "empty_title", "empty_message", "id", "status", "discovered", "occurred", "affected_estimate", "categories", "notifications_queued", "notifications_sent", "notifications_failed", "root_cause", "remediation", "investigating", "contained", "notifying", "remediated", "resolved", "breach_actions", "timeline", "title", "detail_title", "investigate_title", "save_changes", "action_investigate", "action_contain", "action_notify", "action_resolve", "status_detected", "status_open", "status_investigating", "status_contained", "status_notifying", "status_remediated", "status_resolved", "severity_critical", "severity_high", "severity_medium", "severity_low"}
 	text := make(map[string]string, len(keys))
 	for _, key := range keys {
 		text[key] = i18n.Tr(r, "admin.compliance_breaches."+key)

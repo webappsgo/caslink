@@ -2293,6 +2293,8 @@
     },
     "compliance_breaches": {
       "report": "侵害を報告",
+      "empty_title": "侵害は報告されていません",
+      "empty_message": "侵害を報告すると最初の記録が追加されます。",
       "severity": "重大度",
       "critical": "重大",
       "high": "高",

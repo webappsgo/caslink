@@ -2293,6 +2293,8 @@
     },
     "compliance_breaches": {
       "report": "报告数据泄露",
+      "empty_title": "尚未报告数据泄露",
+      "empty_message": "报告数据泄露以添加第一条记录。",
       "severity": "严重程度",
       "critical": "严重",
       "high": "高",
