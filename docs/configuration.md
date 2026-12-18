@@ -805,7 +805,7 @@ The following entries complete the key-level catalog for settings not grouped in
 | `security.ip_block.first_duration` | Duration | `1h` | No | First block length |
 | `security.ip_block.max_duration` | Duration | `7d` | No | Longest block |
 | `security.mfa.enabled` | Boolean | `false` | No | Require two-factor authentication for administrators |
-| `security.mfa.methods` | List of strings | `[totp]` | No | Allowed two-factor methods (`totp`, `passkey`) |
+| `security.mfa.methods` | List of strings | `[totp, passkey]` | No | Allowed two-factor methods (`totp`, `passkey`) |
 
 #### `seo.*`
 

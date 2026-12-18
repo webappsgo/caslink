@@ -32,6 +32,15 @@ Billing is an optional operator monetization module from IDEA.md. It never gates
 - Provider webhooks require provider-specific signature validation, bounded request bodies, timestamp/replay checks, and unique event IDs. Duplicate events are acknowledged without repeating state transitions. Failed processing is retried by the internal scheduler and eventually appears in the admin review queue.
 - Tax is calculated server-side from a billing address, service classification, configured tax jurisdiction/rate, exemption, and verified business tax ID. The service supports VAT, GST, sales tax, reverse-charge records, and tax reports. Tax-rate/provider outages use the last valid cached rate or a configured default, flag the invoice for review, and still issue the invoice. Tax records store the rate and rule inputs used at calculation time.
 
+### Regular-user account deletion and provider records
+
+- A completed regular-user account deletion cancels that user's active provider subscriptions and deletes provider customer, payment-method, and token records wherever the provider supports deletion. The user-database transaction queues one durable privacy cleanup outbox action per external provider resource before deleting local billing rows; remote actions are idempotent and retry until complete, and deletion remains `processing` until every action succeeds.
+- Stripe customer deletion is the preferred cleanup action; the adapter must persist and use the Stripe customer reference. Stripe's customer deletion also cancels active subscriptions.
+- Paddle subscription cancellation and eligible saved payment-method deletion are required. Paddle customer entities are archived when deletion is unavailable, and provider-required transaction/financial records remain under Paddle's merchant-of-record recordkeeping. The archived customer and retained financial records are documented provider-retention outcomes, not local Caslink retention.
+- PayPal subscriptions are cancelled and vaulted payment tokens are deleted when present. PayPal has no general payer/customer deletion operation in the API contract, so provider-held transaction records remain under PayPal's recordkeeping. This limitation is a documented provider-retention outcome, not local Caslink retention.
+- Providers that have no relevant external resources produce no outbox action. Unsupported required cleanup is surfaced as a stable provider cleanup failure and remains retryable; it must never be reported as successful deletion. Outbox records and logs must not contain credentials, payment data, or personal information.
+- No local billing record is exempted from AI.md's deletion boundary. Financial history is included in export while the account exists and is deleted locally during account deletion; this project does not assert a separate legal retention requirement.
+
 ### HTTP contract
 
 All routes are rooted below `/api/{api_version}` and use the standard JSON envelope, validation, rate limiting, CSRF protection for cookie-authenticated writes, and existing account/organization authorization rules.

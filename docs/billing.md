@@ -22,6 +22,24 @@ provider is available; the customer API returns its redirect URL and the
 browser form redirects directly to it. Provider-specific credentials and setup
 requirements appear in the admin panel.
 
+When a regular user deletes their account, Caslink cancels active provider
+subscriptions and queues provider cleanup in the privacy deletion outbox before
+removing local billing records. Stripe customer deletion removes the provider
+customer and cancels its active subscriptions. Paddle subscriptions are
+cancelled, eligible saved payment methods are deleted, and customer records are
+archived because Paddle retains transaction-related records as merchant of
+record. PayPal subscriptions are cancelled and vaulted payment tokens are
+deleted; PayPal's API does not provide a general payer deletion operation.
+Provider-required financial records can therefore remain with Paddle or PayPal.
+See the provider references for [Stripe customer deletion](https://docs.stripe.com/api/customers/delete),
+[Paddle entity retention](https://developer.paddle.com/api-reference/about/delete-entities),
+[Paddle saved payment-method deletion](https://developer.paddle.com/api-reference/payment-methods/delete-customer-payment-method),
+[PayPal subscription cancellation](https://developer.paypal.com/api/subscriptions/v1/), and
+[PayPal payment-token deletion](https://developer.paypal.com/api/payment-tokens/v3/).
+Caslink retries provider cleanup until each supported action succeeds and keeps
+the deletion request processing meanwhile. Caslink does not retain local
+billing history after account deletion.
+
 Paddle hosted checkout needs an approved checkout domain and a Paddle
 `price_id` for each plan intended for Paddle. Save each value in the plan's
 provider credentials as `price_id_<plan ID>`. Provider credentials and payment
