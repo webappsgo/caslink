@@ -310,7 +310,7 @@ only by `--config` or `CONFIG_DIR`.
 | `compression.enabled` | Boolean | `true` | No | Enable HTTP response compression. |
 | `compression.level` | Integer | `5` | No | Compression level from 1 through 9. |
 | `compression.types` | MIME type list | HTML, CSS, JavaScript, JSON, and SVG | No | Select response content types to compress. |
-| `proxy.trusted` | IP/CIDR list | `[]` | No | Add IP addresses and CIDRs to the trusted proxy set. Built-in private and link-local ranges are always trusted. |
+| `proxy.trusted` | IP/CIDR/hostname list | `[]` | No | Add IP addresses, CIDRs, or DNS names to the trusted proxy set. DNS names refresh every five minutes. Built-in private and link-local ranges are always trusted. |
 | `proxy.ip_header` | Enum | `auto` | No | Select `auto` or one supported client-IP header name. |
 | `session.admin.cookie_name`, `session.user.cookie_name` | Cookie name | `admin_session`, `user_session` | No | Name the Server Admin and user session cookies. |
 | `session.admin.max_age`, `session.user.max_age` | Integer seconds | `2592000`, `604800` | No | Set absolute session lifetimes (30 days and 7 days). |
@@ -1695,15 +1695,15 @@ compression:
 
 ```yaml
 proxy:
-  # Extra public proxy IPs / CIDRs to trust for X-Forwarded-* headers
-  # (private + link-local ranges are always trusted); hostnames refresh every 5 min.
-  additional: []
+  # Extra public proxy IPs, CIDRs, or DNS names to trust for X-Forwarded-* headers.
+  # DNS names refresh every 5 min; private and link-local ranges are always trusted.
+  trusted: []
   # auto or one supported client-IP header name.
-  client_ip_header: auto
+  ip_header: auto
 ```
 
 Client IP chains are walked from the nearest proxy toward the client. For
-production, pin `client_ip_header` to the header your front proxy overwrites
+production, pin `ip_header` to the header your front proxy overwrites
 or appends; the default `auto` checks `X-Forwarded-For`, `Forwarded`,
 `CF-Connecting-IP`, `True-Client-IP`, `X-Real-IP`, then `X-Client-IP`.
 
