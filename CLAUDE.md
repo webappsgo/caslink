@@ -121,10 +121,4 @@ On EVERY new conversation or after "context compacted" message:
 - CI/CD: `.claude/rules/cicd-rules.md` (PART 28)
 - Testing/docs/i18n: `.claude/rules/testing-rules.md` (PART 29, 30, 31)
 - Optional features: `.claude/rules/optional-rules.md` (PART 34-36)
-- Full spec: `AI.md` (~62k lines) ← **SOURCE OF TRUTH**
-
-## Current Project State
-[AI updates this section as work progresses]
-- Last read AI.md: 2026-12-15 (SHA-256 `ec85e5621fbd445a7ea5c26ad4f303f8b8a8643ab9d6c9d5b48d66f19e76d6e8`)
-- Current task: align the complete implementation, server-rendered pages, docs, CI/CD, and verification with AI.md while keeping the remaining implementation backlog in TODO.AI.md and AI.md-only defects in `/root/Projects/github/webappsgo/TODO.SERVER.md`. This turn explicitly deletes `user_preferences` and `user_consents` within the account-deletion transaction and adds deletion, rollback, and cross-account preservation coverage. The wrapped full `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` passed on 2026-12-15 at 62.6%. The latest full E2E passed before this service-only change. The PART 11 canonical `privacy_requests` schema, ownership registry, and idempotent file/external-store outbox remain unfinished. Final build/lint/E2E verification, provider check commands, commits, push, and CI review remain pending.
-- Relevant PARTs: read the specific AI.md PART for each active TODO.AI.md item
+- Full spec: `AI.md` (search by heading; do not read it whole) ← **SOURCE OF TRUTH**

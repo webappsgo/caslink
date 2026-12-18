@@ -11,8 +11,7 @@ directory.
 | File or directory | Purpose |
 |-------------------|---------|
 | `{config_dir}/server.yml` | Base configuration, created on first run. Any setting may be stored here. |
-| `{config_dir}/server.d/*.yml` | Optional overrides in byte-wise filename order; `.yml` and `.yaml` files count. Hidden files, backups, other extensions, and subdirectories are ignored. A drop-in may be a symlink to any target; it is read through the link, but the target is never written, chmodded, or chowned. A group- or world-writable target is ignored because its permissions cannot be repaired through the link. Settings supplied by a symlinked drop-in cannot be changed through the WebUI, API, or CLI. `server.d/` itself may also be a symlink. |
-| `{config_dir}/server.d/cluster.yml` | Generated cluster settings, applied after all hand-written drop-ins in Cluster Mode. |
+| `{config_dir}/server.d/` | Optional overrides. Any operator-named `*.yml` or `*.yaml` files are loaded in byte-wise filename order; `server.d/cluster.yml` is always applied after them in Cluster Mode. Hidden files, backups (`*.bak`, `*~`, `*.orig`), other extensions, and subdirectories are ignored. Drop-ins and the directory may be symlinks. A symlinked drop-in is read through its link, but the target is never written, chmodded, or chowned; a group- or world-writable target is ignored. Settings supplied by a symlinked drop-in cannot be changed through the WebUI, API, or CLI. |
 | `{config_dir}/secrets.yml` | The single credentials file, merged after configuration files. |
 
 ## Precedence
@@ -35,21 +34,49 @@ repeating the provider definition.
 
 ## Missing, empty, and invalid values
 
-Missing or `null` values do not set a key. Empty values (`""`, `[]`, `{}`)
-also fall through to the next lower layer, except where a setting defines an
-empty value as meaningful. Empty `web.cors` disables CORS;
-`web.security.keyservers: []` disables keyserver publication;
-`ssl.letsencrypt.domains: []` uses the resolved FQDN and `DOMAIN`
-values; empty `branding.logo`, `branding.favicon`, and
-`seo.og_image` use the embedded image; empty contact email values follow
-their documented fallback chain; an empty `web.announcements` list displays no
-banners; and empty `update.cli_min_version` and
-`update.agent_min_version` values mean no minimum version is enforced.
-Invalid values are ignored with one warning naming the file, line, and key;
-the next lower layer applies. A malformed file is skipped at startup;
-while running, its last good copy remains active. Invalid configuration values
-normally do not stop startup. A rejected database URL instead starts the server
-in maintenance mode without substituting another database.
+Missing and `null` values do not set a key. Empty values (`""`, `[]`, `{}`)
+normally do the same, so the next lower layer applies. The following settings
+give empty a defined meaning and therefore use that meaning instead:
+
+- `server.public_origin`: use the first valid `DOMAIN` host.
+- `server.baseurl`: serve from the domain root; an empty `server.token` is
+  generated on first run.
+- `db.driver`: keep the SQLite default; `db.url`: use SQLite at
+  `{db_dir}/server.db`; `db.port`: use the selected driver's default port.
+- `log.level`: follow the run mode. Empty `log.access.custom` falls back to
+  `log.custom`; if both are empty while custom access formatting is selected,
+  Apache formatting is used with a warning. Empty `log.audit.compress` follows
+  `log.compress`.
+- `log.syslog.address` and `metrics.loki.url`: disable delivery to that sink.
+- `ssl.key`: use the key in `ssl.cert`; `ssl.letsencrypt.email`: use
+  `contact.admin.email`; `ssl.letsencrypt.domains: []`: use the resolved
+  hostnames.
+- `web.cors`: send no CORS headers; `web.headers.dns_prefetch_control`: omit
+  the header; `web.security.keyservers: []`: publish to no keyservers;
+  `web.security.policy`: use the built-in safe-harbor text;
+  `web.ui.accent`: use the built-in accent; and
+  `web.announcements.messages: []`: display no banners.
+- `security.encryption_key`: generate a key on first run;
+  `security.blocklists.reject_message`: use the translated forbidden message.
+- `user.preferences.use_tor_network`: inherit `tor.use_network`;
+  `user.registration.allowed_domains: []`: allow all email domains.
+- `notify.email.from_name` and `notify.email.from_email`: use the application
+  title and `no-reply@{fqdn}`, respectively; an empty
+  `notify.email.smtp_host` leaves local SMTP autodetection enabled.
+- `contact.admin.email`: behave as unset; `contact.general.email`: publish no
+  general contact address (delivery to the general recipient still uses
+  `contact.admin.email`).
+- `update.cli_min_version` and `update.agent_min_version`: enforce no minimum;
+  `tor.contact_email`: show no contact address; `tor.binary` and `i2p.binary`:
+  detect the executable; and `branding.content.{name}.body`: show only the
+  built-in page content.
+
+For invalid values, the setting's default type, range, or validation applies:
+the value is ignored with one warning naming the file, line, and key, and the
+next lower layer applies. A malformed file is skipped at startup; while
+running, its last good copy remains active. Invalid values normally do not
+stop startup. A rejected database URL instead starts the server in maintenance
+mode without substituting another database.
 
 An invalid non-empty `server.token` is preserved and disables operator-token
 authentication; health reports `server_token_invalid` and startup logs the key
@@ -151,7 +178,7 @@ is a credential found in `server.yml` or a drop-in: it is moved to
 `secrets.yml` at startup. Legacy key renames happen in place in the file
 where the key was found.
 
-## Configuration Reference
+## Reference
 
 The sections below describe configuration keys, environment variables, and
 the files that own them. Changes take effect immediately where supported;

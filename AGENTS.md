@@ -121,10 +121,4 @@ On EVERY new conversation or after "context compacted" message:
 - CI/CD: `.claude/rules/cicd-rules.md` (PART 28)
 - Testing/docs/i18n: `.claude/rules/testing-rules.md` (PART 29, 30, 31)
 - Optional features: `.claude/rules/optional-rules.md` (PART 34-36)
-- Full spec: `AI.md` (~62k lines) ← **SOURCE OF TRUTH**
-
-## Current Project State
-[AI updates this section as work progresses]
-- Last read AI.md: 2026-12-15 (SHA-256 `e6843ba643371be6dccec9d8d12b69933a8d219c12548d46ea5492e65849d32f`)
-- Current task: align the complete implementation, server-rendered pages, docs, CI/CD, and verification with the live AI.md. Preserve the existing main-branch worktree; implementation gaps belong in TODO.AI.md, while TODO.SERVER.md is reserved for verified AI.md-only defects. The user updated AI.md during work; all active agents were directed to re-read their relevant sections at the new fingerprint. Current changes cover OIDC logout, shared remote cluster schema/uptime, and Mixed Mode foundations; the complete replication lifecycle and broader AI.md backlog remain open. No validation has yet been run against this accumulated state. Primary validation, final docs/page review, project-scoped artifact cleanup, gitcommit, push, and provider CI review remain pending.
-- Relevant PARTs: read the specific AI.md PART for each active TODO.AI.md item
+- Full spec: `AI.md` (search by heading; do not read it whole) ← **SOURCE OF TRUTH**
