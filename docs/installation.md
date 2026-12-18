@@ -2,11 +2,12 @@
 
 ## Docker (Recommended)
 
-The Docker image listens on port 80 internally. Run it from an isolated temporary directory so its runtime data stays outside the repository. The production HTTP port is bound to Docker's bridge gateway; set `CASLINK_HTTP_PORT` if 64580 is already in use. To enable dual HTTP/HTTPS listeners, set `CASLINK_CONTAINER_PORTS=80,443`, configure TLS in `/config/server.yml`, then use `https://<host>:64443` (or set `CASLINK_HTTPS_PORT`):
+The Docker image listens on port 80 internally. Keep its runtime data in a disposable run directory under the project-scoped temporary root so it stays outside the repository. The production HTTP port is bound to Docker's bridge gateway; set `CASLINK_HTTP_PORT` if 64580 is already in use. To enable dual HTTP/HTTPS listeners, set `CASLINK_CONTAINER_PORTS=80,443`, configure TLS in `/config/server.yml`, then use `https://<host>:64443` (or set `CASLINK_HTTPS_PORT`):
 
 ```bash
-mkdir -p "${TMPDIR:-/tmp}/webappsgo"
-TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/webappsgo/caslink-XXXXXX")
+PROJECT_TMP_DIR="${PROJECT_TMP_DIR:-${TMPDIR:-$HOME/.local/tmp}/webappsgo/caslink}"
+mkdir -p "$PROJECT_TMP_DIR/runs"
+TEMP_DIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/caslink-XXXXXX")
 mkdir -p "$TEMP_DIR/volumes/config" "$TEMP_DIR/volumes/data"
 
 docker run -d \
@@ -23,11 +24,12 @@ Open `http://172.17.0.1:64580/server/administration/setup` to run first-run setu
 
 ### Docker Compose
 
-Run the shipped production Compose file from an isolated temporary directory. It includes the Valkey cache service and keeps its persistent data alongside the app's data:
+Run the shipped production Compose file from a disposable project-scoped run directory. It includes the Valkey cache service and keeps its persistent data alongside the app's data:
 
 ```bash
-mkdir -p "${TMPDIR:-/tmp}/webappsgo"
-TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/webappsgo/caslink-XXXXXX")
+PROJECT_TMP_DIR="${PROJECT_TMP_DIR:-${TMPDIR:-$HOME/.local/tmp}/webappsgo/caslink}"
+mkdir -p "$PROJECT_TMP_DIR/runs"
+TEMP_DIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/caslink-XXXXXX")
 mkdir -p "$TEMP_DIR/volumes/config" "$TEMP_DIR/volumes/data"
 cp docker/docker-compose.yml "$TEMP_DIR/"
 cd "$TEMP_DIR" && docker compose up -d

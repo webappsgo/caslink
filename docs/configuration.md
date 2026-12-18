@@ -205,7 +205,7 @@ only by `--config` or `CONFIG_DIR`.
 |-----|------|-----------------|---------|---------|
 | `server.port` | Integer or `HTTP,HTTPS` string | Application container: `80`; elsewhere: auto-selected and persisted from `64000`–`64999` | Yes | HTTP listener port, optionally followed by its HTTPS port. |
 | `server.address` | String | `[::]` | Yes | Listener bind address. |
-| `server.mode` | Enum | `production` | No | Select production, development, or explicitly opted-in debug behavior. |
+| `server.mode` | Enum | `production` | Yes | Select production, development, or explicitly opted-in debug behavior; the mode is fixed at startup. |
 | `server.fqdn` | Hostname | Detected hostname | No | Hostname recorded for operator reference; it is not a public URL source. Set `DOMAIN` to configure the public host. |
 | `server.baseurl` | URL path | `/` | No | Mount the application below a domain root. |
 | `server.api_version` | String | `v1` | No | Version segment used by versioned API routes. |
@@ -395,7 +395,7 @@ introduction points, and virtual port 80.
 | `cluster.prune_after` | Duration (`m`, `h`, or `d`) or `0` | `1h` | No | Shared cluster setting; remove nodes that stop heartbeating after this duration. Values below `1m` or invalid values use `1h`; `0` disables automatic pruning. |
 | `web.ui.theme` | Enum | `dark` | No | Set the default UI theme (`dark`, `light`, or `auto`). |
 | `web.ui.accent` | Color | Empty | No | Set the optional accent color. |
-| `web.cors` | Origin configuration | Empty (same-origin) | No | Configure cross-origin access; empty disables CORS. |
+| `web.cors` | Origin configuration | `*` | No | Configure cross-origin access; `*` continues origin resolution by default and an empty value disables CORS. |
 | `web.security.keyservers` | URL list | Empty | No | Publish to the listed public keyservers; empty publishes nowhere. |
 
 | `web.security.policy` | Markdown string, at most 65,536 bytes | Empty (built-in disclosure policy) | No | Replace the full public disclosure policy. Empty or whitespace resets to the localized built-in policy. Edit at `/server/{admin_path}/security/policy`; this shared setting is replicated across the cluster. `{app_name}` and `{fqdn}` placeholders are expanded on public page and API responses. |
@@ -778,7 +778,7 @@ The following entries complete the key-level catalog for settings not grouped in
 | `security.ip_block.first_duration` | Duration | `1h` | No | First block length |
 | `security.ip_block.max_duration` | Duration | `7d` | No | Longest block |
 | `security.mfa.enabled` | Boolean | `false` | No | Require two-factor authentication for administrators |
-| `security.mfa.methods` | String | `totp` | No | Allowed two-factor methods |
+| `security.mfa.methods` | List of strings | `[totp]` | No | Allowed two-factor methods (`totp`, `passkey`) |
 
 #### `seo.*`
 
@@ -928,7 +928,7 @@ Short flags: only `-h` (help) and `-v` (version). All other flags use long form.
 | `--service CMD` | — | Service management: `start`, `stop`, `restart`, `reload`, `--install`, `--uninstall`, `--disable`, `--help` |
 | `--daemon` | — | Detach from the terminal (daemonize) |
 | `--debug` | — | Enable debug endpoints independently of application mode |
-| `--maintenance CMD` | — | Offline maintenance: `backup [file]`, `restore <file>`, `update [cmd]`, `mode <mode>`, `setup` |
+| `--maintenance CMD` | — | Offline maintenance: `backup [file] [--include-ssl] [--include-data]`, `restore <file>`, `update [cmd]`, `mode <mode>`, `setup` |
 | `--update CMD` | — | Update operations: `check`, `yes`, `branch stable\|beta\|devel` |
 
 `--update check` persists a successful release check for `--status`. Status shows
@@ -987,6 +987,14 @@ maintenance:
     disk_threshold: 90
     log_retention_days: 7
 ```
+
+Offline `--maintenance backup` includes the referenced database, cache, and
+syslog TLS files plus an external `ssl.cert` or `ssl.key`. Use `--include-ssl`
+to include the full `{config_dir}/ssl/` directory or `--include-data` to include
+all of `{data_dir}/`; required databases and `{data_dir}/assets/` are included
+without that flag. Restores put referenced connection TLS files back under
+`{config_dir}/ssl/`, preserve syslog filenames, and set private TLS keys to
+`0600`.
 
 Backups are skipped when disk usage exceeds `disk_threshold`; the default is
 90 percent. The same setting applies to scheduled, admin-panel, API, and
@@ -1170,6 +1178,32 @@ files are created:
 - `users.db` — users, API tokens, sessions, custom domains, organizations, URLs,
   click records, daily click aggregates, and QR-code cache rows
 
+#### Cluster and Mixed Mode
+
+A local SQLite primary is a single instance. A remote primary shared by several
+nodes is a cluster; adding `db.replicas` creates Mixed Mode, where each node
+can maintain its own downstream copies. The shared remote primary remains the
+only source of truth. Application writes never go to replicas, and the server
+never promotes a replica or fails over to it. Database failover and promotion
+belong to the database infrastructure.
+
+Mixed Mode requires a shared Valkey/Redis service. Committed row changes are
+published through durable Valkey Streams and applied to each node's replicas
+in commit order. Every replica must use a schema compatible with the primary,
+and all cluster nodes must run the same application version. A replica with
+`sync: false` is a manual copy and does not receive or acknowledge stream
+events. When the primary is unavailable, the local SQLite mirror handles
+degraded reads and writes while the server retries the primary; a replica is
+never used as a substitute.
+
+For All-in-One Valkey, enable persistent AOF and use
+`maxmemory-policy volatile-lru`: application cache entries need TTLs, while
+replication stream entries do not. Stream trimming follows acknowledged
+consumer progress. Pub/sub may wake a publisher or replica sooner, but stream
+polling and acknowledged sequence positions preserve delivery if notifications
+are lost. Configure each node's replica list under `db.replicas` and its
+`db.sync` policy; see the configuration key reference below.
+
 ### Cache
 
 Cache settings reload without a server restart. Credentials are stored in
@@ -1225,6 +1259,15 @@ Limits can also be changed from the Server Admin Rate Limiting page or its
 bounded from 1 to 1,000,000 and windows from 1 to 86,400 seconds. A denied
 request returns HTTP 429 with `RATE_LIMITED` and its retry delay in the
 `Retry-After` header.
+
+Login is limited to five attempts per 15 minutes per source IP and login
+identifier. Password and username recovery are limited to three requests per
+hour per IP; registration is limited to five requests per hour per IP. These
+endpoint limits are fixed and do not have separate configuration keys. The
+legacy `server.rate_limit`, `server.limits`, `rate_limit`, and `limits`
+sections migrate in place to `limit`; conflicting legacy aliases remain in
+the source and backup, are ignored for that start, and report degraded
+configuration health.
 
 ### Session
 
@@ -1425,9 +1468,15 @@ metrics:
   allow_unauthenticated: false
   duration_buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
   size_buckets: [100, 1000, 10000, 100000, 1000000, 10000000]
+  loki:
+    enabled: false
+    url: ""
+    tenant: ""
+    environment: ""
+    debug: false
 ```
 
-The Prometheus and Grafana tokens (`metrics.prometheus.token` and `metrics.grafana.token`) and the Loki delivery-status token (`metrics.loki.token.pull`) are generated into `secrets.yml` with owner-only permissions when missing. The remote Loki push token is `metrics.loki.token.push` and is set by the operator. The root `/metrics` aliases are enabled by default. Set `metrics.allow_unauthenticated` only on a network firewalled from untrusted clients. Metrics endpoints remain internal-only; restrict them at the reverse proxy or firewall level.
+The Prometheus and Grafana tokens (`metrics.prometheus.token` and `metrics.grafana.token`) and the Loki delivery-status token (`metrics.loki.token.pull`) are generated into `secrets.yml` with owner-only permissions when missing. The remote Loki push token or Basic credentials are set by the operator in `secrets.yml`. The push URL must end in `/loki/api/v1/push`; HTTP is allowed only for loopback or private-network destinations. The root `/metrics` aliases are enabled by default. Set `metrics.allow_unauthenticated` only on a network firewalled from untrusted clients. Metrics endpoints remain internal-only; restrict them at the reverse proxy or firewall level.
 
 ### Tor
 
@@ -1567,8 +1616,8 @@ web:
   ui:
     # dark | light | auto
     theme: dark
-  # Comma-separated origins; blank = same-origin only.
-  cors: ""
+  # Comma-separated origins; * continues origin resolution by default, blank disables CORS.
+  cors: "*"
   headers:
     # Honor Sec-GPC: 1 as a privacy opt-out.
     honor_sec_gpc: true

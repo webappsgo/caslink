@@ -10,9 +10,9 @@ The browser and client sign-in flows depend on enabled providers. Configure and 
 
 ## Outbound webhooks
 
-Webhook URLs are configured per contact role under `server.contact.{role}.webhooks`. Delivery is queued in `server.db`, uses HTTPS POST, and retries failed requests after 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, and 24 hours before dropping them. Each webhook has a random 32-byte HMAC-SHA256 signing secret stored in `secrets.yml`; the secret is never returned by APIs. Requests include `X-Webhook-Signature`, `X-Webhook-Timestamp`, `X-Webhook-ID` (UUID v7), and `X-Webhook-Event` headers.
+Webhook URLs use the canonical `contact.{role}.webhooks_{transport}` keys, with a generated `contact.{role}.webhooks_{transport}_secret` sibling stored in `secrets.yml`. Configure them on `/server/{admin_path}/notify`, which has Admin, Security, Abuse, and General tabs and sends a sample through each configured transport when tested. Delivery is queued in the server database and uses HTTPS POST. Timeouts, connection errors, `408`, `429`, and `5xx` responses retry with exponential delays of 1 minute, 5 minutes, 15 minutes, 1 hour, 6 hours, and 24 hours; other `4xx` responses and redirects are permanent failures. Retries retain the same UUID v7 `X-Webhook-ID` and use a fresh `X-Webhook-Timestamp`. The `X-Webhook-Signature` is `sha256=` followed by an HMAC-SHA256 of the request body; the secret is never returned by APIs or displayed in the admin panel.
 
-Built-in adapters support generic JSON, Discord, Slack, Mattermost, Telegram, Pushover, and Gotify. Current event producers queue summary-only admin notifications for scheduled task failures, repeated high-severity IP offenders, and security-report receipts. Security webhooks contain report metadata and a tracking ID, never the report body or contact details. Delivery failures are rate-limited in logs.
+Built-in adapters support generic JSON, Discord, Slack, Mattermost, Telegram, Pushover, and Gotify. Webhook payloads are summaries and never include security-report bodies or contact details. Delivery failures are rate-limited in logs. The `/notifications` admin page configures notification-center retention and email event defaults; the signed-in admin's notification center and personal preferences are separate pages.
 
 ## API discovery and documentation
 

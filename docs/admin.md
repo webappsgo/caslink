@@ -37,6 +37,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/email` | SMTP host, port, credentials, TLS mode, sender address/name, and test email |
 | `/email/templates` | List embedded email templates and their override state, including separate `user_welcome`/`admin_welcome`, recovery-key, maintenance-entry, self-healing-exhaustion, and maintenance-recovery templates; custom overrides are stored under `{config_dir}/template/email/` |
 | `/email/templates/{name}` | Edit a template, preview unsaved content, send a `[TEST]` message to an optional recipient (defaults to the admin email), or reset a custom override with typed confirmation |
+| `/notify` | Configure per-role email recipients and webhook transports for Admin, Security, Abuse, and General; test each configured transport with a sample notification |
 | `/notifications` | Configure notification-center retention (1–3650 days) and server-wide email event defaults; the matching Bearer API is `GET`/`PATCH /api/{api_version}/server/{admin_path}/notifications` |
 | `/logs`, `/logs/audit` | Application and audit logs, format and syslog settings, filtered downloads, and audit-log export |
 | `/logs/security/fail2ban` | Generate and download Fail2ban filter and jail files for manual operator installation; the page never changes Fail2ban or firewall settings |
@@ -47,12 +48,12 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/info` | Build and runtime information |
 | `/metrics` | Metrics status and configuration summary |
 | `/billing/plans`, `/billing/providers`, `/billing/invoices`, `/billing/tax-rates`, `/billing/webhooks`, `/billing/accounts`, `/billing/credit-notes`, `/billing/reports`, `/billing/payment-attempts/unknown`, `/billing/audit` | Billing plans, providers, invoices, tax settings, payment attempts, reports, and audit |
-| `/security/auth` | Authentication policy and provider configuration |
+| `/security/auth` | No-JavaScript authentication policy form for password rules, admin/user idle timeouts, activity extension, MFA controls, and OIDC/LDAP/SAML provider summaries |
 | `/security/auth/{oidc,ldap,saml}`, each with `/new` and `/{provider}` | OIDC, LDAP, or SAML provider administration |
 | `/security/tokens` | Admin API token list; CSRF-protected rotate and revoke forms post to `/security/tokens/{id}/rotate` and `/security/tokens/{id}/revoke` |
 | `/security` | Server security overview, including the masked operator token and its regeneration form |
 | `/security/encryption` | Current at-rest encryption-key version, last rotation, and the sensitive key-rotation form |
-| `/security/settings` | Account lockout and automatic IP-block policy |
+| `/security/settings` | Admin path, endpoint rate limits, CORS/CSP/HSTS, account lockout, and IP-block policy |
 | `/security/ratelimit` | Rate-limit settings |
 | `/security/firewall` | Firewall rules |
 | `/security/blocked-ips` | Active IP blocks, manual blocks, expiration cleanup, and repeat-offender escalation |
@@ -83,7 +84,7 @@ The admin root `/server/{admin_path}` is the dashboard. Server-management sectio
 | `/moderation/orgs/invites` | In invite mode, issue, display once, list, and revoke hash-stored organization creation codes |
 | `/nodes`, `/nodes/add`, `/nodes/settings`, `/nodes/{node}` | Cluster node status, registration, node identity settings, and per-node telemetry details |
 
-The blocklist page reads `server.security.blocklists` and provides no-JavaScript
+The blocklist page reads `security.blocklists` and provides no-JavaScript
 forms to save enforcement settings, add or remove extra sources, enable or
 disable sources, trigger source or all-source updates, and check an IP. The
 built-in `firehol_level1` source is always active and read-only. Changes are
@@ -99,7 +100,7 @@ Node identity settings are available at `/nodes/settings` without JavaScript. Se
 
 Server admins can review a specific organization's audit stream at `/server/{admin_path}/orgs/{slug}/security/audit`. The page supports date, event type, actor, target, and text-search filters. Every view is recorded as `admin.org_audit_viewed`; organization members use the separate `/orgs/{slug}/security/audit` page.
 
-Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Server Admins can manage account lockout thresholds and IP block escalation durations at `/server/{admin_path}/security/settings` with or without JavaScript. Allowlisted addresses bypass IP block enforcement; they still must authenticate normally.
+Actions such as disabling or enabling users, changing settings, enrolling or disabling MFA, or restoring backups use POST forms protected by CSRF. User details and account controls live under `/moderation/users/{id}`. Directly created accounts remain pending until the user sets a password at `/server/auth/activate/{token}`; the token link is shown once when SMTP cannot deliver it. Server Admins can manage the admin path, endpoint rate limits, CORS/CSP/HSTS, account lockout thresholds, and IP-block escalation durations at `/server/{admin_path}/security/settings` with or without JavaScript. Duration controls use integer seconds. Allowlisted addresses bypass IP-block enforcement; they still must authenticate normally.
 
 On `/security`, the operator token is displayed only in masked form. Its
 regeneration action posts to
@@ -116,9 +117,11 @@ The `/backup` page lists available archives, creates and verifies manual backups
 
 Web administration is available at `/web`, `/web/robots`, `/web/security`, and `/web/well-known`. Robots and security settings update the public `robots.txt` and `security.txt` responses; well-known previews render the currently served entry. Each setting form works without JavaScript and includes CSRF protection.
 
-The database page reads the saved connection settings while identifying the running driver separately. Test Connection opens the submitted database and checks connectivity without saving, migrating, or initializing schema. Save validates the typed connection settings and stores password, libSQL token, and credential-bearing connection URLs in `secrets.yml`; secret inputs remain blank, and an empty password or token preserves its saved value. Saving requires a restart before the new database driver becomes active and does not perform migration in the running process.
+The database page reads the saved connection settings while identifying the running driver separately. Select a driver and continue to show its applicable connection fields; this works without JavaScript. Test Connection opens the submitted database and checks connectivity without saving, migrating, or initializing schema. Save validates the typed connection settings and stores password, libSQL token, and credential-bearing connection URLs in `secrets.yml`; secret inputs remain blank, and an empty password or token preserves its saved value. Saving requires a restart before the new database driver becomes active and does not perform migration in the running process.
 
 The `/logs` page includes format and syslog controls. Valid settings are saved and applied by hot reload. Its format test renders a fixed sample without writing to a log or contacting syslog. Log exports support UTC `since`/`until` filters, a case-sensitive raw-line substring, and a maximum of 100,000 entries; downloads are streamed and capped at 100 MiB. JSON exports use newline-delimited JSON and preserve each stored JSON entry under `entry`. Fail2ban files are generated from the configured log directory and only downloaded or copied by the administrator.
+
+The `/notify` page configures the email and webhook destinations for the four server contact roles. Webhook URLs are write-only secrets; the page never displays them or their generated signing keys. A test sends a sample through each configured transport. See [Integrations](integrations.md#outbound-webhooks) for payload, signature, and retry behavior.
 
 ## Admin API
 
