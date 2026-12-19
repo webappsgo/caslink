@@ -15098,7 +15098,7 @@ CREATE TABLE IF NOT EXISTS recovery_acknowledgements (
 -- Acknowledgement: one transaction marks the row used, sets the credential active (totp_secrets.state or passkeys.state),
 -- sets its key set active and deletes the account's previous set; an invalid, expired, used or mismatched ID (or a set whose digest no longer matches) changes nothing
 -- An upgraded table gains set_digest with ADD COLUMN (default ''); a row with an empty digest never verifies and is purged by token_cleanup, so an enrollment pending at upgrade time is simply started again
--- token_cleanup deletes expired or used rows of webauthn_challenges, reauth_proofs and recovery_acknowledgements, expired pending totp_secrets and passkeys, and pending_ack recovery_keys sets older than 15 minutes
+-- token_cleanup deletes expired or used rows of webauthn_challenges, reauth_proofs, partial_sessions and recovery_acknowledgements, expired pending totp_secrets and passkeys, and pending_ack recovery_keys sets older than 15 minutes
 
 -- ----------------------------------------------------------------------------
 -- Trusted Devices (skip 2FA for remembered devices)
@@ -21038,80 +21038,6 @@ const (
     BreachResolved     BreachStatus = "resolved"
 )
 ```
-
-**Storage (Server list tables of `server.db`; the remote names add `srv_`).** A breach is a compliance record: the template never purges it.
-
-```sql
-CREATE TABLE IF NOT EXISTS compliance_breaches (
-    -- the opaque breach_id
-    id               TEXT PRIMARY KEY,
-    -- detected, investigating, contained, notifying, remediated or resolved: moves forward only, by a compare-and-set UPDATE ... WHERE id = ? AND status = {the status read}
-    status           TEXT NOT NULL DEFAULT 'detected',
-    severity         TEXT NOT NULL,
-    type             TEXT NOT NULL,
-    summary          TEXT NOT NULL,
-    description      TEXT NOT NULL,
-    occurred_at      INTEGER NOT NULL,
-    discovered_at    INTEGER NOT NULL,
-    -- system or the admin id
-    detected_by      TEXT NOT NULL,
-    -- automated, manual or external
-    detection_method TEXT NOT NULL,
-    -- JSON array of data categories
-    affected_data    TEXT NOT NULL DEFAULT '[]',
-    affected_count   INTEGER NOT NULL DEFAULT 0,
-    containment      TEXT NOT NULL DEFAULT '',
-    root_cause       TEXT NOT NULL DEFAULT '',
-    remediation      TEXT NOT NULL DEFAULT '',
-    contained_at     INTEGER,
-    notified_at      INTEGER,
-    resolved_at      INTEGER,
-    -- JSON array of the enabled standards that applied when it was recorded
-    compliance       TEXT NOT NULL DEFAULT '[]',
-    notify_deadline  INTEGER NOT NULL,
-    created_at       INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_compliance_breaches_status ON compliance_breaches(status, discovered_at);
-
--- The timeline: one row per event, written in the same transaction as the change it records
-CREATE TABLE IF NOT EXISTS compliance_breach_events (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    breach_id TEXT NOT NULL,
-    at        INTEGER NOT NULL,
-    -- created, status_changed, updated, notified, late_notice or resolved
-    event     TEXT NOT NULL,
-    -- the admin id or system
-    actor     TEXT NOT NULL,
-    -- JSON: the old and new status and the changed field names, never personal data
-    details   TEXT NOT NULL DEFAULT '{}'
-);
-
-CREATE INDEX IF NOT EXISTS idx_compliance_breach_events_breach ON compliance_breach_events(breach_id, at);
-
--- Compliance report snapshots ("Compliance evaluation and writes"): the snapshot is stored in the row, so every node of a cluster serves it
-CREATE TABLE IF NOT EXISTS compliance_reports (
-    -- the opaque report_id
-    id           TEXT PRIMARY KEY,
-    -- one standard code, or NULL for all enabled standards
-    standard     TEXT,
-    -- queued, running, ready or failed
-    state        TEXT NOT NULL DEFAULT 'queued',
-    requested_by TEXT NOT NULL,
-    created_at   INTEGER NOT NULL,
-    started_at   INTEGER,
-    ready_at     INTEGER,
-    -- ready_at + 7 days: the daily security_cleanup task deletes the row after it
-    expires_at   INTEGER,
-    -- the immutable JSON snapshot {id, generated_at, standards, scores, findings}, written once with state ready
-    snapshot     TEXT,
-    sha256       TEXT,
-    error        TEXT
-);
-```
-
-`POST .../compliance/report` inserts a `queued` row and answers `202`. One worker per process claims a row with `UPDATE ... SET state = 'running', started_at = {now} WHERE id = ? AND state = 'queued'` (one affected row means this worker owns it), evaluates, then writes `snapshot`, `sha256`, `ready_at`, `expires_at` and `state = 'ready'` in one `UPDATE`; a failure sets `failed` with an `error` code. At every start a `running` row older than 10 minutes returns to `queued`, so a crash never strands a report. `GET .../compliance/report/{report_id}` answers `202` for `queued` or `running`, `200` with the snapshot for `ready`, `500 REPORT_FAILED` for `failed` and `404` when unknown or expired.
 
 **Storage (Server list tables of `server.db`; the remote names add `srv_`).** A breach is a compliance record: the template never purges it.
 
@@ -70135,7 +70061,7 @@ mysql://[username[:password]@]host[:port]/database[?params]
 ```yaml
 # All tables go in same database with prefixes:
 # - srv_* tables (config, admin_sessions, rate_limits, audit_log, scheduler_*, backups)
-# - usr_* tables (admins, users, tokens, password_resets, password_history, email_verifications, totp_secrets, passkeys, webauthn_users, webauthn_challenges, reauth_proofs, partial_sessions, recovery_keys, recovery_acknowledgements, trusted_devices, user_sessions)
+# - usr_* tables (admins, users, tokens, invites, password_resets, password_history, email_verifications, totp_secrets, passkeys, webauthn_users, webauthn_challenges, reauth_proofs, partial_sessions, recovery_keys, recovery_acknowledgements, trusted_devices, user_sessions)
 ```
 
 ### Table Prefixes in Shared Database
@@ -70143,7 +70069,7 @@ mysql://[username[:password]@]host[:port]/database[?params]
 | Prefix | Tables |
 |--------|--------|
 | `srv_` | `srv_config`, `srv_config_meta`, `srv_admin_sessions`, `srv_rate_limits`, `srv_audit_log`, `srv_scheduler_tasks`, `srv_scheduler_history`, `srv_backups`, `srv_cluster_state` |
-| `usr_` | `usr_admins`, `usr_users`, `usr_tokens`, `usr_password_resets`, `usr_password_history`, `usr_email_verifications`, `usr_totp_secrets`, `usr_passkeys`, `usr_webauthn_users`, `usr_webauthn_challenges`, `usr_reauth_proofs`, `usr_partial_sessions`, `usr_recovery_keys`, `usr_recovery_acknowledgements`, `usr_trusted_devices`, `usr_user_sessions` |
+| `usr_` | `usr_admins`, `usr_users`, `usr_tokens`, `usr_invites`, `usr_password_resets`, `usr_password_history`, `usr_email_verifications`, `usr_totp_secrets`, `usr_passkeys`, `usr_webauthn_users`, `usr_webauthn_challenges`, `usr_reauth_proofs`, `usr_partial_sessions`, `usr_recovery_keys`, `usr_recovery_acknowledgements`, `usr_trusted_devices`, `usr_user_sessions` |
 
 ### Cluster Requirements
 
