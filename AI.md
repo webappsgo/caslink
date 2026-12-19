@@ -16453,7 +16453,7 @@ Error with structured context (validation, etc.):
 | `NOT_ACCEPTABLE` | 406 | "No representation matches the Accept header" |
 | `CONFLICT` | 409 | "Resource already exists" |
 | `REQUEST_TIMEOUT` | 408 | "Request timeout" |
-| `PAYLOAD_TOO_LARGE` | 413 | "Request body too large" |
+| `CONTENT_TOO_LARGE` | 413 | "Request body exceeds the maximum allowed size" |
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | "Unsupported media type" |
 | `RATE_LIMITED` | 429 | "Too many requests" |
 | `SERVER_ERROR` | 500 | "Internal server error" |
@@ -31721,7 +31721,7 @@ Canonical shape is defined in PART 14 — this is a summary, not a re-definition
 | `NOT_ACCEPTABLE` | 406 | "No representation matches the Accept header" | No such format for this page |
 | `CONFLICT` | 409 | "Resource already exists" | Already exists |
 | `REQUEST_TIMEOUT` | 408 | "Request timeout" | The request took too long |
-| `PAYLOAD_TOO_LARGE` | 413 | "Request body too large" | Too much data in one request |
+| `CONTENT_TOO_LARGE` | 413 | "Request body exceeds the maximum allowed size" | Request too large |
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | "Unsupported media type" | That kind of content is not accepted here |
 | `RATE_LIMITED` | 429 | "Too many requests" | Slow down, try later |
 | `SERVER_ERROR` | 500 | "Internal server error" | Something went wrong |
