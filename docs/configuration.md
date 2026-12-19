@@ -310,8 +310,8 @@ only by `--config` or `CONFIG_DIR`.
 | `compression.enabled` | Boolean | `true` | No | Enable HTTP response compression. |
 | `compression.level` | Integer | `5` | No | Compression level from 1 through 9. |
 | `compression.types` | MIME type list | HTML, CSS, JavaScript, JSON, and SVG | No | Select response content types to compress. |
-| `proxy.trusted` | IP/CIDR/hostname list | `[]` | No | Add IP addresses, CIDRs, or DNS names to the trusted proxy set. DNS names refresh every five minutes. Built-in private and link-local ranges are always trusted. |
-| `proxy.ip_header` | Enum | `auto` | No | Select `auto` or one supported client-IP header name. |
+| `proxy.trusted` | IP/CIDR list | `[]` | No | Add IP addresses or CIDRs to the trusted proxy set. DNS names are invalid. Built-in private and link-local ranges are always trusted. |
+| `proxy.ip_header` | HTTP token | `auto` | No | Select `auto` or one HTTP header name of 1–64 token characters. |
 | `session.admin.cookie_name`, `session.user.cookie_name` | Cookie name | `admin_session`, `user_session` | No | Name the Server Admin and user session cookies. |
 | `session.admin.max_age`, `session.user.max_age` | Integer seconds | `2592000`, `604800` | No | Set absolute session lifetimes (30 days and 7 days). |
 | `session.admin.idle_timeout`, `session.user.idle_timeout` | Integer seconds | `86400` | No | Expire sessions after 24 hours of inactivity. |
@@ -1695,10 +1695,10 @@ compression:
 
 ```yaml
 proxy:
-  # Extra public proxy IPs, CIDRs, or DNS names to trust for X-Forwarded-* headers.
-  # DNS names refresh every 5 min; private and link-local ranges are always trusted.
+  # Extra public proxy IPs or CIDRs to trust for X-Forwarded-* headers.
+  # Private and link-local ranges are always trusted.
   trusted: []
-  # auto or one supported client-IP header name.
+  # auto or one HTTP header name of 1–64 token characters.
   ip_header: auto
 ```
 

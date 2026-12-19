@@ -148,7 +148,7 @@ Admin self-service pages live below `/server/{admin_path}/{admin_username}/`. Th
 
 ## Network settings
 
-The **Network** page shows listener addresses and ports, TLS state, trusted proxies, and Tor/I2P status. Admins can change the listener address and port or edit additional trusted proxy IPs, CIDRs, and hostnames. Listener changes require a server restart; trusted proxy changes apply immediately. The browser form works without JavaScript and accepts one trusted proxy per line. Bearer-authenticated clients can read and update the same settings at `{api_base_path}/server/{admin_path}/network` using GET and PATCH.
+The **Network** page shows listener addresses and ports, TLS state, trusted proxies, and Tor/I2P status. Admins can change the listener address and port or edit additional trusted proxy IPs and CIDRs. DNS names are invalid. Listener changes require a server restart; trusted proxy changes apply immediately. The browser form works without JavaScript and accepts one trusted proxy per line. Bearer-authenticated clients can read and update the same settings at `{api_base_path}/server/{admin_path}/network` using GET and PATCH.
 
 ## SSL and certificate renewal
 
