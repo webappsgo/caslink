@@ -157,7 +157,13 @@ On the very first start (before any admin account exists), requests to `/` and `
 5. **Optional services** — review HTTPS and certificate settings, and choose whether to enable regular-user accounts. Let's Encrypt requires a valid contact email and supported challenge; DNS-01 credentials are entered later on the Server Admin SSL page and stored encrypted. Manual certificates are checked before they are saved. Enabling HTTPS requires a server restart to take effect.
 6. **Complete** — save the configuration, consume the setup token, create the administrator's browser session, and open the admin panel.
 
-Every step is a server-rendered form and works without JavaScript. Browser JavaScript enhances the same ordered setup API flow. Text browsers receive a no-JavaScript page automatically; other browsers can use the **No JavaScript setup** link. Setup is unavailable after completion.
+Every step is a server-rendered form and works without JavaScript. Browser JavaScript enhances the same ordered setup API flow. Text browsers receive a no-JavaScript page automatically; other browsers can use the **No JavaScript setup** link. First-run setup is unavailable after completion; the root-only recovery command remains available for its documented recovery scopes.
+
+## Primary-admin recovery
+
+On an installed server, root runs `caslink --maintenance setup` in an interactive terminal, selects `credentials` or `mfa`, and types the displayed confirmation phrase. `credentials` issues a one-time setup token; the primary admin enters it at `/server/{admin_path}/setup`, chooses a new password, and receives a replacement `profile` API token once. The existing account identity and MFA settings remain. The separate `mfa` scope removes only the primary admin's TOTP, passkeys, and recovery keys; it does not change the password or API tokens. A restored installation uses the same setup page to verify the primary admin while keeping the restored credentials. Additional admins and regular users remain able to sign in.
+
+The setup token is disclosed only on an interactive terminal. If the command ran without one, root can use `caslink --maintenance setup-token` from an interactive terminal to replace and display the pending token. A recovery token remains valid across restarts until recovery finishes; rotating it immediately invalidates its previous value. Cluster deployments store recovery state in shared cluster storage.
 
 ## Installable web app
 

@@ -3,6 +3,35 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
+## Verification completed through 2026-12-19
+
+- On 2026-12-19, the current runtime source passed the wrapped full browser
+  E2E suite in 2,533.618 seconds, including 5,318 registered-page/theme/
+  viewport cases plus SSR, no-JavaScript, interactive, and security flows.
+  The passkey flow verified registration, recovery-key acknowledgement,
+  active credential persistence, logout, and primary sign-in.
+  The wrapped full `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` gate passed
+  at 62.2% coverage, including vet, Staticcheck, govulncheck, shell checks,
+  all packages, and Docker binary/HTTP checks. Direct wrapped
+  `golangci-lint run ./...` passed with 0 issues. The wrapped all-platform
+  build passed for server and client on linux, darwin, windows, and freebsd
+  (amd64/arm64). The E2E runner removed its containers and project run dir.
+  Provider CI remains pending until the changes are pushed.
+- After the provider-retention registry entries were added on 2026-12-19,
+  focused privacy ownership tests passed, the full wrapped `make test`
+  gate passed at 62.2% coverage, all eight platform builds passed, and
+  wrapped `golangci-lint run ./...` reported 0 issues. Strict MkDocs passed;
+  `act --validate --list`, workflow YAML parsing, action SHA pinning, and the
+  `pull_request_target` policy check passed. No temporary directories were
+  found in the checkout. Provider CI still requires a pushed commit.
+- After the historical `two_fa_secret`/`two_fa_enabled` migration was added,
+  its focused TEXT-account-ID regression and the full wrapped `make test`
+  gate passed. The all-platform server/client build passed for all eight
+  targets and wrapped `golangci-lint run ./...` reported 0 issues. The
+  historical WebAuthn credential mapping remains unresolved because the old
+  runtime's referenced table has no DDL in repository history and stored raw
+  public keys rather than the complete canonical credential payload.
+
 ## Verification completed through 2026-12-15
 
 - Current-task verification (2026-12-15): the on-disk AI.md fingerprint is

@@ -13,12 +13,12 @@ This page describes Caslink's authentication boundaries, data protection, and vu
 - API credentials use distinct scopes: `adm_` for server administration, `usr_` for user access, and `org_` for organization access. A user or organization token cannot access server-admin routes.
 - Login, registration, password reset, and other exposed authentication flows are rate-limited. Password reset tokens are single-use and stored as hashes.
 - Username reminders accept an email address but return the same response for every address; the username is emailed only when a verified account matches.
-- Regular users manage account and optional notification addresses at `/users/settings/email`. Account changes require the current password and TOTP when enabled; notification changes require the current password. While verification and SMTP are available, the old address remains active until the emailed link is confirmed by a CSRF-protected POST. Otherwise, the new address is applied and marked verified immediately. Security notices use the account address. General notification email producers use the saved notification-email preference where implemented. The remaining event-to-address policy is tracked under PART 34; security notices continue to use the account address.
+- Regular users manage account and optional notification addresses at `/users/settings/email`. Account changes require the current password and TOTP when enabled; notification changes require the current password. While verification and SMTP are available, the old address remains active until the emailed link is confirmed by a CSRF-protected POST. Otherwise, the new address is applied and marked verified immediately. Security notices use the account address. General notification email uses the separate verified notification address where the event supports it; an unset notification address falls back to the account address.
 - Browser sign-ins from a previously unseen IP address or browser create a security notice and, when SMTP is available, a login-alert email. The alert follows password, MFA, OIDC, and LDAP sign-ins after authentication succeeds.
 
 ## Multi-factor authentication
 
-User accounts support TOTP and WebAuthn passkeys. Passkey registration requires the current password; every new passkey stays inactive until the user acknowledges saving its one-time recovery keys. TOTP enrollment also stays inactive after the six-digit code is verified; it activates only after the user acknowledges saving the one-time recovery keys. Each acknowledgment uses a short-lived, single-use ID bound to the pending credential and recovery-key set. Recovery keys are stored as SHA-256 hashes and accepted once. A login requiring a second factor does not receive a full user session until that factor is verified.
+Server Admins and regular users can enroll TOTP and WebAuthn passkeys for their own accounts. Admins manage factors on their profile security page; regular users manage them at `/users/security`. Passkey registration requires the current password; every new passkey stays inactive until the account acknowledges saving its one-time recovery keys. TOTP enrollment also stays inactive after the six-digit code is verified; it activates only after the account acknowledges saving the one-time recovery keys. Each acknowledgment uses a short-lived, single-use ID bound to the pending credential and recovery-key set. Recovery keys are stored as SHA-256 hashes and accepted once. A login requiring a second factor does not receive a full account session until that factor is verified.
 
 The browser TOTP setup posts to `/users/security/2fa/start` and `/users/security/2fa/verify`. The recovery-key page displays each key once and submits a CSRF-protected acknowledgment to `/users/security/recovery-keys/ack`. Passkey registration uses `/users/security/passkeys/registration/start` and `/users/security/passkeys/registration/complete`; the browser WebAuthn ceremony requires JavaScript. Incomplete enrollment expires after 15 minutes.
 
@@ -73,7 +73,7 @@ Tor hidden-service support starts automatically when a Tor executable is availab
 
 Health, API discovery, public documentation, public information pages, short-link redirects, and explicitly public link data are reachable without an account. Metrics endpoints are available only when enabled and may require a service token. Review the server configuration and network exposure before publishing operational endpoints.
 
-The `/.well-known/` namespace includes `security.txt`, `change-password`, and active ACME HTTP-01 challenge responses. Other paths are not served unless an enabled feature defines them.
+The `/.well-known/` namespace includes `security.txt`, `llms.txt`, `change-password`, active ACME HTTP-01 challenge responses, and `pgp-key.asc` while a security-report keypair exists. `caslink` is served while federation is enabled. Other paths are not served unless an enabled feature defines them.
 
 ## Privacy and terms pages
 
@@ -100,6 +100,8 @@ Administrators manage the project security-report keypair in `/server/{admin_pat
 - `https://caslink.casapps.us/.well-known/security.txt` — active security contacts, policy, and the encryption key when a keypair exists.
 - `https://caslink.casapps.us/.well-known/pgp-key.asc` — public key when a keypair exists; otherwise this returns `404`.
 - `https://caslink.casapps.us/.well-known/change-password` — browser password-change discovery route.
+- `https://caslink.casapps.us/.well-known/llms.txt` — generated AI-discovery information; also available at `/llms.txt`.
+- `https://caslink.casapps.us/.well-known/caslink` — federation metadata while federation is enabled; otherwise this returns `404`.
 - `https://caslink.casapps.us/.well-known/acme-challenge/{token}` — active HTTP-01 certificate validation only.
 - `https://caslink.casapps.us/server/security` — current reporting channels and PGP status.
 - `https://caslink.casapps.us/server/security/policy` — coordinated disclosure policy.
