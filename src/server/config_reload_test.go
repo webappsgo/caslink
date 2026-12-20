@@ -191,12 +191,15 @@ func TestWatchedDirectoryChangeRequiresRestart(t *testing.T) {
 	serverPath := filepath.Join(configDir, "server.yml")
 	firstData := filepath.Join(configDir, "data-one")
 	secondData := filepath.Join(configDir, "data-two")
-	if err := os.WriteFile(serverPath, []byte("data:\n  dir: "+firstData+"\n"), 0600); err != nil {
+	backupPath := filepath.Join(configDir, "backups")
+	initialConfig := "data:\n  dir: " + firstData + "\nbackup:\n  dir: " + backupPath + "\n"
+	if err := os.WriteFile(serverPath, []byte(initialConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
 	initial := loadConfigWithStartupPaths(t, configDir)
 	server := &Server{configDir: configDir, config: initial, initialConfig: *initial}
-	if err := os.WriteFile(serverPath, []byte("data:\n  dir: "+secondData+"\n"), 0600); err != nil {
+	updatedConfig := "data:\n  dir: " + secondData + "\nbackup:\n  dir: " + backupPath + "\n"
+	if err := os.WriteFile(serverPath, []byte(updatedConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := server.handleWatchedConfigChange(context.Background(), []string{serverPath}); err != nil {
