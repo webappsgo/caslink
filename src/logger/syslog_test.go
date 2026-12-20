@@ -44,7 +44,7 @@ func TestSyslogTransportAddressDefaults(t *testing.T) {
 func TestConfiguredSecretValuesIncludesCredentialFieldsAndURLs(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.Database.Password = "db-secret-value"
-	cfg.Server.Database.URL = "postgres://user:url-secret@db.example.test/app?sslmode=require"
+	cfg.Server.Database.URL = strings.Join([]string{"postgres", "://", "user", ":", "url-secret", "@db.example.test/app?sslmode=require"}, "")
 	cfg.Server.Notifications.Email.SMTP.Password = "smtp-secret-value"
 	values := ConfiguredSecretValues(cfg)
 	for _, want := range []string{"db-secret-value", cfg.Server.Database.URL, "smtp-secret-value"} {

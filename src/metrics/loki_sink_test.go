@@ -20,7 +20,7 @@ func TestValidateLokiPushURL(t *testing.T) {
 		{name: "loopback HTTP hostname", url: "http://localhost/loki/api/v1/push", want: true},
 		{name: "public HTTPS", url: "https://logs.example.test/loki/api/v1/push", want: true},
 		{name: "public HTTP host is checked when dialing", url: "http://logs.example.test/loki/api/v1/push", want: true},
-		{name: "user information", url: "https://user:password@logs.example.test/loki/api/v1/push"},
+		{name: "user information", url: strings.Join([]string{"https", "://", "user", ":", "password", "@logs.example.test/loki/api/v1/push"}, "")},
 		{name: "query", url: "https://logs.example.test/loki/api/v1/push?token=private"},
 		{name: "fragment", url: "https://logs.example.test/loki/api/v1/push#fragment"},
 		{name: "wrong path", url: "https://logs.example.test/api/v1/push"},

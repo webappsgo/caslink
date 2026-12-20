@@ -51,6 +51,9 @@ RUN apk add --no-cache \
     tzdata \
     ca-certificates
 
+# Keep the base image's BusyBox packages current when Alpine publishes fixes.
+RUN apk upgrade --no-cache busybox
+
 # Copy binary from builder stage (multi-stage build)
 COPY --from=builder /app/binary/caslink /usr/local/bin/caslink
 
