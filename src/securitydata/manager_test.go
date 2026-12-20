@@ -23,7 +23,7 @@ func TestNVDUpdatePersistsRawCVEObjectsAndMarker(t *testing.T) {
 			t.Errorf("unexpected NVD pagination query: %s", r.URL.RawQuery)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","sourceIdentifier":"test","descriptions":[]}}]}`))
+		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","published":"2026-10-01T04:00:00.000","lastModified":"2026-10-02T04:00:00.000","sourceIdentifier":"test","descriptions":[]}}]}`))
 	}))
 	defer server.Close()
 	dataDir := t.TempDir()
@@ -48,6 +48,79 @@ func TestNVDUpdatePersistsRawCVEObjectsAndMarker(t *testing.T) {
 	}
 	if got := manager.HealthChecks()["cve_nvd"]; got != "ok" {
 		t.Fatalf("cve_nvd health = %q", got)
+	}
+}
+
+func TestNVDUpdateSkipsInvalidTimestampsAndWarnsOnce(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":2,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","published":"invalid","lastModified":"2026-10-02T04:00:00.000"}},{"cve":{"id":"CVE-2026-0002","published":"2026-10-01T04:00:00.000","lastModified":"2026-10-02T04:00:00Z"}}]}`))
+	}))
+	defer server.Close()
+	warnings := make([]string, 0, 1)
+	manager := New(Config{DataDir: t.TempDir(), NVD: NVDConfig{Source: server.URL}, Warnf: func(format string, args ...any) {
+		warnings = append(warnings, fmt.Sprintf(format, args...))
+	}})
+	if err := manager.Update(context.Background()); err != nil {
+		t.Fatalf("update NVD with one invalid timestamp record: %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "skipped 1") || !strings.Contains(warnings[0], "CVE-2026-0001") {
+		t.Fatalf("NVD warnings = %#v", warnings)
+	}
+	records, _, err := readCVEFile(filepath.Join(manager.cfg.DataDir, "security", "cve", "nvd.json"))
+	var stored struct {
+		ID string `json:"id"`
+	}
+	if err == nil && len(records) == 1 {
+		err = json.Unmarshal(records[0], &stored)
+	}
+	if err != nil || len(records) != 1 || stored.ID != "CVE-2026-0002" {
+		t.Fatalf("stored valid records = %#v, err=%v", records, err)
+	}
+}
+
+func TestNVDUpdateFailsWhenNonemptyPageHasNoValidRecords(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","published":"invalid","lastModified":"invalid"}}]}`))
+	}))
+	defer server.Close()
+	warnings := 0
+	manager := New(Config{DataDir: t.TempDir(), NVD: NVDConfig{Source: server.URL}, Warnf: func(string, ...any) { warnings++ }})
+	if err := manager.Update(context.Background()); err == nil {
+		t.Fatal("update succeeded when a nonempty page had no valid records")
+	}
+	if warnings != 1 {
+		t.Fatalf("invalid-record warning count = %d, want one", warnings)
+	}
+	if _, err := os.Stat(filepath.Join(manager.cfg.DataDir, "security", "cve", "nvd.json")); !os.IsNotExist(err) {
+		t.Fatalf("invalid dataset was written: %v", err)
+	}
+}
+
+func TestNVDUpdateAcceptsAnEmptyDataset(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":0,"vulnerabilities":[]}`))
+	}))
+	defer server.Close()
+	manager := New(Config{DataDir: t.TempDir(), NVD: NVDConfig{Source: server.URL}})
+	if err := manager.Update(context.Background()); err != nil {
+		t.Fatalf("update empty NVD dataset: %v", err)
+	}
+	records, _, err := readCVEFile(filepath.Join(manager.cfg.DataDir, "security", "cve", "nvd.json"))
+	if err != nil || len(records) != 0 {
+		t.Fatalf("stored empty NVD dataset = %#v, err=%v", records, err)
+	}
+}
+
+func TestValidNVDTimestampAcceptsUTCOffsetAndZoneLessUTC(t *testing.T) {
+	for _, value := range []string{"1988-10-01T04:00:00.000", "1988-10-01T04:00:00Z", "1988-10-01T06:00:00+02:00"} {
+		if !validNVDTimestamp(value) {
+			t.Errorf("validNVDTimestamp(%q) = false", value)
+		}
+	}
+	for _, value := range []string{"", "not-a-time"} {
+		if validNVDTimestamp(value) {
+			t.Errorf("validNVDTimestamp(%q) = true", value)
+		}
 	}
 }
 
@@ -83,6 +156,42 @@ func TestNVDFailurePreservesLastGoodDataAndMarker(t *testing.T) {
 	}
 	if string(gotData) != string(original) || string(gotMarker) != string(marker) {
 		t.Fatalf("failed update changed last-good data or marker: data=%s marker=%s", gotData, gotMarker)
+	}
+}
+
+func TestNVDMarkerFailureRestoresLastGoodData(t *testing.T) {
+	dataDir := t.TempDir()
+	dir := filepath.Join(dataDir, "security", "cve")
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "nvd.json")
+	markerPath := filepath.Join(dir, ".last_updated")
+	original := []byte(`[{"id":"CVE-2025-0001","descriptions":[]}]`)
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(markerPath, []byte("2026-01-01T00:00:00Z"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := os.Remove(markerPath); err != nil {
+			t.Errorf("remove NVD freshness marker during fetch: %v", err)
+		}
+		if err := os.Mkdir(markerPath, 0700); err != nil {
+			t.Errorf("replace NVD freshness marker with a directory: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":1,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","published":"2026-10-01T04:00:00.000","lastModified":"2026-10-02T04:00:00.000","sourceIdentifier":"test","descriptions":[]}}]}`))
+	}))
+	defer server.Close()
+	manager := New(Config{DataDir: dataDir, NVD: NVDConfig{Source: server.URL}})
+	if err := manager.updateNVD(context.Background()); err == nil {
+		t.Fatal("update succeeded after the freshness-marker write failed")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(original) {
+		t.Fatalf("last-good NVD data after marker failure = %q, err=%v", got, err)
 	}
 }
 
@@ -141,7 +250,10 @@ func TestNVDUpdatePaginatesAllResults(t *testing.T) {
 		}
 		vulnerabilities := make([]map[string]any, count)
 		for i := range vulnerabilities {
-			vulnerabilities[i] = map[string]any{"cve": map[string]any{"id": fmt.Sprintf("CVE-2026-%04d", start+i)}}
+			vulnerabilities[i] = map[string]any{"cve": map[string]any{
+				"id":        fmt.Sprintf("CVE-2026-%04d", start+i),
+				"published": "2026-10-01T04:00:00.000", "lastModified": "2026-10-02T04:00:00.000",
+			}}
 		}
 		response, err := json.Marshal(map[string]any{
 			"resultsPerPage":  2000,
@@ -186,7 +298,7 @@ func TestNVDIncrementalUpdateReplacesMatchingIDsAndKeepsOthers(t *testing.T) {
 			if r.URL.Query().Has("lastModStartDate") || r.URL.Query().Has("lastModEndDate") {
 				t.Errorf("first update unexpectedly requested an incremental window: %s", r.URL.RawQuery)
 			}
-			_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":2,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","description":"old"}},{"cve":{"id":"CVE-2026-0002","description":"keep"}}]}`))
+			_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":2,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","published":"2026-10-01T04:00:00.000","lastModified":"2026-10-02T04:00:00.000","description":"old"}},{"cve":{"id":"CVE-2026-0002","published":"2026-10-01T04:00:00.000","lastModified":"2026-10-02T04:00:00.000","description":"keep"}}]}`))
 			return
 		}
 		from, err := time.Parse("2006-01-02T15:04:05.000Z", r.URL.Query().Get("lastModStartDate"))
@@ -196,7 +308,7 @@ func TestNVDIncrementalUpdateReplacesMatchingIDsAndKeepsOthers(t *testing.T) {
 		if r.URL.Query().Get("lastModEndDate") == "" {
 			t.Error("incremental request omitted lastModEndDate")
 		}
-		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":2,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","description":"updated"}},{"cve":{"id":"CVE-2026-0003","description":"new"}}]}`))
+		_, _ = w.Write([]byte(`{"resultsPerPage":2000,"startIndex":0,"totalResults":2,"vulnerabilities":[{"cve":{"id":"CVE-2026-0001","published":"2026-10-01T04:00:00.000","lastModified":"2026-12-01T06:00:00Z","description":"updated"}},{"cve":{"id":"CVE-2026-0003","published":"2026-10-01T04:00:00.000","lastModified":"2026-12-01T06:00:00Z","description":"new"}}]}`))
 	}))
 	defer server.Close()
 

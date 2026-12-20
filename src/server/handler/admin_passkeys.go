@@ -19,6 +19,35 @@ import (
 
 func adminPasskeyUserID(adminID int64) string { return "admin:" + strconv.FormatInt(adminID, 10) }
 
+func (h *AdminHandler) adminMFAMethods() []string {
+	if h.cfg == nil || len(h.cfg.Security.MFA.Methods) == 0 {
+		return []string{"totp", "passkey"}
+	}
+	return h.cfg.Security.MFA.Methods
+}
+
+func (h *AdminHandler) adminMFAMethodAllowed(method string) bool {
+	return containsString(h.adminMFAMethods(), method)
+}
+
+func (h *AdminHandler) refuseAdminMFAMethod(w http.ResponseWriter, r *http.Request) {
+	message := i18n.Tr(r, "admin.security.mfa_method_not_allowed")
+	if h.isAdminAPIRequest(r) {
+		jsonAdminErr(w, http.StatusUnprocessableEntity, "MFA_METHOD_NOT_ALLOWED", message)
+		return
+	}
+	h.respondAdminSelfError(w, r, http.StatusUnprocessableEntity, message)
+}
+
+func (h *AdminHandler) refuseLastAdminFactorRemoval(w http.ResponseWriter, r *http.Request) {
+	message := i18n.Tr(r, "admin.security.mfa_last_factor_required")
+	if h.isAdminAPIRequest(r) {
+		jsonAdminErr(w, http.StatusConflict, "MFA_REQUIRED", message)
+		return
+	}
+	h.respondAdminSelfError(w, r, http.StatusConflict, message)
+}
+
 func (h *AdminHandler) AdminPasskeySetup(w http.ResponseWriter, r *http.Request) {
 	admin, ok := h.selfAdmin(w, r)
 	if !ok {
@@ -30,6 +59,10 @@ func (h *AdminHandler) AdminPasskeySetup(w http.ResponseWriter, r *http.Request)
 	}
 	if h.webauthnService == nil {
 		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
+		return
+	}
+	if !h.adminMFAMethodAllowed("passkey") {
+		h.refuseAdminMFAMethod(w, r)
 		return
 	}
 	var currentPassword string
@@ -75,7 +108,12 @@ func (h *AdminHandler) AdminPasskeySetup(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
-	sessionID, err := h.webauthnService.StoreSession(userID, sessionData)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessionID, err := h.webauthnService.StoreSessionWithBindingHash(userID, sessionData, fingerprint)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
@@ -104,6 +142,10 @@ func (h *AdminHandler) AdminPasskeyRegister(w http.ResponseWriter, r *http.Reque
 	}
 	if h.webauthnService == nil {
 		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "errors.maintenance_mode"))
+		return
+	}
+	if !h.adminMFAMethodAllowed("passkey") {
+		h.refuseAdminMFAMethod(w, r)
 		return
 	}
 	api := strings.HasPrefix(r.URL.Path, "/api/")
@@ -146,7 +188,12 @@ func (h *AdminHandler) AdminPasskeyRegister(w http.ResponseWriter, r *http.Reque
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	sessionData, storedUserID, err := h.webauthnService.LoadSession(challengeID)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessionData, storedUserID, err := h.webauthnService.LoadSessionWithBindingHash(challengeID, fingerprint)
 	userID := adminPasskeyUserID(admin.ID)
 	if err != nil || sessionData == nil || storedUserID != userID {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
@@ -280,7 +327,11 @@ func (h *AdminHandler) AdminPasskeyRemove(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	if err := h.webauthnService.DeleteCredential(adminPasskeyUserID(admin.ID), credentialID); errors.Is(err, service.ErrPasskeyNotFound) {
+	requireMFA := h.cfg != nil && h.cfg.Security.MFA.Enabled
+	if err := h.webauthnService.DeleteCredentialWithMFA(adminPasskeyUserID(admin.ID), credentialID, requireMFA, h.adminMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+		h.refuseLastAdminFactorRemoval(w, r)
+		return
+	} else if errors.Is(err, service.ErrPasskeyNotFound) {
 		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	} else if err != nil {

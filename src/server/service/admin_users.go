@@ -91,7 +91,7 @@ func (s *UserAdminService) ListUsers(ctx context.Context, page, limit int, searc
 			return nil, 0, fmt.Errorf("failed to count users: %w", err)
 		}
 		rows, err = s.store.UsersDB.QueryContext(ctx,
-			`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END,
+			`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END,
 			        COALESCE(suspended, 0), COALESCE(suspend_reason,''),
 			        CASE WHEN password_hash = '' THEN 1 ELSE 0 END, created_at, last_login, deleted_at IS NOT NULL
 			 FROM users
@@ -106,7 +106,7 @@ func (s *UserAdminService) ListUsers(ctx context.Context, page, limit int, searc
 			return nil, 0, fmt.Errorf("failed to count users: %w", err)
 		}
 		rows, err = s.store.UsersDB.QueryContext(ctx,
-			`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END,
+			`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END,
 			        COALESCE(suspended, 0), COALESCE(suspend_reason,''),
 			        CASE WHEN password_hash = '' THEN 1 ELSE 0 END, created_at, last_login, deleted_at IS NOT NULL
 			 FROM users
@@ -140,7 +140,7 @@ func (s *UserAdminService) GetUser(ctx context.Context, id int64) (*AdminUser, e
 	defer cancel()
 
 	rows, err := s.store.UsersDB.QueryContext(ctx,
-		`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END,
+		`SELECT id, username, email, email_verified, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END,
 		        COALESCE(suspended, 0), COALESCE(suspend_reason,''),
 		        CASE WHEN password_hash = '' THEN 1 ELSE 0 END, created_at, last_login, deleted_at IS NOT NULL
 		 FROM users WHERE id = ?`, id,
@@ -207,10 +207,19 @@ func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, r
 			return fmt.Errorf("mark user deleted: %w", err)
 		}
 		requestID := uuid.NewString()
-		subjectID := uuid.NewString()
-		createdAt := now.Format(time.RFC3339Nano)
-		coolingUntil := purgeAfter.Format(time.RFC3339Nano)
-		updated, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET deletion_source='moderation',status='queued',updated_at=?,cooling_until=?,retry_after=NULL,status_capability_hash='',status_capability_expires_at=NULL,status_capability_consumed_at=NULL WHERE user_id=? AND kind='deletion' AND status IN ('queued','processing')`, createdAt, coolingUntil, id)
+		var subjectID string
+		err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_subjects WHERE user_id=?`, id).Scan(&subjectID)
+		if errors.Is(err, sql.ErrNoRows) {
+			subjectID = uuid.NewString()
+			if _, err := tx.ExecContext(ctx, `INSERT INTO privacy_subjects(subject_ref,user_id,created_at) VALUES(?,?,?)`, subjectID, id, now.Unix()); err != nil {
+				return fmt.Errorf("create moderator deletion subject mapping: %w", err)
+			}
+		} else if err != nil {
+			return fmt.Errorf("load moderator deletion subject mapping: %w", err)
+		}
+		createdAt := now.Unix()
+		coolingUntil := purgeAfter.Unix()
+		updated, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='queued',updated_at=?,run_after=?,attempts=0,claimed_at=NULL,claimed_by=NULL,status_hash=NULL,status_expires_at=NULL,status_used_at=NULL,error_code=NULL WHERE user_id=? AND kind='delete' AND status IN ('queued','processing')`, createdAt, coolingUntil, id)
 		if err != nil {
 			return fmt.Errorf("schedule moderator account purge: %w", err)
 		}
@@ -219,7 +228,7 @@ func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, r
 			return fmt.Errorf("check existing account deletion request: %w", err)
 		}
 		if active == 0 {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO user_data_requests(id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,deletion_source) VALUES(?,?,?,'deletion','queued',?,?,?,'moderation')`, requestID, subjectID, id, createdAt, createdAt, coolingUntil); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO privacy_requests(id,kind,user_id,subject_ref,status,active_key,attempts,run_after,created_at,updated_at) VALUES(?,'delete',?,?,'queued',?,0,?,?,?)`, requestID, id, subjectID, subjectID+":delete", coolingUntil, createdAt, createdAt); err != nil {
 				return fmt.Errorf("create moderator account purge: %w", err)
 			}
 		}
@@ -411,7 +420,7 @@ func (s *UserAdminService) DisableUserMFA(ctx context.Context, userID int64) (st
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var deletedAt sql.NullTime
 		var mfaEnabled bool
-		if err := tx.QueryRowContext(ctx, `SELECT username,email,deleted_at,EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=users.id AND enabled=1) FROM users WHERE id=?`, userID).Scan(&username, &email, &deletedAt, &mfaEnabled); errors.Is(err, sql.ErrNoRows) {
+		if err := tx.QueryRowContext(ctx, `SELECT username,email,deleted_at,EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='user' AND user_id=users.id AND state='active') FROM users WHERE id=?`, userID).Scan(&username, &email, &deletedAt, &mfaEnabled); errors.Is(err, sql.ErrNoRows) {
 			return ErrAdminUserNotFound
 		} else if err != nil {
 			return fmt.Errorf("load user MFA state: %w", err)
@@ -424,6 +433,9 @@ func (s *UserAdminService) DisableUserMFA(ctx context.Context, userID int64) (st
 		}
 		if err := disableTOTPInTx(ctx, tx, "user", userID); err != nil {
 			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type='user' AND user_id=?`, userID); err != nil {
+			return fmt.Errorf("remove user recovery keys: %w", err)
 		}
 		result, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id=?`, userID)
 		if err != nil {
@@ -489,14 +501,16 @@ func (s *UserAdminService) ForceRegenerateRecoveryKeys(ctx context.Context, user
 		plainKeys[i] = key
 	}
 
-	userIDStr := fmt.Sprintf("%d", userID)
-
+	setID := uuid.NewString()
 	if err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_id = ? AND used = 0`, userIDStr); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_acknowledgements WHERE user_type='user' AND user_id=? AND used_at IS NULL`, userID); err != nil {
+			return fmt.Errorf("failed to clear pending recovery acknowledgements: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type='user' AND user_id=?`, userID); err != nil {
 			return fmt.Errorf("failed to clear recovery keys: %w", err)
 		}
 		for _, key := range plainKeys {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys (id, user_id, key_hash, used, created_at) VALUES (?, ?, ?, 0, CURRENT_TIMESTAMP)`, uuid.New().String(), userIDStr, hashRecoveryKey(key)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys (user_type,user_id,set_id,key_hash,state) VALUES ('user',?,?,?,'active')`, userID, setID, hashRecoveryKey(key)); err != nil {
 				return fmt.Errorf("failed to insert recovery key: %w", err)
 			}
 		}

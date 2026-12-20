@@ -38,12 +38,12 @@ func (s *AuthService) CompleteUserInvite(ctx context.Context, invites *InviteSer
 	}
 	verified := !requireVerification
 	tokenHash := hashAPIToken(token)
-	now := time.Now()
+	now := time.Now().UTC()
 	var created *User
 	err = s.store.WriteWithOptions(ctx, store.UsersRole, 10*time.Second, nil, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx,
-			`INSERT INTO users (username, email, password_hash, password_changed_at, password_temporary, email_verified, role_id, created_at)
-			 VALUES (?, ?, ?, ?, 1, ?, ?, ?)`, username, email, passwordHash, now, verified, s.defaultUserRoleID, now)
+			`INSERT INTO users (username, email, password_hash, password_changed_at, email_verified, role_id, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`, username, email, passwordHash, now.Unix(), verified, s.defaultUserRoleID, now)
 		if err != nil {
 			return fmt.Errorf("unable to complete invite")
 		}

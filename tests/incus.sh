@@ -86,7 +86,7 @@ tar -C "$PROJECT_DIR" --ignore-failed-read -cf - --null -T "$TEST_DIR/source-fil
 __cleanup() {
   local container
   for container in "${CONTAINERS[@]}"; do timeout "$CASLINK_INCUS_OP_TIMEOUT" incus delete "$container" --force >/dev/null 2>&1 || true; done
-  rm -rf -- "$TEST_DIR"
+  if [ -d "$TEST_DIR" ]; then rm -r -- "$TEST_DIR" || exit 1; fi
 }
 trap __cleanup EXIT INT TERM
 
@@ -201,7 +201,22 @@ __overlay_contract(){
 if [ "$INIT_MODE" = systemd ]; then __check 'PID 1 is systemd' test "$(cat /proc/1/comm)" = systemd; else __check 'OpenRC is running' test -d /run/openrc; __check 'systemd is absent' test ! -d /run/systemd/system; fi
 /usr/local/bin/$PROJECT_NAME --version
 /usr/local/bin/$PROJECT_NAME --help >/dev/null
-__check 'server binary rename' sh -c 'base="${TMPDIR:-$HOME/.local/tmp}/$PROJECT_ORG/$INTERNAL_NAME/runs"; mkdir -p "$base" && chmod 0700 "$base" || exit 1; dir="$(mktemp -d "$base/$INTERNAL_NAME-rename-XXXXXX")" || exit 1; if cp "/usr/local/bin/$PROJECT_NAME" "$dir/renamed-server" && chmod +x "$dir/renamed-server" && "$dir/renamed-server" --help 2>&1 | grep -- renamed-server >/dev/null; then result=0; else result=1; fi; rm -rf -- "$dir"; exit "$result"'
+__check 'server binary rename' sh -c '
+base="${TMPDIR:-$HOME/.local/tmp}/$PROJECT_ORG/$INTERNAL_NAME/runs"
+mkdir -p "$base" && chmod 0700 "$base" || exit 1
+dir="$(mktemp -d "$base/$INTERNAL_NAME-rename-XXXXXX")" || exit 1
+if cp "/usr/local/bin/$PROJECT_NAME" "$dir/renamed-server" \
+  && chmod +x "$dir/renamed-server" \
+  && "$dir/renamed-server" --help 2>&1 | grep -- renamed-server >/dev/null; then
+  result=0
+else
+  result=1
+fi
+if [ -d "$dir" ]; then
+  rm -r -- "$dir" || exit 1
+fi
+exit "$result"
+'
 /usr/local/bin/$PROJECT_NAME --service --install
 __check 'service file installed' test -f "$unit"
 __check 'service enabled' __enabled

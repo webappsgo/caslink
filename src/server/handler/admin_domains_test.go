@@ -9,6 +9,7 @@ import (
 
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
+	"golang.org/x/net/html"
 )
 
 // seedAdminUserDomain registers a user and a custom domain owned by them via
@@ -61,6 +62,36 @@ func TestConfigDomainsListShowsDomain(t *testing.T) {
 	if !strings.Contains(w.Body.String(), name) {
 		t.Errorf("expected domain %q in list, got: %s", name, w.Body.String())
 	}
+	document, err := html.Parse(strings.NewReader(w.Body.String()))
+	if err != nil {
+		t.Fatalf("parse domain list: %v", err)
+	}
+	tableWrapper, dataTable, caption, actionsHeader := false, false, false, false
+	var captions []string
+	walkHTMLNodes(document, func(node *html.Node) {
+		if node.Type != html.ElementNode {
+			return
+		}
+		if node.Data == "div" && hasClass(node, "table-wrapper") && nodeAttr(node, "tabindex") == "0" {
+			tableWrapper = true
+		}
+		if node.Data == "table" && hasClass(node, "data-table") {
+			dataTable = true
+		}
+		if node.Data == "caption" {
+			text := domainNodeText(node)
+			captions = append(captions, text)
+			if text == adminDomainText(r, "title") {
+				caption = true
+			}
+		}
+		if node.Data == "th" && nodeAttr(node, "scope") == "col" && domainNodeText(node) == "Actions" {
+			actionsHeader = true
+		}
+	})
+	if !tableWrapper || !dataTable || !caption || !actionsHeader {
+		t.Errorf("domain table conformance: wrapper=%t data_table=%t caption=%t captions=%q actions_header=%t", tableWrapper, dataTable, caption, captions, actionsHeader)
+	}
 }
 
 func TestConfigDomainDetailOffersSSLRenewal(t *testing.T) {
@@ -77,6 +108,7 @@ func TestConfigDomainDetailOffersSSLRenewal(t *testing.T) {
 	}
 	body := w.Body.String()
 	for _, want := range []string{
+		`<nav class="breadcrumb" aria-label="Breadcrumb">`,
 		`method="post"`, `/domains/` + name + `/suspend`, `/domains/` + name + `/delete`,
 		`name="confirm"`, `This cannot be undone.`, `/domains/` + name + `/ssl/renew`, `name="csrf_token"`,
 	} {

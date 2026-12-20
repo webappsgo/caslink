@@ -53,7 +53,7 @@ func TestMigrateDNSCredentialInputsEncryptsAndRemovesSourceValues(t *testing.T) 
 	cfg := DefaultConfig()
 	cfg.Server.Security.EncryptionKey = base64.StdEncoding.EncodeToString(key)
 	serverPath := filepath.Join(dir, "server.yml")
-	if err := os.WriteFile(serverPath, []byte("server:\n  ssl:\n    letsencrypt:\n      dns_provider: cloudflare\n      dns_credentials:\n        CF_DNS_API_TOKEN: plaintext-value\n"), 0600); err != nil {
+	if err := os.WriteFile(serverPath, []byte("ssl:\n  letsencrypt:\n    dns_provider: cloudflare\n    dns_credentials:\n      CF_DNS_API_TOKEN: plaintext-value\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := migrateDNSCredentialInputs(dir, []string{serverPath}, cfg); err != nil {

@@ -2,9 +2,11 @@ name: Beta Release
 
 on:
   push:
-    # A beta is published by pushing the tag YYYYMMDDHHMMSS-beta; there is no beta branch
+    # Beta tags use YYYYMMDDHHMMSS-beta or MAJOR.MINOR.PATCH-beta; there is no beta branch
     tags:
-      - '*-beta'
+      - '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-beta'
+      - '[0-9]*.[0-9]*.[0-9]*-beta'
+      - '[vV][0-9]*.[0-9]*.[0-9]*-beta'
   workflow_dispatch:
 
 concurrency:
@@ -38,8 +40,8 @@ jobs:
             exit 1
           fi
           TAG="${REF#refs/tags/}"
-          if ! [[ "$TAG" =~ ^[0-9]{14}-beta$ ]]; then
-            echo "::error::Beta tag '$TAG' must match YYYYMMDDHHMMSS-beta."
+          if ! [[ "$TAG" =~ ^([0-9]{14}|[vV]?[0-9]+\.[0-9]+\.[0-9]+)-beta$ ]]; then
+            echo "::error::Beta tag '$TAG' must be YYYYMMDDHHMMSS-beta or MAJOR.MINOR.PATCH-beta (optional leading v or V on SemVer)."
             exit 1
           fi
           if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$(git rev-parse HEAD)" ]; then
@@ -54,15 +56,13 @@ jobs:
             exit 1
           fi
           TAG="${GITEA_REF_NAME}"
-          if ! [[ "$TAG" =~ ^[0-9]{14}-beta$ ]] || [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$(git rev-parse HEAD)" ]; then
+          if ! [[ "$TAG" =~ ^([0-9]{14}|[vV]?[0-9]+\.[0-9]+\.[0-9]+)-beta$ ]] || [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$(git rev-parse HEAD)" ]; then
             echo "::error::Beta tag '$TAG' is invalid or does not point to this commit." >&2
             exit 1
           fi
-          STAMP="${GITEA_REF_NAME%-beta}"
-          VERSION="${STAMP}-beta"
+          VERSION="$(printf '%s' "$TAG" | sed -E 's/^[vV]//')"
           echo "version=$VERSION" >> "$GITEA_OUTPUT"
-          # Release tag is always the timestamped beta form - the update channel matches the -beta suffix
-          echo "tag=${STAMP}-beta" >> "$GITEA_OUTPUT"
+          echo "tag=$TAG" >> "$GITEA_OUTPUT"
 
   build:
     needs: [version]

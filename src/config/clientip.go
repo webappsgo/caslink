@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/textproto"
 	"strings"
 )
 
@@ -22,12 +23,15 @@ func NormalizeProxyHeader(value string) string {
 	if value == "" || strings.EqualFold(value, "auto") {
 		return "auto"
 	}
-	for _, header := range clientIPHeaders {
-		if strings.EqualFold(header, value) {
-			return header
+	if len(value) == 0 || len(value) > 64 {
+		return ""
+	}
+	for _, char := range value {
+		if (char < 'a' || char > 'z') && (char < 'A' || char > 'Z') && (char < '0' || char > '9') && !strings.ContainsRune("!#$%&'*+-.^_`|~", char) {
+			return ""
 		}
 	}
-	return ""
+	return textproto.CanonicalMIMEHeaderKey(value)
 }
 
 // ResolveClientIP resolves a client address from a trusted proxy chain.
@@ -142,3 +146,28 @@ func normalizeClientIP(value string) string {
 // NormalizeClientIP returns the canonical address form, or an empty string if
 // value is not an IP address.
 func NormalizeClientIP(value string) string { return normalizeClientIP(value) }
+
+// NormalizeTrustedProxyEntries validates and canonicalizes a proxy IP/CIDR list.
+func NormalizeTrustedProxyEntries(entries []string) ([]string, bool) {
+	normalized := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if address, err := netip.ParseAddr(entry); err == nil && address.Zone() == "" {
+			entry = address.Unmap().String()
+		} else if prefix, err := netip.ParsePrefix(entry); err == nil && prefix.Addr().Zone() == "" {
+			entry = prefix.Masked().String()
+		} else {
+			return nil, false
+		}
+		if _, ok := seen[entry]; ok {
+			continue
+		}
+		seen[entry] = struct{}{}
+		normalized = append(normalized, entry)
+	}
+	return normalized, true
+}

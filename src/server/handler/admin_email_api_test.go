@@ -13,7 +13,7 @@ import (
 func TestAPIAdminEmailSettingsRedactsPasswordAndUpdatesPartialFields(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Server.Notifications.Email.SMTP.Password = "smtp-secret"
-	if err := config.SetSecretValue(h.configDir, "notifications.email.smtp.password", "smtp-secret"); err != nil {
+	if err := config.SetSecretValue(h.configDir, "notify.email.smtp_password", "smtp-secret"); err != nil {
 		t.Fatal(err)
 	}
 	get := httptest.NewRecorder()

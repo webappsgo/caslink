@@ -911,7 +911,15 @@ func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter,
 		notifyOtherAdminsLogin(r, h.notifications, admin.ID, path+"/"+admin.Username+"/notifications")
 		if requestID != "" {
 			recordLoginAudit(r, h.authService, h.auditService, "admin", admin.ID, authMethod, "")
-			if err := h.completeNativeOIDCLogin(requestID, map[string]any{"token": credential}); err != nil {
+			loginResult := map[string]any{"token": credential}
+			if required, checkErr := h.authService.PasswordChangeRequired(r.Context(), "admin", admin.ID); checkErr != nil {
+				h.discardNativeOIDCTransaction(requestID)
+				h.oidcError(w, r, http.StatusInternalServerError, "Unable to verify password state")
+				return
+			} else if required {
+				loginResult["must_change_password"] = true
+			}
+			if err := h.completeNativeOIDCLogin(requestID, loginResult); err != nil {
 				h.discardNativeOIDCTransaction(requestID)
 				h.oidcError(w, r, http.StatusGone, "OIDC login request expired")
 				return
@@ -968,7 +976,15 @@ func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter,
 	}
 	if requestID != "" {
 		recordLoginAudit(r, h.authService, h.auditService, "user", user.ID, authMethod, "")
-		if err := h.completeNativeOIDCLogin(requestID, map[string]any{"token": credential}); err != nil {
+		loginResult := map[string]any{"token": credential}
+		if required, checkErr := h.authService.PasswordChangeRequired(r.Context(), "user", user.ID); checkErr != nil {
+			h.discardNativeOIDCTransaction(requestID)
+			h.oidcError(w, r, http.StatusInternalServerError, "Unable to verify password state")
+			return
+		} else if required {
+			loginResult["must_change_password"] = true
+		}
+		if err := h.completeNativeOIDCLogin(requestID, loginResult); err != nil {
 			h.discardNativeOIDCTransaction(requestID)
 			h.oidcError(w, r, http.StatusGone, "OIDC login request expired")
 			return

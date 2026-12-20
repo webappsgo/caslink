@@ -513,7 +513,7 @@ func TestOrgSettingsSuccess(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	for _, fragment := range []string{`name="avatar_action" value="upload"`, `enctype="multipart/form-data"`, `name="avatar_type"`, `name="csrf_token"`} {
+	for _, fragment := range []string{`name="type" value="upload"`, `enctype="multipart/form-data"`, `name="type" value="gravatar"`, `name="csrf_token"`} {
 		if !strings.Contains(w.Body.String(), fragment) {
 			t.Errorf("organization settings page missing no-JavaScript avatar control %q", fragment)
 		}
@@ -713,6 +713,97 @@ func TestOrgMembersActionChangeRoleSuccess(t *testing.T) {
 	_, role, err := orgService.IsMember(context.Background(), org.ID, member.ID)
 	if err != nil || role != "admin" {
 		t.Errorf("expected member role to be admin, got %q err=%v", role, err)
+	}
+}
+
+func TestOrgMemberRoutesUseMembershipIDAndRedirect(t *testing.T) {
+	h, orgService, authService, _ := newOrgTestHandler(t)
+	owner := registerTestUser(t, authService, "route-owner", "route-owner@caslink.test")
+	member := registerTestUser(t, authService, "route-member", "route-member@caslink.test")
+	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "Route Contract Org", "route-contract-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orgService.AddMemberByUserID(context.Background(), org.ID, member.ID, "member"); err != nil {
+		t.Fatal(err)
+	}
+	members, err := orgService.GetMembersWithUsernames(context.Background(), org.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var membershipID int64
+	for _, candidate := range members {
+		if candidate.UserID == member.ID {
+			membershipID = candidate.ID
+		}
+	}
+	if membershipID < 1 {
+		t.Fatal("organization membership row was not found")
+	}
+
+	roleForm := url.Values{"role": {"admin"}}
+	roleRequest := httptest.NewRequest(http.MethodPost, "/orgs/"+org.Slug+"/members/"+strconv.FormatInt(membershipID, 10)+"/role", strings.NewReader(roleForm.Encode()))
+	roleRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	roleRequest = withChiURLParam(roleRequest, "slug", org.Slug)
+	roleRequest = withChiURLParam(roleRequest, "memberID", strconv.FormatInt(membershipID, 10))
+	roleRequest = withUser(roleRequest, owner)
+	roleResponse := httptest.NewRecorder()
+	h.OrgMemberRoleAction(roleResponse, roleRequest)
+	if roleResponse.Code != http.StatusSeeOther || roleResponse.Header().Get("Location") != "/orgs/"+org.Slug+"/members?status=role_updated" {
+		t.Fatalf("role action response = %d %q, want redirect to member list", roleResponse.Code, roleResponse.Header().Get("Location"))
+	}
+	if _, role, err := orgService.IsMember(context.Background(), org.ID, member.ID); err != nil || role != "admin" {
+		t.Fatalf("member role = %q, error = %v, want admin", role, err)
+	}
+
+	removeRequest := httptest.NewRequest(http.MethodPost, "/orgs/"+org.Slug+"/members/"+strconv.FormatInt(membershipID, 10)+"/remove", nil)
+	removeRequest = withChiURLParam(removeRequest, "slug", org.Slug)
+	removeRequest = withChiURLParam(removeRequest, "memberID", strconv.FormatInt(membershipID, 10))
+	removeRequest = withUser(removeRequest, owner)
+	removeResponse := httptest.NewRecorder()
+	h.OrgMemberRemoveAction(removeResponse, removeRequest)
+	if removeResponse.Code != http.StatusSeeOther || removeResponse.Header().Get("Location") != "/orgs/"+org.Slug+"/members?status=member_removed" {
+		t.Fatalf("remove action response = %d %q, want redirect to member list", removeResponse.Code, removeResponse.Header().Get("Location"))
+	}
+	if isMember, _, err := orgService.IsMember(context.Background(), org.ID, member.ID); err != nil || isMember {
+		t.Fatalf("member remains after removal = %v, error = %v", isMember, err)
+	}
+}
+
+func TestOrgSettingsAndAvatarActionsUsePostRedirectGet(t *testing.T) {
+	h, orgService, authService, _ := newOrgTestHandler(t)
+	h.config.Server.Users.Profile.AllowAvatar = true
+	owner := registerTestUser(t, authService, "prg-owner", "prg-owner@caslink.test")
+	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "PRG Contract Org", "prg-contract-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	settingsForm := url.Values{
+		"action":      {"update"},
+		"name":        {"Updated PRG Org"},
+		"description": {"updated"},
+		"visibility":  {"public"},
+	}
+	settingsRequest := httptest.NewRequest(http.MethodPost, "/orgs/"+org.Slug+"/settings", strings.NewReader(settingsForm.Encode()))
+	settingsRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	settingsRequest = withChiURLParam(settingsRequest, "slug", org.Slug)
+	settingsRequest = withUser(settingsRequest, owner)
+	settingsResponse := httptest.NewRecorder()
+	h.OrgSettingsSave(settingsResponse, settingsRequest)
+	if settingsResponse.Code != http.StatusSeeOther || settingsResponse.Header().Get("Location") != "/orgs/"+org.Slug+"/settings?status=settings_saved" {
+		t.Fatalf("settings response = %d %q, want settings redirect", settingsResponse.Code, settingsResponse.Header().Get("Location"))
+	}
+
+	avatarForm := url.Values{"type": {"gravatar"}}
+	avatarRequest := httptest.NewRequest(http.MethodPost, "/orgs/"+org.Slug+"/avatar", strings.NewReader(avatarForm.Encode()))
+	avatarRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	avatarRequest = withChiURLParam(avatarRequest, "slug", org.Slug)
+	avatarRequest = withUser(avatarRequest, owner)
+	avatarResponse := httptest.NewRecorder()
+	h.OrgAvatarAction(avatarResponse, avatarRequest)
+	if avatarResponse.Code != http.StatusSeeOther || avatarResponse.Header().Get("Location") != "/orgs/"+org.Slug+"/settings?status=avatar_saved" {
+		t.Fatalf("avatar response = %d %q, want avatar redirect", avatarResponse.Code, avatarResponse.Header().Get("Location"))
 	}
 }
 

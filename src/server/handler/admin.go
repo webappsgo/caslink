@@ -68,7 +68,7 @@ type AdminHandler struct {
 	creationCodeDisclosures  map[int64]string
 	updateRateLimit          func(config.RateLimitConfig)
 	schedulerConfigMu        sync.RWMutex
-	updateTrustedProxies     func([]string)
+	updateTrustedProxies     func(config.TrustedProxiesConfig)
 	updateRootHealthAlias    func(bool)
 	pgpManager               *securitykey.Manager
 	webauthnService          *service.WebAuthnService
@@ -144,7 +144,7 @@ func (h *AdminHandler) SetRateLimitUpdateCallback(update func(config.RateLimitCo
 	h.updateRateLimit = update
 }
 
-func (h *AdminHandler) SetTrustedProxyUpdateCallback(update func([]string)) {
+func (h *AdminHandler) SetTrustedProxyUpdateCallback(update func(config.TrustedProxiesConfig)) {
 	h.updateTrustedProxies = update
 }
 
@@ -284,6 +284,16 @@ func (h *AdminHandler) basePath() string {
 	return "/server/" + h.adminPath
 }
 
+func (h *AdminHandler) setupRecoveryMarker(ctx context.Context) (config.SetupRecoveryMarker, bool, error) {
+	if h.store != nil && h.store.ClusterEnabled() {
+		if h.store == nil {
+			return config.SetupRecoveryMarker{}, false, errors.New("cluster store is unavailable")
+		}
+		return service.NewClusterService(h.store).SetupRecoveryMarker(ctx)
+	}
+	return config.ReadSetupRecoveryMarker(h.configDir)
+}
+
 // LoginPage handles GET /admin - shows login form if not authenticated
 func (h *AdminHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 	// Check if setup is needed
@@ -296,6 +306,16 @@ func (h *AdminHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 
 	// Check if already authenticated
 	if admin := h.getAdminFromSession(r); admin != nil {
+		if admin.IsPrimary {
+			if _, pending, markerErr := h.setupRecoveryMarker(r.Context()); markerErr != nil {
+				http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusServiceUnavailable)
+				return
+			} else if pending {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Redirect(w, r, h.basePath()+"/setup", http.StatusSeeOther)
+				return
+			}
+		}
 		http.Redirect(w, r, h.basePath(), http.StatusFound)
 		return
 	}
@@ -319,6 +339,16 @@ func (h *AdminHandler) Login(w http.ResponseWriter, r *http.Request) {
 		recordLoginFailureAudit(r, h.auditService, "admin", username, "invalid_credentials")
 		h.renderLogin(w, r, username, "Invalid username or password")
 		return
+	}
+	if admin.IsPrimary {
+		if _, pending, markerErr := h.setupRecoveryMarker(r.Context()); markerErr != nil {
+			http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusServiceUnavailable)
+			return
+		} else if pending {
+			recordLoginFailureAudit(r, h.auditService, "admin", username, "invalid_credentials")
+			h.renderLogin(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_credentials"))
+			return
+		}
 	}
 
 	if admin.TOTPEnabled {

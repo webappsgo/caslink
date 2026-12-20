@@ -693,14 +693,14 @@ func TestHealthChecksPreserveRegisteredOrderAndDecodeDataChecks(t *testing.T) {
 func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	newAPI := func() http.HandlerFunc {
 		return APIHealthHandlerWithDegradedReasons("1.0.0", "c", "d", "production", newSchemaTestStore(t), nil, nil, false, true, true, nil, nil, func() []string {
-			return []string{"server_token_invalid", "secrets_unreadable", "unknown"}
+			return []string{"server_token_invalid", "secrets_unreadable", "config_conflict", "config_migration_failed", "unknown"}
 		})
 	}
 
 	jsonResponse := httptest.NewRecorder()
 	newAPI().ServeHTTP(jsonResponse, apiHealthRequest("/api/v1/server/healthz"))
 	jsonHealth := decodeHealthResponse(t, jsonResponse.Body.Bytes())
-	if jsonHealth.Status != "degraded" || strings.Join(jsonHealth.DegradedReasons, ",") != "secrets_unreadable,server_token_invalid" {
+	if jsonHealth.Status != "degraded" || strings.Join(jsonHealth.DegradedReasons, ",") != "config_conflict,config_migration_failed,secrets_unreadable,server_token_invalid" {
 		t.Fatalf("JSON degraded health = status %q, reasons %v", jsonHealth.Status, jsonHealth.DegradedReasons)
 	}
 
@@ -710,7 +710,7 @@ func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	newAPI().ServeHTTP(plainResponse, plainRequest)
 	plainBody := plainResponse.Body.String()
 	statusIndex := strings.Index(plainBody, "status: degraded\n")
-	reasonsIndex := strings.Index(plainBody, "degraded_reasons: secrets_unreadable, server_token_invalid\n")
+	reasonsIndex := strings.Index(plainBody, "degraded_reasons: config_conflict, config_migration_failed, secrets_unreadable, server_token_invalid\n")
 	if statusIndex < 0 || reasonsIndex <= statusIndex {
 		t.Fatalf("plain health omitted ordered degraded reasons: %s", plainBody)
 	}
@@ -728,7 +728,7 @@ func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	frontend.ServeHTTP(frontendTextResponse, frontendTextRequest)
 	frontendText := frontendTextResponse.Body.String()
 	statusIndex = strings.Index(frontendText, "Status:")
-	reasonsIndex = strings.Index(frontendText, "degraded_reasons: secrets_unreadable, server_token_invalid")
+	reasonsIndex = strings.Index(frontendText, "degraded_reasons: config_conflict, config_migration_failed, secrets_unreadable, server_token_invalid")
 	if statusIndex < 0 || reasonsIndex <= statusIndex {
 		t.Fatalf("frontend plain health omitted ordered degraded reasons: %s", frontendText)
 	}
@@ -737,7 +737,7 @@ func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	htmlRequest.Header.Set("Accept", "text/html")
 	htmlResponse := httptest.NewRecorder()
 	frontend.ServeHTTP(htmlResponse, htmlRequest)
-	for _, label := range []string{"Degraded reasons", "Operator token is invalid", "Secrets file is unreadable"} {
+	for _, label := range []string{"Degraded reasons", "Operator token is invalid", "Secrets file is unreadable", "Legacy configuration aliases conflict", "A legacy configuration value could not be migrated"} {
 		if !strings.Contains(htmlResponse.Body.String(), label) {
 			t.Errorf("HTML health omitted %q: %s", label, htmlResponse.Body.String())
 		}

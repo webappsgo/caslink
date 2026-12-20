@@ -17,8 +17,8 @@ import (
 
 func TestSetBootstrapSecretCreatesNestedMaps(t *testing.T) {
 	root := map[string]any{"server": "not-a-map"}
-	setBootstrapSecret(root, "server.security.encryption_key_version", 7)
-	want := map[string]any{"server": map[string]any{"security": map[string]any{"encryption_key_version": 7}}}
+	setBootstrapSecret(root, "security.encryption_key_version", 7)
+	want := map[string]any{"server": "not-a-map", "security": map[string]any{"encryption_key_version": 7}}
 	if !reflect.DeepEqual(root, want) {
 		t.Fatalf("setBootstrapSecret() = %#v, want %#v", root, want)
 	}
@@ -41,7 +41,7 @@ func TestSharedSecretsUsesEncryptedDatabaseSnapshot(t *testing.T) {
 		"server.token":                           "shared-token",
 		"server.paths.data":                      "/node-local/data",
 		"server.contact.abuse.email":             "local@example.test",
-		"server.security.encryption_key":         encodedKey,
+		"security.encryption_key":                encodedKey,
 		"server.contact.abuse.webhooks.telegram": "https://hooks.example.test",
 	} {
 		serialized, err := yaml.Marshal(value)

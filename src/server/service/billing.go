@@ -195,7 +195,7 @@ func NewBillingService(st *store.Store, encryptionKey []byte) (*BillingService, 
 		return nil, errors.New("billing requires the users database")
 	}
 	if len(encryptionKey) != appcrypto.KeySize {
-		return nil, errors.New("billing requires server.security.encryption_key")
+		return nil, errors.New("billing requires security.encryption_key")
 	}
 	s := &BillingService{db: st.UsersDB, store: st, key: append([]byte(nil), encryptionKey...), providers: map[string]BillingProvider{}}
 	if err := s.initSchema(context.Background()); err != nil {

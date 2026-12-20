@@ -1,7 +1,8 @@
 {{define "partial/head"}}<head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 {{if .MetaRefreshSeconds}}<meta http-equiv="refresh" content="{{.MetaRefreshSeconds}}">{{end}}
-<meta name="csrf-token" content="{{.CSRFToken}}"><title>{{if .Title}}{{.Title}} — {{end}}{{.AppName}}</title>
+<meta name="csrf-token" content="{{.CSRFToken}}"><meta name="application-name" content="{{.AppName}}"><meta name="build-stamp" content="{{.BuildStamp}}"><title>{{if .Title}}{{.Title}} — {{end}}{{.AppName}}</title>
+<link rel="manifest" href="{{path "manifest.json"}}">
 {{if .OfflineVariant}}<meta name="offline-variant" content="{{.OfflineVariant}}">{{end}}
 <meta name="description" content="{{.AppDesc}}">{{if .ThemeColor}}<meta name="theme-color" content="{{.ThemeColor}}">{{end}}
 {{if .OnionLocation}}<meta http-equiv="onion-location" content="{{.OnionLocation}}">{{end}}

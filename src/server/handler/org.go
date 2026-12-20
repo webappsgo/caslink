@@ -59,6 +59,7 @@ type RecentLink struct {
 
 // OrgMemberView is a single row in the members table.
 type OrgMemberView struct {
+	MemberID int64
 	UserID   int64
 	Username string
 	Role     string
@@ -779,8 +780,14 @@ func (h *OrgHandler) OrgSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slug := chi.URLParam(r, "slug")
-
-	h.renderSettingsPage(w, r, user, slug, nil)
+	var flash *tmpl.Flash
+	switch r.URL.Query().Get("status") {
+	case "settings_saved":
+		flash = &tmpl.Flash{Type: "success", Message: i18n.Tr(r, "admin_config.ui.settings_saved")}
+	case "avatar_saved":
+		flash = &tmpl.Flash{Type: "success", Message: i18n.Tr(r, "users.profile.org_avatar_saved")}
+	}
+	h.renderSettingsPage(w, r, user, slug, flash)
 }
 
 // renderSettingsPage loads the org for slug and renders the settings page,
@@ -811,7 +818,7 @@ func (h *OrgHandler) renderSettingsPage(w http.ResponseWriter, r *http.Request, 
 	memberViews := make([]OrgMemberView, 0, len(members))
 	for _, member := range members {
 		if member.UserID != user.ID {
-			memberViews = append(memberViews, OrgMemberView{UserID: member.UserID, Username: member.Username, Role: member.Role})
+			memberViews = append(memberViews, OrgMemberView{MemberID: member.ID, UserID: member.UserID, Username: member.Username, Role: member.Role})
 		}
 	}
 
@@ -887,20 +894,29 @@ func (h *OrgHandler) OrgSettingsSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	switch r.FormValue("action") {
+	action := r.FormValue("action")
+	if strings.HasSuffix(r.URL.Path, "/delete") {
+		action = "delete"
+	} else if strings.HasSuffix(r.URL.Path, "/avatar") {
+		action = "avatar"
+	} else if strings.HasSuffix(r.URL.Path, "/avatar/reset") {
+		action = "avatar"
+		r.PostForm.Set("avatar_action", "reset")
+	}
+	switch action {
 	case "avatar":
 		if err := h.updateOrgAvatarFromForm(w, r, org); err != nil {
 			h.renderSettingsPage(w, r, user, slug, &tmpl.Flash{Type: "danger", Message: i18n.T(i18n.LangFromContext(r.Context()), "users.profile.org_avatar_save_failed")})
 			return
 		}
-		h.renderSettingsPage(w, r, user, slug, &tmpl.Flash{Type: "success", Message: i18n.T(i18n.LangFromContext(r.Context()), "users.profile.org_avatar_saved")})
+		http.Redirect(w, r, "/orgs/"+url.PathEscape(slug)+"/settings?status=avatar_saved", http.StatusSeeOther)
 		return
 	case "delete":
 		if userRole != "owner" {
 			http.Error(w, i18n.Tr(r, "errors.forbidden"), http.StatusForbidden)
 			return
 		}
-		if r.FormValue("confirm_slug") != org.Slug {
+		if r.FormValue("confirm") != org.Slug && r.FormValue("confirm_slug") != org.Slug {
 			h.renderSettingsPage(w, r, user, slug, &tmpl.Flash{Type: "danger", Message: "Confirmation text did not match the organization slug."})
 			return
 		}
@@ -962,12 +978,27 @@ func (h *OrgHandler) OrgSettingsSave(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		h.renderSettingsPage(w, r, user, slug, &tmpl.Flash{Type: "success", Message: "Organization settings saved."})
+		http.Redirect(w, r, "/orgs/"+url.PathEscape(slug)+"/settings?status=settings_saved", http.StatusSeeOther)
 		return
 
 	default:
 		h.renderSettingsPage(w, r, user, slug, &tmpl.Flash{Type: "danger", Message: "Unknown action."})
 	}
+}
+
+// OrgDeleteAction handles the dedicated organization deletion form.
+func (h *OrgHandler) OrgDeleteAction(w http.ResponseWriter, r *http.Request) {
+	h.OrgSettingsSave(w, r)
+}
+
+// OrgMemberRoleAction handles a member role update addressed by membership ID.
+func (h *OrgHandler) OrgMemberRoleAction(w http.ResponseWriter, r *http.Request) {
+	h.OrgMembersAction(w, r)
+}
+
+// OrgMemberRemoveAction handles a member removal addressed by membership ID.
+func (h *OrgHandler) OrgMemberRemoveAction(w http.ResponseWriter, r *http.Request) {
+	h.OrgMembersAction(w, r)
 }
 
 // OrgMembers renders the organization members page.
@@ -981,6 +1012,10 @@ func (h *OrgHandler) OrgMembers(w http.ResponseWriter, r *http.Request) {
 	slug := chi.URLParam(r, "slug")
 	var flash *tmpl.Flash
 	switch r.URL.Query().Get("status") {
+	case "member_removed":
+		flash = &tmpl.Flash{Type: "success", Message: i18n.Tr(r, "pages.member_removed")}
+	case "role_updated":
+		flash = &tmpl.Flash{Type: "success", Message: i18n.Tr(r, "pages.role_updated")}
 	case "invite_created":
 		flash = &tmpl.Flash{Type: "success", Message: i18n.T(i18n.LangFromContext(r.Context()), "pages.invitation_created")}
 	case "invite_unavailable":
@@ -1266,6 +1301,7 @@ func (h *OrgHandler) renderMembersPage(w http.ResponseWriter, r *http.Request, u
 	memberViews := make([]OrgMemberView, 0, len(members))
 	for _, m := range members {
 		memberViews = append(memberViews, OrgMemberView{
+			MemberID: m.ID,
 			UserID:   m.UserID,
 			Username: m.Username,
 			Role:     m.Role,
@@ -1329,11 +1365,44 @@ func (h *OrgHandler) OrgMembersAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	action := r.FormValue("action")
+	memberID := chi.URLParam(r, "memberID")
+	memberUserID := ""
+	if memberID != "" {
+		id, parseErr := strconv.ParseInt(memberID, 10, 64)
+		if parseErr != nil || id < 1 {
+			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+			return
+		}
+		members, membersErr := h.orgService.GetMembersWithUsernames(ctx, org.ID)
+		if membersErr != nil {
+			http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+			return
+		}
+		for _, member := range members {
+			if member.ID == id {
+				memberUserID = strconv.FormatInt(member.UserID, 10)
+				break
+			}
+		}
+		if memberUserID == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/role") {
+			action = "change_role"
+		} else {
+			action = "remove"
+		}
+	}
 	var flash *tmpl.Flash
 
 	switch action {
 	case "remove":
-		targetID, err := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
+		targetValue := r.FormValue("user_id")
+		if memberID != "" {
+			targetValue = memberUserID
+		}
+		targetID, err := strconv.ParseInt(targetValue, 10, 64)
 		if err != nil {
 			flash = &tmpl.Flash{Type: "danger", Message: "Invalid member"}
 			break
@@ -1350,7 +1419,11 @@ func (h *OrgHandler) OrgMembersAction(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "change_role":
-		targetID, err := strconv.ParseInt(r.FormValue("user_id"), 10, 64)
+		targetValue := r.FormValue("user_id")
+		if memberID != "" {
+			targetValue = memberUserID
+		}
+		targetID, err := strconv.ParseInt(targetValue, 10, 64)
 		if err != nil {
 			flash = &tmpl.Flash{Type: "danger", Message: "Invalid member"}
 			break
@@ -1401,6 +1474,14 @@ func (h *OrgHandler) OrgMembersAction(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		flash = &tmpl.Flash{Type: "danger", Message: "Unknown action"}
+	}
+	if memberID != "" && flash != nil && flash.Type == "success" {
+		status := "member_removed"
+		if action == "change_role" {
+			status = "role_updated"
+		}
+		http.Redirect(w, r, "/orgs/"+url.PathEscape(slug)+"/members?status="+status, http.StatusSeeOther)
+		return
 	}
 	h.renderMembersPage(w, r, user, slug, flash)
 }

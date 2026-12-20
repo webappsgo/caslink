@@ -53,14 +53,14 @@ func (s *AuthService) AuthenticateSharedLogin(ctx context.Context, identifier, p
 	var accountID int64
 	var passwordHash string
 	var totpEnabled bool
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,password_hash,CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END FROM users WHERE lower(username)=? OR lower(email)=?`, identifier, identifier).Scan(&accountID, &passwordHash, &totpEnabled)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,password_hash,CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END FROM users WHERE lower(username)=? OR lower(email)=?`, identifier, identifier).Scan(&accountID, &passwordHash, &totpEnabled)
 	if err == nil {
 		accountType = "user"
 	} else if err != sql.ErrNoRows {
 		return "", 0, false, AccountLockoutStatus{}, fmt.Errorf("lookup login account: %w", err)
 	}
 	if accountType == "" {
-		err = s.store.UsersDB.QueryRowContext(ctx, `SELECT id,password_hash,CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END FROM admins WHERE lower(username)=? OR lower(email)=?`, identifier, identifier).Scan(&accountID, &passwordHash, &totpEnabled)
+		err = s.store.UsersDB.QueryRowContext(ctx, `SELECT id,password_hash,CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END FROM admins WHERE lower(username)=? OR lower(email)=?`, identifier, identifier).Scan(&accountID, &passwordHash, &totpEnabled)
 		if err == nil {
 			accountType = "admin"
 		} else if err != sql.ErrNoRows {

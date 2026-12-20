@@ -250,7 +250,7 @@ func TestAPILDAPLoginReturnsBearerOrMFAForMappedAccounts(t *testing.T) {
 		t.Fatalf("normal LDAP login response=%+v err=%v body=%s", success, err, response.Body.String())
 	}
 
-	if _, err := st.UsersDB.Exec(`INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'test-secret',1,'[]',1,0)`, user.ID); err != nil {
+	if _, err := st.UsersDB.Exec(`INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'test-secret','active',1)`, user.ID); err != nil {
 		t.Fatalf("enable user MFA: %v", err)
 	}
 	mfaResponse := httptest.NewRecorder()

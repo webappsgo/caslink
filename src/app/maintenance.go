@@ -13,6 +13,7 @@ import (
 
 	"github.com/webappsgo/caslink/src/backup"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 	"golang.org/x/term"
 )
@@ -23,7 +24,7 @@ func runOfflineBackup(configDir, dataDir, backupDir, explicitDst string, opts ba
 	if err != nil {
 		return fmt.Errorf("load configuration for backup: %w", err)
 	}
-	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir)
+	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, backupDir)
 	if err != nil {
 		return fmt.Errorf("open application database for backup: %w", err)
 	}
@@ -61,7 +62,7 @@ func runOfflineRestore(src, configDir, dataDir, password, scheduledPassword stri
 	if err != nil {
 		return fmt.Errorf("load restored configuration: %w", err)
 	}
-	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir)
+	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, cfg.Paths.Backup)
 	if err != nil {
 		return fmt.Errorf("open restored application database: %w", err)
 	}
@@ -76,6 +77,20 @@ func runOfflineRestore(src, configDir, dataDir, password, scheduledPassword stri
 	if scheduledPassword != "" {
 		if err := config.SetBackupEncryptionPassword(configDir, cfg, scheduledPassword); err != nil {
 			return fmt.Errorf("restore scheduled-backup password: %w", err)
+		}
+	}
+	var recoveryToken string
+	if db.ClusterEnabled() {
+		recoveryToken, err = service.NewClusterService(db).CreateSetupRecoveryToken(context.Background(), "restore")
+	} else {
+		recoveryToken, err = config.CreateSetupRecoveryTokenForScope(configDir, "restore")
+	}
+	if err != nil {
+		return fmt.Errorf("create restored primary-admin verification token: %w", err)
+	}
+	if recoveryToken != "" && isInteractiveMaintenance() {
+		if _, err := fmt.Fprintf(os.Stdout, "Setup token (shown once): %s\n", recoveryToken); err != nil {
+			return fmt.Errorf("display restored primary-admin verification token: %w", err)
 		}
 	}
 	return nil
@@ -100,6 +115,20 @@ func extractPasswordFlag(args []string) (password string, rest []string) {
 		}
 	}
 	return password, rest
+}
+
+func extractBackupModifiers(args []string) (rest []string, includeSSL, includeData bool) {
+	for _, arg := range args {
+		switch arg {
+		case "--include-ssl":
+			includeSSL = true
+		case "--include-data":
+			includeData = true
+		default:
+			rest = append(rest, arg)
+		}
+	}
+	return rest, includeSSL, includeData
 }
 
 // promptBackupPassword prints prompt to stderr and reads a password from the

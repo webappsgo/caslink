@@ -471,7 +471,7 @@ func TestHandleUpdateCheckPersistsSuccessAndPreservesItOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, config.CacheConfig{}, configDir, dataDir)
+	st, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, config.CacheConfig{}, configDir, dataDir, serverConfig.Paths.Backup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,8 +576,21 @@ func TestMaintenanceCommandsHandleHelpSetupAndUnknown(t *testing.T) {
 	if !strings.Contains(output, "Maintenance commands:") || !strings.Contains(output, "/tmp/backups/caslink-<timestamp>.tar.gz") {
 		t.Fatalf("maintenance help output = %q", output)
 	}
-	if err := handleMaintenance(context.Background(), "setup", nil, "", "", "", "", "", "", "caslink-test"); err == nil || ExitCode(err) != 1 {
-		t.Fatalf("maintenance setup error = %v, want runtime failure code 1", err)
+	configDir, dataDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("server: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setupOutput := captureStdout(t, func() {
+		if err := handleMaintenance(context.Background(), "setup", nil, configDir, dataDir, "", "", t.TempDir(), "", "caslink-test"); err != nil {
+			t.Fatalf("maintenance first-run setup: %v", err)
+		}
+	})
+	setupToken, err := os.ReadFile(filepath.Join(configDir, "setup_token.txt"))
+	if err != nil || len(strings.TrimSpace(string(setupToken))) != 64 || setupOutput != "" {
+		t.Fatalf("first-run setup token length=%d output=%q err=%v", len(strings.TrimSpace(string(setupToken))), setupOutput, err)
+	}
+	if err := handleMaintenance(context.Background(), "setup", []string{"unexpected"}, configDir, dataDir, "", "", "", "", "caslink-test"); err == nil || ExitCode(err) != 2 {
+		t.Fatalf("maintenance setup arguments error = %v, want usage code 2", err)
 	}
 	if err := handleMaintenance(context.Background(), "unknown", nil, "", "", "", "", "", "", "caslink-test"); err == nil || ExitCode(err) != 2 {
 		t.Fatalf("unknown maintenance error = %v, want usage code 2", err)
@@ -592,7 +605,8 @@ func TestRotatePendingSetupTokenChecksPersistedSetupState(t *testing.T) {
 		name      string
 		primary   bool
 		secondary bool
-	}{{name: "pending"}, {name: "secondary admin without primary", secondary: true}, {name: "complete", primary: true}} {
+		recovery  bool
+	}{{name: "pending"}, {name: "secondary admin without primary", secondary: true}, {name: "complete", primary: true}, {name: "recovery", primary: true, recovery: true}} {
 		t.Run(setup.name, func(t *testing.T) {
 			configDir, dataDir := t.TempDir(), t.TempDir()
 			previous, err := config.EnsureSetupToken(configDir, true)
@@ -603,7 +617,7 @@ func TestRotatePendingSetupTokenChecksPersistedSetupState(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			st, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir)
+			st, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, cfg.Paths.Backup)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -617,6 +631,12 @@ func TestRotatePendingSetupTokenChecksPersistedSetupState(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if setup.recovery {
+				previous, err = config.CreateSetupRecoveryToken(configDir)
+				if err != nil || previous == "" {
+					t.Fatalf("create recovery token: token=%q err=%v", previous, err)
+				}
+			}
 			if err := st.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -627,7 +647,7 @@ func TestRotatePendingSetupTokenChecksPersistedSetupState(t *testing.T) {
 			}
 
 			rotated, err := rotatePendingSetupToken(context.Background(), configDir, dataDir)
-			if setup.primary {
+			if setup.primary && !setup.recovery {
 				if rotated != "" || err == nil || ExitCode(err) != 2 || err.Error() != "setup is already complete" {
 					t.Fatalf("completed setup rotation = (%q, %v), want usage refusal", rotated, err)
 				}
@@ -641,7 +661,7 @@ func TestRotatePendingSetupTokenChecksPersistedSetupState(t *testing.T) {
 				return
 			}
 			if err != nil || rotated == "" || rotated == previous {
-				t.Fatalf("pending setup rotation = (%q, %v)", rotated, err)
+				t.Fatalf("pending/recovery setup rotation = (%q, %v)", rotated, err)
 			}
 			if config.ValidateSetupToken(configDir, previous) || !config.ValidateSetupToken(configDir, rotated) {
 				t.Fatal("pending setup rotation did not replace the token")
@@ -661,9 +681,6 @@ func TestMaintenanceBackupAndRestoreRoundTrip(t *testing.T) {
 		}
 	}
 	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("server: {}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dataDir, "server.db"), []byte("backup round trip"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := handleMaintenance(context.Background(), "backup", nil, configDir, dataDir, "", backupDir, "", "", "caslink-test"); err != nil {
@@ -688,8 +705,8 @@ func TestMaintenanceBackupAndRestoreRoundTrip(t *testing.T) {
 	if err := handleMaintenance(context.Background(), "restore", []string{archive}, restoredConfig, restoredData, "", "", "", "", "caslink-test"); err != nil {
 		t.Fatalf("maintenance restore error = %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(restoredData, "server.db")); err != nil || string(got) != "backup round trip" {
-		t.Fatalf("restored data = %q, error = %v", got, err)
+	if info, err := os.Stat(filepath.Join(restoredData, "db", "server.db")); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		t.Fatalf("restored SQLite database = %v, error = %v", info, err)
 	}
 }
 

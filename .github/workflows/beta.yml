@@ -2,9 +2,11 @@ name: Beta Release
 
 on:
   push:
-    # A beta is published by pushing the tag YYYYMMDDHHMMSS-beta; there is no beta branch
+    # Beta tags use YYYYMMDDHHMMSS-beta or MAJOR.MINOR.PATCH-beta; there is no beta branch
     tags:
-      - '*-beta'
+      - '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-beta'
+      - '[0-9]*.[0-9]*.[0-9]*-beta'
+      - '[vV][0-9]*.[0-9]*.[0-9]*-beta'
   workflow_dispatch:
 
 concurrency:
@@ -38,8 +40,8 @@ jobs:
             exit 1
           fi
           TAG="${REF#refs/tags/}"
-          if ! [[ "$TAG" =~ ^[0-9]{14}-beta$ ]]; then
-            echo "::error::Beta tag '$TAG' must match YYYYMMDDHHMMSS-beta."
+          if ! [[ "$TAG" =~ ^([0-9]{14}|[vV]?[0-9]+\.[0-9]+\.[0-9]+)-beta$ ]]; then
+            echo "::error::Beta tag '$TAG' must be YYYYMMDDHHMMSS-beta or MAJOR.MINOR.PATCH-beta (optional leading v or V on SemVer)."
             exit 1
           fi
           if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$(git rev-parse HEAD)" ]; then
@@ -50,11 +52,10 @@ jobs:
         id: v
         run: |
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then echo "::error::beta.yml runs for an existing *-beta tag only (a manual run selects that tag as the ref)" >&2; exit 1; fi
-          STAMP="${GITHUB_REF_NAME%-beta}"
-          VERSION="${STAMP}-beta"
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="$(printf '%s' "$TAG" | sed -E 's/^[vV]//')"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          # Release tag is always the timestamped beta form - the update channel matches the -beta suffix
-          echo "tag=${STAMP}-beta" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     needs: [version]

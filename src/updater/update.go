@@ -60,63 +60,11 @@ func CheckForUpdateWithBuildEpoch(ctx context.Context, currentVersion, buildEpoc
 	if !ok {
 		return nil, fmt.Errorf("unknown update channel %q", branch)
 	}
-	branch = canonical
-	var apiURL string
-	switch branch {
-	case "stable", "":
-		apiURL = fmt.Sprintf("%s/repos/%s/%s/releases/latest", apiBaseURL, githubOrg, githubRepo)
-	default:
-		apiURL = fmt.Sprintf("%s/repos/%s/%s/releases", apiBaseURL, githubOrg, githubRepo)
-	}
-
-	client := &http.Client{Timeout: httpClientTimeout}
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+	releases, err := fetchReleases(ctx)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == 404 {
-		return nil, nil // No updates available
-	}
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("GitHub API error: %d", resp.StatusCode)
-	}
-
-	if branch == "stable" || branch == "" {
-		var release Release
-		if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-			return nil, err
-		}
-		if release.TagName == currentVersion || "v"+currentVersion == release.TagName {
-			return nil, nil // Already up to date
-		}
-		return &release, nil
-	}
-
-	var releases []Release
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return nil, err
-	}
-
-	for _, r := range releases {
-		if !matchesBranch(r, branch) || sameReleaseVersion(r.TagName, currentVersion) {
-			continue
-		}
-		if branch == "devel" && r.TagName == "devel" && !publishedAfterBuild(r.PublishedAt, buildEpoch) {
-			continue
-		}
-		if matchesBranch(r, branch) {
-			return &r, nil
-		}
-	}
-	return nil, nil
+	return selectRelease(releases, currentVersion, buildEpoch, canonical, time.Time{}, 0), nil
 }
 
 // DoUpdate downloads and installs the update for the server binary.
@@ -134,10 +82,17 @@ func CheckForScheduledUpdateWithBuildEpoch(ctx context.Context, currentVersion, 
 	if !ok {
 		return nil, fmt.Errorf("unknown update channel %q", branch)
 	}
-	branch = canonical
-	if branch == "devel" || deferDays <= 0 || (branch != "stable" && branch != "beta") {
-		return CheckForUpdateWithBuildEpoch(ctx, currentVersion, buildEpoch, branch)
+	releases, err := fetchReleases(ctx)
+	if err != nil {
+		return nil, err
 	}
+	if deferDays < 0 {
+		deferDays = 0
+	}
+	return selectRelease(releases, currentVersion, buildEpoch, canonical, now.UTC(), deferDays), nil
+}
+
+func fetchReleases(ctx context.Context) ([]Release, error) {
 	apiURL := fmt.Sprintf("%s/repos/%s/%s/releases", apiBaseURL, githubOrg, githubRepo)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
@@ -159,38 +114,113 @@ func CheckForScheduledUpdateWithBuildEpoch(ctx context.Context, currentVersion, 
 	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
 		return nil, err
 	}
-	cutoff := now.UTC().Add(-time.Duration(deferDays) * 24 * time.Hour)
-	for _, release := range releases {
-		if sameReleaseVersion(release.TagName, currentVersion) {
-			break
-		}
-		if matchesBranch(release, branch) && (branch != "devel" || release.TagName != "devel") && !release.PublishedAt.IsZero() && !release.PublishedAt.After(cutoff) {
-			return &release, nil
-		}
+	return releases, nil
+}
+
+func selectRelease(releases []Release, currentVersion, buildEpoch, branch string, now time.Time, deferDays int) *Release {
+	eligible := make([]Release, 0, len(releases))
+	cutoff := time.Time{}
+	if branch != "devel" && deferDays > 0 {
+		cutoff = now.Add(-time.Duration(deferDays) * 24 * time.Hour)
 	}
-	if branch == "devel" {
-		for _, release := range releases {
-			if release.TagName == "devel" && publishedAfterBuild(release.PublishedAt, buildEpoch) {
-				return &release, nil
+	for _, release := range releases {
+		if !matchesBranch(release, branch) {
+			continue
+		}
+		if !cutoff.IsZero() && (release.PublishedAt.IsZero() || release.PublishedAt.After(cutoff)) {
+			continue
+		}
+		eligible = append(eligible, release)
+	}
+	var candidate *Release
+	switch branch {
+	case "stable":
+		for index := range eligible {
+			if candidate == nil || compareReleaseTags(parseReleaseTag(eligible[index].TagName), parseReleaseTag(candidate.TagName)) > 0 {
+				candidate = &eligible[index]
+			}
+		}
+	case "beta":
+		var stable, beta *Release
+		for index := range eligible {
+			tag := parseReleaseTag(eligible[index].TagName)
+			switch tag.kind {
+			case releaseTagStable:
+				if stable == nil || compareReleaseTags(tag, parseReleaseTag(stable.TagName)) > 0 {
+					stable = &eligible[index]
+				}
+			case releaseTagTimestampBeta, releaseTagSemverBeta:
+				if beta == nil || betaTagIsNewer(eligible[index], *beta) {
+					beta = &eligible[index]
+				}
+			}
+		}
+		if stable != nil && beta != nil {
+			if stable.PublishedAt.After(beta.PublishedAt) || stable.PublishedAt.Equal(beta.PublishedAt) {
+				candidate = stable
+			} else {
+				candidate = beta
+			}
+		} else if stable != nil {
+			candidate = stable
+		} else {
+			candidate = beta
+		}
+	case "devel":
+		for index := range eligible {
+			if candidate == nil || eligible[index].PublishedAt.After(candidate.PublishedAt) {
+				candidate = &eligible[index]
 			}
 		}
 	}
-	return nil, nil
+	if candidate == nil || !releaseIsNewer(*candidate, currentVersion, buildEpoch, releases) {
+		return nil
+	}
+	return candidate
 }
 
-func publishedAfterBuild(published time.Time, buildEpoch string) bool {
-	if published.IsZero() {
+func betaTagIsNewer(candidate, current Release) bool {
+	left, right := parseReleaseTag(candidate.TagName), parseReleaseTag(current.TagName)
+	if left.kind == right.kind {
+		return compareReleaseTags(left, right) > 0
+	}
+	return candidate.PublishedAt.After(current.PublishedAt)
+}
+
+func releaseIsNewer(candidate Release, currentVersion, buildEpoch string, releases []Release) bool {
+	candidateTag := parseReleaseTag(candidate.TagName)
+	currentTag := parseReleaseTag(currentVersion)
+	if candidateTag.kind == releaseTagInvalid {
 		return false
 	}
-	epoch, err := strconv.ParseInt(strings.TrimSpace(buildEpoch), 10, 64)
-	if err != nil || epoch <= 0 {
-		return true
+	if currentTag.kind != releaseTagInvalid && sameReleaseVersion(candidate.TagName, currentVersion) {
+		return false
 	}
-	return published.After(time.Unix(epoch, 0))
-}
-
-func sameReleaseVersion(tag, version string) bool {
-	return tag == version || tag == "v"+version || "v"+tag == version
+	if currentTag.kind != releaseTagInvalid && candidateTag.kind == currentTag.kind && candidateTag.kind != releaseTagDevel {
+		return compareReleaseTags(candidateTag, currentTag) > 0
+	}
+	var currentPublished time.Time
+	if currentTag.kind != releaseTagDevel && currentTag.kind != releaseTagInvalid {
+		for _, release := range releases {
+			if sameReleaseVersion(release.TagName, currentVersion) {
+				currentPublished = release.PublishedAt
+				break
+			}
+		}
+	}
+	if currentPublished.IsZero() {
+		epoch, err := strconv.ParseInt(strings.TrimSpace(buildEpoch), 10, 64)
+		if err == nil && epoch > 0 {
+			currentPublished = time.Unix(epoch, 0).UTC()
+		}
+	}
+	if candidate.PublishedAt.IsZero() || currentPublished.IsZero() {
+		return false
+	}
+	if candidateTag.kind == releaseTagDevel {
+		return candidate.PublishedAt.After(currentPublished.Add(time.Hour))
+	}
+	return candidate.PublishedAt.After(currentPublished)
 }
 
 func DoUpdate(ctx context.Context, release *Release) error {
@@ -717,16 +747,18 @@ func matchesBranch(r Release, branch string) bool {
 	branch = canonical
 	switch branch {
 	case "beta":
-		return strings.HasSuffix(r.TagName, "-beta") || isStableRelease(r)
+		tag := parseReleaseTag(r.TagName)
+		return tag.kind == releaseTagTimestampBeta || tag.kind == releaseTagSemverBeta || isStableRelease(r)
 	case "devel":
-		return r.TagName == "devel" || strings.HasSuffix(r.TagName, "-beta") || isStableRelease(r)
+		tag := parseReleaseTag(r.TagName)
+		return tag.kind == releaseTagDevel || tag.kind == releaseTagTimestampBeta || tag.kind == releaseTagSemverBeta || isStableRelease(r)
 	default:
 		return isStableRelease(r)
 	}
 }
 
 func isStableRelease(release Release) bool {
-	return !release.Prerelease && strings.HasPrefix(release.TagName, "v")
+	return !release.Prerelease && parseReleaseTag(release.TagName).kind == releaseTagStable
 }
 
 // CanonicalBranch validates and normalizes an update-channel name.

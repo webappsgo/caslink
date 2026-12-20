@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/mail"
@@ -18,6 +19,7 @@ import (
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/logger"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 )
@@ -75,6 +77,41 @@ func (h *SetupAPIHandler) SetAdminHandler(admin *AdminHandler) {
 
 func (h *SetupAPIHandler) SetStore(st *store.Store) { h.store = st }
 
+func (h *SetupAPIHandler) clusterMode() bool {
+	return h.store != nil && h.store.ClusterEnabled()
+}
+
+func (h *SetupAPIHandler) recoveryMarker(ctx context.Context) (config.SetupRecoveryMarker, bool, error) {
+	if h.clusterMode() {
+		return service.NewClusterService(h.store).SetupRecoveryMarker(ctx)
+	}
+	return config.ReadSetupRecoveryMarker(h.configDir)
+}
+
+func (h *SetupAPIHandler) setupTokenValid(ctx context.Context, token string) bool {
+	if h.clusterMode() {
+		marker, pending, err := h.recoveryMarker(ctx)
+		if err != nil {
+			return false
+		}
+		if pending {
+			return config.ValidateSetupTokenHash(marker.Hash, token)
+		}
+		needed, err := h.auth.NeedsSetup(ctx)
+		if err != nil || !needed {
+			return false
+		}
+	}
+	return config.ValidateSetupToken(h.configDir, token)
+}
+
+func (h *SetupAPIHandler) removeRecoveryMarker(ctx context.Context) error {
+	if h.clusterMode() {
+		return service.NewClusterService(h.store).DeleteSetupRecoveryMarker(ctx)
+	}
+	return config.RemoveSetupRecoveryToken(h.configDir)
+}
+
 func (h *SetupAPIHandler) loadSetupState(ctx context.Context) (*setupAPIState, error) {
 	if h.store == nil {
 		return nil, nil
@@ -105,7 +142,7 @@ func (h *SetupAPIHandler) persistSetupState(ctx context.Context, state *setupAPI
 
 func (h *SetupAPIHandler) Status(w http.ResponseWriter, r *http.Request) {
 	token := setupBearerToken(r)
-	if token == "" || !config.ValidateSetupToken(h.configDir, token) {
+	if token == "" || !h.setupTokenValid(r.Context(), token) {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "setup.api.token_invalid"))
 		return
 	}
@@ -172,9 +209,33 @@ func setupStateStep(state *setupAPIState) string {
 func (h *SetupAPIHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	token := setupBearerToken(r)
 	h.mu.Lock()
-	if !config.ValidateSetupToken(h.configDir, token) {
+	if !h.setupTokenValid(r.Context(), token) {
 		h.mu.Unlock()
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "setup.api.token_invalid"))
+		return
+	}
+	marker, recoveryPending, markerErr := h.recoveryMarker(r.Context())
+	if markerErr != nil {
+		h.mu.Unlock()
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+		return
+	}
+	if recoveryPending {
+		h.mu.Unlock()
+		w.Header().Set("Cache-Control", "no-store")
+		if marker.Scope == "credentials" {
+			respondJSON(w, http.StatusOK, map[string]any{"verified": true, "recovery_scope": marker.Scope})
+			return
+		}
+		if err := h.appendRecoveryAudit(r, "admin.restore_verified", marker.Hash); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+			return
+		}
+		if err := h.removeRecoveryMarker(r.Context()); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+			return
+		}
+		respondJSON(w, http.StatusOK, map[string]bool{"verified": true})
 		return
 	}
 	needed, err := h.auth.NeedsSetup(r.Context())
@@ -211,6 +272,89 @@ func (h *SetupAPIHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	h.verified = true
 	h.mu.Unlock()
 	respondJSON(w, http.StatusOK, map[string]bool{"verified": true})
+}
+
+// Recover replaces the primary administrator credentials under a credentials recovery marker.
+func (h *SetupAPIHandler) Recover(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	marker, pending, err := h.recoveryMarker(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+		return
+	}
+	token := setupBearerToken(r)
+	if token == "" || !h.setupTokenValid(r.Context(), token) {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "setup.api.token_invalid"))
+		return
+	}
+	if !pending || marker.Scope != "credentials" {
+		respondErrorCode(w, http.StatusConflict, "SETUP_STEP_ORDER", i18n.Tr(r, "setup.api.session_required"))
+		return
+	}
+	var in struct {
+		Password string `json:"password"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&in) != nil || in.Password == "" || decoder.Decode(&struct{}{}) != io.EOF {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.invalid_request"))
+		return
+	}
+	if reason := NewSetupHandler(h.auth, h.cfg, "").validatePassword(in.Password, i18n.LangFromContext(r.Context())); reason != "" {
+		respondError(w, http.StatusBadRequest, reason)
+		return
+	}
+	var recoveryClaim string
+	if h.clusterMode() {
+		var won bool
+		recoveryClaim, won, err = service.NewClusterService(h.store).ClaimSetupRecovery(r.Context())
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+			return
+		}
+		if !won {
+			respondErrorCode(w, http.StatusConflict, "SETUP_STEP_ORDER", i18n.Tr(r, "setup.api.session_required"))
+			return
+		}
+		defer func() {
+			if recoveryClaim != "" {
+				_ = service.NewClusterService(h.store).ReleaseSetupRecoveryClaim(context.Background(), recoveryClaim)
+			}
+		}()
+	}
+	adminID, profileToken, err := h.auth.RecoverPrimaryAdminCredentials(r.Context(), in.Password)
+	if err != nil {
+		respondError(w, http.StatusConflict, i18n.Tr(r, "setup.api.primary_admin_create_failed"))
+		return
+	}
+	if err := h.auth.DeleteAdminSessions(r.Context(), adminID); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+		return
+	}
+	if err := h.appendRecoveryAudit(r, "admin.credentials_recovered", marker.Hash); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+		return
+	}
+	if marker.ReplacesRestore {
+		if err := h.appendRecoveryAudit(r, "admin.restore_verified", marker.Hash); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+			return
+		}
+	}
+	if err := h.removeRecoveryMarker(r.Context()); err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
+		return
+	}
+	recoveryClaim = ""
+	respondJSON(w, http.StatusOK, map[string]string{"token": profileToken})
+}
+
+func (h *SetupAPIHandler) appendRecoveryAudit(r *http.Request, event, reference string) error {
+	if h.store == nil || h.store.AuditLogger() == nil || len(reference) < 12 {
+		return errors.New("recovery audit log is unavailable")
+	}
+	_, err := h.store.AuditLogger().AppendAudit(logger.AuditEvent{Event: event, Category: "admin", Actor: logger.AuditActor{Type: "system"}, Details: map[string]string{"recovery_ref": reference[:12]}, Result: "success", Source: "api"})
+	return err
 }
 
 func (h *SetupAPIHandler) Account(w http.ResponseWriter, r *http.Request) {
@@ -409,7 +553,7 @@ func (h *SetupAPIHandler) Security(w http.ResponseWriter, r *http.Request) {
 			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.backup_password_encrypt_failed"))
 			return
 		}
-		if err := config.SetSecretValue(h.configDir, "backup.encryption_password", password); err != nil {
+		if err := config.SetSecretValue(h.configDir, "backup.encryption.password", password); err != nil {
 			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.security_save_failed"))
 			return
 		}
@@ -465,7 +609,7 @@ func (h *SetupAPIHandler) Services(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.https_certificate_invalid"))
 		return
 	}
-	configValues := map[string]any{"server.ssl": h.cfg.Server.SSL}
+	configValues := map[string]any{"ssl": h.cfg.Server.SSL}
 	if in.MultiUser != nil {
 		configValues["server.users.enabled"] = h.cfg.Server.Users.Enabled
 	}
@@ -656,8 +800,12 @@ func (h *SetupAPIHandler) withSetupTOTP(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *SetupAPIHandler) session(w http.ResponseWriter, r *http.Request) (*setupAPIState, bool) {
+	if _, pending, err := h.recoveryMarker(r.Context()); err != nil || pending {
+		respondErrorCode(w, http.StatusConflict, "SETUP_STEP_ORDER", i18n.Tr(r, "setup.api.session_required"))
+		return nil, false
+	}
 	token := setupBearerToken(r)
-	if token == "" || !config.ValidateSetupToken(h.configDir, token) {
+	if token == "" || !h.setupTokenValid(r.Context(), token) {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "setup.api.session_required"))
 		return nil, false
 	}

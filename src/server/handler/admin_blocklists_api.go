@@ -96,7 +96,7 @@ func (h *AdminHandler) apiBlocklistsPatch(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "admin.blocklists_page.invalid_request"))
 		return
 	}
-	values := map[string]any{"server.security.blocklists.enabled": policy.Enabled, "server.security.blocklists.auto_update": policy.AutoUpdate, "server.security.blocklists.action": policy.Action, "server.security.blocklists.reject_message": policy.RejectMessage, "server.security.blocklists.log_blocked": policy.LogBlocked}
+	values := map[string]any{"security.blocklists.enabled": policy.Enabled, "security.blocklists.auto_update": policy.AutoUpdate, "security.blocklists.action": policy.Action, "security.blocklists.reject_message": policy.RejectMessage, "security.blocklists.log_blocked": policy.LogBlocked}
 	if err := config.SetDropInValues(h.configDir, "security.yml", values); err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
@@ -328,7 +328,7 @@ func (h *AdminHandler) validBlocklistSource(r *http.Request, source blocklistSou
 }
 
 func (h *AdminHandler) saveBlocklistPolicy(w http.ResponseWriter, r *http.Request, policy config.BlocklistsConfig) bool {
-	if err := config.SetDropInValues(h.configDir, "security.yml", map[string]any{"server.security.blocklists.extra_sources": policy.ExtraSources}); err != nil {
+	if err := config.SetDropInValues(h.configDir, "security.yml", map[string]any{"security.blocklists.extra_sources": policy.ExtraSources}); err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return false
 	}

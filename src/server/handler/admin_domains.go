@@ -93,7 +93,7 @@ func (h *AdminHandler) ConfigDomains(w http.ResponseWriter, r *http.Request) {
 		h.adminLayout(w, r, adminDomainText(r, "title"), "/domains", template.HTML(b.String()), domainFlashMessage(lang, r.URL.Query().Get("done")), "")
 		return
 	}
-	b.WriteString(`<div class="table-wrap"><table><thead><tr><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "domain")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "owner")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "verification")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.T(lang, "users.domains.ssl")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "status")) + `</th><th scope="col"></th></tr></thead><tbody>`)
+	b.WriteString(`<div class="table-wrapper"><table class="data-table"><caption>` + template.HTMLEscapeString(adminDomainText(r, "title")) + `</caption><thead><tr><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "domain")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "owner")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "verification")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.T(lang, "users.domains.ssl")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "status")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.T(lang, "common.actions")) + `</th></tr></thead><tbody>`)
 	for _, d := range domains {
 		detailURL := base + "/domains/" + url.PathEscape(d.Domain)
 		ownerKey := "admin.domains.owner_user"
@@ -150,7 +150,7 @@ func (h *AdminHandler) ConfigDomainDetail(w http.ResponseWriter, r *http.Request
 	csrf := csrfInputField(r)
 
 	var b strings.Builder
-	_, _ = fmt.Fprintf(&b, `<nav class="breadcrumb"><a href="%s/domains">%s</a> / %s</nav>`, base, template.HTMLEscapeString(adminDomainText(r, "title")), esc)
+	_, _ = fmt.Fprintf(&b, `<nav class="breadcrumb" aria-label="%s"><a href="%s/domains">%s</a> / %s</nav>`, template.HTMLEscapeString(i18n.Tr(r, "nav.breadcrumb")), base, template.HTMLEscapeString(adminDomainText(r, "title")), esc)
 	_, _ = fmt.Fprintf(&b, `<h1 class="page-title">%s</h1>`, esc)
 
 	b.WriteString(`<div class="card"><h2>` + template.HTMLEscapeString(adminDomainText(r, "details")) + `</h2>`)

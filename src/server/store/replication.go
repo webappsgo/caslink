@@ -101,7 +101,7 @@ func (s *Store) StartReplication(ctx context.Context, clusterID, nodeID, schemaV
 
 // OpenReplicationTargets opens and migrates the local node's enabled replica
 // databases. A per-replica false sync value excludes that target entirely.
-func OpenReplicationTargets(primaryDriver string, syncEnabled bool, replicas []config.DatabaseReplicaConfig, dataDir string) ([]ReplicaTarget, error) {
+func OpenReplicationTargets(primaryDriver string, syncEnabled bool, replicas []config.DatabaseReplicaConfig, dataDir, backupDir string) ([]ReplicaTarget, error) {
 	if len(replicas) == 0 || !syncEnabled {
 		return nil, nil
 	}
@@ -139,7 +139,7 @@ func OpenReplicationTargets(primaryDriver string, syncEnabled bool, replicas []c
 			closeTargets()
 			return nil, fmt.Errorf("mixed-mode replica %q URL driver does not match its configured driver", name)
 		}
-		replicaStore, err := openStoreWithDBDir(driver, host, port, dbName, username, password, sslMode, dataDir, filepath.Join(dataDir, "db"))
+		replicaStore, err := openStoreWithDBDir(driver, host, port, dbName, username, password, sslMode, dataDir, filepath.Join(dataDir, "db"), backupDir)
 		if err != nil {
 			closeTargets()
 			return nil, fmt.Errorf("open and migrate Mixed Mode replica %q: %w", name, err)

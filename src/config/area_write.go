@@ -79,7 +79,7 @@ func SetConfigValues(configDir string, values map[string]any) error {
 }
 
 func containsConfigCredential(path string, value any) bool {
-	if (path == "db.url" || path == "server.cache.url") && IsConnectionURLSecret(fmt.Sprint(value)) {
+	if (path == "db.url" || path == "cache.url") && IsConnectionURLSecret(fmt.Sprint(value)) {
 		return true
 	}
 	if isConfigCredentialPath(path) {
@@ -142,15 +142,24 @@ func isConfigCredentialPath(path string) bool {
 		"metrics.prometheus.token":                             {},
 		"metrics.grafana.token":                                {},
 		"metrics.loki.token.pull":                              {},
-		"server.security.encryption_key":                       {},
-		"server.security.encryption_key_version":               {},
+		"security.encryption_key":                              {},
+		"security.encryption_key_version":                      {},
+		"notify.email.smtp_password":                           {},
+		"cache.password":                                       {},
+		"builds.egress_proxy_token":                            {},
+		"page.contact.captcha_secret_key":                      {},
+		"backup.encryption.password":                           {},
+		"auth.oidc.providers[].client_secret":                  {},
+		"auth.ldap.providers[].bind_password":                  {},
+		"auth.saml.providers[].sp_private_key_pem":             {},
+		"auth.saml.providers[].sp_private_key_pem_next":        {},
 		"server.notifications.email.smtp.password":             {},
 		"server.cache.password":                                {},
 		"server.builds.egress_proxy_token":                     {},
 		"db.password":                                          {},
 		"db.token":                                             {},
 		"server.pages.contact.captcha_secret_key":              {},
-		"server.ssl.letsencrypt.dns_credentials":               {},
+		"ssl.letsencrypt.dns_credentials":                      {},
 		"data.cve.api_key":                                     {},
 		"server.backup.encryption_password":                    {},
 		"server.auth.oidc.providers[].client_secret":           {},

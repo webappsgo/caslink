@@ -112,7 +112,7 @@ func (h *AdminHandler) APIAdminEmailSettings(w http.ResponseWriter, r *http.Requ
 			settings.SMTP.Port = 587
 		}
 		settings.Available = h.emailService != nil && h.emailService.SMTPConfigured()
-		password, found, err := config.GetSecretValue(h.configDir, "notifications.email.smtp.password")
+		password, found, err := config.GetSecretValue(h.configDir, "notify.email.smtp_password")
 		settings.PasswordConfigured = err == nil && found && password != ""
 		jsonAdminOK(w, settings)
 		return
@@ -227,7 +227,7 @@ func (h *AdminHandler) APIAdminEmailSettings(w http.ResponseWriter, r *http.Requ
 		if clearPassword {
 			password = ""
 		}
-		if err := config.SetSecretValue(h.configDir, "notifications.email.smtp.password", password); err != nil {
+		if err := config.SetSecretValue(h.configDir, "notify.email.smtp_password", password); err != nil {
 			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save email settings.")
 			return
 		}

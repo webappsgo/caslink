@@ -1,6 +1,7 @@
 package server
 
 import (
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -17,14 +18,28 @@ func (s *Server) applyReloadableSettings(updated *config.ServerConfig) error {
 		if err := s.log.ConfigureLevel(updated.Logs.Level); err != nil {
 			return err
 		}
+		s.log.ConfigureSyslogRedactions(logger.ConfiguredSecretValues(updated))
+		if err := s.log.ConfigureLogFormatsAt(updated.Logs, filepath.Join(s.configDir, "ssl")); err != nil {
+			return err
+		}
+		if err := s.log.ConfigureLokiFromConfig(updated, s.configDir); err != nil {
+			return err
+		}
 		audit := updated.Logs.Audit
 		s.log.ConfigureAudit(logger.AuditConfig{
 			Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
-			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.Compress,
+			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.AuditCompression(updated.Logs.Compress),
 		})
 	}
+	if s.scheduler != nil {
+		s.scheduler.SetLogRotationConfig(updated.Logs)
+	}
 	if s.rateLimiter != nil {
-		s.rateLimiter.SetPolicy(updated.Server.RateLimit)
+		s.rateLimiter.SetPolicy(updated.RateLimit)
+	}
+	if s.trustedProxies != nil {
+		s.trustedProxies.UpdateAdditional(updated.Server.TrustedProxies.Additional)
+		s.trustedProxies.UpdateClientIPHeader(updated.Server.TrustedProxies.ClientIPHeader)
 	}
 	config.ConfigureURLDetection(updated.Server.URLDetection, updated.Server.Domains...)
 	return nil
@@ -44,11 +59,25 @@ func unappliedReloadConfigKeys(current, updated *config.ServerConfig) []string {
 		candidate.Server.SSL.Cert = ""
 		candidate.Server.SSL.Key = ""
 		candidate.Server.SSL.MinVersion = ""
+		candidate.SSL.Enabled = false
+		candidate.SSL.Cert = ""
+		candidate.SSL.Key = ""
+		candidate.SSL.MinVersion = ""
 		candidate.Server.Database = config.DatabaseConfig{}
 		candidate.Database = config.DatabaseConfig{}
-		candidate.Server.RateLimit = config.RateLimitConfig{}
+		candidate.RateLimit = config.RateLimitConfig{}
+		candidate.Proxy = config.ProxyConfig{}
 		candidate.Server.URLDetection = config.URLDetectionConfig{}
 		candidate.Logs.Level = ""
+		candidate.Logs.Custom = ""
+		candidate.Logs.Rotate = ""
+		candidate.Logs.Keep = ""
+		candidate.Logs.Compress = false
+		candidate.Logs.Access = config.AccessLogConfig{}
+		candidate.Logs.Server = config.LogTypeConfig{}
+		candidate.Logs.Error = config.ErrorLogConfig{}
+		candidate.Logs.Security = config.LogTypeConfig{}
+		candidate.Logs.Syslog = config.SyslogLogConfig{}
 		candidate.Logs.Debug = config.DebugLogConfig{}
 		candidate.Logs.Audit.Enabled = false
 		candidate.Logs.Audit.Events = nil
@@ -56,7 +85,7 @@ func unappliedReloadConfigKeys(current, updated *config.ServerConfig) []string {
 		candidate.Logs.Audit.IncludeUserAgent = false
 		candidate.Logs.Audit.Rotate = ""
 		candidate.Logs.Audit.Keep = ""
-		candidate.Logs.Audit.Compress = false
+		candidate.Logs.Audit.Compress = nil
 		candidate.Logs.Audit.Group = ""
 		candidate.Logs.Audit.Filename = ""
 		candidate.Paths = config.ServerPaths{}

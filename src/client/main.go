@@ -47,6 +47,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error initializing client logging: %v\n", err)
 		os.Exit(78)
 	}
+	logPendingClientUpdate(cfg)
 	if cfg.Server == "" && OfficialSite != "" {
 		cfg.Server = OfficialSite
 	}

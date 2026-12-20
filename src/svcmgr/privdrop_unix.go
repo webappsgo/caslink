@@ -53,6 +53,18 @@ func DropPrivilegesIfRoot(targetUser string) error {
 	if err := syscall.Setuid(uid); err != nil {
 		return fmt.Errorf("setuid %d: %w", uid, err)
 	}
+	if u.HomeDir != "" {
+		if err := setProcessHome(u.HomeDir); err != nil {
+			return fmt.Errorf("set HOME for %s: %w", targetUser, err)
+		}
+	}
 
 	return nil
+}
+
+func setProcessHome(home string) error {
+	if home == "" {
+		return nil
+	}
+	return os.Setenv("HOME", home)
 }

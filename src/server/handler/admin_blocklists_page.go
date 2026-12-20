@@ -236,12 +236,12 @@ func (h *AdminHandler) saveBlocklistsPage(w http.ResponseWriter, r *http.Request
 
 func (h *AdminHandler) persistBlocklistsPage(w http.ResponseWriter, r *http.Request, policy config.BlocklistsConfig) bool {
 	values := map[string]any{
-		"server.security.blocklists.enabled":        policy.Enabled,
-		"server.security.blocklists.auto_update":    policy.AutoUpdate,
-		"server.security.blocklists.action":         policy.Action,
-		"server.security.blocklists.reject_message": policy.RejectMessage,
-		"server.security.blocklists.log_blocked":    policy.LogBlocked,
-		"server.security.blocklists.extra_sources":  policy.ExtraSources,
+		"security.blocklists.enabled":        policy.Enabled,
+		"security.blocklists.auto_update":    policy.AutoUpdate,
+		"security.blocklists.action":         policy.Action,
+		"security.blocklists.reject_message": policy.RejectMessage,
+		"security.blocklists.log_blocked":    policy.LogBlocked,
+		"security.blocklists.extra_sources":  policy.ExtraSources,
 	}
 	if err := config.SetDropInValues(h.configDir, "security.yml", values); err != nil {
 		h.renderBlocklistsPage(w, r, "", i18n.Tr(r, "admin_config.save_failed"))

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -253,6 +254,9 @@ func (h *OIDCHandler) createExternalLoginCredential(r *http.Request, userType st
 	if requestID != "" {
 		if h.tokenService == nil {
 			return "", false, errors.New("API token service is unavailable")
+		}
+		if _, err := h.authService.PasswordChangeRequired(r.Context(), userType, userID); err != nil {
+			return "", false, fmt.Errorf("check external login password lifecycle: %w", err)
 		}
 		expires := time.Now().UTC().Add(24 * time.Hour)
 		token, err := h.tokenService.CreateToken(r.Context(), userID, userType, "login", []string{"global"}, &expires)

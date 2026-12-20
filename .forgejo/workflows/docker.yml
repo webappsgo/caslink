@@ -8,14 +8,17 @@ on:
       - 'docs/**'
       - '.claude/**'
     tags:
-      - 'v*'
-      - '*-beta'
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - '[vV][0-9]*.[0-9]*.[0-9]*'
+      - '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-beta'
+      - '[0-9]*.[0-9]*.[0-9]*-beta'
+      - '[vV][0-9]*.[0-9]*.[0-9]*-beta'
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
 
 concurrency:
-  group: docker-${{ forgejo.ref }}
+  group: docker-${{ forgejo.ref }}-${{ forgejo.event_name }}
   cancel-in-progress: ${{ forgejo.ref == 'refs/heads/main' }}
 
 env:
@@ -66,19 +69,20 @@ jobs:
           YYMM=$(date -u +%y%m)
           if [[ "$FORGEJO_REF" == refs/tags/* ]]; then
             VERSION="${FORGEJO_REF#refs/tags/}"
-            VERSION=${VERSION#v}
             if [[ "$VERSION" == *-beta ]]; then
-              if ! [[ "$VERSION" =~ ^[0-9]{14}-beta$ ]]; then
-                echo "::error::Beta tag '$VERSION' must match YYYYMMDDHHMMSS-beta"
+              if ! [[ "$VERSION" =~ ^([0-9]{14}|[vV]?[0-9]+\.[0-9]+\.[0-9]+)-beta$ ]]; then
+                echo "::error::Beta tag '$VERSION' must be YYYYMMDDHHMMSS-beta or MAJOR.MINOR.PATCH-beta (optional leading v or V on SemVer)."
                 exit 1
               fi
+              VERSION="$(printf '%s' "$VERSION" | sed -E 's/^[vV]//')"
               IS_TAG=false
               IS_BETA=true
             else
-              if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-                echo "::error::Stable tag '$VERSION' must be SemVer"
+              if ! [[ "$VERSION" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Stable tag '$VERSION' must be MAJOR.MINOR.PATCH with an optional leading v or V."
                 exit 1
               fi
+              VERSION="$(printf '%s' "$VERSION" | sed -E 's/^[vV]//')"
               IS_TAG=true
               IS_BETA=false
             fi

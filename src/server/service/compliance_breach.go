@@ -320,7 +320,7 @@ func (s *BreachService) Update(ctx context.Context, id string, status *BreachSta
 		}
 		now := time.Now().UTC()
 		stamp := now.Format(time.RFC3339Nano)
-		if textTooLong(containment, 5000) || textTooLong(rootCause, 4000) || textTooLong(remediation, 4000) || oldStatus == BreachResolved && (rootCause != nil || remediation != nil) {
+		if textTooLong(containment, 4000) || textTooLong(rootCause, 4000) || textTooLong(remediation, 4000) || oldStatus == BreachResolved && (rootCause != nil || remediation != nil) {
 			return ErrBreachInvalid
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE compliance_breaches SET containment=COALESCE(?,containment),root_cause=COALESCE(?,root_cause),remediation=COALESCE(?,remediation),status=?,updated_at=? WHERE id=?`, containment, rootCause, remediation, next, stamp, id); err != nil {

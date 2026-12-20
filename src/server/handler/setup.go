@@ -250,7 +250,7 @@ func (h *SetupHandler) setupPageStep(r *http.Request) string {
 	if h.setupAPI == nil {
 		return "verify"
 	}
-	if !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+	if !h.setupAPI.setupTokenValid(r.Context(), r.FormValue("setup_token")) {
 		return "verify"
 	}
 	h.setupAPI.mu.Lock()
@@ -264,7 +264,7 @@ func (h *SetupHandler) setupPageStep(r *http.Request) string {
 }
 
 func (h *SetupHandler) noJSState(r *http.Request) *setupAPIState {
-	if h.setupAPI == nil || !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+	if h.setupAPI == nil || !h.setupAPI.setupTokenValid(r.Context(), r.FormValue("setup_token")) {
 		return nil
 	}
 	state, err := h.setupAPI.loadSetupState(r.Context())
@@ -487,6 +487,8 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 		action := strings.TrimPrefix(pattern, "/server/"+h.adminPath()+"/setup/")
 		if action != pattern {
 			switch action {
+			case "recovery":
+				step = "recovery"
 			case "totp/setup":
 				step, stage = "security", "start_totp"
 			case "totp/verify":
@@ -501,7 +503,7 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 	if step == "" {
 		step = "verify"
 	}
-	if step != "verify" && !config.ValidateSetupToken(h.configDir, r.FormValue("setup_token")) {
+	if step != "verify" && !h.setupAPI.setupTokenValid(r.Context(), r.FormValue("setup_token")) {
 		h.renderNoJSSetup(w, r, h.noJSFormData(r, step, r.FormValue("stage"), i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.invalid_or_expired_token")))
 		return
 	}
@@ -518,12 +520,57 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 	}
 	switch step {
 	case "verify":
-		_, _, message := h.setupAPIRequest(r, h.setupAPI.Verify, map[string]string{})
+		_, data, message := h.setupAPIRequest(r, h.setupAPI.Verify, map[string]string{})
 		if message != "" {
 			h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", message))
 			return
 		}
+		var verification struct {
+			RecoveryScope string `json:"recovery_scope"`
+		}
+		_ = json.Unmarshal(data, &verification)
+		if verification.RecoveryScope == "credentials" {
+			page := h.noJSFormData(r, "recovery", "", "")
+			page.SetupToken = r.FormValue("setup_token")
+			w.Header().Set("Cache-Control", "no-store")
+			h.renderNoJSSetup(w, r, page)
+			return
+		}
+		if _, pending, markerErr := h.setupAPI.recoveryMarker(r.Context()); markerErr != nil {
+			h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", i18n.T(i18n.LangFromContext(r.Context()), "setup.api.status_unavailable")))
+			return
+		} else if !pending {
+			needsSetup, err := h.authService.NeedsSetup(r.Context())
+			if err != nil {
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", i18n.T(i18n.LangFromContext(r.Context()), "setup.api.status_unavailable")))
+				return
+			}
+			if !needsSetup {
+				http.Redirect(w, r, "/server/auth/login", http.StatusSeeOther)
+				return
+			}
+		}
 		showStep("account")
+	case "recovery":
+		password, confirm := r.FormValue("password"), r.FormValue("confirm_password")
+		if password == "" || password != confirm {
+			page := h.noJSFormData(r, "recovery", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch"))
+			page.SetupToken = r.FormValue("setup_token")
+			h.renderNoJSSetup(w, r, page)
+			return
+		}
+		data, ok := call(h.setupAPI.Recover, map[string]string{"password": password})
+		if !ok {
+			return
+		}
+		var result struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(data, &result)
+		page := h.noJSFormData(r, "recovery_complete", "", "")
+		page.APIToken = result.Token
+		w.Header().Set("Cache-Control", "no-store")
+		h.renderNoJSSetup(w, r, page)
 	case "account":
 		confirmation := r.FormValue("password_confirm")
 		if confirmation == "" {

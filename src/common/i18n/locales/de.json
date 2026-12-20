@@ -6,7 +6,6 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
-
   "format": {
     "date": "02.01.2006",
     "time": "15:04",
@@ -15,7 +14,6 @@
     "pm": "PM",
     "digits": "0123456789"
   },
-
   "common": {
     "select_language": "Sprache auswählen",
     "save": "Speichern",
@@ -82,13 +80,11 @@
     "contact": "Kontakt",
     "expires_in_days": "Läuft ab in Tagen"
   },
-
   "theme": {
     "light": "Hell",
     "dark": "Dunkel",
     "auto": "Auto"
   },
-
   "auth": {
     "login": "Anmelden",
     "logout": "Abmelden",
@@ -170,7 +166,6 @@
     "ldap_invalid_credentials": "Ungültige Anmeldedaten.",
     "ldap_invalid_request": "Ungültige Anmeldeanforderung."
   },
-
   "nav": {
     "home": "Startseite",
     "about": "Über uns",
@@ -192,7 +187,6 @@
     "open_menu": "Menü öffnen",
     "theme": "Darstellung wechseln"
   },
-
   "preferences": {
     "title": "Einstellungen",
     "description": "Legen Sie fest, wie diese Website dargestellt wird und Ihre Auswahl speichert.",
@@ -221,7 +215,6 @@
     "export_code": "Exportcode",
     "copy": "Kopieren"
   },
-
   "health": {
     "title": "Gesundheitsstatus",
     "enabled": "Aktiviert",
@@ -273,10 +266,12 @@
     },
     "all_operational": "Alle Systeme betriebsbereit",
     "degraded": "Eingeschränkt",
-    "degraded_reasons": "Gründe für den eingeschränkten Status",
-    "degraded_reason": {
+    "degraded_reasons_title": "Gründe für den eingeschränkten Status",
+    "degraded_reasons": {
       "server_token_invalid": "Das Operator-Token ist ungültig",
-      "secrets_unreadable": "Die Geheimnisdatei ist nicht lesbar"
+      "secrets_unreadable": "Die Geheimnisdatei ist nicht lesbar",
+      "config_conflict": "Widersprüchliche alte Konfigurationsnamen",
+      "config_migration_failed": "Ein alter Konfigurationswert konnte nicht migriert werden"
     },
     "unhealthy": "Fehlerhaft",
     "healthy": "Gesund",
@@ -341,7 +336,6 @@
       "member": "Mitglied"
     }
   },
-
   "status_values": {
     "online": "Online",
     "offline": "Offline",
@@ -352,7 +346,6 @@
     "good": "Gut",
     "warn": "Warnung"
   },
-
   "contact": {
     "title": "Kontakt",
     "name": "Name",
@@ -434,7 +427,6 @@
     "form_details": "Details zur Meldung",
     "security_success_email_sent": "Eine Kopie deines Sicherheitsberichts wurde an deine E-Mail-Adresse gesendet."
   },
-
   "help": {
     "title": "Hilfe",
     "more_help": "Weitere Hilfe",
@@ -538,7 +530,6 @@
     "i2p_access": "I2P-Zugriff",
     "i2p_reachable": "Diese Eepsite ist über das I2P-Netzwerk erreichbar."
   },
-
   "privacy": {
     "title": "Datenschutzrichtlinie",
     "intro": "Diese Richtlinie erklärt den Umgang des Dienstes mit personenbezogenen Daten und Datenschutzeinstellungen.",
@@ -602,7 +593,6 @@
     "data_usage_if_sold_default": "**Ihre Daten können verwendet werden, um:**\n\n- **Den Dienst bereitzustellen:** Konten zu verwalten, zu authentifizieren und Kernfunktionen anzubieten\n- **Die Nutzung zu verbessern:** Leistung zu optimieren, Fehler zu beheben und Funktionen zu verbessern\n- **Sicherheit zu gewährleisten:** Missbrauch zu verhindern, Betrug zu erkennen und Ihr Konto zu schützen\n- **Zu kommunizieren:** Dienstaktualisierungen und Sicherheitsmeldungen sowie mit Einwilligung Produktneuigkeiten zu senden\n- **Daten mit Dritten zu teilen:** Ihre Daten können zu Analyse-, Werbe- oder anderen unten beschriebenen Zwecken an Dritte weitergegeben oder verkauft werden\n\n**Ihre Rechte:**\n- Sie können dem Datenverkauf in den Datenschutzeinstellungen Ihres Kontos widersprechen\n- Sie können jederzeit die Löschung Ihrer Daten beantragen\n- Weitere Informationen finden Sie im Abschnitt „Ihre Rechte“",
     "data_security_default": "**So schützen wir Ihre Daten:**\n\n- Alle Daten werden auf unseren Servern gespeichert (nicht bei Cloud-Diensten Dritter, sofern nicht anders angegeben)\n- Passwörter werden mit Argon2id gehasht (einem gängigen, speicherintensiven Algorithmus)\n- Verbindungen verwenden HTTPS/TLS, wenn die Website über TLS bereitgestellt wird; andernfalls weist diese Seite darauf hin, dass die Website ohne TLS bereitgestellt wird. Vertrauenswürdige Reverse-Proxy-Header werden dabei berücksichtigt\n- Regelmäßige Sicherheitsaudits und Aktualisierungen\n- Zugriffskontrollen und Audit-Protokolle für Admin-Aktionen"
   },
-
   "terms": {
     "title": "Nutzungsbedingungen",
     "intro": "Diese Bedingungen beschreiben die Regeln für die Nutzung des Dienstes.",
@@ -623,7 +613,6 @@
     "changes_default": "Diese Bedingungen können geändert werden. Es gilt der aktuell auf dieser Seite veröffentlichte Text.",
     "governing_law_default": "Es gilt das Recht der Vereinigten Staaten ohne Berücksichtigung kollisionsrechtlicher Vorschriften, sofern die Bedingungen des Betreibers keine andere Gerichtsbarkeit nennen."
   },
-
   "cookie_consent": {
     "title": "Cookie-Einstellungen",
     "message": "Gemäß der EU-DSGVO wird diese Meldung angezeigt.",
@@ -635,7 +624,6 @@
     "preference_description": "Merkt sich Ihre Einstellungen wie Theme (hell/dunkel), Sprache und Oberflächenpräferenzen. Das Deaktivieren setzt die Standardwerte bei jedem Besuch zurück.",
     "analytics_description": "Hilft uns zu verstehen, wie die Website genutzt wird."
   },
-
   "about": {
     "title": "Über uns",
     "version": "Version",
@@ -657,7 +645,6 @@
       "9": "Eine statische Binärdatei, keine externen Abhängigkeiten, überall ausführbar"
     }
   },
-
   "federation": {
     "public_title": "Importierte Link-Ankündigungen",
     "public_intro": "Lesen Sie Link-Ankündigungen von vertrauenswürdigen Föderationspartnern.",
@@ -716,7 +703,6 @@
     "error_purge": "Importierte Ankündigungen konnten nicht gelöscht werden.",
     "error_announcements_load": "Importierte Ankündigungen konnten nicht geladen werden."
   },
-
   "announcements": {
     "title": "Website-Ankündigungen",
     "description": "Geplante Servicehinweise für öffentliche Seiten verwalten.",
@@ -742,7 +728,6 @@
     "type_success": "Erfolg",
     "dismiss": "Ankündigung schließen"
   },
-
   "pwa": {
     "install": "App installieren",
     "installed": "App installiert",
@@ -761,7 +746,6 @@
     "install_firefox_android": "Firefox auf Android: Öffne das Menü und wähle Installieren.",
     "install_firefox_desktop": "Firefox für Desktop unterstützt die Installation dieser App nicht."
   },
-
   "offline": {
     "title": "Offline",
     "heading": "Sie sind offline",
@@ -771,7 +755,6 @@
     "unavailable_message": "Die Website hat nicht reagiert. Möglicherweise wird sie neu gestartet; diese Seite versucht es automatisch erneut.",
     "reload": "Erneut versuchen"
   },
-
   "errors": {
     "required": "Dieses Feld ist erforderlich",
     "invalid_email": "Ungültige E-Mail-Adresse",
@@ -811,7 +794,6 @@
     "maintenance_attempts": "Fehlgeschlagene Versuche",
     "maintenance_admin_email_missing": "Es ist keine Administrator-E-Mail-Adresse konfiguriert. Daher konnte keine Meldung über ausgeschöpfte Wiederherstellungsversuche gesendet werden."
   },
-
   "plurals": {
     "items": {
       "one": "{count} Element",
@@ -878,7 +860,6 @@
       }
     }
   },
-
   "admin": {
     "org_creation_codes": {
       "title": "Organisations-Erstellungscodes",
@@ -923,6 +904,7 @@
       "url": "Analyse-URL",
       "preview": "Vorschau des erzeugten Tracking-Markups",
       "test_connection": "Verbindung testen",
+      "test_succeeded": "Die Verbindung wurde erfolgreich überprüft.",
       "none": "Keine Analyse",
       "saved": "Analyse-Einstellungen gespeichert.",
       "invalid": "Ungültige Analyse-Einstellungen.",
@@ -1230,7 +1212,7 @@
       "rate_limiting": "Ratenbegrenzung",
       "requests_per_window": "Anfragen pro Zeitfenster",
       "window": "Zeitfenster",
-      "cors": "CORS",
+      "cors": "CORS-Ursprünge",
       "origins": "Ursprünge",
       "methods": "Methoden",
       "csp": "Content-Security-Policy",
@@ -1248,7 +1230,34 @@
       "require_number": "Zahl erforderlich",
       "require_special": "Sonderzeichen erforderlich",
       "require_mfa": "MFA erforderlich",
-      "allowed_mfa_methods": "Erlaubte MFA-Methoden"
+      "allowed_mfa_methods": "Erlaubte MFA-Methoden",
+      "duration_seconds": "Sekunden",
+      "read_requests": "Leseanfragen",
+      "read_window": "Lesezeitraum (Sekunden)",
+      "write_requests": "Schreibanfragen",
+      "write_window": "Schreibzeitraum (Sekunden)",
+      "health_requests": "Statusanfragen",
+      "health_window": "Statuszeitraum (Sekunden)",
+      "strict_requests": "Sensible Aktionen",
+      "strict_window": "Zeitraum sensibler Aktionen (Sekunden)",
+      "auth_failure_requests": "Fehlgeschlagene Anmeldungen",
+      "auth_failure_window": "Anmeldefenster (Sekunden)",
+      "auth_prefix_requests": "Tokenpräfix-Fehler",
+      "auth_global_requests": "Globale Anmeldefehler",
+      "upload_requests": "Datei-Uploads",
+      "upload_window": "Uploadzeitraum (Sekunden)",
+      "global_burst": "Globales Burst-Limit",
+      "csp_enabled": "Content-Security-Policy",
+      "hsts_enabled": "HTTP Strict Transport Security",
+      "hsts_max_age": "HSTS-Höchstalter",
+      "mfa_enrollment_required": "MFA-Einrichtung erforderlich",
+      "mfa_enrollment_instructions": "Richten Sie vor dem Fortfahren eine bestätigte TOTP-App oder einen Passkey ein.",
+      "password_max_age_days": "Passwortablauf in Tagen",
+      "password_history_count": "Anzahl vorheriger Passwörter",
+      "mfa_method_totp": "TOTP-Authentifikator",
+      "mfa_method_passkey": "Passkey",
+      "mfa_last_factor_required": "Der letzte MFA-Faktor kann nicht entfernt werden, solange MFA vorgeschrieben ist.",
+      "mfa_method_not_allowed": "Diese MFA-Methode ist gemäß der aktuellen Sicherheitsrichtlinie nicht zulässig."
     },
     "allowlist": {
       "title": "Positivliste (vertrauenswürdige IPs)",
@@ -1565,6 +1574,16 @@
       "showing_recent_lines": "Es werden bis zu {count} aktuelle Zeilen angezeigt.",
       "truncated_notice": "Die Datei überschreitet das 8-MiB-Anzeigefenster; ältere Inhalte stehen im Download bereit.",
       "download_complete": "Vollständiges Protokoll herunterladen",
+      "export_filtered": "Gefiltertes Protokoll exportieren",
+      "export_format": "Exportformat",
+      "export_since": "Von (UTC RFC 3339)",
+      "export_until": "Bis (UTC RFC 3339)",
+      "export_query": "Suchtext",
+      "export_limit": "Maximale Einträge",
+      "export_help": "Optionale Zeitstempel in UTC im RFC-3339-Format eingeben, zum Beispiel 2026-12-16T14:30:00Z.",
+      "export_text": "Klartext",
+      "export_json": "JSON-Zeilen",
+      "export_cef": "CEF",
       "pages_label": "Protokollseiten",
       "summary_title": "Auditprotokoll-Zusammenfassung",
       "retention_policy": "Aufbewahrungsrichtlinie: {retention}.",
@@ -1598,7 +1617,71 @@
       "unavailable": "Protokolldateien sind nicht verfügbar",
       "read_failed": "Auditprotokoll konnte nicht gelesen werden",
       "invalid_refresh": "Ungültige Einstellung für automatische Aktualisierung",
-      "search_too_long": "Der Suchtext ist zu lang"
+      "search_too_long": "Der Suchtext ist zu lang",
+      "settings_saved": "Protokolleinstellungen gespeichert.",
+      "settings": {
+        "title": "Logformate und Syslog-Einstellungen",
+        "description": "Legen Sie jedes Logformat fest und konfigurieren Sie das optionale Syslog-Ziel. Änderungen gelten sofort.",
+        "compress": "Rotierte Protokolle komprimieren",
+        "formats": "Logformate",
+        "format": "Format",
+        "custom_format": "Benutzerdefiniertes Zugriffsformat",
+        "access_format": "Format des Zugriffsprotokolls",
+        "access_custom_format": "Zugriffsspezifisches benutzerdefiniertes Format",
+        "custom_help": "Ersatzformat für Einträge im Zugriffslog.",
+        "access_custom_help": "Dieses Format hat Vorrang vor dem Ersatzformat für Zugriffe.",
+        "syslog": "Syslog-Ziel",
+        "enabled": "Syslog aktivieren",
+        "forward_debug": "Debug-Einträge weiterleiten",
+        "address": "Syslog-Adresse",
+        "transport": "Transport",
+        "app_name": "Anwendungsname",
+        "facility": "Facility",
+        "tls_verify_peer": "TLS-Peer überprüfen",
+        "tls_ca_file": "Name der TLS-CA-Datei",
+        "tls_client_cert_file": "Name der TLS-Clientzertifikatsdatei",
+        "tls_client_key_file": "Name der TLS-Clients-Schlüsseldatei",
+        "format_test": "Logformat testen",
+        "format_test_help": "Rendert einen festen Beispieldatensatz. Er wird nicht protokolliert und kein Ziel wird kontaktiert.",
+        "test_type": "Zu testendes Format",
+        "test_kind": "Zu testender Protokolltyp",
+        "render_sample": "Beispiel rendern",
+        "sample_line": "Gerenderter Beispiel"
+      },
+      "fail2ban": {
+        "title": "Fail2ban-Regeln",
+        "description": "Generierte Filter- und Jail-Dateien für diesen Server. Kopieren oder laden Sie sie auf Ihren Host herunter; diese Seite installiert oder ändert weder Fail2ban noch die Firewall.",
+        "unavailable": "Für diese Dateien muss das Sicherheitslog das Format fail2ban verwenden.",
+        "filter_file": "Filterdatei",
+        "jail_file": "Jail-Datei",
+        "install_to": "Installieren nach",
+        "install_guidance": "Installationshinweise",
+        "install_instruction": "Kopieren Sie beide Dateien in die angegebenen Verzeichnisse und konfigurieren sowie aktivieren Sie anschließend das Jail mit Ihren Fail2ban-Verwaltungswerkzeugen."
+      }
+    },
+    "database_settings": {
+      "title": "Datenbankeinstellungen",
+      "description": "Verbindungseinstellungen werden beim nächsten Serverstart verwendet. Das Speichern migriert keine Daten und wechselt nicht die laufende Datenbank.",
+      "current_driver": "Aktueller Treiber",
+      "connection_settings": "Verbindungseinstellungen",
+      "driver": "Datenbanktreiber",
+      "url": "Verbindungs-URL",
+      "url_help": "Eine Verbindungs-URL hat Vorrang vor Host, Port, Datenbankname, Benutzername und Passwort.",
+      "url_secret_preserved": "Eine URL mit Zugangsdaten ist konfiguriert. Lassen Sie dieses Feld leer, um sie beizubehalten; ihr Wert wird nie angezeigt.",
+      "clear_url": "Gespeicherte Verbindungs-URL löschen",
+      "token": "libSQL-Token",
+      "token_help": "Leer lassen, um das gespeicherte Token beizubehalten.",
+      "token_saved": "Ein Token ist bereits gespeichert.",
+      "host": "Datenbankhost",
+      "password_help": "Leer lassen, um das gespeicherte Passwort beizubehalten.",
+      "password_saved": "Ein Passwort ist bereits gespeichert.",
+      "ssl_mode": "SSL-Modus",
+      "test_connection": "Verbindung testen",
+      "test_succeeded": "Die Datenbankverbindung wurde erfolgreich überprüft.",
+      "restart_notice": "Einstellungen gespeichert. Starten Sie den Server neu, um die neue Datenbankverbindung zu verwenden.",
+      "save_failed": "Die Datenbankeinstellungen konnten nicht gespeichert werden.",
+      "test_failed": "Die Verbindung konnte nicht überprüft werden. Prüfen Sie die übermittelten Einstellungen.",
+      "validation_failed": "Eine oder mehrere Datenbankeinstellungen sind ungültig."
     },
     "setup": {
       "title": "EINRICHTUNG ERFORDERLICH",
@@ -2449,7 +2532,6 @@
       "reauthentication_failed": "Erneute Authentifizierung fehlgeschlagen."
     }
   },
-
   "notifications": {
     "title": "Benachrichtigungen",
     "activity_title": "Benachrichtigungsaktivität",
@@ -2532,7 +2614,6 @@
     "user_bearer_required": "Ein API-Token eines Benutzers ist erforderlich.",
     "websocket_origin_mismatch": "Der WebSocket-Ursprung stimmt nicht mit dieser Website überein."
   },
-
   "email": {
     "subjects": {
       "welcome": "Willkommen bei {app_name}",
@@ -2603,7 +2684,6 @@
       "pdpa_notice": "PDPA-Hinweis"
     }
   },
-
   "user_security": {
     "all_fields_required": "Alle Felder sind erforderlich",
     "password_change_required": "Sie müssen Ihr Passwort ändern, bevor Sie fortfahren können.",
@@ -2648,14 +2728,12 @@
     "internal_error": "Interner Serverfehler",
     "passkey_operation_failed": "Die Passkey-Aktion konnte nicht abgeschlossen werden."
   },
-
   "qr": {
     "short_code_required": "Kurzcode erforderlich",
     "url_not_found": "URL nicht gefunden",
     "public_url_unavailable": "Öffentliche URL nicht verfügbar",
     "generation_failed": "QR-Code konnte nicht erstellt werden"
   },
-
   "admin_cluster": {
     "title": "Clusterknoten",
     "detail_title": "Knotendetails",
@@ -2689,7 +2767,6 @@
     "settings_save_failed": "Knotenidentitätseinstellungen konnten nicht gespeichert werden.",
     "settings_invalid": "Ungültige Knotenidentitätseinstellungen."
   },
-
   "admin_config": {
     "trusted_proxies_label": "Vertrauenswürdige Proxys",
     "security_read": "Lesen",
@@ -2711,7 +2788,7 @@
     "cluster_remove_confirm_question": "Möchten Sie %s wirklich aus dem Cluster entfernen?",
     "cluster_remove_security_warning": "Falls dieser Knoten kompromittiert sein könnte, gelten seine Geheimnisse als offengelegt. Durch das Entfernen werden sie nicht widerrufen.",
     "cluster_remove_rotate_steps": "Führen Sie nach dem Entfernen auf einem aktiven Knoten diese Schritte aus:",
-    "cluster_remove_rotate_installation": "Rotieren Sie installation_secret und server.security.encryption_key mit --maintenance secret rotate {name}.",
+    "cluster_remove_rotate_installation": "Rotieren Sie installation_secret und security.encryption_key mit --maintenance secret rotate {name}.",
     "cluster_remove_rotate_password": "Ändern Sie das Server-Admin-Passwort; dadurch rotiert csrf_token_secret. cookie_signing_key folgt seinem 90-Tage-Rotationsplan.",
     "cluster_remove_rotate_pgp": "Rotieren Sie das PGP-Schlüsselpaar des Projekts.",
     "cluster_remove_confirm_button": "Ja, entfernen",
@@ -3034,6 +3111,16 @@
       "metrics_prometheus_token": "Prometheus-Token",
       "metrics_grafana_token": "Grafana-Token",
       "metrics_loki_token": "Loki-Token",
+      "metrics_loki_title": "Remote Loki-Übertragung",
+      "metrics_loki_enabled": "Loki-Weiterleitung aktivieren",
+      "metrics_loki_url": "Loki-Push-URL",
+      "metrics_loki_tenant": "Mandanten-ID",
+      "metrics_loki_environment": "Umgebungslabel",
+      "metrics_loki_debug": "Debug-Protokolle weiterleiten",
+      "metrics_loki_help": "Verwenden Sie eine vollständige Push-URL mit /loki/api/v1/push am Ende. HTTP ist nur für Loopback- oder private Netzwerkziele zulässig. Verwenden Sie entweder ein Bearer-Token oder ein vollständiges Basic-Authentifizierungspaar.",
+      "metrics_loki_push_token": "Bearer-Token für Push",
+      "metrics_loki_username": "Basic-Benutzername",
+      "metrics_loki_password": "Basic-Passwort",
       "metrics_allow_unauthenticated": "Nicht authentifizierten Zugriff in einem geschützten internen Netzwerk erlauben",
       "metrics_unauthenticated_warning": "Nicht authentifizierter Zugriff ist standardmäßig deaktiviert. Auf öffentlich erreichbaren Servern niemals aktivieren.",
       "metrics_save": "Metrikeinstellungen speichern",
@@ -3080,7 +3167,8 @@
       "web_robots_intro": "Legen Sie fest, auf welche URL-Pfade Crawler zugreifen dürfen und welche sie meiden sollen.",
       "web_security_intro": "Legen Sie den für Sicherheitsforscher veröffentlichten Sicherheitskontakt und das Ablaufdatum fest.",
       "web_well_known_intro": "Prüfen Sie öffentliche Well-Known-Ressourcen und ihre aktuellen Antworten.",
-      "web_save": "Änderungen speichern"
+      "web_save": "Änderungen speichern",
+      "proxy_ip_header": "Client-IP-Header"
     },
     "cluster_nodes_load_failed": "Clusterknoten konnten nicht aufgelistet werden.",
     "cluster_node_not_found": "Clusterknoten nicht gefunden.",
@@ -3105,7 +3193,6 @@
     "rate_limit_global_burst": "Globales Burst-Limit",
     "cancel": "Abbrechen"
   },
-
   "debug": {
     "gallery": {
       "title": "Komponentengalerie",
@@ -3226,7 +3313,6 @@
       }
     }
   },
-
   "admin_auth_providers": {
     "title": "%s-Anbieter",
     "provider_created": "Anbieter erstellt.",
@@ -3308,7 +3394,6 @@
     "invalid_action": "Unbekannte Aktion.",
     "confirm_provider_name": "Anbieternamen bestätigen"
   },
-
   "admin_org_audit": {
     "title": "Organisations-Auditprotokoll",
     "page_title": "Organisations-Audit",
@@ -3340,7 +3425,6 @@
     "permission_required": "Die Berechtigung für Organisations-Audits ist erforderlich.",
     "owner_required": "Nur der Organisationsinhaber kann die Audit-Aufbewahrung ändern."
   },
-
   "swagger": {
     "title": "API-Dokumentation — {app_name}",
     "description": "Interaktiver REST-API-Explorer",
@@ -3404,7 +3488,6 @@
     "parameter_description": "Anfrageparameter: {name}.",
     "schema_field_description": "Schema für {field}."
   },
-
   "graphql": {
     "title": "GraphQL-Explorer — {app_name}",
     "description": "Interaktiver GraphQL-Explorer",
@@ -3444,7 +3527,6 @@
     "noscript": "Der interaktive Explorer benötigt JavaScript. Verwenden Sie direkt den GraphQL-Endpunkt oder geben Sie unten eine Abfrage ein.",
     "load_error": "Der GraphiQL-Explorer konnte nicht geladen werden."
   },
-
   "users": {
     "email_settings": {
       "title": "E-Mail-Einstellungen",
@@ -3684,7 +3766,6 @@
       "load_failed": "Organisationstokens konnten nicht geladen werden."
     }
   },
-
   "cli": {
     "description": "{project_name} {projectversion} - {project_description}",
     "usage": "Verwendung:",
@@ -3801,6 +3882,8 @@
       "channel_mismatch": "Der Kanal der installierten CLI {current} stimmt nicht mit dem Serverkanal {server} überein.",
       "invalid_minimum_version": "cli_min_version {version} ist für den Serverkanal ungültig.",
       "minimum_channel_mismatch": "Der cli_min_version-Kanal {minimum} stimmt nicht mit dem Serverkanal {server} überein.",
+      "minimum_format_mismatch": "cli_min_version {minimum} verwendet ein anderes Beta-Format als die Serverversion {server}.",
+      "channel_warning": "Diese CLI verwendet einen anderen Kanal als der Server; die Mindestversion kann nicht geprüft werden.",
       "request_prepare_failed": "Die Update-Anfrage konnte nicht vorbereitet werden.",
       "request_failed": "Der Update-Server ist nicht erreichbar.",
       "download_request_failed": "Das CLI-Update konnte nicht heruntergeladen werden.",
@@ -3813,7 +3896,6 @@
       "invalid_flags": "Die CLI-Update-Optionen sind ungültig."
     }
   },
-
   "agent": {
     "description": "{project_name}-agent {projectversion} - Agent für {project_name}",
     "usage": "Verwendung:",
@@ -3855,27 +3937,23 @@
     "report_failed": "Bericht konnte nicht gesendet werden: {error}, neuer Versuch in {delay}",
     "offline_buffering": "Server nicht verfügbar, Pufferung ({count}/{max})"
   },
-
   "version": {
     "name_version": "{project_name} {projectversion}",
     "built": "Erstellt: {build_date}",
     "go": "Go: {go_version}",
     "os_arch": "Betriebssystem/Architektur: {goos}/{goarch}"
   },
-
   "confirm": {
     "delete_title": "Löschen bestätigen",
     "delete_message": "Möchten Sie dieses Element wirklich löschen?",
     "action_irreversible": "Diese Aktion kann nicht rückgängig gemacht werden."
   },
-
   "form": {
     "required_field": "(erforderlich)",
     "optional_field": "(optional)",
     "hint_email": "Wir werden Ihre E-Mail-Adresse niemals weitergeben.",
     "errors_count": "Das Formular enthält {count} Fehler"
   },
-
   "a11y": {
     "skip_to_content": "Zum Hauptinhalt springen",
     "skip_to_navigation": "Zur Navigation springen",
@@ -3883,7 +3961,6 @@
     "item_saved": "Element erfolgreich gespeichert",
     "search_results": "{count} Suchergebnisse gefunden"
   },
-
   "security": {
     "title": "Sicherheitsmeldung",
     "intro": "Melden Sie Schwachstellen privat über die folgenden Kanäle.",
@@ -3926,7 +4003,6 @@
       "wont_fix": "Wird nicht behoben"
     }
   },
-
   "org_audit": {
     "title": "Organisations-Auditprotokoll",
     "from": "Von",
@@ -3953,7 +4029,6 @@
     "page": "Seite {page} von {pages}",
     "pdf": "PDF"
   },
-
   "pages": {
     "dashboard": "Dashboard",
     "logged_in_as": "Angemeldet als {username}",
@@ -3999,6 +4074,8 @@
     "remove": "Entfernen",
     "remove_member_confirm": "Dieses Mitglied entfernen?",
     "update_role": "Rolle ändern",
+    "member_removed": "Mitglied entfernt.",
+    "role_updated": "Mitgliedsrolle aktualisiert.",
     "no_members": "Noch keine Mitglieder.",
     "invite_member": "Mitglied einladen",
     "add_existing_member": "Bestehendes Mitglied hinzufügen",
@@ -4316,7 +4393,6 @@
     "recovery_confirmation_failed": "Wiederherstellungsschlüssel konnten nicht bestätigt werden.",
     "passkey_sign_in_failed": "Anmeldung mit Passkey fehlgeschlagen."
   },
-
   "billing": {
     "notice": {
       "general": "Ein Abrechnungsvorgang ist eingetreten.",
@@ -4579,7 +4655,6 @@
       "webhook_rejected": "Webhook wurde abgelehnt."
     }
   },
-
   "setup": {
     "api": {
       "status_unavailable": "Einrichtungsstatus konnte nicht gelesen werden.",
@@ -4616,7 +4691,6 @@
       "session_required": "Eine Einrichtungssitzung ist erforderlich."
     }
   },
-
   "update": {
     "available": "Ein Update ist verfügbar.",
     "now": "Jetzt aktualisieren",

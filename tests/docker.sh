@@ -94,7 +94,7 @@ git -C "$PROJECT_DIR" ls-files -co --exclude-standard -z >"$TEST_DIR/source-file
 tar -C "$PROJECT_DIR" --ignore-failed-read --warning=no-failed-read -cf - --null -T "$TEST_DIR/source-files.list" | tar -C "$SOURCE_DIR" -xf -
 CONTAINER="${PROJECT_NAME}-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 FAILURES=0
-trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; rm -rf -- "$TEST_DIR"' EXIT INT TERM
+trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; if [ -d "$TEST_DIR" ]; then rm -r -- "$TEST_DIR" || exit 1; fi' EXIT INT TERM
 __fail() {
   echo "ERROR: $*" >&2
   FAILURES=$((FAILURES + 1))
@@ -181,18 +181,14 @@ if [ ! -x "$BIN_PATH/$AGENT_BIN" ] && [ -x "$BIN_PATH/$AGENT_BIN-linux-$GO_ARCH"
 
 mkdir -p "$TEST_DIR/config/server.d" "$TEST_DIR/data" "$TEST_DIR/cache" "$TEST_DIR/backup" "$TEST_DIR/log"
 cat >"$TEST_DIR/config/server.d/security.yml" <<'YAML'
-server:
-  rate_limit:
-    read: {requests: 100000, window: 60}
-    write: {requests: 100000, window: 60}
-    health: {requests: 100000, window: 60}
-    strict: {requests: 100000, window: 60}
-    auth_failures: {requests: 100000, window: 60, prefix_requests: 100000, global_requests: 100000}
-    global_burst: 200000
-    auth:
-      login: {requests: 100000, window: 60}
-      password_reset: {requests: 100000, window: 60}
-      registration: {requests: 100000, window: 60}
+limit:
+  read: {requests: 100000, window: 60}
+  write: {requests: 100000, window: 60}
+  health: {requests: 100000, window: 60}
+  strict: {requests: 100000, window: 900}
+  file_upload: {requests: 100000, window: 3600}
+  auth_failures: {requests: 100000, window: 60, prefix_requests: 100000, global_requests: 100000}
+  global_burst: 200000
 YAML
 echo 'Starting isolated Alpine test container...'
 docker run -d --name "$CONTAINER" \
@@ -289,7 +285,12 @@ if [ "$ready" -eq 1 ]; then
   token_ready="$(
     __in_container sh -c '
       umask 077
-      token=$(script -qefc "/app/'"$PROJECT_NAME"' --config /testdata/config --data /testdata/data --cache /testdata/cache --backup /testdata/backup --log /testdata/log --pid /testdata/server.pid --maintenance setup-token" /dev/null | sed -n "s/^Setup token (shown once): //p" | tr -d "\\r")
+      token=$(script -qefc \
+        "/app/'"$PROJECT_NAME"' --config /testdata/config \
+        --data /testdata/data --cache /testdata/cache \
+        --backup /testdata/backup --log /testdata/log \
+        --pid /testdata/server.pid --maintenance setup-token" \
+        /dev/null | sed -n "s/^Setup token (shown once): //p" | tr -d "\\r")
       case "$token" in *[!0-9a-f]*|"") exit 1 ;; esac
       [ "${#token}" -eq 32 ] || exit 1
       printf "header = \"Authorization: Bearer %s\"\n" "$token" > /testdata/setup.curl
@@ -340,6 +341,18 @@ JSON
       # shellcheck disable=SC2016
       code="$(__status "$API_BASE/server/$ADMIN_PATH/users" -H "Authorization: Bearer $(__in_container cat /testdata/admin-token)" || true)"
       if [ "$code" = 200 ]; then __pass 'admin API accepts valid admin token'; else __fail "admin API token HTTP ${code:-unavailable}"; fi
+      if __in_container curl -q -LSsf --max-time 10 \
+        -H "Authorization: Bearer $(__in_container cat /testdata/admin-token)" \
+        "$API_BASE/server/$ADMIN_PATH/security/ratelimit" |
+        __container_jq -e '
+          .data.limit.auth_failures.requests == 100000 and
+          .data.limit.auth_failures.global_requests == 100000 and
+          .data.limit.global_burst == 200000
+        ' >/dev/null; then
+        __pass 'configured rate limits are active in the running server'
+      else
+        __fail 'configured rate limits are active in the running server'
+      fi
       code="$(__status "$API_BASE/server/$ADMIN_PATH/users" || true)"
       if [ "$code" = 401 ]; then __pass 'admin API rejects missing token'; else __fail "admin API missing-token HTTP ${code:-unavailable}"; fi
       code="$(__status "$API_BASE/server/$ADMIN_PATH/users" -H 'Authorization: Bearer invalid' || true)"
@@ -396,7 +409,11 @@ JSON
           -o /testdata/user-tokens.html -w '%{http_code}' \
           "$BASE_URL/users/tokens" || true)"
         if [ "$token_page_code" != 200 ]; then __fail "user API token page HTTP ${token_page_code:-unavailable}"; fi
-        user_csrf="$(__in_container sed -nE 's/.*name="csrf-token" content="([^"]+)".*/\1/p' /testdata/user-tokens.html 2>/dev/null | awk 'NR == 1 { first = $0 } END { print first }')"
+        user_csrf="$(
+          __in_container sed -nE 's/.*name="csrf-token" content="([^"]+)".*/\1/p' \
+            /testdata/user-tokens.html 2>/dev/null |
+            awk 'NR == 1 { first = $0 } END { print first }'
+        )"
         if [ -n "$user_csrf" ]; then
           code="$(__in_container curl -q -LSs --max-time 10 -X POST \
             -b /testdata/user.cookies -c /testdata/user.cookies \

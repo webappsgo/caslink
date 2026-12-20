@@ -65,6 +65,7 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 		userRoutes = append(userRoutes, route)
 		pages = append(pages, conformancePage{name: "user", path: route, client: user.client})
 	}
+	adminDomainDetail := "/server/" + adminPath() + "/domains/" + conformanceCreateUserDomain(t, user.client)
 	orgSlug := conformanceCreateOrg(t, user.client)
 	for _, suffix := range []string{"", "/settings", "/tokens", "/members", "/members/invite", "/security/audit", "/domains", "/domains/add"} {
 		route := "/orgs/" + orgSlug + suffix
@@ -73,19 +74,20 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 	}
 
 	adminClient := conformanceAdminClient(t)
+	adminUsername := testAdminUsername(t)
 	adminModerationUserDetail := conformanceAdminModerationUserDetailRoute(t, adminClient, user.username)
 	adminRoutes := []string{
-		"", "e2e-admin/profile", "e2e-admin/profile/security", "e2e-admin/preferences", "e2e-admin/notifications", "e2e-admin/notifications/preferences",
+		"", adminUsername + "/profile", adminUsername + "/profile/security", adminUsername + "/preferences", adminUsername + "/notifications", adminUsername + "/notifications/preferences",
 		"settings", "url", "notifications", "branding", "privacy", "tracking", "network", "security", "security/settings", "security/policy", "security/allowlist",
 		"announcements", "footer", "federation", "admins", "pages", "pages/contact",
 		"pages/about", "pages/privacy", "pages/terms", "pages/help", "ssl", "scheduler",
-		"email", "email/templates", "logs", "logs/audit", "logs/security", "backup", "maintenance", "updates", "info", "metrics", "security/auth",
+		"email", "email/templates", "logs", "logs/audit", "logs/security", "database", "backup", "maintenance", "updates", "info", "metrics", "security/auth",
 		"security/auth/oidc", "security/auth/oidc/new", "security/auth/ldap", "security/auth/ldap/new", "security/auth/saml", "security/auth/saml/new", "security/tokens", "security/ratelimit",
 		"security/firewall", "security/blocked-ips", "security/allowlist", "security/locked-accounts", "security/keypair",
 		"security/reports", "security/thanks", "compliance", "compliance/breaches", "web", "web/security",
 		"web/robots", "web/well-known", "network/tor", "network/i2p", "network/geoip", "network/blocklists", "domains", "users",
 		"users/invites", "moderation/users", "moderation/orgs", "moderation/orgs/new", "nodes", "nodes/add", "nodes/settings",
-		"billing", "billing/plans", "billing/providers", "billing/invoices", "billing/tax-rates", "billing/webhooks",
+		"users/roles", "billing", "billing/plans", "billing/providers", "billing/invoices", "billing/tax-rates", "billing/webhooks",
 		"billing/accounts", "billing/credit-notes", "billing/reports", "billing/payment-attempts/unknown", "billing/audit",
 	}
 	var adminPagePaths []string
@@ -97,9 +99,10 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 		adminPagePaths = append(adminPagePaths, path)
 		pages = append(pages, conformancePage{name: "admin", path: path, client: adminClient})
 	}
-	adminPagePaths = append(adminPagePaths, adminModerationUserDetail, "/server/"+adminPath()+"/orgs/"+orgSlug+"/security/audit")
+	adminPagePaths = append(adminPagePaths, adminModerationUserDetail, adminDomainDetail, "/server/"+adminPath()+"/orgs/"+orgSlug+"/security/audit")
 	pages = append(pages,
 		conformancePage{name: "admin-moderation-user-detail", path: adminModerationUserDetail, client: adminClient},
+		conformancePage{name: "admin-domain-detail", path: adminDomainDetail, client: adminClient},
 		conformancePage{name: "admin-organization-audit", path: "/server/" + adminPath() + "/orgs/" + orgSlug + "/security/audit", client: adminClient},
 	)
 	for _, route := range []struct {
@@ -209,8 +212,29 @@ func conformanceAdminModerationUserDetailRoute(t *testing.T, client *http.Client
 	return detail
 }
 
+func conformanceCreateUserDomain(t *testing.T, client *http.Client) string {
+	t.Helper()
+	page := conformanceFetchPage(t, client, "/users/domains/add")
+	domain := fmt.Sprintf("pagecheck-%d.example.com", time.Now().UnixNano())
+	formClient := *client
+	formClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := postSameOriginForm(t, &formClient, "/users/domains/add", url.Values{
+		"csrf_token": {conformanceFormToken(t, page)},
+		"domain":     {domain},
+	})
+	if err != nil {
+		t.Fatalf("create domain for admin page conformance: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusSeeOther || response.Header.Get("Location") != "/users/domains/"+domain {
+		t.Fatalf("domain setup status=%d location=%q, want redirect to owned domain", response.StatusCode, response.Header.Get("Location"))
+	}
+	return domain
+}
+
 func conformanceAdminClient(t *testing.T) *http.Client {
 	t.Helper()
+	adminUsername := testAdminUsername(t)
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +244,7 @@ func conformanceAdminClient(t *testing.T) *http.Client {
 	page := conformanceFetchPage(t, client, loginPath)
 	token := conformanceFormToken(t, page)
 	response, err := postSameOriginForm(t, client, loginPath, url.Values{
-		"csrf_token": {token}, "identifier": {"e2e-admin"}, "password": {"E2E-Only-Admin-2026!"},
+		"csrf_token": {token}, "identifier": {adminUsername}, "password": {testAdminPassword},
 	})
 	if err != nil {
 		t.Fatalf("admin conformance login: %v", err)

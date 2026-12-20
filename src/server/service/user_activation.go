@@ -132,7 +132,7 @@ func (s *AuthService) ActivateUser(ctx context.Context, token, password string) 
 		}
 		result, err := tx.ExecContext(ctx,
 			`UPDATE users SET password_hash = ?, password_changed_at = ?, email_verified = 1
-			 WHERE id = ? AND password_hash = ''`, passwordHash, now, userID)
+			 WHERE id = ? AND password_hash = ''`, passwordHash, nowUnix, userID)
 		if err != nil {
 			return fmt.Errorf("set activated user password: %w", err)
 		}

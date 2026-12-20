@@ -3,7 +3,9 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - '[vV][0-9]*.[0-9]*.[0-9]*'
+      - '!*-beta'
   workflow_dispatch:
 
 concurrency:
@@ -24,8 +26,6 @@ jobs:
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
-      volumes:
-        - /home/runner/.local/tmp/webappsgo/caslink:/root/.local/tmp/webappsgo/caslink
     env:
       TMPDIR: /root/.local/tmp
       GOMODCACHE: /root/.local/tmp/webappsgo/caslink/go/mod
@@ -63,7 +63,8 @@ jobs:
         env:
           SECRET_OFFICIAL_SITE: ${{ secrets.OFFICIAL_SITE }}
         run: |
-          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          VERSION="$(printf '%s' "$GITHUB_REF_NAME" | sed -E 's/^[vV]//')"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "COMMIT_ID=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_ENV"
           BUILD_EPOCH=$(date -u +%s)
           echo "BUILD_EPOCH=$BUILD_EPOCH" >> "$GITHUB_ENV"
@@ -158,10 +159,14 @@ jobs:
         run: |
           ref="${{ github.ref }}"
           if [[ "$ref" != refs/tags/* ]]; then
-            echo "::error::release.yml triggered on non-tag ref '$ref'. Releases require a tag push (refs/tags/v...)."
+            echo "::error::release.yml requires an existing stable MAJOR.MINOR.PATCH tag with an optional leading v or V."
             exit 1
           fi
           tag="${ref#refs/tags/}"
+          if ! [[ "$tag" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$tag' is not a stable release tag (MAJOR.MINOR.PATCH, optional leading v or V; beta tags belong to beta.yml)."
+            exit 1
+          fi
           if printf '%s' "$tag" | grep -qP '[[:space:][:cntrl:]]'; then
             echo "::error::Tag '$tag' contains whitespace or control characters and is not a valid GitHub tag name."
             exit 1
@@ -181,9 +186,9 @@ jobs:
       - name: Set version
         run: |
           TAG="${GITHUB_REF_NAME}"
-          # VERSION for version.txt (strip v if present)
-          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
-          if ! [[ "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          VERSION="$(printf '%s' "$TAG" | sed -E 's/^[vV]//')"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Release tag '$TAG' is not stable SemVer."
             exit 1
           fi
@@ -218,7 +223,7 @@ jobs:
         run: |
           # GitHub generates the change set; this adds the breaking-changes section in front of it.
           git fetch --quiet --tags --unshallow 2>/dev/null || git fetch --quiet --tags
-          PREV="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${{ env.RELEASE_TAG }}^" 2>/dev/null || true)"
+          PREV="$(git tag --list --merged "${{ env.RELEASE_TAG }}^" --sort=-version:refname | grep -E '^[vV]?[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p' || true)"
           RANGE="${PREV:+$PREV..}${{ env.RELEASE_TAG }}"
           BREAKING="$(git log --no-merges --format='- %s (%h)' --grep='BREAKING CHANGE' "$RANGE")"
           { echo "## Breaking changes"; echo "${BREAKING:-None.}"; echo; } > release-notes.md

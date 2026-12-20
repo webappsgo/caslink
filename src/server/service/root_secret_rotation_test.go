@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
@@ -105,7 +106,7 @@ func TestEncryptionKeyRotationReencryptsPersistedDataAndRefreshesRuntime(t *test
 		t.Fatal(err)
 	}
 	configDir := t.TempDir()
-	secrets := "server:\n  security:\n    encryption_key: " + base64.StdEncoding.EncodeToString(oldKey) + "\n    encryption_key_version: 1\n  contact:\n    general:\n      webhooks:\n        test:\n          secret: " + secretValue + "\n"
+	secrets := "security:\n  encryption_key: " + base64.StdEncoding.EncodeToString(oldKey) + "\n  encryption_key_version: 1\ncontact:\n  general:\n    webhooks:\n      test:\n        secret: " + secretValue + "\n"
 	if err := os.WriteFile(filepath.Join(configDir, "secrets.yml"), []byte(secrets), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,14 @@ func TestEncryptionKeyRotationReencryptsPersistedDataAndRefreshesRuntime(t *test
 		t.Fatal(err)
 	}
 	totpPlaintext := "JBSWY3DPEHPK3PXP"
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('admin',7,?,1,'[]',1,0)`, totpPlaintext); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('admin',7,?,'active',1)`, totpPlaintext); err != nil {
+		t.Fatal(err)
+	}
+	encryptedTOTP, err := appcrypto.EncryptGCM(oldKey, []byte("JBSWY3DPEHPK3PXP-USER"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',7,?,'active',1)`, "enc:v1:"+encryptedTOTP); err != nil {
 		t.Fatal(err)
 	}
 	billingCiphertext, err := appcrypto.EncryptGCM(oldKey, []byte("provider-reference"))
@@ -121,6 +129,13 @@ func TestEncryptionKeyRotationReencryptsPersistedDataAndRefreshesRuntime(t *test
 		t.Fatal(err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO billing_providers(id,category,credentials_ciphertext,created_at,updated_at) VALUES('test','payment',?,1,1)`, billingCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	cleanupReference, err := encryptPrivacyCleanupReference(oldKey, privacyCleanupReference{ProviderID: "stripe", Reference: "cus_privacy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO privacy_cleanup_outbox(id,request_id,subject_ref,target_kind,target,action,reference_enc,attempts,next_attempt_at,last_error_code,created_at,updated_at) VALUES('provider-cleanup','request','subject','provider','provider.billing_customer','provider',?,0,1,NULL,1,1)`, cleanupReference); err != nil {
 		t.Fatal(err)
 	}
 	svc, err := NewRootSecretRotationService(st, configDir, oldKey, nil)
@@ -147,13 +162,19 @@ func TestEncryptionKeyRotationReencryptsPersistedDataAndRefreshesRuntime(t *test
 	if err := st.UsersDB.QueryRowContext(ctx, `SELECT secret FROM totp_secrets WHERE user_type='admin' AND user_id=7`).Scan(&rekeyedSecret); err != nil {
 		t.Fatal(err)
 	}
-	decryptedTOTP, err := appcrypto.DecryptGCM(newKey, rekeyedSecret)
+	if !strings.HasPrefix(rekeyedSecret, "enc:v1:") {
+		t.Fatalf("TOTP secret omitted the enc:v1 envelope: %q", rekeyedSecret)
+	}
+	decryptedTOTP, err := appcrypto.DecryptGCM(newKey, strings.TrimPrefix(rekeyedSecret, "enc:v1:"))
 	if err != nil || string(decryptedTOTP) != totpPlaintext {
 		t.Fatalf("legacy TOTP was not encrypted with the active key: plaintext=%q error=%v", decryptedTOTP, err)
 	}
-	var totpVersion int
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT key_version FROM totp_secrets WHERE user_type='admin' AND user_id=7`).Scan(&totpVersion); err != nil || totpVersion != 2 {
-		t.Fatalf("TOTP key version=%d error=%v, want 2", totpVersion, err)
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT secret FROM totp_secrets WHERE user_type='user' AND user_id=7`).Scan(&rekeyedSecret); err != nil {
+		t.Fatal(err)
+	}
+	decryptedTOTP, err = appcrypto.DecryptGCM(newKey, strings.TrimPrefix(rekeyedSecret, "enc:v1:"))
+	if err != nil || !strings.HasPrefix(rekeyedSecret, "enc:v1:") || string(decryptedTOTP) != "JBSWY3DPEHPK3PXP-USER" {
+		t.Fatalf("encrypted TOTP was not re-encrypted with the active key: plaintext=%q error=%v", decryptedTOTP, err)
 	}
 	var updatedBilling string
 	if err := st.UsersDB.QueryRowContext(ctx, `SELECT credentials_ciphertext FROM billing_providers WHERE id='test'`).Scan(&updatedBilling); err != nil {
@@ -163,11 +184,19 @@ func TestEncryptionKeyRotationReencryptsPersistedDataAndRefreshesRuntime(t *test
 	if err != nil || string(decryptedBilling) != "provider-reference" {
 		t.Fatalf("billing ciphertext was not re-encrypted: plaintext=%q error=%v", decryptedBilling, err)
 	}
-	versionValue, found, err := config.GetSecretValue(configDir, "server.security.encryption_key_version")
+	var rotatedCleanupReference string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT reference_enc FROM privacy_cleanup_outbox WHERE id='provider-cleanup'`).Scan(&rotatedCleanupReference); err != nil {
+		t.Fatal(err)
+	}
+	decryptedCleanupReference, err := decryptPrivacyCleanupReference(newKey, rotatedCleanupReference)
+	if err != nil || decryptedCleanupReference.Reference != "cus_privacy" || decryptedCleanupReference.ProviderID != "stripe" {
+		t.Fatalf("pending provider cleanup reference was not re-encrypted: reference=%+v error=%v", decryptedCleanupReference, err)
+	}
+	versionValue, found, err := config.GetSecretValue(configDir, "security.encryption_key_version")
 	if err != nil || !found || versionValue != "2" {
 		t.Fatalf("active key version=%q found=%t error=%v, want 2", versionValue, found, err)
 	}
-	loadedSecret, secretFound, err := config.GetSecretValue(configDir, "server.contact.general.webhooks.test.secret")
+	loadedSecret, secretFound, err := config.GetSecretValue(configDir, "contact.general.webhooks.test.secret")
 	if err != nil || !secretFound {
 		t.Fatal(err)
 	}

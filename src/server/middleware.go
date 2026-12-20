@@ -9,11 +9,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"io"
 	stdLog "log"
 	"net"
@@ -251,9 +254,21 @@ const defaultPermissionsPolicy = "" +
 // In dev mode CSP is sent as Content-Security-Policy-Report-Only so that
 // violations are logged without blocking the app.
 func SecurityHeadersMiddleware(tlsEnabled, devMode bool, apiBasePath string, trackingConfigs ...config.TrackingConfig) func(http.Handler) http.Handler {
-	csp := defaultCSP + "; report-uri " + apiBasePath + cspReportPath
+	defaultConfig := config.DefaultConfig()
+	tracking := config.TrackingConfig{}
 	if len(trackingConfigs) > 0 {
-		script, connect, image := servertracking.Sources(trackingConfigs[0])
+		tracking = trackingConfigs[0]
+	}
+	return SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode, apiBasePath, tracking, defaultConfig.Web)
+}
+
+func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath string, tracking config.TrackingConfig, web config.WebConfig) func(http.Handler) http.Handler {
+	csp := defaultCSP
+	if web.CSP.ReportsEnabled {
+		csp += "; report-uri " + apiBasePath + cspReportPath
+	}
+	if tracking != (config.TrackingConfig{}) {
+		script, connect, image := servertracking.Sources(tracking)
 		csp = extendCSP(csp, map[string][]string{"script-src": script, "connect-src": connect, "img-src": image})
 	}
 	clearnetCSP := csp
@@ -261,7 +276,7 @@ func SecurityHeadersMiddleware(tlsEnabled, devMode bool, apiBasePath string, tra
 		clearnetCSP += "; upgrade-insecure-requests"
 	}
 	cspHeader := "Content-Security-Policy"
-	if devMode {
+	if devMode || web.CSP.Mode == "report-only" {
 		cspHeader = "Content-Security-Policy-Report-Only"
 	}
 
@@ -283,10 +298,22 @@ func SecurityHeadersMiddleware(tlsEnabled, devMode bool, apiBasePath string, tra
 			// Cross-origin isolation headers — PART 11 defaults
 			h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
 			h.Set("Cross-Origin-Resource-Policy", "cross-origin")
-			h.Set(cspHeader, responseCSP)
+			if web.CSP.Enabled {
+				h.Set(cspHeader, responseCSP)
+			} else {
+				h.Del("Content-Security-Policy")
+				h.Del("Content-Security-Policy-Report-Only")
+			}
 			h.Set("Permissions-Policy", defaultPermissionsPolicy)
-			if tlsEnabled && !overlay {
-				h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+			if tlsEnabled && !overlay && web.HSTS.Enabled && web.HSTS.MaxAgeSeconds > 0 {
+				value := "max-age=" + strconv.Itoa(web.HSTS.MaxAgeSeconds)
+				if web.HSTS.IncludeSubdomains {
+					value += "; includeSubDomains"
+				}
+				if web.HSTS.Preload && web.HSTS.MaxAgeSeconds >= 31536000 && web.HSTS.IncludeSubdomains {
+					value += "; preload"
+				}
+				h.Set("Strict-Transport-Security", value)
 			} else {
 				h.Del("Strict-Transport-Security")
 			}
@@ -377,7 +404,7 @@ type RateLimiter struct {
 
 // NewRateLimiter creates an always-on rate limiter with the documented defaults.
 func NewRateLimiter() *RateLimiter {
-	return &RateLimiter{buckets: make(map[string]*rateBucket), lru: list.New(), maxBuckets: 100_000, policy: config.DefaultConfig().Server.RateLimit}
+	return &RateLimiter{buckets: make(map[string]*rateBucket), lru: list.New(), maxBuckets: 100_000, policy: config.DefaultConfig().RateLimit}
 }
 
 // StartPersistence reloads the last durable snapshot and flushes hot counters
@@ -786,7 +813,7 @@ func RateLimitMiddleware(rl *RateLimiter) func(http.Handler) http.Handler {
 				{"global_burst", "global_burst:" + identity, policy.GlobalBurst, time.Minute},
 				{className, className + ":" + identity, class.Requests, time.Duration(class.Window) * time.Second},
 			}
-			if authName, authClass, ok := authRateLimitClass(r, policy); ok {
+			if authName, authClass, ok := authRateLimitClass(r); ok {
 				for _, key := range authRateLimitKeys(r, authName, ip) {
 					checks = append(checks, struct {
 						name, key string
@@ -850,7 +877,7 @@ func (rl *RateLimiter) getPolicyAndAuth() (config.RateLimitConfig, *service.Toke
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	if rl.policy.GlobalBurst <= 0 {
-		rl.policy = config.DefaultConfig().Server.RateLimit
+		rl.policy = config.DefaultConfig().RateLimit
 	}
 	return rl.policy, rl.tokens, append([]byte(nil), rl.operatorHash...), rl.setupTokenValidator
 }
@@ -1008,17 +1035,20 @@ func authRequestIdentifier(r *http.Request) string {
 	return ""
 }
 
-func authRateLimitClass(r *http.Request, policy config.RateLimitConfig) (string, config.RateLimitClass, bool) {
+func authRateLimitClass(r *http.Request) (string, config.RateLimitClass, bool) {
+	if r.Method != http.MethodPost {
+		return "", config.RateLimitClass{}, false
+	}
 	path := strings.ToLower(r.URL.Path)
 	switch {
 	case strings.HasSuffix(path, "/auth/login"):
-		return "auth_login", policy.Auth.Login, true
+		return "auth_login", config.RateLimitClass{Requests: 5, Window: 900}, true
 	case strings.HasSuffix(path, "/nodes/join"):
-		return "auth_login", policy.Auth.Login, true
+		return "auth_login", config.RateLimitClass{Requests: 5, Window: 900}, true
 	case strings.HasSuffix(path, "/auth/password/forgot") || strings.HasSuffix(path, "/auth/password/reset") || strings.HasSuffix(path, "/auth/username/forgot"):
-		return "auth_password_reset", policy.Auth.PasswordReset, true
+		return "auth_password_reset", config.RateLimitClass{Requests: 3, Window: 3600}, true
 	case strings.HasSuffix(path, "/auth/register"):
-		return "auth_registration", policy.Auth.Registration, true
+		return "auth_registration", config.RateLimitClass{Requests: 5, Window: 3600}, true
 	default:
 		return "", config.RateLimitClass{}, false
 	}
@@ -1054,14 +1084,14 @@ func rejectRateLimit(w http.ResponseWriter, retry time.Duration, rule string) {
 // realIPMiddleware rewrites r.RemoteAddr to the normalized client IP, but only
 // honors configured proxy headers when the connecting TCP peer is a
 // trusted reverse proxy (default private/loopback ranges plus the
-// operator-configured additional list), per AI.md PART 12 / config-rules.md.
+// operator-configured proxy.trusted list), per AI.md PART 12.
 // For an untrusted direct peer the forwarded headers are attacker-controlled,
 // so they are stripped here — the single chokepoint — before any downstream
 // consumer (rate limiter, access log, blocklist, GeoIP, account lockout,
-// audit trail) can be spoofed by a forged header. resolver evaluates the gate
-// for server.trusted_proxies.additional, including hostname entries resolved
-// on a background cycle, then walks the selected header from right to left.
+// audit trail) can be spoofed by a forged header. The resolver evaluates the
+// proxy.trusted gate, then walks the selected header from right to left.
 func realIPMiddleware(resolver *config.TrustedProxyResolver, clientIPHeader string) func(http.Handler) http.Handler {
+	resolver.UpdateClientIPHeader(clientIPHeader)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if identity, isTor := handler.TorClientIdentity(r); isTor {
@@ -1080,7 +1110,7 @@ func realIPMiddleware(resolver *config.TrustedProxyResolver, clientIPHeader stri
 			trusted := resolver.IsTrusted(peerIP)
 			r = r.WithContext(config.WithOriginalPeer(r.Context(), originalPeer, trusted))
 			if trusted {
-				r.RemoteAddr = config.ResolveClientIP(r, resolver, clientIPHeader)
+				r.RemoteAddr = config.ResolveClientIP(r, resolver, resolver.ClientIPHeader())
 			} else {
 				r.RemoteAddr = peerIP
 				for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "X-Real-Host", "X-Original-Host", "X-Forwarded-Proto", "X-Forwarded-Ssl", "X-Url-Scheme", "X-Forwarded-Port", "X-Forwarded-Host", "X-Forwarded-Prefix", "X-Forwarded-Path", "X-Script-Name", "CF-Connecting-IP", "True-Client-IP", "X-Client-IP"} {
@@ -1752,6 +1782,60 @@ func SessionCookieMiddleware(authService *service.AuthService) func(http.Handler
 	}
 }
 
+// PasswordChangeRestrictionMiddleware applies an account-level forced-change
+// restriction to every valid browser session, including public routes.
+func PasswordChangeRestrictionMiddleware(authService *service.AuthService, apiPrefixes ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if authService == nil || forcedPasswordChangeRouteAllowed(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			for _, accountType := range []string{"admin", "user"} {
+				cookie, err := r.Cookie(authService.SessionCookieName(accountType))
+				if err != nil || cookie.Value == "" {
+					continue
+				}
+				required, err := authService.SessionMustChangePassword(r.Context(), accountType, cookie.Value)
+				if errors.Is(err, service.ErrInvalidWebSession) || errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				if err != nil {
+					writeJSONError(w, http.StatusInternalServerError, "Unable to verify password restriction")
+					return
+				}
+				if !required {
+					continue
+				}
+				if isAPIRoute(r.URL.Path, apiPrefixes) {
+					writeJSONErrorCode(w, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "Password change is required")
+					return
+				}
+				http.Redirect(w, r, "/server/auth/password/change-required", http.StatusSeeOther)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func forcedPasswordChangeRouteAllowed(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	path := strings.TrimRight(r.URL.Path, "/")
+	if r.Method == http.MethodGet && (strings.HasPrefix(path, "/static/") || path == "/manifest.json" || path == "/sw.js") {
+		return true
+	}
+	if (r.Method == http.MethodGet || r.Method == http.MethodPost) && path == "/server/auth/password/change-required" {
+		return true
+	}
+	if r.Method == http.MethodPost && (path == "/server/auth/logout" || strings.HasSuffix(path, "/server/auth/logout") || strings.HasSuffix(path, "/server/auth/password/change-required")) {
+		return true
+	}
+	return false
+}
+
 // UserAuthMiddleware requires valid user session
 func UserAuthMiddleware(authService *service.AuthService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -1825,19 +1909,52 @@ func OptionalUserAuthMiddleware(authService *service.AuthService) func(http.Hand
 
 // AdminAuthMiddleware requires a valid admin session and sends unauthenticated
 // requests to the shared login page (or first-run setup when no admin exists).
-func AdminAuthMiddleware(authService *service.AuthService, adminPath string) func(http.Handler) http.Handler {
+func AdminAuthMiddleware(authService *service.AuthService, adminPath string, configDirs ...string) func(http.Handler) http.Handler {
+	configDir := ""
+	if len(configDirs) > 0 {
+		configDir = configDirs[0]
+	}
+	return adminAuthMiddleware(authService, adminPath, configDir, nil)
+}
+
+// AdminAuthMiddlewareWithCluster reads recovery state from shared cluster storage when enabled.
+func AdminAuthMiddlewareWithCluster(authService *service.AuthService, adminPath, configDir string, cluster *service.ClusterService) func(http.Handler) http.Handler {
+	return adminAuthMiddleware(authService, adminPath, configDir, cluster)
+}
+
+func adminAuthMiddleware(authService *service.AuthService, adminPath, configDir string, cluster *service.ClusterService) func(http.Handler) http.Handler {
 	if adminPath == "" {
 		adminPath = "administration"
 	}
 	setupURL := "/server/" + adminPath + "/setup"
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			recoveryPending := false
+			if cluster != nil || strings.TrimSpace(configDir) != "" {
+				var pending bool
+				var err error
+				if cluster != nil {
+					_, pending, err = cluster.SetupRecoveryMarker(r.Context())
+				} else {
+					_, pending, err = config.ReadSetupRecoveryMarker(configDir)
+				}
+				if err != nil {
+					http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusServiceUnavailable)
+					return
+				}
+				recoveryPending = pending
+			}
 			cookieName := "admin_session"
 			if authService != nil {
 				cookieName = authService.SessionCookieName("admin")
 			}
 			cookie, err := r.Cookie(cookieName)
 			if err != nil || cookie.Value == "" {
+				if recoveryPending {
+					w.Header().Set("Cache-Control", "no-store")
+					http.Redirect(w, r, setupURL, http.StatusSeeOther)
+					return
+				}
 				if authService != nil {
 					if needsSetup, setupErr := authService.NeedsSetup(r.Context()); setupErr == nil && needsSetup {
 						http.Redirect(w, r, setupURL, http.StatusSeeOther)
@@ -1853,6 +1970,11 @@ func AdminAuthMiddleware(authService *service.AuthService, adminPath string) fun
 				sessionExpired(w, r)
 				return
 			}
+			if recoveryPending && admin.IsPrimary {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Redirect(w, r, setupURL, http.StatusSeeOther)
+				return
+			}
 			if required, checkErr := authService.SessionMustChangePassword(r.Context(), "admin", cookie.Value); checkErr != nil {
 				http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 				return
@@ -1865,6 +1987,164 @@ func AdminAuthMiddleware(authService *service.AuthService, adminPath string) fun
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// PrimaryAdminRecoveryMiddleware rejects an existing primary profile token while its recovery marker is pending.
+func PrimaryAdminRecoveryMiddleware(configDir string, tokens *service.TokenService, clusters ...*service.ClusterService) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(configDir) == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			var marker config.SetupRecoveryMarker
+			var pending bool
+			var err error
+			if len(clusters) > 0 && clusters[0] != nil {
+				marker, pending, err = clusters[0].SetupRecoveryMarker(r.Context())
+			} else {
+				marker, pending, err = config.ReadSetupRecoveryMarker(configDir)
+			}
+			if err != nil {
+				writeJSONError(w, http.StatusServiceUnavailable, "Authentication is temporarily unavailable")
+				return
+			}
+			record, _ := r.Context().Value(bearerContextKey).(*service.TokenRecord)
+			if pending && marker.Scope != "" && record != nil && !record.Operator && record.OwnerType == "admin" && record.Name == "profile" {
+				primary, checkErr := tokens.IsPrimaryAdmin(r.Context(), record.OwnerID)
+				if checkErr != nil {
+					writeJSONError(w, http.StatusServiceUnavailable, "Authentication is temporarily unavailable")
+					return
+				}
+				if primary {
+					writeJSONError(w, http.StatusUnauthorized, "Invalid or expired token")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// MFARequirementMiddleware blocks authenticated accounts that are required to
+// enroll a second factor while allowing only the documented setup routes.
+func MFARequirementMiddleware(authService *service.AuthService, adminPath, apiBasePath string, adminRequired, userRequired func() bool, methodPolicy ...func() []string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if mfaEnrollmentRouteAllowed(r.Method, r.URL.Path, adminPath, apiBasePath) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			admin, adminOK := GetAdminFromContext(r.Context())
+			user, userOK := GetUserFromContext(r.Context())
+			var methods []string
+			if len(methodPolicy) > 0 && methodPolicy[0] != nil {
+				methods = methodPolicy[0]()
+			}
+			token, tokenOK := r.Context().Value(bearerContextKey).(*service.TokenRecord)
+			if tokenOK && token != nil {
+				if token.Operator {
+					next.ServeHTTP(w, r)
+					return
+				}
+				if strings.EqualFold(token.OwnerType, "admin") && !adminOK && authService != nil {
+					admin, _ = authService.GetAdminByID(r.Context(), token.OwnerID)
+					adminOK = admin != nil
+				}
+				if strings.EqualFold(token.OwnerType, "user") && !userOK && authService != nil {
+					user, _ = authService.GetUserByID(r.Context(), token.OwnerID)
+					userOK = user != nil
+				}
+			}
+			if adminOK && admin != nil && adminRequired != nil && adminRequired() && !accountHasMFAFactor(r, authService, "admin", admin.ID, admin.TOTPEnabled, methods) {
+				writeMFAEnrollmentRequired(w, r, adminPath+"/"+url.PathEscape(admin.Username)+"/profile/security")
+				return
+			}
+			if userOK && user != nil && userRequired != nil && userRequired() && !accountHasMFAFactor(r, authService, "user", user.ID, user.TOTPEnabled, methods) {
+				writeMFAEnrollmentRequired(w, r, "/users/security")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func accountHasMFAFactor(r *http.Request, authService *service.AuthService, accountType string, id int64, totpEnabled bool, methods []string) bool {
+	allowTOTP, allowPasskey := len(methods) == 0, len(methods) == 0
+	for _, method := range methods {
+		allowTOTP = allowTOTP || method == "totp"
+		allowPasskey = allowPasskey || method == "passkey"
+	}
+	if allowTOTP && totpEnabled {
+		return true
+	}
+	if !allowPasskey || authService == nil {
+		return false
+	}
+	passkey, err := authService.HasPasskeyCredentials(r.Context(), accountType, id)
+	return err == nil && passkey
+}
+
+func mfaEnrollmentRouteAllowed(method, pathname, adminPath, apiBasePath string) bool {
+	clean := strings.TrimSuffix(pathname, "/")
+	if adminPath == "" {
+		adminPath = "administration"
+	}
+	if method == http.MethodPost && (clean == "/server/auth/logout" || clean == apiBasePath+"/server/auth/logout") {
+		return true
+	}
+	if apiBasePath != "" && strings.HasPrefix(clean, strings.TrimSuffix(apiBasePath, "/")+"/") {
+		clean = strings.TrimPrefix(clean, strings.TrimSuffix(apiBasePath, "/"))
+	}
+	adminPrefix := "/server/" + strings.Trim(adminPath, "/") + "/"
+	if strings.HasPrefix(clean, adminPrefix) {
+		relative := strings.TrimPrefix(clean, adminPrefix)
+		parts := strings.Split(relative, "/")
+		if len(parts) >= 3 && parts[1] == "profile" && parts[2] == "security" {
+			if len(parts) == 3 {
+				return true
+			}
+			suffix := strings.Join(parts[3:], "/")
+			switch suffix {
+			case "totp/setup", "totp/verify", "totp/disable", "totp/recovery-keys",
+				"passkey/setup", "passkey/register", "recovery-keys/ack",
+				"reauthenticate/passkey/challenge":
+				return true
+			}
+		}
+	}
+	if clean == "/users/security" || clean == "/users/security/2fa" || clean == "/users/security/passkeys" || clean == "/users/security/recovery" {
+		return true
+	}
+	for _, route := range []string{
+		"/users/security/2fa/start", "/users/security/2fa/verify", "/users/security/2fa/disable",
+		"/users/security/passkeys/registration/start", "/users/security/passkeys/registration/complete",
+		"/users/security/recovery-keys/ack", "/users/security/recovery/confirm",
+		"/users/passkeys/begin-register", "/users/passkeys/finish-register",
+		"/users/reauthenticate", "/users/reauthenticate/passkey/challenge",
+	} {
+		if clean == route {
+			return true
+		}
+	}
+	return false
+}
+
+func writeMFAEnrollmentRequired(w http.ResponseWriter, r *http.Request, securityPath string) {
+	link := securityPath
+	if !strings.HasPrefix(link, "/") {
+		link = "/server/" + link
+	}
+	message := i18n.Tr(r, "admin.security.mfa_enrollment_instructions")
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = jsonutil.Write(w, map[string]any{"ok": false, "error": "MFA_ENROLLMENT_REQUIRED", "message": message, "details": map[string]string{"security_url": link}})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="%s"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title><main><h1>%s</h1><p>%s</p><p><a href="%s">%s</a></p></main></html>`, template.HTMLEscapeString(i18n.LangFromContext(r.Context())), template.HTMLEscapeString(i18n.Tr(r, "admin.security.mfa_enrollment_required")), template.HTMLEscapeString(i18n.Tr(r, "admin.security.mfa_enrollment_required")), template.HTMLEscapeString(message), template.HTMLEscapeString(link), template.HTMLEscapeString(i18n.Tr(r, "admin.security.title")))
 }
 
 func sessionExpired(w http.ResponseWriter, r *http.Request) {
@@ -2003,6 +2283,15 @@ func BearerAuthMiddlewareWithOperatorSource(tokenService *service.TokenService, 
 				writeJSONError(w, http.StatusUnauthorized, "Invalid or expired token")
 				return
 			}
+			if !rec.Operator && (rec.OwnerType == "admin" || rec.OwnerType == "user") {
+				if required, err := tokenService.PasswordChangeRequired(r.Context(), rec.OwnerType, rec.OwnerID); err != nil {
+					writeJSONError(w, http.StatusInternalServerError, "Unable to verify password restriction")
+					return
+				} else if required && !restrictedPasswordRouteAllowed(r) {
+					writeJSONErrorCode(w, http.StatusForbidden, "PASSWORD_CHANGE_REQUIRED", "Password change is required")
+					return
+				}
+			}
 			if !tokenScopeAllowsREST(rec, r) {
 				writeJSONError(w, http.StatusForbidden, "Token scope does not allow this route")
 				return
@@ -2013,6 +2302,15 @@ func BearerAuthMiddlewareWithOperatorSource(tokenService *service.TokenService, 
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+func restrictedPasswordRouteAllowed(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.Method != http.MethodPost {
+		return false
+	}
+	path := strings.TrimRight(r.URL.Path, "/")
+	return strings.HasSuffix(path, "/server/auth/password/change-required") ||
+		strings.HasSuffix(path, "/server/auth/logout")
 }
 
 func tokenScopeAllowsREST(record *service.TokenRecord, r *http.Request) bool {
@@ -2187,14 +2485,16 @@ type AccessLogger interface {
 	Access(ip, method, path, proto string, status, bytes int, duration time.Duration)
 }
 
-// accessLogMiddleware writes a compact single-line access log entry for
-// each request. The format is Apache common log (file) plus a compact
-// space-separated line to stderr:
-//
-//	{method} {path} {status} {bytes} {duration_ms} {ip} {request_id}
-//
-// appLog may be nil (e.g., in tests); logging is then skipped.
-// Used in production; development uses chi's verbose logger instead.
+type detailedAccessLogger interface {
+	AccessRequest(logger.AccessRequest)
+}
+
+type healthCheckFailureLogger interface {
+	HealthCheckFailure(int, string)
+}
+
+// accessLogMiddleware writes requests in the configured format and suppresses
+// successful health checks in every runtime mode.
 func accessLogMiddleware(appLog AccessLogger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2204,22 +2504,39 @@ func accessLogMiddleware(appLog AccessLogger) func(http.Handler) http.Handler {
 			if rec.status == 0 {
 				rec.status = http.StatusOK
 			}
+			path := strings.TrimSuffix(r.URL.Path, "/")
+			healthCheck := r.Method == http.MethodGet && (path == "/server/healthz" || path == "/api/healthz" || path == "/healthz" || (strings.HasPrefix(path, "/api/") && strings.HasSuffix(path, "/server/healthz")))
+			if healthCheck && rec.status >= http.StatusOK && rec.status < http.StatusMultipleChoices {
+				return
+			}
 			dur := time.Since(start)
 			ip := realIP(r)
-			reqID := r.Header.Get("X-Request-Id")
-			if reqID == "" {
-				reqID = "-"
-			}
-			// Write to the structured log file (Apache format).
+			// Write to the structured log file using the configured access format.
 			if appLog != nil {
-				appLog.Access(ip, r.Method, redactOneShotRequestURI(r.URL.Path),
-					r.Proto, rec.status, rec.bytes, dur)
+				requestURI := r.URL.RequestURI()
+				path, query, hasQuery := strings.Cut(redactOneShotRequestURI(requestURI), "?")
+				if !hasQuery {
+					query = ""
+				}
+				entry := logger.AccessRequest{
+					RemoteIP: ip, Method: r.Method, Path: path, Query: query, Protocol: r.Proto,
+					Status: rec.status, Bytes: rec.bytes, Latency: dur, RequestID: r.Header.Get("X-Request-Id"),
+					UserAgent: r.UserAgent(), Referer: r.Referer(), FQDN: r.Host,
+				}
+				if r.TLS != nil {
+					entry.TLSVersion = tls.VersionName(r.TLS.Version)
+				}
+				if detailed, ok := appLog.(detailedAccessLogger); ok {
+					detailed.AccessRequest(entry)
+				} else {
+					appLog.Access(ip, r.Method, path, r.Proto, rec.status, rec.bytes, dur)
+				}
+				if healthCheck && (rec.status < http.StatusOK || rec.status >= http.StatusMultipleChoices) {
+					if failureLogger, ok := appLog.(healthCheckFailureLogger); ok {
+						failureLogger.HealthCheckFailure(rec.status, path)
+					}
+				}
 			}
-			// Also emit a compact line to stderr for live tailing.
-			stdLog.Printf("access %s %s %d %d %dms %s %s",
-				r.Method, redactOneShotRequestURI(r.URL.Path), rec.status, rec.bytes,
-				dur.Milliseconds(), ip, reqID,
-			)
 		})
 	}
 }

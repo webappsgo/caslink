@@ -119,7 +119,7 @@ func (d *WebhookDispatcher) ensureSecrets() error {
 }
 
 func webhookSecretKey(role, transport string) string {
-	return "contact." + role + ".webhooks." + transport + "_secret"
+	return "contact." + role + ".webhooks_" + transport + "_secret"
 }
 
 func (d *WebhookDispatcher) roles() map[string]config.ContactRecipient {

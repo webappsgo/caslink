@@ -95,6 +95,18 @@ func (s *AuthService) SetSessionIdleTimeout(timeout time.Duration) {
 	s.sessionPolicy.UserIdleTimeout = timeout
 }
 
+// SetSessionIdleTimeouts updates per-account idle timeouts without changing
+// fixed cookie lifetimes or cookie names.
+func (s *AuthService) SetSessionIdleTimeouts(admin, user time.Duration, extendOnActivity bool) {
+	if admin > 0 {
+		s.sessionPolicy.AdminIdleTimeout = admin
+	}
+	if user > 0 {
+		s.sessionPolicy.UserIdleTimeout = user
+	}
+	s.sessionPolicy.ExtendOnActivity = extendOnActivity
+}
+
 // SetPasswordPolicy applies the compliance-derived password history limit.
 func (s *AuthService) SetPasswordPolicy(policy config.PasswordPolicyConfig) {
 	s.passwordPolicy = policy
@@ -272,7 +284,7 @@ type User struct {
 
 // AuthenticateAdmin authenticates an admin by username and password
 func (s *AuthService) AuthenticateAdmin(ctx context.Context, username, password string) (*Admin, error) {
-	query := `SELECT id, username, email, password_hash, is_primary, COALESCE(disabled, 0), CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login
+	query := `SELECT id, username, email, password_hash, is_primary, COALESCE(disabled, 0), CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM admins WHERE username = ?`
 
 	var admin Admin
@@ -328,7 +340,7 @@ func (s *AuthService) ChangeAdminPassword(ctx context.Context, adminID int64, pa
 	if err != nil {
 		return fmt.Errorf("hash administrator password: %w", err)
 	}
-	if err := s.replacePassword(ctx, "admin", adminID, password, passwordHash, false); err != nil {
+	if err := s.replacePassword(ctx, "admin", adminID, password, passwordHash); err != nil {
 		return err
 	}
 	if err := s.store.RotateCSRFTokenSecret(ctx, time.Hour); err != nil {
@@ -337,7 +349,7 @@ func (s *AuthService) ChangeAdminPassword(ctx context.Context, adminID int64, pa
 	return s.ClearAuthenticationFailures(ctx, "admin", adminID)
 }
 
-func (s *AuthService) replacePassword(ctx context.Context, accountKind string, accountID int64, plaintext, encodedHash string, temporary bool) error {
+func (s *AuthService) replacePassword(ctx context.Context, accountKind string, accountID int64, plaintext, encodedHash string) error {
 	if accountKind != "admin" && accountKind != "user" {
 		return errors.New("invalid account kind")
 	}
@@ -379,7 +391,7 @@ func (s *AuthService) replacePassword(ctx context.Context, accountKind string, a
 			if _, err := tx.ExecContext(ctx, `INSERT INTO password_history(account_kind,account_id,hash,created_at) VALUES(?,?,?,?)`, accountKind, accountID, currentHash, time.Now().UTC().Unix()); err != nil {
 				return fmt.Errorf("record password history: %w", err)
 			}
-			result, err := tx.ExecContext(ctx, `UPDATE `+table+` SET password_hash=?,password_changed_at=?,password_temporary=? WHERE id=?`, encodedHash, time.Now().UTC(), temporary, accountID)
+			result, err := tx.ExecContext(ctx, `UPDATE `+table+` SET password_hash=?,password_changed_at=?,must_change_password=0 WHERE id=?`, encodedHash, time.Now().UTC().Unix(), accountID)
 			if err != nil {
 				return fmt.Errorf("update password: %w", err)
 			}
@@ -396,7 +408,7 @@ func (s *AuthService) replacePassword(ctx context.Context, accountKind string, a
 	if accountKind == "admin" {
 		table = "admins"
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE `+table+` SET password_hash=?,password_changed_at=?,password_temporary=? WHERE id=?`, encodedHash, time.Now().UTC(), temporary, accountID)
+	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE `+table+` SET password_hash=?,password_changed_at=?,must_change_password=0 WHERE id=?`, encodedHash, time.Now().UTC().Unix(), accountID)
 	if err != nil {
 		return fmt.Errorf("update password: %w", err)
 	}
@@ -474,7 +486,7 @@ func (s *AuthService) CreatePrimaryAdmin(ctx context.Context, username, password
 	          VALUES (?, ?, ?, ?, 1, ?)`
 
 	now := time.Now().UTC()
-	_, err = s.store.UsersDB.ExecContext(ctx, query, username, email, passwordHash, now, now)
+	_, err = s.store.UsersDB.ExecContext(ctx, query, username, email, passwordHash, now.Unix(), now)
 	if err != nil {
 		return fmt.Errorf("failed to create admin: %w", err)
 	}
@@ -536,7 +548,7 @@ func (s *AuthService) CompleteAdminInvite(ctx context.Context, invites *InviteSe
 			return ErrAdminInviteConflict
 		}
 		now := time.Now().UTC()
-		result, err := tx.ExecContext(ctx, `INSERT INTO admins (username, email, password_hash, password_changed_at, is_primary, created_at) VALUES (?, ?, ?, ?, 0, ?)`, username, email, passwordHash, now, now)
+		result, err := tx.ExecContext(ctx, `INSERT INTO admins (username, email, password_hash, password_changed_at, is_primary, created_at) VALUES (?, ?, ?, ?, 0, ?)`, username, email, passwordHash, now.Unix(), now)
 		if err != nil {
 			return fmt.Errorf("create invited administrator: %w", err)
 		}
@@ -585,6 +597,41 @@ func (s *AuthService) AuthenticateLogin(ctx context.Context, identifier, passwor
 	return "admin", admin.ID, admin.TOTPEnabled, nil
 }
 
+func passwordChangedAtUnix(value any) (int64, bool, error) {
+	switch typed := value.(type) {
+	case nil:
+		return 0, false, nil
+	case int64:
+		return typed, true, nil
+	case int:
+		return int64(typed), true, nil
+	case float64:
+		return int64(typed), true, nil
+	case time.Time:
+		return typed.UTC().Unix(), true, nil
+	case []byte:
+		return passwordChangedAtUnix(string(typed))
+	case string:
+		if timestamp, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64); err == nil {
+			return timestamp, true, nil
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano,
+			"2006-01-02 15:04:05.999999999-07:00",
+			"2006-01-02 15:04:05.999999999 -0700 MST",
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+		} {
+			if parsed, err := time.Parse(layout, strings.TrimSpace(typed)); err == nil {
+				return parsed.UTC().Unix(), true, nil
+			}
+		}
+		return 0, false, fmt.Errorf("unsupported legacy timestamp %q", typed)
+	default:
+		return 0, false, fmt.Errorf("unsupported timestamp type %T", value)
+	}
+}
+
 // PasswordChangeRequired reports whether an account must replace its password
 // before receiving a normal authenticated session.
 func (s *AuthService) PasswordChangeRequired(ctx context.Context, accountKind string, accountID int64) (bool, error) {
@@ -595,21 +642,28 @@ func (s *AuthService) PasswordChangeRequired(ctx context.Context, accountKind st
 	if accountKind == "admin" {
 		table = "admins"
 	}
-	var changedAt sql.NullTime
-	var temporary bool
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,password_temporary FROM `+table+` WHERE id=?`, accountID).Scan(&changedAt, &temporary); err != nil {
+	var changedAt any
+	var required bool
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,must_change_password FROM `+table+` WHERE id=?`, accountID).Scan(&changedAt, &required); err != nil {
 		return false, fmt.Errorf("load password lifecycle: %w", err)
 	}
-	if temporary {
-		return true, nil
+	changedAtUnix, changedAtSet, err := passwordChangedAtUnix(changedAt)
+	if err != nil {
+		return false, fmt.Errorf("parse password change time: %w", err)
 	}
 	if s.passwordPolicy.MaxAgeDays > 0 {
-		if !changedAt.Valid {
-			return true, nil
+		if !changedAtSet {
+			required = true
+		} else if !time.Unix(changedAtUnix, 0).Add(time.Duration(s.passwordPolicy.MaxAgeDays) * 24 * time.Hour).After(time.Now()) {
+			required = true
 		}
-		return !changedAt.Time.Add(time.Duration(s.passwordPolicy.MaxAgeDays) * 24 * time.Hour).After(time.Now()), nil
 	}
-	return false, nil
+	if required {
+		if _, err := s.store.UsersDB.ExecContext(ctx, `UPDATE `+table+` SET must_change_password=1 WHERE id=?`, accountID); err != nil {
+			return false, fmt.Errorf("persist required password change: %w", err)
+		}
+	}
+	return required, nil
 }
 
 // SessionMustChangePassword reports whether a web session is restricted to
@@ -620,24 +674,45 @@ func (s *AuthService) SessionMustChangePassword(ctx context.Context, accountKind
 	if err != nil {
 		return false, err
 	}
-	var value bool
+	var accountID int64
 	switch accountKind {
 	case "admin":
-		err := s.store.ServerDB.QueryRowContext(ctx, `SELECT must_change_password FROM admin_sessions WHERE id=?`, sessionID).Scan(&value)
-		return value, err
+		err := s.store.ServerDB.QueryRowContext(ctx, `SELECT admin_id FROM admin_sessions WHERE id=?`, sessionID).Scan(&accountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrInvalidWebSession
+		}
+		if err != nil {
+			return false, err
+		}
 	case "user":
-		err := s.store.UsersDB.QueryRowContext(ctx, `SELECT must_change_password FROM user_sessions WHERE id=?`, sessionID).Scan(&value)
-		return value, err
+		err := s.store.UsersDB.QueryRowContext(ctx, `SELECT user_id FROM user_sessions WHERE id=?`, sessionID).Scan(&accountID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrInvalidWebSession
+		}
+		if err != nil {
+			return false, err
+		}
 	default:
 		return false, fmt.Errorf("invalid account kind")
 	}
+	table := "users"
+	if accountKind == "admin" {
+		table = "admins"
+	}
+	var required bool
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT must_change_password FROM `+table+` WHERE id=?`, accountID).Scan(&required); errors.Is(err, sql.ErrNoRows) {
+		return false, ErrInvalidWebSession
+	} else if err != nil {
+		return false, fmt.Errorf("load session password restriction: %w", err)
+	}
+	return required, nil
 }
 
 func (s *AuthService) authenticateAdminIdentifier(ctx context.Context, identifier, password string) (*Admin, error) {
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var admin Admin
 	var passwordHash string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,password_hash,is_primary,CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE lower(username)=? OR lower(email)=?`, identifier, identifier).Scan(
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,password_hash,is_primary,CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE lower(username)=? OR lower(email)=?`, identifier, identifier).Scan(
 		&admin.ID, &admin.Username, &admin.Email, &passwordHash, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
 	if err == sql.ErrNoRows {
 		const dummyHash = "$argon2id$v=19$m=65536,t=1,p=1$dGVzdHNhbHQ$dGVzdGhhc2g"
@@ -737,7 +812,7 @@ func (s *AuthService) LookupPartialSession(ctx context.Context, token string) (s
 // GetAdminByID loads an administrator after a partial-session resolves its type.
 func (s *AuthService) GetAdminByID(ctx context.Context, id int64) (*Admin, error) {
 	var admin Admin
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,is_primary,COALESCE(disabled,0),CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE id=?`, id).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,is_primary,COALESCE(disabled,0),CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE id=?`, id).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
 	if err != nil {
 		return nil, err
 	}
@@ -746,7 +821,7 @@ func (s *AuthService) GetAdminByID(ctx context.Context, id int64) (*Admin, error
 
 func (s *AuthService) GetAdminByUsername(ctx context.Context, username string) (*Admin, error) {
 	var admin Admin
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,is_primary,COALESCE(disabled,0),CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE lower(username)=lower(?)`, strings.TrimSpace(username)).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,is_primary,COALESCE(disabled,0),CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE lower(username)=lower(?)`, strings.TrimSpace(username)).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrAdminNotFound
 	}
@@ -845,19 +920,13 @@ func (s *AuthService) AdminCount(ctx context.Context) (int64, error) {
 	return count, nil
 }
 
-// HasPasskeyCredentials reports whether a login account has registered
-// WebAuthn credentials, including admins stored in their separate table.
+// HasPasskeyCredentials reports whether a login account has an active passkey.
 func (s *AuthService) HasPasskeyCredentials(ctx context.Context, userType string, id int64) (bool, error) {
-	table := "passkey_credentials"
-	key := strconv.FormatInt(id, 10)
-	if userType == "admin" {
-		table = "admin_passkey_credentials"
-		key = "admin:" + key
-	} else if userType != "user" {
+	if (userType != "admin" && userType != "user") || id <= 0 {
 		return false, fmt.Errorf("invalid account type")
 	}
 	var count int
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE user_id=? AND active=1`, key).Scan(&count)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active'`, userType, id).Scan(&count)
 	return count > 0, err
 }
 
@@ -892,13 +961,13 @@ func (s *AuthService) CreateSessionWithAuthMethod(ctx context.Context, adminID i
 
 	expiresAt := time.Now().Add(s.sessionPolicy.AdminMaxAge).Unix()
 
-	mustChange, err := s.PasswordChangeRequired(ctx, "admin", adminID)
+	_, err = s.PasswordChangeRequired(ctx, "admin", adminID)
 	if err != nil {
 		return "", fmt.Errorf("check admin password lifecycle: %w", err)
 	}
 	_, err = s.store.ServerDB.ExecContext(ctx,
-		`INSERT INTO admin_sessions (id, admin_id, ip_address, user_agent, expires_at, must_change_password, auth_method) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		sessionID, adminID, ipAddress, userAgent, expiresAt, mustChange, authMethod,
+		`INSERT INTO admin_sessions (id, admin_id, ip_address, user_agent, expires_at, auth_method) VALUES (?, ?, ?, ?, ?, ?)`,
+		sessionID, adminID, ipAddress, userAgent, expiresAt, authMethod,
 	)
 	if err != nil {
 		return "", fmt.Errorf("failed to create session: %w", err)
@@ -983,7 +1052,7 @@ func (s *AuthService) ValidateSession(ctx context.Context, sessionID string) (*A
 	// Step 2: fetch admin from users.db
 	var admin Admin
 	err = s.store.UsersDB.QueryRowContext(ctx,
-		`SELECT id, username, email, is_primary, COALESCE(disabled,0), CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login
+		`SELECT id, username, email, is_primary, COALESCE(disabled,0), CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 		 FROM admins WHERE id = ?`,
 		adminID,
 	).Scan(&admin.ID, &admin.Username, &admin.Email,
@@ -1062,16 +1131,16 @@ type RefreshedSession struct {
 // RefreshWebSession atomically rotates a valid web session ID and refreshes
 // its idle expiry without changing its absolute expiry.
 func (s *AuthService) RefreshWebSession(ctx context.Context, userType, sessionID string) (*RefreshedSession, error) {
-	return s.rotateWebSession(ctx, userType, sessionID, false)
+	return s.rotateWebSession(ctx, userType, sessionID)
 }
 
 // CompletePasswordChangeSession rotates a restricted session and removes its
 // forced-change restriction after the account password has been updated.
 func (s *AuthService) CompletePasswordChangeSession(ctx context.Context, userType, sessionID string) (*RefreshedSession, error) {
-	return s.rotateWebSession(ctx, userType, sessionID, true)
+	return s.rotateWebSession(ctx, userType, sessionID)
 }
 
-func (s *AuthService) rotateWebSession(ctx context.Context, userType, sessionID string, clearPasswordChange bool) (*RefreshedSession, error) {
+func (s *AuthService) rotateWebSession(ctx context.Context, userType, sessionID string) (*RefreshedSession, error) {
 	var err error
 	sessionID, err = s.sessionIDFromCookie(ctx, userType, sessionID)
 	if err != nil {
@@ -1124,17 +1193,9 @@ func (s *AuthService) rotateWebSession(ctx context.Context, userType, sessionID 
 		}
 		var update sql.Result
 		if userType == "admin" {
-			query := `UPDATE admin_sessions SET id = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`
-			if clearPasswordChange {
-				query = `UPDATE admin_sessions SET id = ?, last_active = ?, must_change_password = 0 WHERE id = ? AND expires_at > ? AND last_active = ?`
-			}
-			update, err = tx.ExecContext(ctx, query, newID, now, sessionID, now, lastActive)
+			update, err = tx.ExecContext(ctx, `UPDATE admin_sessions SET id = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`, newID, now, sessionID, now, lastActive)
 		} else {
-			query := `UPDATE user_sessions SET id = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`
-			if clearPasswordChange {
-				query = `UPDATE user_sessions SET id = ?, last_active = ?, must_change_password = 0 WHERE id = ? AND expires_at > ? AND last_active = ?`
-			}
-			update, err = tx.ExecContext(ctx, query, newID, now, sessionID, now, lastActive)
+			update, err = tx.ExecContext(ctx, `UPDATE user_sessions SET id = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`, newID, now, sessionID, now, lastActive)
 		}
 		if err != nil {
 			return err
@@ -1459,7 +1520,7 @@ func (s *AuthService) RegisterUser(ctx context.Context, username, email, passwor
 	          VALUES (?, ?, ?, ?, 0, ?, ?)`
 
 	now := time.Now().UTC()
-	result, err := s.store.UsersDB.ExecContext(ctx, query, username, email, passwordHash, now, s.defaultUserRoleID, now)
+	result, err := s.store.UsersDB.ExecContext(ctx, query, username, email, passwordHash, now.Unix(), s.defaultUserRoleID, now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
@@ -1494,7 +1555,7 @@ func (s *AuthService) AuthenticateUser(ctx context.Context, identifier, password
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 
 	// Try username or email
-	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login, password_hash, COALESCE(suspended, 0)
+	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login, password_hash, COALESCE(suspended, 0)
 	          FROM users WHERE (username = ? OR email = ?)`
 
 	var user User
@@ -1554,13 +1615,13 @@ func (s *AuthService) CreateUserSessionWithMetadata(ctx context.Context, userID 
 
 	expiresAt := time.Now().Add(s.sessionPolicy.UserMaxAge).Unix()
 
-	mustChange, err := s.PasswordChangeRequired(ctx, "user", userID)
+	_, err = s.PasswordChangeRequired(ctx, "user", userID)
 	if err != nil {
 		return "", false, fmt.Errorf("check user password lifecycle: %w", err)
 	}
 	_, err = s.store.UsersDB.ExecContext(ctx,
-		`INSERT INTO user_sessions (id, user_id, ip_address, user_agent, expires_at, must_change_password) VALUES (?, ?, ?, ?, ?, ?)`,
-		sessionID, userID, ipAddress, userAgent, expiresAt, mustChange,
+		`INSERT INTO user_sessions (id, user_id, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?)`,
+		sessionID, userID, ipAddress, userAgent, expiresAt,
 	)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to create session: %w", err)
@@ -1577,7 +1638,7 @@ func (s *AuthService) ValidateUserSession(ctx context.Context, sessionID string)
 	if err != nil {
 		return nil, err
 	}
-	query := `SELECT u.id, u.username, u.email, u.email_verified, u.display_name, u.bio, u.timezone, u.avatar_type, u.avatar_url, u.visibility, u.org_visibility, u.show_email, u.show_activity, u.show_orgs, u.searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=u.id AND t.enabled=1) THEN 1 ELSE 0 END, u.created_at, u.last_login, COALESCE(u.suspended, 0)
+	query := `SELECT u.id, u.username, u.email, u.email_verified, u.display_name, u.bio, u.timezone, u.avatar_type, u.avatar_url, u.visibility, u.org_visibility, u.show_email, u.show_activity, u.show_orgs, u.searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=u.id AND t.state='active') THEN 1 ELSE 0 END, u.created_at, u.last_login, COALESCE(u.suspended, 0)
 	          FROM user_sessions s
 	          JOIN users u ON s.user_id = u.id
 	          WHERE s.id = ? AND s.expires_at > ? AND s.last_active > ?`
@@ -1617,7 +1678,7 @@ func (s *AuthService) ValidateUserSession(ctx context.Context, sessionID string)
 // Bearer-authenticated API request, where BearerAuthMiddleware only
 // attaches the TokenRecord (owner ID/type), not a full User.
 func (s *AuthService) GetUserByID(ctx context.Context, userID int64) (*User, error) {
-	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login, COALESCE(suspended, 0)
+	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login, COALESCE(suspended, 0)
 	          FROM users WHERE id = ?`
 	var user User
 	var suspended bool
@@ -1649,7 +1710,7 @@ func (s *AuthService) GetUserByIdentifier(ctx context.Context, identifier string
 	if identifier == "" {
 		return nil, fmt.Errorf("user not found")
 	}
-	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login
+	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM users WHERE (username = ? OR email = ?)`
 	var user User
 	err := s.store.UsersDB.QueryRowContext(ctx, query, identifier, identifier).Scan(
@@ -1672,7 +1733,7 @@ func (s *AuthService) GetUserByUsername(ctx context.Context, username string) (*
 	if username == "" {
 		return nil, fmt.Errorf("user not found")
 	}
-	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login
+	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM users WHERE lower(username)=?`
 	var user User
 	err := s.store.UsersDB.QueryRowContext(ctx, query, username).Scan(
@@ -1803,7 +1864,7 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 		return fmt.Errorf("reset token already used or invalid")
 	}
 
-	if err := s.replacePassword(ctx, userType, userID, newPassword, passwordHash, false); err != nil {
+	if err := s.replacePassword(ctx, userType, userID, newPassword, passwordHash); err != nil {
 		return err
 	}
 	if userType == "admin" {
@@ -1853,7 +1914,7 @@ func (s *AuthService) ChangePassword(userID int64, newPassword string) error {
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
 
-	if err := s.replacePassword(context.Background(), "user", userID, newPassword, passwordHash, false); err != nil {
+	if err := s.replacePassword(context.Background(), "user", userID, newPassword, passwordHash); err != nil {
 		return err
 	}
 
@@ -1949,7 +2010,7 @@ func (s *AuthService) UpdateUserProfile(ctx context.Context, userID int64, displ
 		}
 	}
 
-	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login
+	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM users WHERE id = ?`
 	var user User
 	err := s.store.UsersDB.QueryRowContext(ctx, query, userID).Scan(

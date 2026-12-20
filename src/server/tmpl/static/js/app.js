@@ -602,12 +602,12 @@
     window.location.reload();
   }
 
-  function isInstalledPWA() {
+  function isInstalledApp() {
     return !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
   }
 
   function showOrActivatePWAUpdate(registration) {
-    if (isInstalledPWA()) {
+    if (isInstalledApp()) {
       showPWAUpdate(registration);
       return;
     }
@@ -644,6 +644,33 @@
         acceptPWAUpdate();
       });
     }
+  }
+
+  function removeServiceWorkers() {
+    var manifest = document.querySelector('link[rel="manifest"]');
+    var appNamePromise = manifest
+      ? window.fetch(manifest.href, { cache: 'no-store' }).then(function (response) {
+        if (!response.ok) return '';
+        return response.json().then(function (value) {
+          return value && typeof value.name === 'string' ? value.name : '';
+        });
+      }).catch(function () { return ''; })
+      : Promise.resolve('');
+    var appScope = new URL(appPath('/'), window.location.href).href;
+    var unregisterPromise = navigator.serviceWorker.getRegistrations().then(function (registrations) {
+      return Promise.all(registrations.filter(function (registration) {
+        return registration.scope === appScope;
+      }).map(function (registration) { return registration.unregister(); }));
+    }).catch(function () { return []; });
+    return Promise.all([appNamePromise, unregisterPromise]).then(function (results) {
+      var appName = results[0];
+      if (!appName || !window.caches || !window.caches.keys) return;
+      return window.caches.keys().then(function (names) {
+        return Promise.all(names.filter(function (name) {
+          return name.indexOf(appName + '-') === 0;
+        }).map(function (name) { return window.caches.delete(name); }));
+      });
+    }).catch(function () {});
   }
 
   function shareOfflineText() {
@@ -785,17 +812,31 @@
   window.addEventListener('load', startBuildMonitor, { once: true });
   if ('serviceWorker' in navigator && window.isSecureContext) {
     window.addEventListener('load', function () {
+      var workerRequired = document.querySelector('meta[name="service-worker"][content="required"]') !== null;
+      if (!isInstalledApp() && !workerRequired) {
+        removeServiceWorkers();
+        return;
+      }
       navigator.serviceWorker.addEventListener('controllerchange', function () {
         shareOfflineText();
         if (pwaUpdateAccepted) reloadAfterPWAUpdate();
       });
       var appRoot = appPath('/');
-      navigator.serviceWorker.register(appPath('/sw.js'), { scope: appRoot }).then(function (registration) {
+      navigator.serviceWorker.register(appPath('/sw.js'), { scope: appRoot, updateViaCache: 'none' }).then(function (registration) {
         pwaUpdateRegistration = registration;
         shareOfflineText();
-        if (registration.waiting && navigator.serviceWorker.controller && !activateSavedPWAUpdate(registration)) {
-          showOrActivatePWAUpdate(registration);
+        if (registration.waiting && navigator.serviceWorker.controller) {
+          try { sessionStorage.removeItem('caslink_update_accepted'); } catch (e) {}
+          pwaUpdateAccepted = true;
+          registration.waiting.postMessage({ type: 'SKIP_WAITING' });
         }
+        var checkForPWAUpdate = function () { registration.update().catch(function () {}); };
+        checkForPWAUpdate();
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible') checkForPWAUpdate();
+        });
+        window.addEventListener('online', checkForPWAUpdate);
+        window.setInterval(checkForPWAUpdate, 60 * 60 * 1000);
         registration.addEventListener('updatefound', function () {
           var installing = registration.installing;
           if (!installing) return;
@@ -805,7 +846,6 @@
             }
           });
         });
-        registration.update().catch(function () {});
       }).catch(function () {});
     }, { once: true });
   }
@@ -1438,11 +1478,11 @@
             clientExtensionResults: credential.getClientExtensionResults()
           };
           var verified = await fetch(appPath('/server/auth/passkey/verify'), {
-            method: 'POST', credentials: 'same-origin', redirect: 'manual',
+            method: 'POST', credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(assertion)
           });
-          if (verified.status >= 300 && verified.status < 400) {
-            window.location.assign(verified.headers.get('X-Auth-Redirect') || verified.headers.get('Location') || appPath('/users/dashboard'));
+          if (verified.redirected) {
+            window.location.assign(verified.url);
             return;
           }
           var result = await verified.json();

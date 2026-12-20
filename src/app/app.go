@@ -294,7 +294,6 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 		return fmt.Errorf("initialize logger: %w", err)
 	}
 	defer func() { appLogger.Close() }()
-	appLogger.Server.Printf("Server starting, version %s", Version)
 	pidEnabled := peek.PIDFile && !mode.IsContainer() && runtime.GOOS != "windows"
 	if pidEnabled {
 		if existingPID, pidErr := paths.CheckPIDFile(pidFile, binaryName); pidErr == paths.ErrAlreadyRunning {
@@ -376,7 +375,17 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 		closeListeners(listeners)
 		return fmt.Errorf("configure debug log: %w", err)
 	}
-	configureAuditLogger(appLogger, serverConfig.Logs.Audit)
+	appLogger.ConfigureSyslogRedactions(logger.ConfiguredSecretValues(serverConfig))
+	if err := appLogger.ConfigureLogFormatsAt(serverConfig.Logs, filepath.Join(configDir, "ssl")); err != nil {
+		closeListeners(listeners)
+		return fmt.Errorf("configure log formats: %w", err)
+	}
+	if err := appLogger.ConfigureLokiFromConfig(serverConfig, configDir); err != nil {
+		closeListeners(listeners)
+		return fmt.Errorf("configure Loki logging: %w", err)
+	}
+	configureAuditLogger(appLogger, serverConfig.Logs.Audit, serverConfig.Logs.Compress)
+	appLogger.Server.Printf("Server starting, version %s", Version)
 	stopRuntimeSignals := monitorRuntimeSignals(ctx, appLogger)
 	defer stopRuntimeSignals()
 	srv, err := server.New(serverConfig, detectedMode, dataDir, logDir, pidFile, appLogger, Version, CommitID, BuildDate, OfficialSite, configDir, backupDir)
@@ -482,10 +491,10 @@ func resolveOutputPreferences(cfg *config.ServerConfig) (*bool, *bool, error) {
 	return color, emoji, nil
 }
 
-func configureAuditLogger(appLogger *logger.Logger, audit config.AuditLogConfig) {
+func configureAuditLogger(appLogger *logger.Logger, audit config.AuditLogConfig, globalCompress bool) {
 	appLogger.ConfigureAudit(logger.AuditConfig{
 		Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
-		IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.Compress,
+		IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.AuditCompression(globalCompress),
 	})
 }
 
@@ -797,7 +806,7 @@ func readPersistedUpdateStatus(configDir, dataDir, runningVersion string, now ti
 	if err != nil {
 		return "unknown"
 	}
-	statusStore, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, config.CacheConfig{}, configDir, dataDir)
+	statusStore, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, config.CacheConfig{}, configDir, dataDir, serverConfig.Paths.Backup)
 	if err != nil {
 		return "unknown"
 	}
@@ -994,7 +1003,8 @@ func handleMaintenance(ctx context.Context, cmd string, args []string, configDir
 	case "--help", "help":
 		fmt.Printf(`Maintenance commands:
 
-  backup [file]     Create backup of all data
+  backup [file] [--include-ssl] [--include-data]
+                    Include the config SSL directory and/or all data files
                     Default: %s/caslink-<timestamp>.tar.gz
 
   restore <file>    Restore from backup file
@@ -1054,6 +1064,7 @@ Examples:
 		// MSSQL) this only captures the filesystem state; DB dumps are out of
 		// scope for this offline path and remain the admin-panel job.
 		password, rest := extractPasswordFlag(args)
+		rest, includeSSL, includeData := extractBackupModifiers(rest)
 		dst := ""
 		if len(rest) > 0 {
 			dst = rest[0]
@@ -1073,6 +1084,8 @@ Examples:
 			CreatedBy:          "administrator",
 			AppVersion:         Version,
 			DiskThreshold:      diskThreshold,
+			IncludeSSL:         includeSSL,
+			IncludeData:        includeData,
 		}
 		if err := runOfflineBackup(configDir, dataDir, backupDir, dst, opts); err != nil {
 			if errors.Is(err, backup.ErrCompliancePasswordRequired) {
@@ -1115,8 +1128,7 @@ Examples:
 			return &exitCodeError{code: 1, err: err}
 		}
 	case "setup":
-		fmt.Fprintf(os.Stderr, "Maintenance command '%s' requires the server to be running. Use the admin panel or API instead.\n", cmd)
-		return &exitCodeError{code: 1, err: errors.New("maintenance setup requires the server to be running")}
+		return runMaintenanceSetup(ctx, args, configDir, dataDir, logDir)
 	case "setup-token":
 		if len(args) != 0 {
 			return &exitCodeError{code: 2, err: errors.New("setup-token accepts no arguments")}
@@ -1204,7 +1216,7 @@ Examples:
 		if err != nil {
 			return fmt.Errorf("load update status configuration: %w", err)
 		}
-		statusStore, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, config.CacheConfig{}, configDir, dataDir)
+		statusStore, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, config.CacheConfig{}, configDir, dataDir, serverConfig.Paths.Backup)
 		if err != nil {
 			return fmt.Errorf("open update status database: %w", err)
 		}
@@ -1457,7 +1469,7 @@ func appendWindowsRollbackAudit(configDir, logDir, event string, record updater.
 		return fmt.Errorf("open audit log for Windows update event: %w", err)
 	}
 	defer appLogger.Close()
-	configureAuditLogger(appLogger, serverConfig.Logs.Audit)
+	configureAuditLogger(appLogger, serverConfig.Logs.Audit, serverConfig.Logs.Compress)
 	details := map[string]string{
 		"previous_version":  record.PreviousVersion,
 		"attempted_version": record.AttemptedVersion,

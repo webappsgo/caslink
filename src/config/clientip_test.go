@@ -2,6 +2,8 @@ package config
 
 import (
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -18,6 +20,42 @@ func TestNormalizeClientIP(t *testing.T) {
 	for input, want := range tests {
 		if got := NormalizeClientIP(input); got != want {
 			t.Errorf("NormalizeClientIP(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestNormalizeProxyHeaderAcceptsAnyHTTPToken(t *testing.T) {
+	for input, want := range map[string]string{
+		"auto":         "auto",
+		"x-client-ip":  "X-Client-Ip",
+		"X-Proxy_Addr": "X-Proxy_addr",
+	} {
+		if got := NormalizeProxyHeader(input); got != want {
+			t.Errorf("NormalizeProxyHeader(%q) = %q, want %q", input, got, want)
+		}
+	}
+	if got := NormalizeProxyHeader(""); got != "auto" {
+		t.Errorf("NormalizeProxyHeader(empty) = %q, want auto", got)
+	}
+	for _, input := range []string{"bad header", "header:value", strings.Repeat("a", 65)} {
+		if got := NormalizeProxyHeader(input); got != "" {
+			t.Errorf("NormalizeProxyHeader(%q) = %q, want empty", input, got)
+		}
+	}
+}
+
+func TestNormalizeTrustedProxyEntries(t *testing.T) {
+	got, valid := NormalizeTrustedProxyEntries([]string{" 192.0.2.1 ", "192.0.2.0/24", "192.0.2.0/24", "2001:0db8::1"})
+	if !valid {
+		t.Fatal("valid IP and CIDR entries were rejected")
+	}
+	want := []string{"192.0.2.1", "192.0.2.0/24", "2001:db8::1"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("normalized entries = %v, want %v", got, want)
+	}
+	for _, entry := range []string{"proxy.example.test", "192.0.2.1/33", "fe80::1%eth0"} {
+		if _, valid := NormalizeTrustedProxyEntries([]string{entry}); valid {
+			t.Errorf("invalid proxy entry %q was accepted", entry)
 		}
 	}
 }

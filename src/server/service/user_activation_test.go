@@ -67,7 +67,7 @@ func TestUserActivationValidatesWithoutConsumingAndActivatesOnce(t *testing.T) {
 		t.Fatalf("activate account: %v", err)
 	}
 	var passwordHash string
-	var passwordChangedAt *time.Time
+	var passwordChangedAt *int64
 	if err := st.UsersDB.QueryRowContext(ctx,
 		`SELECT password_hash, password_changed_at FROM users WHERE id = 1`).Scan(&passwordHash, &passwordChangedAt); err != nil {
 		t.Fatal(err)
@@ -75,7 +75,7 @@ func TestUserActivationValidatesWithoutConsumingAndActivatesOnce(t *testing.T) {
 	if !verifyPasswordArgon2id("correct-horse-battery", passwordHash) {
 		t.Fatal("activation did not store the Argon2id password hash")
 	}
-	if passwordChangedAt == nil {
+	if passwordChangedAt == nil || *passwordChangedAt == 0 {
 		t.Fatal("activation did not set password_changed_at")
 	}
 	if err := svc.ActivateUser(ctx, token, "another-correct-password"); !errors.Is(err, ErrInvalidActivation) {

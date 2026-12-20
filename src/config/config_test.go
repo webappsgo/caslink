@@ -16,6 +16,129 @@ func testStringFromBytes(values ...byte) string {
 	return string(values)
 }
 
+func TestProxySettingsUseCanonicalRootAndMigrateLegacyKeys(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Server.TrustedProxies.Additional = []string{"192.0.2.1", "192.0.2.0/24"}
+	cfg.Server.TrustedProxies.ClientIPHeader = "X-Forwarded-For"
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "proxy:\n    trusted:") || !strings.Contains(string(data), "ip_header: X-Forwarded-For") || strings.Contains(string(data), "trusted_proxies:") {
+		t.Fatalf("proxy settings did not use canonical root keys:\n%s", data)
+	}
+	var decoded ServerConfig
+	if err := yaml.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Server.TrustedProxies.Additional) != 2 || decoded.Server.TrustedProxies.Additional[0] != "192.0.2.1" || decoded.Server.TrustedProxies.ClientIPHeader != "X-Forwarded-For" {
+		t.Fatalf("canonical proxy settings did not round-trip: %+v", decoded.Server.TrustedProxies)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	legacy := []byte("server:\n  trusted_proxies:\n    additional: [192.0.2.1]\n    client_ip_header: X-Real-IP\nproxy:\n  trusted: [198.51.100.1]\n")
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyProxyConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil || !bytes.Equal(backup, legacy) {
+		t.Fatalf("legacy backup mismatch: err=%v data=%q", err, backup)
+	}
+	if strings.Contains(string(migrated), "trusted_proxies:") || !strings.Contains(string(migrated), "198.51.100.1") || !strings.Contains(string(migrated), "X-Real-IP") || strings.Contains(string(migrated), "192.0.2.1") {
+		t.Fatalf("migration failed precedence/removal contract:\n%s", migrated)
+	}
+
+	legacyOnlyPath := filepath.Join(dir, "server.d", "network.yml")
+	if err := os.Mkdir(filepath.Dir(legacyOnlyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyOnlyPath, []byte("server:\n  trusted_proxies:\n    additional: [203.0.113.8]\n    client_ip_header: X-Forwarded-For\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyProxyConfig([]string{legacyOnlyPath}); err != nil {
+		t.Fatal(err)
+	}
+	var legacyDecoded ServerConfig
+	legacyData, err := os.ReadFile(legacyOnlyPath)
+	if err != nil || yaml.Unmarshal(legacyData, &legacyDecoded) != nil {
+		t.Fatalf("read migrated drop-in: err=%v", err)
+	}
+	if len(legacyDecoded.Server.TrustedProxies.Additional) != 1 || legacyDecoded.Server.TrustedProxies.Additional[0] != "203.0.113.8" || legacyDecoded.Server.TrustedProxies.ClientIPHeader != "X-Forwarded-For" {
+		t.Fatalf("legacy-only proxy values were not migrated: %+v", legacyDecoded.Server.TrustedProxies)
+	}
+
+	unknownPath := filepath.Join(dir, "server.d", "unknown.yml")
+	unknown := []byte("server:\n  trusted_proxies:\n    future_option: keep-me\n")
+	if err := os.WriteFile(unknownPath, unknown, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyProxyConfig([]string{unknownPath}); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := os.ReadFile(unknownPath)
+	if err != nil || !bytes.Equal(kept, unknown) {
+		t.Fatalf("unknown legacy key was changed: err=%v data=%q", err, kept)
+	}
+}
+
+func TestInvalidProxyFileValueUsesLowerLayer(t *testing.T) {
+	defaultsBytes, err := yaml.Marshal(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var defaults map[string]any
+	if err := yaml.Unmarshal(defaultsBytes, &defaults); err != nil {
+		t.Fatal(err)
+	}
+	var lower map[string]any
+	if err := yaml.Unmarshal([]byte("proxy:\n  trusted: [192.0.2.0/24]\n"), &lower); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "override.yml")
+	if err := os.WriteFile(path, []byte("proxy:\n  trusted: [proxy.example.test]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := mergeConfigFile(lower, defaults, path, false)
+	raw, exists := configPathValue(got, "proxy.trusted")
+	if !exists {
+		t.Fatal("proxy.trusted missing from merged configuration")
+	}
+	var entries []string
+	encoded, err := yaml.Marshal(raw)
+	if err != nil || yaml.Unmarshal(encoded, &entries) != nil {
+		t.Fatalf("decode merged proxy list: err=%v value=%v", err, raw)
+	}
+	if len(entries) != 1 || entries[0] != "192.0.2.0/24" {
+		t.Fatalf("invalid higher-layer proxy value displaced lower layer: %v", entries)
+	}
+}
+
+func TestLegacyProxyLayerFallbackUsesCanonicalValuesFirst(t *testing.T) {
+	layer := map[string]any{
+		"server": map[string]any{"trusted_proxies": map[string]any{"additional": []any{"192.0.2.1"}, "client_ip_header": "X-Real-IP"}},
+		"proxy":  map[string]any{"trusted": []any{"198.51.100.1"}},
+	}
+	normalizeLegacyProxyLayer(layer)
+	proxy := layer["proxy"].(map[string]any)
+	if got := proxy["trusted"].([]any); len(got) != 1 || got[0] != "198.51.100.1" {
+		t.Fatalf("legacy value overrode canonical trusted list: %v", got)
+	}
+	if proxy["ip_header"] != "X-Real-IP" {
+		t.Fatalf("legacy header fallback = %#v, want X-Real-IP", proxy["ip_header"])
+	}
+	if _, exists := layer["server"].(map[string]any)["trusted_proxies"]; exists {
+		t.Fatal("legacy proxy section remained in normalized layer")
+	}
+}
+
 func TestDatabasePathIsNotExposedAsConfiguration(t *testing.T) {
 	data, err := yaml.Marshal(DefaultConfig())
 	if err != nil {
@@ -44,6 +167,19 @@ func TestDatabasePathIsNotExposedAsConfiguration(t *testing.T) {
 		if _, exists := server["database"]; exists {
 			t.Fatal("legacy server.database section was emitted in the default configuration")
 		}
+	}
+}
+
+func TestDefaultWebAndAdminMFASettingsMatchSpec(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Web.CORS != "*" {
+		t.Fatalf("default web.cors = %q; want *", cfg.Web.CORS)
+	}
+	if cfg.Server.Security.MFA.Enabled {
+		t.Fatal("admin MFA requirement should default off")
+	}
+	if len(cfg.Server.Security.MFA.Methods) != 2 || cfg.Server.Security.MFA.Methods[0] != "totp" || cfg.Server.Security.MFA.Methods[1] != "passkey" {
+		t.Fatalf("default security.mfa.methods = %v; want TOTP and passkey", cfg.Server.Security.MFA.Methods)
 	}
 }
 
@@ -1189,7 +1325,7 @@ func TestEffectivePasswordPolicyEnforcesComplianceMinimums(t *testing.T) {
 		t.Fatalf("stricter password policy was not preserved: %+v", got)
 	}
 	got = EffectivePasswordPolicy(PasswordPolicyConfig{MinLength: 8}, ComplianceConfig{PCIDSS: true})
-	if got.MinLength != 12 || !got.RequireUppercase || !got.RequireNumber || !got.RequireSpecial || got.MaxAgeDays != 90 || got.HistoryCount != 12 {
+	if got.MinLength != 12 || !got.RequireUppercase || got.RequireLowercase || !got.RequireNumber || !got.RequireSpecial || got.MaxAgeDays != 90 || got.HistoryCount != 12 {
 		t.Fatalf("compliance password minimums not applied: %+v", got)
 	}
 	got = EffectivePasswordPolicy(PasswordPolicyConfig{}, ComplianceConfig{GDPR: true})
@@ -1327,7 +1463,7 @@ func TestIPBlockHistoryRetentionLoadsFromSecurityArea(t *testing.T) {
 	if err := os.Mkdir(areaDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	data := "server:\n  security:\n    ip_blocks:\n      history_retention_days: 120\n"
+	data := "security:\n  ip_block:\n    history_retention_days: 120\n"
 	if err := os.WriteFile(filepath.Join(areaDir, "security.yml"), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -1912,7 +2048,7 @@ func TestFirstRunPreservesExistingSecretsEncryptionKey(t *testing.T) {
 	if loaded.Server.Security.EncryptionKeyVersion != 7 {
 		t.Fatalf("EncryptionKeyVersion = %d, want 7", loaded.Server.Security.EncryptionKeyVersion)
 	}
-	secret, exists, err := GetSecretValue(dir, "server.cluster.operator_token")
+	secret, exists, err := GetSecretValue(dir, "cluster.operator_token")
 	if err != nil || !exists || secret != "keep-this-secret" {
 		t.Fatalf("unrelated secret = (%q, %t, %v), want preserved secret", secret, exists, err)
 	}
@@ -2106,16 +2242,16 @@ func TestValidateSubstitutesDefaultsOnInvalidValues(t *testing.T) {
 		},
 		{
 			name:   "invalid read rate resets to documented class defaults",
-			mutate: func(c *ServerConfig) { c.Server.RateLimit.Read.Requests = 0 },
+			mutate: func(c *ServerConfig) { c.RateLimit.Read.Requests = 0 },
 			check: func(c *ServerConfig) bool {
-				return c.Server.RateLimit.Read == (RateLimitClass{Requests: 120, Window: 60})
+				return c.RateLimit.Read == (RateLimitClass{Requests: 120, Window: 60})
 			},
 			explain: "rate_limit.read should reset to 120 requests per 60 seconds",
 		},
 		{
 			name:    "rate limit window above documented maximum resets to class defaults",
-			mutate:  func(c *ServerConfig) { c.Server.RateLimit.Read.Window = MaxRateLimitWindow + 1 },
-			check:   func(c *ServerConfig) bool { return c.Server.RateLimit.Read.Window == 60 },
+			mutate:  func(c *ServerConfig) { c.RateLimit.Read.Window = MaxRateLimitWindow + 1 },
+			check:   func(c *ServerConfig) bool { return c.RateLimit.Read.Window == 60 },
 			explain: "rate_limit.read.window must not exceed 86400 seconds",
 		},
 		{
@@ -2222,7 +2358,7 @@ func TestValidateNeverErrors(t *testing.T) {
 	cfg := &ServerConfig{}
 	cfg.Server.Port = -100
 	cfg.Server.Mode = "nonsense"
-	cfg.Server.RateLimit.Read.Requests = 0
+	cfg.RateLimit.Read.Requests = 0
 	cfg.Caslink.Analytics.RetentionDays = -1 // negative is treated as "unlimited", not invalid
 	if err := Validate(cfg); err != nil {
 		t.Fatalf("Validate must never return an error, got: %v", err)
@@ -2974,5 +3110,168 @@ func TestDatabaseNativeConnectionDriverAndCredentialDetection(t *testing.T) {
 		if got := hasConnectionCredential(test.connection); got != test.secret {
 			t.Errorf("hasConnectionCredential(%q) = %v, want %v", test.connection, got, test.secret)
 		}
+	}
+}
+
+func TestLegacyRateLimitAliasesMigrateToCanonicalSection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	original := []byte("rate_limit:\n  read:\n    requests: 77\n    window: 60\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyRateLimitConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(updated), "limit:") || strings.Contains(string(updated), "rate_limit:") {
+		t.Fatalf("legacy alias was not renamed: err=%v content=%s", err, updated)
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil || string(backup) != string(original) {
+		t.Fatalf("backup does not preserve original bytes: err=%v content=%s", err, backup)
+	}
+}
+
+func TestLegacyServerSecurityMigratesToRootSection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	original := []byte("server:\n  security:\n    account_lockout:\n      soft_lock_attempts: 9\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacySecurityConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(updated), "security:") || strings.Contains(string(updated), "server:\n  security:") {
+		t.Fatalf("legacy server.security was not migrated: err=%v content=%s", err, updated)
+	}
+	var cfg ServerConfig
+	if err := yaml.Unmarshal(updated, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Security.AccountLockout.SoftLockAttempts != 9 || cfg.Security.AccountLockout.SoftLockAttempts != 9 {
+		t.Fatalf("root security settings were not shared with runtime adapter: root=%+v server=%+v", cfg.Security, cfg.Server.Security)
+	}
+	encoded, err := yaml.Marshal(DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "server:\n  security:") || !strings.Contains(string(encoded), "security:") {
+		t.Fatalf("defaults do not serialize security at root: %s", encoded)
+	}
+}
+
+func TestLegacySecurityEncryptionKeyMovesToSecrets(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	original := []byte("security:\n  encryption_key: legacy-key\n  encryption_key_version: 3\n  account_lockout:\n    soft_lock_attempts: 9\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacySecuritySecrets(dir, []string{path}, "legacy-key", 3); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(updated), "encryption_key") || !strings.Contains(string(updated), "soft_lock_attempts: 9") {
+		t.Fatalf("source config did not keep nonsensitive settings and remove the key: err=%v content=%s", err, updated)
+	}
+	secret, err := os.ReadFile(filepath.Join(dir, "secrets.yml"))
+	if err != nil || !strings.Contains(string(secret), "encryption_key: legacy-key") || !strings.Contains(string(secret), "encryption_key_version: 3") {
+		t.Fatalf("key was not moved to secrets.yml: err=%v content=%s", err, secret)
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil || string(backup) != string(original) {
+		t.Fatalf("source backup does not preserve original bytes: err=%v content=%s", err, backup)
+	}
+}
+
+func TestLegacyWebSecurityFieldsMigrateToCanonicalWebKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	original := []byte("server:\n  security:\n    hsts:\n      enabled: false\n    csrf:\n      enabled: false\n    nel:\n      enabled: false\n    headers:\n      clear_site_data:\n        logout: false\n      obsolete: true\n  security_headers:\n    hsts: false\n    hsts_max_age: 3600\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyWebSecurityConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacySecurityConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range [][]string{
+		{"web", "hsts", "enabled"}, {"web", "hsts", "max_age_seconds"},
+		{"web", "csrf", "enabled"}, {"web", "headers", "nel_enabled"},
+		{"web", "headers", "clear_site_data_logout"},
+	} {
+		if _, ok := configPathValue(root, strings.Join(path, ".")); !ok {
+			t.Errorf("migrated setting %s is missing: %#v", strings.Join(path, "."), root)
+		}
+	}
+	_, legacyHSTS := configPathValue(root, "security.hsts")
+	_, obsoleteHeader := configPathValue(root, "web.headers.obsolete")
+	if legacyHSTS || obsoleteHeader {
+		t.Fatalf("obsolete security settings were retained in the active configuration: %#v", root)
+	}
+}
+
+func TestLegacyRateLimitAliasConflictUsesDefaultsAtRuntime(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	original := []byte("rate_limit:\n  read:\n    requests: 77\nlimits:\n  read:\n    requests: 88\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyRateLimitConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	if !hasLegacyRateLimitConflict([]string{path}) {
+		t.Fatal("conflicting aliases were not marked for degraded health")
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil || string(backup) != string(original) {
+		t.Fatalf("conflict backup does not preserve original bytes: err=%v content=%s", err, backup)
+	}
+	var layer map[string]any
+	if err := yaml.Unmarshal(original, &layer); err != nil {
+		t.Fatal(err)
+	}
+	normalizeLegacyRateLimitLayer(layer)
+	limit, exists := layer["limit"].(map[string]any)
+	if !exists || len(limit) != 0 {
+		t.Fatalf("conflicting keys should be omitted while defaults apply: %#v", layer)
+	}
+	if _, exists := layer["rate_limit"]; exists {
+		t.Fatalf("legacy aliases should be ignored for this load: %#v", layer)
+	}
+}
+
+func TestLegacyRateLimitAliasConflictDefaultsOnlyConflictedKeys(t *testing.T) {
+	var layer map[string]any
+	data := []byte("rate_limit:\n  read:\n    requests: 77\n    window: 60\n  write:\n    requests: 12\n    window: 60\nlimits:\n  read:\n    requests: 88\n    window: 60\n  write:\n    requests: 12\n    window: 60\n")
+	if err := yaml.Unmarshal(data, &layer); err != nil {
+		t.Fatal(err)
+	}
+	normalizeLegacyRateLimitLayer(layer)
+	limit, ok := layer["limit"].(map[string]any)
+	if !ok {
+		t.Fatalf("non-conflicting legacy rate limits were discarded: %#v", layer)
+	}
+	read := limit["read"].(map[string]any)
+	if _, exists := read["requests"]; exists || read["window"] != 60 {
+		t.Fatalf("conflict was not isolated to read.requests: %#v", read)
+	}
+	write := limit["write"].(map[string]any)
+	if write["requests"] != 12 || write["window"] != 60 {
+		t.Fatalf("equal legacy values were not migrated: %#v", write)
 	}
 }

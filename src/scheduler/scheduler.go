@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,6 +115,8 @@ type Scheduler struct {
 	logDir              string // path to log directory for log_rotation; may be ""
 	auditLogFile        string
 	auditLogRotate      func() error
+	logRotationMu       sync.RWMutex
+	logRotationPolicies []config.LogRotationPolicy
 	geoip               *geoip.Service // optional; nil → geoip_update is a no-op
 	configDir           string         // for daily backup; may be ""
 	dataDir             string         // for daily backup; may be ""
@@ -127,7 +130,6 @@ type Scheduler struct {
 	complianceRequired  bool // true → scheduled backups must be encrypted or are skipped
 	// disk-usage ceiling from server.maintenance.cleanup.disk_threshold
 	backupDiskThreshold         int
-	logRetentionDays            int
 	retention                   config.BackupRetentionConfig // applied to backupDir after a successful backup_daily run
 	securityRetentionDays       int
 	ipBlockHistoryRetentionDays int
@@ -255,7 +257,6 @@ func New(st *store.Store, logDir, configDir, dataDir, backupDir, version string,
 		blocklistSources:            sec.Blocklist.Sources,
 		complianceRequired:          complianceRequired,
 		backupDiskThreshold:         90,
-		logRetentionDays:            7,
 		retention:                   retention,
 		securityRetentionDays:       sec.Reports.RetentionDays,
 		ipBlockHistoryRetentionDays: ipBlockHistoryRetentionDays,
@@ -273,7 +274,8 @@ func New(st *store.Store, logDir, configDir, dataDir, backupDir, version string,
 func (s *Scheduler) SetDataConfig(data config.DataConfig) {
 	s.securityData = securitydata.New(securitydata.Config{DataDir: s.dataDir,
 		NVD:   securitydata.NVDConfig{Source: data.CVE.Source, APIKey: data.CVE.APIKey, FilterByCPE: data.CVE.FilterByCPE},
-		Trivy: securitydata.TrivyConfig{Enabled: data.Trivy.Enabled, Source: data.Trivy.Source}})
+		Trivy: securitydata.TrivyConfig{Enabled: data.Trivy.Enabled, Source: data.Trivy.Source},
+		Warnf: s.logf})
 }
 
 // DataHealthChecks reports freshness for the enabled external security datasets.
@@ -321,12 +323,22 @@ func (s *Scheduler) SetBackupDiskThreshold(threshold int) {
 	s.backupDiskThreshold = threshold
 }
 
-// SetLogRetentionDays configures cleanup retention for rotated non-audit logs.
-func (s *Scheduler) SetLogRetentionDays(days int) {
-	if days < 1 {
-		days = 7
+// SetLogRotationConfig applies the effective per-kind file rotation policies.
+func (s *Scheduler) SetLogRotationConfig(logs config.LogsConfig) {
+	policies := logs.LogRotationPolicies()
+	s.logRotationMu.Lock()
+	s.logRotationPolicies = policies
+	s.logRotationMu.Unlock()
+}
+
+func (s *Scheduler) rotationPolicies() []config.LogRotationPolicy {
+	s.logRotationMu.RLock()
+	policies := append([]config.LogRotationPolicy(nil), s.logRotationPolicies...)
+	s.logRotationMu.RUnlock()
+	if len(policies) == 0 {
+		policies = config.DefaultConfig().Logs.LogRotationPolicies()
 	}
-	s.logRetentionDays = days
+	return policies
 }
 
 func decodeBackupEncryptionKey(encoded string) []byte {
@@ -1213,6 +1225,13 @@ func (s *Scheduler) cleanupSecurityReports(ctx context.Context) error {
 	if _, err := s.store.CleanupExpiredPreviousAppSecrets(ctx, time.Now().UTC()); err != nil {
 		return fmt.Errorf("security_cleanup retire previous application secrets: %w", err)
 	}
+	premigrationRemoved, err := s.store.CleanupPremigrationSnapshots(ctx, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("security_cleanup remove expired pre-migration snapshots: %w", err)
+	}
+	if premigrationRemoved > 0 {
+		s.logf("[scheduler] security_cleanup: removed %d expired pre-migration snapshots", premigrationRemoved)
+	}
 	return nil
 }
 
@@ -1285,19 +1304,13 @@ func (s *Scheduler) rotateLogs(ctx context.Context) error {
 		return nil
 	}
 
-	logFiles := []string{"access.log", "server.log", "error.log", "security.log", "debug.log"}
 	auditLogFile := s.auditLogFile
 	if auditLogFile == "" {
 		auditLogFile = "audit.log"
 	}
 
 	now := time.Now()
-	rotateAfter := 24 * time.Hour
-	retentionDays := s.logRetentionDays
-	if retentionDays < 1 {
-		retentionDays = 7
-	}
-	removeAfter := time.Duration(retentionDays) * 24 * time.Hour
+	policies := s.rotationPolicies()
 	rotated := 0
 	removed := 0
 	if s.auditLogRotate != nil {
@@ -1306,8 +1319,11 @@ func (s *Scheduler) rotateLogs(ctx context.Context) error {
 		}
 	}
 
-	for _, name := range logFiles {
-		path := filepath.Join(s.logDir, name)
+	for _, policy := range policies {
+		if policy.Kind == "audit" || policy.File == "" || strings.EqualFold(strings.TrimSpace(policy.Rotate), "never") {
+			continue
+		}
+		path := filepath.Join(s.logDir, policy.File)
 		fi, err := os.Stat(path)
 		if err != nil {
 			continue // file doesn't exist — skip
@@ -1315,45 +1331,222 @@ func (s *Scheduler) rotateLogs(ctx context.Context) error {
 		if fi.Size() == 0 {
 			continue // nothing to rotate
 		}
-		if now.Sub(fi.ModTime()) < rotateAfter {
-			continue // too recent
+		if !logRotationDue(policy.Rotate, fi, now) {
+			continue
 		}
 
-		stamp := fi.ModTime().UTC().Format("2006-01-02")
-		archiveName := fmt.Sprintf("%s.%s.gz", name, stamp)
-		archivePath := filepath.Join(s.logDir, archiveName)
+		archivePath := nextLogArchivePath(s.logDir, policy.File, now, policy.Compress)
 
-		if err := compressLog(path, archivePath); err != nil {
-			s.logf("[scheduler] log_rotation: compress %s: %v", name, err)
+		var rotateErr error
+		if policy.Compress {
+			rotateErr = compressLog(path, archivePath)
+		} else {
+			rotateErr = archiveLog(path, archivePath)
+		}
+		if rotateErr != nil {
+			s.logf("[scheduler] log_rotation: archive %s: %v", policy.File, rotateErr)
 			continue
 		}
 		rotated++
 	}
 
-	entries, err := os.ReadDir(s.logDir)
-	if err == nil {
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), auditLogFile+".") {
-				continue
-			}
-			if !strings.HasSuffix(e.Name(), ".log.gz") && !strings.HasSuffix(e.Name(), ".gz") {
-				continue
-			}
-			fi, err := e.Info()
-			if err != nil {
-				continue
-			}
-			if now.Sub(fi.ModTime()) > removeAfter {
-				_ = os.Remove(filepath.Join(s.logDir, e.Name()))
-				removed++
-			}
+	for _, policy := range policies {
+		if policy.Kind == "audit" || policy.File == "" {
+			continue
 		}
+		count, err := pruneLogArchives(s.logDir, policy, now)
+		if err != nil {
+			s.logf("[scheduler] log_rotation: prune %s: %v", policy.File, err)
+			continue
+		}
+		removed += count
 	}
 
 	if rotated > 0 || removed > 0 {
 		s.logf("[scheduler] log_rotation: rotated %d file(s), removed %d old archive(s)", rotated, removed)
 	}
 	return nil
+}
+
+func logRotationDue(policy string, info os.FileInfo, now time.Time) bool {
+	value := strings.ToLower(strings.TrimSpace(policy))
+	if value == "" || value == "never" {
+		return false
+	}
+	parts := strings.Split(value, ",")
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if bytes, ok := parseLogRotationSize(part); ok && info.Size() >= bytes {
+			return true
+		}
+		if logRotationTimeDue(part, info.ModTime(), now) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseLogRotationSize(value string) (int64, bool) {
+	unit := int64(0)
+	switch {
+	case strings.HasSuffix(value, "mb"):
+		unit = 1024 * 1024
+		value = strings.TrimSuffix(value, "mb")
+	case strings.HasSuffix(value, "gb"):
+		unit = 1024 * 1024 * 1024
+		value = strings.TrimSuffix(value, "gb")
+	default:
+		return 0, false
+	}
+	amount, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || amount < 1 || amount > int64(^uint64(0)>>1)/unit {
+		return 0, false
+	}
+	return amount * unit, true
+}
+
+func logRotationTimeDue(policy string, modified, now time.Time) bool {
+	modified = modified.UTC()
+	now = now.UTC()
+	switch policy {
+	case "daily":
+		return modified.Before(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC))
+	case "weekly":
+		start := now.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
+		start = time.Date(start.Year(), start.Month(), start.Day(), 0, 0, 0, 0, time.UTC)
+		return modified.Before(start)
+	case "monthly":
+		return modified.Before(time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC))
+	case "yearly":
+		return modified.Before(time.Date(now.Year(), time.January, 1, 0, 0, 0, 0, time.UTC))
+	default:
+		return false
+	}
+}
+
+func nextLogArchivePath(dir, name string, now time.Time, compress bool) string {
+	base := fmt.Sprintf("%s.%s", name, now.UTC().Format("2006-01-02"))
+	compressionSuffix := ""
+	if compress {
+		compressionSuffix = ".gz"
+	}
+	path := filepath.Join(dir, base+compressionSuffix)
+	for index := 1; ; index++ {
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return path
+		} else if err != nil {
+			return path
+		}
+		path = filepath.Join(dir, fmt.Sprintf("%s.%d%s", base, index, compressionSuffix))
+	}
+}
+
+func pruneLogArchives(dir string, policy config.LogRotationPolicy, now time.Time) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	type archive struct {
+		path string
+		info os.FileInfo
+	}
+	archives := make([]archive, 0)
+	prefix := policy.File + "."
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		archives = append(archives, archive{filepath.Join(dir, entry.Name()), info})
+	}
+	sort.Slice(archives, func(i, j int) bool { return archives[i].info.ModTime().After(archives[j].info.ModTime()) })
+	keep := strings.ToLower(strings.TrimSpace(policy.Keep))
+	remove := make([]bool, len(archives))
+	switch {
+	case keep == "forever":
+		return 0, nil
+	case keep == "none" || keep == "":
+		for i := range remove {
+			remove[i] = true
+		}
+	case strings.HasSuffix(keep, "d") || strings.HasSuffix(keep, "w") || strings.HasSuffix(keep, "m"):
+		unit := keep[len(keep)-1]
+		amount, parseErr := strconv.Atoi(strings.TrimSuffix(keep, string(unit)))
+		if parseErr != nil || amount < 1 {
+			for i := range remove {
+				remove[i] = true
+			}
+		} else {
+			cutoff := now
+			switch unit {
+			case 'd':
+				cutoff = now.AddDate(0, 0, -amount)
+			case 'w':
+				cutoff = now.AddDate(0, 0, -7*amount)
+			case 'm':
+				cutoff = now.AddDate(0, -amount, 0)
+			}
+			for i := range archives {
+				remove[i] = archives[i].info.ModTime().Before(cutoff)
+			}
+		}
+	default:
+		count, parseErr := strconv.Atoi(keep)
+		if parseErr != nil || count < 1 {
+			for i := range remove {
+				remove[i] = true
+			}
+		} else {
+			for i := count; i < len(remove); i++ {
+				remove[i] = true
+			}
+		}
+	}
+	removed := 0
+	for i, shouldRemove := range remove {
+		if shouldRemove {
+			if err := os.Remove(archives[i].path); err != nil && !os.IsNotExist(err) {
+				return removed, err
+			}
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// archiveLog copies a rotated log into a new archive and truncates the active
+// file only after the archive has been written successfully.
+func archiveLog(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open source: %w", err)
+	}
+	defer func() { _ = in.Close() }()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".logrotate-*")
+	if err != nil {
+		return fmt.Errorf("create temp: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		return fmt.Errorf("copy: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync archive: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close archive: %w", err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return fmt.Errorf("rename archive: %w", err)
+	}
+	return os.Truncate(src, 0)
 }
 
 // compressLog reads src, writes a gzip-compressed copy to dst, then truncates
@@ -1517,7 +1710,7 @@ func (s *Scheduler) runDailyBackup(ctx context.Context) error {
 	}
 	password := ""
 	if s.configDir != "" {
-		stored, found, err := config.GetSecretValue(s.configDir, "backup.encryption_password")
+		stored, found, err := config.GetSecretValue(s.configDir, "backup.encryption.password")
 		if err != nil {
 			s.recordBackupAudit(ctx, "backup.failed", "backup", "reason=read_encryption_password")
 			return fmt.Errorf("backup_daily: read encryption password: %w", err)
@@ -1746,7 +1939,7 @@ func (s *Scheduler) backupPassword() (string, error) {
 	if s.configDir == "" {
 		return "", nil
 	}
-	stored, found, err := config.GetSecretValue(s.configDir, "backup.encryption_password")
+	stored, found, err := config.GetSecretValue(s.configDir, "backup.encryption.password")
 	if err != nil {
 		return "", fmt.Errorf("backup: read encryption password: %w", err)
 	}

@@ -71,6 +71,7 @@ type Metrics struct {
 
 	// ---- Public report forms ----
 	ContactBlockedTotal *prometheus.CounterVec
+	RemoteLogDropped    prometheus.CounterFunc
 }
 
 // schedulerDurationBuckets are the spec-canonical buckets for scheduler task
@@ -263,6 +264,15 @@ func newMetrics(version, commit, buildDate string, includeRuntime, includeSystem
 		Name: "caslink_contact_blocked_total",
 		Help: "Total public contact submissions rejected or silently dropped, partitioned by reason.",
 	}, []string{"reason"})
+	m.RemoteLogDropped = prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "caslink_log_remote_dropped_events_total",
+		Help: "Total remote log events dropped because a bounded delivery queue was full.",
+	}, func() float64 {
+		if options.SyslogDroppedEvents == nil {
+			return 0
+		}
+		return options.SyslogDroppedEvents()
+	})
 
 	// Register all metrics.
 	reg.MustRegister(
@@ -293,6 +303,7 @@ func newMetrics(version, commit, buildDate string, includeRuntime, includeSystem
 		m.RatelimitRequestsTotal,
 		m.RatelimitBlockedTotal,
 		m.ContactBlockedTotal,
+		m.RemoteLogDropped,
 	)
 
 	if includeRuntime {

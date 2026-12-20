@@ -23,10 +23,10 @@ func TestAPIDisableModeratedUserTOTPRequiresTypedUsernameAndDisablesMFA(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'encrypted-secret',1,'[]',1,0)`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'encrypted-secret','active',1)`, user.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO recovery_keys(id,user_id,key_hash) VALUES('target-key',?,'key-hash')`, strconv.FormatInt(user.ID, 10)); err != nil {
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO recovery_keys(user_type,user_id,set_id,key_hash,state) VALUES('user',?,'target-set','target-key','active')`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := auth.CreateUserSession(t.Context(), user.ID, false); err != nil {
@@ -80,7 +80,7 @@ func TestAPIDisableModeratedUserTOTPRejectsUsernameMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'encrypted-secret',1,'[]',1,0)`, user.ID); err != nil {
+	if _, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'encrypted-secret','active',1)`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	id := strconv.FormatInt(user.ID, 10)
@@ -103,7 +103,7 @@ func TestModerationUserDetailRendersAndHandlesNoJSTOTPDisableForm(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'encrypted-secret',1,'[]',1,0)`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'encrypted-secret','active',1)`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	id := strconv.FormatInt(user.ID, 10)

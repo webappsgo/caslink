@@ -273,6 +273,11 @@ func GenerateMetricsServiceToken() (string, error) {
 func EnsureSetupToken(configDir string, needed bool) (string, error) {
 	path := filepath.Join(configDir, "setup_token.txt")
 	if !needed {
+		if recovery, err := IsSetupRecoveryPending(configDir); err != nil {
+			return "", err
+		} else if recovery {
+			return "", nil
+		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
@@ -317,6 +322,143 @@ func EnsureSetupToken(configDir string, needed bool) (string, error) {
 	return token, nil
 }
 
+// IsSetupRecoveryPending reports whether the setup token file marks an
+// installed-server recovery. It never changes the file.
+func IsSetupRecoveryPending(configDir string) (bool, error) {
+	_, pending, err := ReadSetupRecoveryMarker(configDir)
+	return pending, err
+}
+
+// SetupRecoveryMarker describes the recovery scope persisted with a setup token.
+type SetupRecoveryMarker struct {
+	Scope           string
+	Hash            string
+	ReplacesRestore bool
+}
+
+// ReadSetupRecoveryMarker reads the recovery scope without exposing token data.
+func ReadSetupRecoveryMarker(configDir string) (SetupRecoveryMarker, bool, error) {
+	if strings.TrimSpace(configDir) == "" {
+		return SetupRecoveryMarker{}, false, errors.New("configuration directory is required")
+	}
+	path := filepath.Join(configDir, "setup_token.txt")
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return SetupRecoveryMarker{}, false, nil
+	}
+	if err != nil {
+		return SetupRecoveryMarker{}, false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return SetupRecoveryMarker{}, false, errors.New("setup token is not a regular file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return SetupRecoveryMarker{}, false, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], "recovery:") {
+		return SetupRecoveryMarker{}, false, nil
+	}
+	marker := SetupRecoveryMarker{Scope: "restore"}
+	fields := strings.SplitN(lines[0], ":", 3)
+	switch {
+	case len(fields) == 3 && fields[0] == "recovery" && (fields[1] == "restore" || fields[1] == "credentials"):
+		marker.Scope, marker.Hash = fields[1], fields[2]
+	case len(fields) == 2 && fields[0] == "recovery" && fields[1] == "":
+		if len(lines) < 2 {
+			return SetupRecoveryMarker{}, false, errors.New("recovery setup token is malformed")
+		}
+		marker.Hash = lines[1]
+	case len(fields) == 2 && fields[0] == "recovery":
+		marker.Hash = fields[1]
+	default:
+		return SetupRecoveryMarker{}, false, errors.New("recovery setup token is malformed")
+	}
+	if len(lines) > 1 {
+		if lines[1] != "replaces:restore" || len(lines) > 2 {
+			return SetupRecoveryMarker{}, false, errors.New("recovery setup token has an invalid marker")
+		}
+		marker.ReplacesRestore = true
+	}
+	if len(marker.Hash) != sha256.Size*2 {
+		return SetupRecoveryMarker{}, false, errors.New("recovery setup token hash is malformed")
+	}
+	if _, err := hex.DecodeString(marker.Hash); err != nil {
+		return SetupRecoveryMarker{}, false, errors.New("recovery setup token hash is malformed")
+	}
+	return marker, true, nil
+}
+
+// CreateSetupRecoveryToken replaces the pending setup-token hash with a
+// recovery-marked hash and returns its plaintext once to the authorized caller.
+func CreateSetupRecoveryToken(configDir string) (string, error) {
+	return CreateSetupRecoveryTokenForScope(configDir, "restore")
+}
+
+// CreateSetupRecoveryTokenForScope replaces the pending setup token and persists its recovery scope.
+func CreateSetupRecoveryTokenForScope(configDir, scope string) (string, error) {
+	if strings.TrimSpace(configDir) == "" {
+		return "", errors.New("configuration directory is required")
+	}
+	if scope != "restore" && scope != "credentials" {
+		return "", errors.New("invalid setup recovery scope")
+	}
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(configDir, "setup_token.txt")
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := hex.EncodeToString(raw)
+	digest := sha256.Sum256([]byte(token))
+	replacesRestore := false
+	if existing, pending, readErr := ReadSetupRecoveryMarker(configDir); readErr != nil {
+		return "", readErr
+	} else if pending && existing.Scope == "restore" && scope == "credentials" {
+		replacesRestore = true
+	}
+	contents := []byte("recovery:" + scope + ":" + hex.EncodeToString(digest[:]) + "\n")
+	if replacesRestore {
+		contents = append(contents, []byte("replaces:restore\n")...)
+	}
+	owner, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		file, createErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if errors.Is(createErr, os.ErrExist) {
+			owner, err = os.Lstat(path)
+			if err != nil {
+				return "", err
+			} else if err = writePrivateFile(path, contents, owner); err != nil {
+				return "", err
+			}
+		} else if createErr != nil {
+			return "", createErr
+		} else {
+			_, writeErr := file.Write(contents)
+			syncErr := file.Sync()
+			closeErr := file.Close()
+			if writeErr != nil || syncErr != nil || closeErr != nil {
+				_ = os.Remove(path)
+				return "", errors.Join(writeErr, syncErr, closeErr)
+			}
+		}
+		return token, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !owner.Mode().IsRegular() || owner.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("setup token is not a regular file")
+	}
+	if err := writePrivateFile(path, contents, owner); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
 // RotateSetupToken replaces a pending setup-token hash before disclosing the
 // replacement to an authorized interactive operator.
 func RotateSetupToken(configDir string) (string, error) {
@@ -334,13 +476,27 @@ func RotateSetupToken(configDir string) (string, error) {
 	if !owner.Mode().IsRegular() || owner.Mode()&os.ModeSymlink != 0 {
 		return "", errors.New("pending setup token is not a regular file")
 	}
+	if _, err := os.ReadFile(path); err != nil {
+		return "", err
+	}
+	marker, recovery, markerErr := ReadSetupRecoveryMarker(configDir)
+	if markerErr != nil {
+		return "", markerErr
+	}
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	token := hex.EncodeToString(raw)
 	digest := sha256.Sum256([]byte(token))
-	if err := writePrivateFile(path, []byte(hex.EncodeToString(digest[:])+"\n"), owner); err != nil {
+	contents := hex.EncodeToString(digest[:]) + "\n"
+	if recovery {
+		contents = "recovery:" + marker.Scope + ":" + hex.EncodeToString(digest[:]) + "\n"
+		if marker.ReplacesRestore {
+			contents += "replaces:restore\n"
+		}
+	}
+	if err := writePrivateFile(path, []byte(contents), owner); err != nil {
 		return "", err
 	}
 	return token, nil
@@ -400,9 +556,49 @@ func ValidateSetupToken(configDir, supplied string) bool {
 	if err != nil {
 		return false
 	}
+	stored := strings.TrimSpace(string(data))
+	if strings.HasPrefix(stored, "recovery:") {
+		marker, pending, markerErr := ReadSetupRecoveryMarker(configDir)
+		if markerErr != nil || !pending {
+			return false
+		}
+		stored = marker.Hash
+	} else if strings.Contains(stored, "\n") {
+		return false
+	}
+	return ValidateSetupTokenHash(stored, supplied)
+}
+
+// ValidateSetupTokenHash compares a token with its persisted SHA-256 digest.
+func ValidateSetupTokenHash(stored, supplied string) bool {
+	if len(supplied) != 32 {
+		return false
+	}
+	for _, r := range supplied {
+		if !strings.ContainsRune("0123456789abcdef", r) {
+			return false
+		}
+	}
 	got := sha256.Sum256([]byte(supplied))
-	want, err := hex.DecodeString(strings.TrimSpace(string(data)))
+	want, err := hex.DecodeString(strings.TrimSpace(stored))
 	return err == nil && len(want) == len(got) && subtle.ConstantTimeCompare(got[:], want) == 1
+}
+
+// RemoveSetupRecoveryToken atomically removes the persisted recovery credential.
+func RemoveSetupRecoveryToken(configDir string) error {
+	if strings.TrimSpace(configDir) == "" {
+		return errors.New("configuration directory is required")
+	}
+	path := filepath.Join(configDir, "setup_token.txt")
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	directory, err := os.Open(configDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = directory.Close() }()
+	return directory.Sync()
 }
 
 // SetSecretValue stores database secrets in db.* and other secrets in their configured section.
@@ -422,11 +618,8 @@ func SetSecretValue(configDir, key, value string) error {
 		}
 	}
 	parts := strings.Split(key, ".")
-	rootKey := "server"
-	if parts[0] == "server" || parts[0] == "data" || parts[0] == "db" || parts[0] == "metrics" {
-		rootKey = parts[0]
-		parts = parts[1:]
-	}
+	rootKey := parts[0]
+	parts = parts[1:]
 	if len(parts) == 0 {
 		return errors.New("invalid secret key")
 	}
@@ -456,9 +649,6 @@ func SetSecretConfigValues(configDir string, values map[string]any) error {
 	for key, value := range values {
 		if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "/\\") || strings.Contains(key, "..") {
 			return errors.New("invalid secret configuration key")
-		}
-		if !strings.HasPrefix(key, "server.") && !strings.HasPrefix(key, "data.") && !strings.HasPrefix(key, "db.") && !strings.HasPrefix(key, "metrics.") {
-			key = "server." + key
 		}
 		secretValues[key] = value
 	}
@@ -516,9 +706,6 @@ func DeleteSecretConfigValue(configDir, key string) error {
 	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "/\\") || strings.Contains(key, "..") {
 		return errors.New("invalid secret configuration key")
 	}
-	if !strings.HasPrefix(key, "server.") && !strings.HasPrefix(key, "data.") && !strings.HasPrefix(key, "db.") && !strings.HasPrefix(key, "metrics.") {
-		key = "server." + key
-	}
 	return RemoveSecretValue(configDir, key)
 }
 
@@ -534,7 +721,7 @@ func DNSCredentialSecrets(configDir string) (map[string]string, error) {
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, fmt.Errorf("parse secrets file")
 	}
-	value := nestedValue(root, []string{"server", "ssl", "letsencrypt", "dns_credentials"})
+	value := nestedValue(root, []string{"ssl", "letsencrypt", "dns_credentials"})
 	entries, _ := value.(map[string]any)
 	credentials := make(map[string]string, len(entries))
 	for name, raw := range entries {
@@ -564,7 +751,7 @@ func SetDNSCredentialSecrets(configDir string, values map[string]string) error {
 			return fmt.Errorf("invalid DNS credential entry")
 		}
 	}
-	pathParts := []string{"server", "ssl", "letsencrypt", "dns_credentials"}
+	pathParts := []string{"ssl", "letsencrypt", "dns_credentials"}
 	if len(values) == 0 {
 		return removeNestedValue(path, root, pathParts)
 	}
@@ -648,11 +835,8 @@ func RemoveSecretValue(configDir, key string) error {
 		return err
 	}
 	parts := strings.Split(key, ".")
-	rootKey := "server"
-	if len(parts) > 0 && (parts[0] == "server" || parts[0] == "data" || parts[0] == "db" || parts[0] == "metrics") {
-		rootKey = parts[0]
-		parts = parts[1:]
-	}
+	rootKey := parts[0]
+	parts = parts[1:]
 	parent, ok := root[rootKey].(map[string]any)
 	if !ok || len(parts) == 0 {
 		return nil
@@ -693,7 +877,7 @@ func SetBackupEncryptionPassword(configDir string, cfg *ServerConfig, password s
 	if err != nil {
 		return fmt.Errorf("encrypt scheduled-backup password: %w", err)
 	}
-	if err := SetSecretValue(configDir, "backup.encryption_password", encrypted); err != nil {
+	if err := SetSecretValue(configDir, "backup.encryption.password", encrypted); err != nil {
 		return fmt.Errorf("save scheduled-backup password: %w", err)
 	}
 	cfg.Server.Backup.Encryption.Enabled = true
@@ -721,11 +905,8 @@ func GetSecretValue(configDir, key string) (string, bool, error) {
 		return "", false, err
 	}
 	parts := strings.Split(key, ".")
-	rootKey := "server"
-	if len(parts) > 0 && (parts[0] == "server" || parts[0] == "data" || parts[0] == "db" || parts[0] == "metrics") {
-		rootKey = parts[0]
-		parts = parts[1:]
-	}
+	rootKey := parts[0]
+	parts = parts[1:]
 	current, _ := root[rootKey].(map[string]any)
 	for _, part := range parts {
 		if current == nil {

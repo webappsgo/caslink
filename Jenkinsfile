@@ -2,7 +2,7 @@ pipeline {
     agent none
 
     options {
-        disableConcurrentBuilds()
+        disableConcurrentBuilds(abortPrevious: true)
         timeout(time: 30, unit: 'MINUTES')
     }
 
@@ -58,8 +58,8 @@ pipeline {
                 script {
                     // Determine build type and version
                     if (env.TAG_NAME) {
-                        if (!((env.TAG_NAME ==~ /^\d{14}-beta$/) || (env.TAG_NAME ==~ /^v\d+\.\d+\.\d+$/))) {
-                            error("Unsupported release tag '${env.TAG_NAME}'. Expected YYYYMMDDHHMMSS-beta or vMAJOR.MINOR.PATCH.")
+                        if (!((env.TAG_NAME ==~ /^\d{14}-beta$/) || (env.TAG_NAME ==~ /^[vV]?\d+\.\d+\.\d+-beta$/) || (env.TAG_NAME ==~ /^[vV]?\d+\.\d+\.\d+$/))) {
+                            error("Unsupported release tag '${env.TAG_NAME}'. Expected YYYYMMDDHHMMSS-beta, MAJOR.MINOR.PATCH-beta, or MAJOR.MINOR.PATCH, with optional leading v or V on SemVer.")
                         }
                         def tagCommit = sh(script: "git rev-parse 'refs/tags/${env.TAG_NAME}^{commit}'", returnStdout: true).trim()
                         def headCommit = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
@@ -67,14 +67,14 @@ pipeline {
                             error("Tag '${env.TAG_NAME}' does not point to the checked-out commit.")
                         }
                     }
-                    if ((env.TAG_NAME ?: '') ==~ /^\d{14}-beta$/) {
-                        // Beta build (tag YYYYMMDDHHMMSS-beta) - matches beta.yml
+                    if ((env.TAG_NAME ?: '') ==~ /^\d{14}-beta$/ || (env.TAG_NAME ?: '') ==~ /^[vV]?\d+\.\d+\.\d+-beta$/) {
+                        // Beta build (timestamp or SemVer beta tag) - matches beta.yml
                         env.BUILD_TYPE = 'beta'
-                        env.VERSION = env.TAG_NAME
-                    } else if ((env.TAG_NAME ?: '') ==~ /^v\d+\.\d+\.\d+$/) {
+                        env.VERSION = env.TAG_NAME.replaceFirst('^[vV]', '')
+                    } else if ((env.TAG_NAME ?: '') ==~ /^[vV]?\d+\.\d+\.\d+$/) {
                         // Release build (tag push) - matches release.yml
                         env.BUILD_TYPE = 'release'
-                        env.VERSION = env.TAG_NAME.replaceFirst('^v', '')
+                        env.VERSION = env.TAG_NAME.replaceFirst('^[vV]', '')
                     } else if (env.BRANCH_NAME == 'main') {
                         // Devel build - matches devel.yml
                         // Devel identity is the commit, not a timestamp - the devel
@@ -91,7 +91,12 @@ pipeline {
                     env.BUILD_DATE = sh(script: "date -u -d @${env.BUILD_EPOCH} +\"%Y-%m-%dT%H:%M:%SZ\"", returnStdout: true).trim()
                     // OFFICIAL_SITE (optional): site.txt wins; otherwise use Jenkins credentials or leave empty
                     // Never guess or assume - must be explicitly defined by user
-                    env.OFFICIAL_SITE = sh(script: '[ -f site.txt ] && cat site.txt || echo "${OFFICIAL_SITE:-}"', returnStdout: true).trim()
+                    env.OFFICIAL_SITE = sh(script: '''
+                        if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
+                        case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL" >&2; exit 1 ;; esac
+                        if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL" >&2; exit 1; fi
+                        printf '%s' "$SITE"
+                    ''', returnStdout: true).trim()
                     env.LDFLAGS = "-s -w -X 'main.Version=${env.VERSION}' -X 'main.CommitID=${env.COMMIT_ID}' -X 'main.BuildEpoch=${env.BUILD_EPOCH}' -X 'main.OfficialSite=${env.OFFICIAL_SITE}'"
                     env.HAS_CLI = sh(script: '[ -d src/client ] && echo true || echo false', returnStdout: true).trim()
                     env.HAS_AGENT = sh(script: '[ -d src/agent ] && echo true || echo false', returnStdout: true).trim()
@@ -625,7 +630,7 @@ pipeline {
                 sh '''
                     mkdir -p "${PROJECT_TMP_DIR}/runs"
                     COVDIR=$(mktemp -d "${PROJECT_TMP_DIR}/runs/${PROJECT_NAME}-XXXXXX")
-                    trap 'rm -rf -- "$COVDIR"' EXIT
+                    trap 'if [ -d "$COVDIR" ]; then rm -r -- "$COVDIR" || exit 1; fi' EXIT
                     docker run --rm \
                         --name "${PROJECT_NAME}-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
                         -v ${WORKSPACE}:/app \

@@ -36,12 +36,12 @@ func ConfigComplianceEvidence(cfg config.ServerConfig) map[string]ComplianceEvid
 			ready := cfg.Server.Contact.DPO.Email != "" || cfg.Server.Contact.General.Email != ""
 			check = configuredEvidence(ready, "server.contact.dpo.email", "/server/dpo")
 		case "phi encryption", "data encryption at rest", "encryption at rest":
-			check = configuredEvidence(encryptionReady, "server.security.encryption_key", "/server/administration/security/encryption")
+			check = configuredEvidence(encryptionReady, "security.encryption_key", "/server/administration/security/encryption")
 		case "data encryption in transit", "encryption in transit":
-			check = configuredEvidence(cfg.Server.SSL.Enabled, "server.ssl.enabled", "/server/administration/ssl")
+			check = configuredEvidence(cfg.Server.SSL.Enabled, "ssl.enabled", "/server/administration/ssl")
 		case "password policy":
 			policy := config.EffectivePasswordPolicy(cfg.Server.Security.Password, cfg.Server.Compliance)
-			check = ComplianceEvidence{Status: "pass", Source: "server.security.password.min_length", Class: "policy", Remediation: "/server/administration/security/password"}
+			check = ComplianceEvidence{Status: "pass", Source: "security.password.min_length", Class: "policy", Remediation: "/server/administration/security/password"}
 			if policy.MinLength < 12 {
 				check.Status = "fail"
 			}

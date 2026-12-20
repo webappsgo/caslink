@@ -3,6 +3,8 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -64,7 +66,12 @@ func securityFeatureAdminRouteRequest(method, path, username string, cookie *htt
 	r := securityFeatureRequest(method, path, cookie)
 	ctx := chi.NewRouteContext()
 	ctx.URLParams.Add("admin_username", username)
-	return r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, ctx))
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, ctx))
+	if cookie != nil {
+		fingerprint := sha256.Sum256([]byte(cookie.Value))
+		r = r.WithContext(context.WithValue(r.Context(), CredentialFingerprintContextKey, hex.EncodeToString(fingerprint[:])))
+	}
+	return r
 }
 
 func securityFeatureTempDir(t *testing.T) string {
@@ -338,6 +345,7 @@ func TestAdminPasskeyHandlersEnforceSessionAndConfigurationGuards(t *testing.T) 
 
 func TestAdminPasskeyRegisterAcceptsCSRFFormAndBindsChallengeCookie(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
+	h.cfg.Security.MFA.Methods = []string{"totp", "passkey"}
 	adminCookie := seedAdminSessionWithPassword(t, h, auth, "SuperSecret123!")
 	page := httptest.NewRecorder()
 	h.AdminSelfSecurity(page, securityFeatureAdminRouteRequest(http.MethodGet, "/server/admin/steward/profile/security", "steward", adminCookie))
@@ -362,11 +370,13 @@ func TestAdminPasskeyRegisterAcceptsCSRFFormAndBindsChallengeCookie(t *testing.T
 	if err != nil {
 		t.Fatalf("create WebAuthn service: %v", err)
 	}
+	h.cfg.Security.MFA.Methods = []string{"totp", "passkey"}
 	_, sessionData, err := h.webauthnService.BeginRegistration(adminPasskeyUserID(admin.ID), admin.Username, admin.Username)
 	if err != nil {
 		t.Fatalf("begin registration: %v", err)
 	}
-	challengeID, err := h.webauthnService.StoreSession(adminPasskeyUserID(admin.ID), sessionData)
+	fingerprint := sha256.Sum256([]byte(adminCookie.Value))
+	challengeID, err := h.webauthnService.StoreSessionWithBindingHash(adminPasskeyUserID(admin.ID), sessionData, hex.EncodeToString(fingerprint[:]))
 	if err != nil {
 		t.Fatalf("store registration challenge: %v", err)
 	}
@@ -405,8 +415,11 @@ func TestAdminPasskeyRecoveryAcknowledgmentActivatesPendingCredential(t *testing
 		t.Fatalf("create WebAuthn service: %v", err)
 	}
 	userID := adminPasskeyUserID(admin.ID)
-	if _, err := st.UsersDB.Exec(`INSERT INTO admin_passkey_credentials (id,user_id,credential_id,public_key,name,active) VALUES (?,?,?,?,?,0)`, "pending-passkey", userID, "pending-credential", []byte("{}"), "New passkey"); err != nil {
+	if _, err := st.UsersDB.Exec(`INSERT INTO passkeys(id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state,pending_expires_at) VALUES(?,?,'admin',?,?,?,?,'{}','pending_ack',?)`, "pending-passkey", "pending-credential", admin.ID, "New passkey", "AQ==", "localhost", time.Now().UTC().Add(15*time.Minute).Unix()); err != nil {
 		t.Fatalf("insert pending credential: %v", err)
+	}
+	if _, err := h.webauthnService.GenerateRecoveryKeys(userID); err != nil {
+		t.Fatalf("generate pending recovery keys: %v", err)
 	}
 	acknowledgementID, err := h.webauthnService.CreatePendingAcknowledgement(userID, "pending-credential")
 	if err != nil {
@@ -466,7 +479,7 @@ func TestAdminPasskeyRenameUpdatesOnlyOwnedCredential(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create WebAuthn service: %v", err)
 	}
-	if _, err := st.UsersDB.Exec(`INSERT INTO admin_passkey_credentials (id,user_id,credential_id,public_key,name,active) VALUES (?,?,?,?,?,1)`, "passkey-rename", adminPasskeyUserID(admin.ID), "credential-rename", []byte("{}"), "Old name"); err != nil {
+	if _, err := st.UsersDB.Exec(`INSERT INTO passkeys(id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES(?,?,'admin',?,?,?,?,'{}','active')`, "passkey-rename", "credential-rename", admin.ID, "Old name", "AQ==", "localhost"); err != nil {
 		t.Fatalf("insert passkey: %v", err)
 	}
 	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/steward/profile/security/passkey/passkey-rename", strings.NewReader(`{"name":"Laptop"}`))
@@ -481,7 +494,7 @@ func TestAdminPasskeyRenameUpdatesOnlyOwnedCredential(t *testing.T) {
 		t.Fatalf("rename status=%d body=%s", response.Code, response.Body.String())
 	}
 	var name string
-	if err := st.UsersDB.QueryRow(`SELECT name FROM admin_passkey_credentials WHERE id=?`, "passkey-rename").Scan(&name); err != nil || name != "Laptop" {
+	if err := st.UsersDB.QueryRow(`SELECT name FROM passkeys WHERE user_type='admin' AND user_id=? AND id=?`, admin.ID, "passkey-rename").Scan(&name); err != nil || name != "Laptop" {
 		t.Fatalf("stored passkey name=%q err=%v", name, err)
 	}
 }
@@ -497,7 +510,7 @@ func TestAdminPasskeyRenameBrowserActionUsesProfileSecurityRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create WebAuthn service: %v", err)
 	}
-	if _, err := st.UsersDB.Exec(`INSERT INTO admin_passkey_credentials (id,user_id,credential_id,public_key,name,active) VALUES (?,?,?,?,?,1)`, "passkey-browser", adminPasskeyUserID(admin.ID), "credential-browser", []byte("{}"), "Old name"); err != nil {
+	if _, err := st.UsersDB.Exec(`INSERT INTO passkeys(id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES(?,?,'admin',?,?,?,?,'{}','active')`, "passkey-browser", "credential-browser", admin.ID, "Old name", "AQ==", "localhost"); err != nil {
 		t.Fatalf("insert passkey: %v", err)
 	}
 	request := httptest.NewRequest(http.MethodPost, "/server/admin/steward/profile/security/passkey/passkey-browser/rename", strings.NewReader("name=Work+laptop"))
@@ -513,7 +526,102 @@ func TestAdminPasskeyRenameBrowserActionUsesProfileSecurityRoute(t *testing.T) {
 		t.Fatalf("browser rename response=%d location=%q body=%s", response.Code, response.Header().Get("Location"), response.Body.String())
 	}
 	var name string
-	if err := st.UsersDB.QueryRow(`SELECT name FROM admin_passkey_credentials WHERE id=?`, "passkey-browser").Scan(&name); err != nil || name != "Work laptop" {
+	if err := st.UsersDB.QueryRow(`SELECT name FROM passkeys WHERE user_type='admin' AND user_id=? AND id=?`, admin.ID, "passkey-browser").Scan(&name); err != nil || name != "Work laptop" {
 		t.Fatalf("stored passkey name=%q err=%v", name, err)
+	}
+}
+
+func TestAdminCannotDisableRequiredLastTOTPFactor(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	h.cfg.Security.MFA.Enabled = true
+	h.SetAdminTOTPServices(service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1), nil)
+	const password = "SuperSecret123!"
+	cookie := seedAdminSessionWithPassword(t, h, auth, password)
+	admin, err := auth.GetAdminByUsername(t.Context(), "steward")
+	if err != nil {
+		t.Fatalf("get admin: %v", err)
+	}
+	secret, err := h.totpService.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("generate TOTP secret: %v", err)
+	}
+	if _, err := h.totpService.EnableTOTPFor("admin", admin.ID, secret); err != nil {
+		t.Fatalf("enable admin TOTP: %v", err)
+	}
+	body, err := json.Marshal(map[string]string{"current_password": password, "totp_code": computeTOTPCode(t, secret, time.Now().Unix()/30)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := securityFeatureAdminRouteRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/security/totp/disable", "steward", cookie)
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	h.AdminTOTPDisable(response, request)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "MFA_REQUIRED") {
+		t.Fatalf("disable last required TOTP status/body = %d %s", response.Code, response.Body.String())
+	}
+	if _, err := h.totpService.GetTOTPSecretFor("admin", admin.ID); err != nil {
+		t.Fatal("TOTP was removed despite MFA_REQUIRED")
+	}
+}
+
+func TestAdminCanDisableLastTOTPAfterMFARequirementIsTurnedOff(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	h.cfg.Security.MFA.Enabled = true
+	h.cfg.Security.MFA.Methods = []string{"totp"}
+	h.SetAdminTOTPServices(service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1), nil)
+	const password = "SuperSecret123!"
+	cookie := seedAdminSessionWithPassword(t, h, auth, password)
+	admin, err := auth.GetAdminByUsername(t.Context(), "steward")
+	if err != nil {
+		t.Fatalf("get admin: %v", err)
+	}
+	secret, err := h.totpService.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("generate TOTP secret: %v", err)
+	}
+	if _, err := h.totpService.EnableTOTPFor("admin", admin.ID, secret); err != nil {
+		t.Fatalf("enable admin TOTP: %v", err)
+	}
+
+	settings := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/auth", strings.NewReader(`{"security":{"mfa":{"enabled":false}}}`))
+	settings.AddCookie(cookie)
+	settingsResponse := httptest.NewRecorder()
+	h.AdminAuthSettingsAPI(settingsResponse, settings)
+	if settingsResponse.Code != http.StatusOK || h.cfg.Server.Security.MFA.Enabled {
+		t.Fatalf("disable MFA requirement status/body=%d %s enabled=%t", settingsResponse.Code, settingsResponse.Body.String(), h.cfg.Server.Security.MFA.Enabled)
+	}
+
+	body, err := json.Marshal(map[string]string{"current_password": password, "totp_code": computeTOTPCode(t, secret, time.Now().Unix()/30)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disable := securityFeatureAdminRouteRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/security/totp/disable", "steward", cookie)
+	disable.Body = io.NopCloser(bytes.NewReader(body))
+	disable.Header.Set("Content-Type", "application/json")
+	disableResponse := httptest.NewRecorder()
+	h.AdminTOTPDisable(disableResponse, disable)
+	if disableResponse.Code != http.StatusOK {
+		t.Fatalf("disable last TOTP after turning off requirement status/body=%d %s", disableResponse.Code, disableResponse.Body.String())
+	}
+	if _, err := h.totpService.GetTOTPSecretFor("admin", admin.ID); err == nil {
+		t.Fatal("TOTP remained enabled after MFA requirement was turned off")
+	}
+}
+
+func TestAdminPasskeyEnrollmentHonorsAllowedMethods(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	h.cfg.Security.MFA.Methods = []string{"totp"}
+	var err error
+	h.webauthnService, err = service.NewWebAuthnService(st, "localhost", "http://localhost")
+	if err != nil {
+		t.Fatalf("create WebAuthn service: %v", err)
+	}
+	request := securityFeatureAdminRouteRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/security/passkey/setup", "steward", cookie)
+	response := httptest.NewRecorder()
+	h.AdminPasskeySetup(response, request)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "MFA_METHOD_NOT_ALLOWED") {
+		t.Fatalf("disallowed passkey setup status/body = %d %s", response.Code, response.Body.String())
 	}
 }

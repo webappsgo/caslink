@@ -73,10 +73,10 @@ func TestClusterSecretRevisionsRemainEncryptedAndAdvanceSharedVersion(t *testing
 	defer func() { _ = cache.Close() }()
 	st := NewTestClusterStoreFromStore(base, "postgres", "redis", cache)
 	ctx := context.Background()
-	if _, err := st.SetClusterSecret(ctx, "server.security.encryption_key", "enc:v1:never", "node-a", nil); !errors.Is(err, ErrClusterEncryptionKeyNotShared) {
+	if _, err := st.SetClusterSecret(ctx, "security.encryption_key", "enc:v1:never", "node-a", nil); !errors.Is(err, ErrClusterEncryptionKeyNotShared) {
 		t.Fatalf("SetClusterSecret accepted the encryption-key row: %v", err)
 	}
-	if err := st.DeleteClusterSecret(ctx, "server.security.encryption_key", nil); !errors.Is(err, ErrClusterEncryptionKeyNotShared) {
+	if err := st.DeleteClusterSecret(ctx, "security.encryption_key", nil); !errors.Is(err, ErrClusterEncryptionKeyNotShared) {
 		t.Fatalf("DeleteClusterSecret accepted the encryption-key row: %v", err)
 	}
 	if _, err := st.SetClusterSecret(ctx, "server.auth.saml.providers.default.sp_private_key_pem", "private-value", "node-a", nil); err == nil {

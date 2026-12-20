@@ -3,7 +3,9 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - '[vV][0-9]*.[0-9]*.[0-9]*'
+      - '!*-beta'
   workflow_dispatch:
 
 concurrency:
@@ -15,6 +17,7 @@ permissions:
 
 env:
   PROJECT_NAME: caslink
+  PROJECT_ORG: webappsgo
   INTERNAL_NAME: caslink
 
 jobs:
@@ -53,7 +56,8 @@ jobs:
         env:
           SECRET_OFFICIAL_SITE: ${{ secrets.OFFICIAL_SITE }}
         run: |
-          echo "VERSION=${FORGEJO_REF_NAME#v}" >> "$FORGEJO_ENV"
+          VERSION="$(printf '%s' "$FORGEJO_REF_NAME" | sed -E 's/^[vV]//')"
+          echo "VERSION=$VERSION" >> "$FORGEJO_ENV"
           echo "COMMIT_ID=$(git rev-parse --short=7 HEAD)" >> "$FORGEJO_ENV"
           BUILD_EPOCH=$(date -u +%s)
           echo "BUILD_EPOCH=$BUILD_EPOCH" >> "$FORGEJO_ENV"
@@ -86,21 +90,39 @@ jobs:
           LDFLAGS="-s -w -X 'main.Version=${{ env.VERSION }}' -X 'main.CommitID=${{ env.COMMIT_ID }}' -X 'main.BuildEpoch=${{ env.BUILD_EPOCH }}' -X 'main.OfficialSite=${OFFICIAL_SITE}'"
           go build -buildvcs=false -trimpath -ldflags "${LDFLAGS}" -o ${{ env.PROJECT_NAME }}-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }} ./src/client
 
+      - name: Build GUI client
+        if: hashFiles('src/client/gui/**') != '' && matrix.goos != 'freebsd'
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: |
+          LDFLAGS="-s -w -X 'main.Version=${{ env.VERSION }}' -X 'main.CommitID=${{ env.COMMIT_ID }}' -X 'main.BuildEpoch=${{ env.BUILD_EPOCH }}' -X 'main.OfficialSite=${OFFICIAL_SITE}'"
+          go build -buildvcs=false -trimpath -tags gui -ldflags "${LDFLAGS}" -o ${{ env.PROJECT_NAME }}-cli-gui-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }} ./src/client
+
       - name: Upload server artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.PROJECT_NAME }}-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ${{ env.PROJECT_NAME }}-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
-
           retention-days: 30
+
       - name: Upload CLI artifact
         if: hashFiles('src/client/**') != ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.PROJECT_NAME }}-cli-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ${{ env.PROJECT_NAME }}-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
-
           retention-days: 30
+
+      - name: Upload GUI client artifact
+        if: hashFiles('src/client/gui/**') != '' && matrix.goos != 'freebsd'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ env.PROJECT_NAME }}-cli-gui-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ env.PROJECT_NAME }}-cli-gui-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
+          retention-days: 30
+
       # Agent build - only if src/agent/ directory exists
       - name: Build Agent
         if: hashFiles('src/agent/**') != ''
@@ -118,8 +140,8 @@ jobs:
         with:
           name: ${{ env.PROJECT_NAME }}-agent-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ${{ env.PROJECT_NAME }}-agent-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}
-
           retention-days: 30
+
       - name: Generate SBOM
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: cyclonedx-gomod mod -json -output ${{ env.PROJECT_NAME }}-sbom.cdx.json
@@ -130,8 +152,8 @@ jobs:
         with:
           name: ${{ env.PROJECT_NAME }}-sbom
           path: ${{ env.PROJECT_NAME }}-sbom.cdx.json
-
           retention-days: 30
+
   release:
     needs: build
     runs-on: ubuntu-26.04
@@ -146,10 +168,14 @@ jobs:
         run: |
           ref="${{ forgejo.ref }}"
           if [[ "$ref" != refs/tags/* ]]; then
-            echo "::error::release.yml triggered on non-tag ref '$ref'. Releases require a tag push (refs/tags/v...)."
+            echo "::error::release.yml requires an existing stable MAJOR.MINOR.PATCH tag with an optional leading v or V."
             exit 1
           fi
           tag="${ref#refs/tags/}"
+          if ! [[ "$tag" =~ ^[vV]?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag '$tag' is not a stable release tag (MAJOR.MINOR.PATCH, optional leading v or V; beta tags belong to beta.yml)."
+            exit 1
+          fi
           if printf '%s' "$tag" | grep -qP '[[:space:][:cntrl:]]'; then
             echo "::error::Tag '$tag' contains whitespace or control characters and is not a valid GitHub tag name."
             exit 1
@@ -170,8 +196,9 @@ jobs:
         run: |
           TAG="${FORGEJO_REF_NAME}"
           # VERSION for version.txt (strip v if present)
-          echo "VERSION=${TAG#v}" >> "$FORGEJO_ENV"
-          if ! [[ "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          VERSION="$(printf '%s' "$TAG" | sed -E 's/^[vV]//')"
+          echo "VERSION=$VERSION" >> "$FORGEJO_ENV"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Release tag '$TAG' is not stable SemVer."
             exit 1
           fi
@@ -186,6 +213,24 @@ jobs:
             --exclude='binaries' --exclude='releases' --exclude='*.tar.gz' \
             -czf binaries/${{ env.PROJECT_NAME }}-${{ env.VERSION }}-source.tar.gz .
 
+      - name: Generate release notes
+        run: |
+          tag="${FORGEJO_REF_NAME}"
+          previous_tag="$(git tag --list --merged "${tag}^" --sort=-version:refname | grep -E '^[vV]?[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p' || true)"
+          revision_range="${previous_tag:+$previous_tag..}${tag}"
+          {
+            echo "## Changes"
+            git log --no-merges --format='- %s (%h)' "$revision_range"
+            breaking="$(git log --no-merges --format='- %s (%h)' --grep='BREAKING CHANGE' "$revision_range")"
+            echo
+            echo "## Breaking changes"
+            echo "${breaking:-None.}"
+          } > release-notes.md
+          if grep -nE -- '\$\{|\{\{|\{(project_name|project_org|version)\}' release-notes.md; then
+            echo "::error::Release notes still contain an unexpanded variable or project placeholder."
+            exit 1
+          fi
+
       - name: Generate checksums
         run: |
           cd binaries
@@ -197,20 +242,6 @@ jobs:
           sha256sum "${FILES[@]}" > sha256.txt
           sha512sum "${FILES[@]}" > sha512.txt
 
-      - name: Generate release notes
-        run: |
-          # Include changes since the previous stable tag and call out breaking changes.
-          git fetch --quiet --tags --unshallow 2>/dev/null || git fetch --quiet --tags
-          PREV="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${{ env.RELEASE_TAG }}^" 2>/dev/null || true)"
-          RANGE="${PREV:+$PREV..}${{ env.RELEASE_TAG }}"
-          {
-            echo "## Changes"
-            git log --no-merges --format='- %s (%h)' "$RANGE"
-            BREAKING="$(git log --no-merges --format='- %s (%h)' --grep='BREAKING CHANGE' "$RANGE")"
-            echo
-            echo "## Breaking changes"
-            echo "${BREAKING:-None.}"
-          } > release-notes.md
 
       - name: Create Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64  # v3.0.3
@@ -221,4 +252,5 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           files: binaries/*
           body_path: release-notes.md
-          make_latest: true
+          repository: ${{ forgejo.repository }}
+          token: ${{ secrets.FORGEJO_TOKEN }}

@@ -79,7 +79,11 @@ func (h *OrgHandler) OrgTokensPage(w http.ResponseWriter, r *http.Request) {
 			h.renderOrgTokensPage(w, r, user, org, role, values, "", &tmpl.Flash{Type: "danger", Message: i18n.T(i18n.LangFromContext(r.Context()), "users.org_tokens.invalid_form")}, http.StatusBadRequest)
 			return
 		}
-		switch r.PostFormValue("action") {
+		action := r.PostFormValue("action")
+		if chi.URLParam(r, "tokenID") != "" {
+			action = "revoke"
+		}
+		switch action {
 		case "create":
 			values = orgTokenFormValues{
 				Name:             strings.TrimSpace(r.PostFormValue("name")),
@@ -133,7 +137,11 @@ func (h *OrgHandler) OrgTokensPage(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "revoke":
-			tokenID, err := strconv.ParseInt(r.PostFormValue("token_id"), 10, 64)
+			tokenValue := r.PostFormValue("token_id")
+			if routeTokenID := chi.URLParam(r, "tokenID"); routeTokenID != "" {
+				tokenValue = routeTokenID
+			}
+			tokenID, err := strconv.ParseInt(tokenValue, 10, 64)
 			if err != nil || tokenID < 1 {
 				h.renderOrgTokensPage(w, r, user, org, role, values, "", &tmpl.Flash{Type: "danger", Message: i18n.T(i18n.LangFromContext(r.Context()), "users.org_tokens.invalid_token")}, http.StatusBadRequest)
 				return
@@ -144,11 +152,11 @@ func (h *OrgHandler) OrgTokensPage(w http.ResponseWriter, r *http.Request) {
 			}
 			if h.auditService != nil {
 				if err := h.auditService.Record(ctx, org.ID, &user.ID, "org.token_revoked", "token:"+strconv.FormatInt(tokenID, 10), ""); err != nil {
-					http.Redirect(w, r, r.URL.Path+"?revoked=1", http.StatusSeeOther)
+					http.Redirect(w, r, tokenPath+"?revoked=1", http.StatusSeeOther)
 					return
 				}
 			}
-			http.Redirect(w, r, r.URL.Path+"?revoked=1", http.StatusSeeOther)
+			http.Redirect(w, r, tokenPath+"?revoked=1", http.StatusSeeOther)
 			return
 		default:
 			h.renderOrgTokensPage(w, r, user, org, role, values, "", &tmpl.Flash{Type: "danger", Message: i18n.T(i18n.LangFromContext(r.Context()), "users.org_tokens.invalid_action")}, http.StatusBadRequest)
@@ -157,6 +165,11 @@ func (h *OrgHandler) OrgTokensPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.renderOrgTokensPage(w, r, user, org, role, values, newToken, flash, http.StatusOK)
+}
+
+// OrgTokenRevokeAction handles revocation from the token row form.
+func (h *OrgHandler) OrgTokenRevokeAction(w http.ResponseWriter, r *http.Request) {
+	h.OrgTokensPage(w, r)
 }
 
 func (h *OrgHandler) OrgTokenRotateAction(w http.ResponseWriter, r *http.Request) {

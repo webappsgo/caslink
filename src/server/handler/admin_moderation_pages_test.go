@@ -142,7 +142,7 @@ func TestConfigModerationUserDeleteRendersOwnedOrganizationsWithoutChangingAccou
 	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT deleted_at,suspended FROM users WHERE id=?`, user.ID).Scan(&deletedAt, &suspended); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM user_data_requests WHERE user_id=? AND kind='deletion'`, user.ID).Scan(&requests); err != nil {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM privacy_requests WHERE user_id=? AND kind='delete'`, user.ID).Scan(&requests); err != nil {
 		t.Fatal(err)
 	}
 	if deletedAt.Valid || suspended != 0 || requests != 0 {

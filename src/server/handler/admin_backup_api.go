@@ -172,7 +172,7 @@ func (h *AdminHandler) APIBackupCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.Password == "" && h.cfg.Server.Backup.Encryption.Enabled {
-		storedPassword, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password")
+		storedPassword, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 		if err != nil || !found || storedPassword == "" {
 			jsonAdminErr(w, http.StatusServiceUnavailable, "BACKUP_PASSWORD_UNAVAILABLE", "Configured backup password is unavailable")
 			return
@@ -693,7 +693,7 @@ func (h *AdminHandler) ConfigBackupPassword(w http.ResponseWriter, r *http.Reque
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.encrypt_password_failed"))
 		return
 	}
-	if err := config.SetSecretValue(h.configDir, "backup.encryption_password", encrypted); err != nil {
+	if err := config.SetSecretValue(h.configDir, "backup.encryption.password", encrypted); err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.save_password_failed"))
 		return
 	}
@@ -727,13 +727,13 @@ func (h *AdminHandler) ConfigBackupPasswordRemove(w http.ResponseWriter, r *http
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.admin_password_invalid"))
 		return
 	}
-	stored, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password")
+	stored, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 	if err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.read_encryption_failed"))
 		return
 	}
 	if found {
-		if err := config.RemoveSecretValue(h.configDir, "backup.encryption_password"); err != nil {
+		if err := config.RemoveSecretValue(h.configDir, "backup.encryption.password"); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.remove_password_failed"))
 			return
 		}
@@ -741,7 +741,7 @@ func (h *AdminHandler) ConfigBackupPasswordRemove(w http.ResponseWriter, r *http
 	h.cfg.Server.Backup.Encryption.Enabled = false
 	if err := config.SetConfigValues(h.configDir, map[string]any{"server.backup.encryption.enabled": false}); err != nil {
 		if found {
-			_ = config.SetSecretValue(h.configDir, "backup.encryption_password", stored)
+			_ = config.SetSecretValue(h.configDir, "backup.encryption.password", stored)
 		}
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.save_settings_failed"))
 		return
@@ -763,7 +763,7 @@ func (h *AdminHandler) ConfigBackupCreate(w http.ResponseWriter, r *http.Request
 	}
 	password := r.FormValue("password")
 	if password == "" && h.cfg.Server.Backup.Encryption.Enabled {
-		storedPassword, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password")
+		storedPassword, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 		if err != nil || !found || storedPassword == "" {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.encryption_password_unavailable"))
 			return

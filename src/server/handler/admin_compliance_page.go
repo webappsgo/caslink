@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"net/http"
 	"strings"
+	"time"
 
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
@@ -379,12 +380,39 @@ func (h *AdminHandler) ConfigCompliance(w http.ResponseWriter, r *http.Request) 
 			view.Standards = append(view.Standards, complianceDashboardStandard{Name: standard.Name, Enabled: standard.Enabled})
 		}
 	}
+	view.RequestsReady = h.store != nil && h.loadCompliancePrivacyRequests(r, &view)
 	content, err := renderComplianceDashboard(view)
 	if err != nil {
 		http.Error(w, i18n.Tr(r, "admin.compliance_dashboard.render_failed"), http.StatusInternalServerError)
 		return
 	}
 	h.adminLayout(w, r, copy.Title, "/compliance", content, "", "")
+}
+
+func (h *AdminHandler) loadCompliancePrivacyRequests(r *http.Request, view *complianceDashboardView) bool {
+	rows, err := h.store.UsersDB.QueryContext(r.Context(), `SELECT id,kind,status,COALESCE(error_code,''),created_at FROM privacy_requests WHERE status IN ('queued','processing') ORDER BY created_at DESC,id DESC LIMIT 100`)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = rows.Close() }()
+	view.Requests = make([]complianceDashboardRequest, 0)
+	for rows.Next() {
+		var request complianceDashboardRequest
+		var errorCode string
+		var createdAt int64
+		if err := rows.Scan(&request.ID, &request.Kind, &request.Status, &errorCode, &createdAt); err != nil {
+			return false
+		}
+		if request.Kind == "delete" {
+			request.Kind = "deletion"
+		}
+		if errorCode == "cleanup_failed" {
+			request.Status += " (cleanup_failed)"
+		}
+		request.RequestedAt = requestTimestamp(r, time.Unix(createdAt, 0).UTC())
+		view.Requests = append(view.Requests, request)
+	}
+	return rows.Err() == nil
 }
 
 func (h *AdminHandler) ConfigComplianceStandardSave(w http.ResponseWriter, r *http.Request) {

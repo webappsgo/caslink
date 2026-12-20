@@ -62,3 +62,15 @@ func TestNewWithoutSystemOrRuntime(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteLogDroppedEventsMetricUsesSinkCounter(t *testing.T) {
+	dropped := float64(3)
+	_, handler := newMetrics("1.0.0", "abc123", "2026-01-01", false, false, "", Options{
+		SyslogDroppedEvents: func() float64 { return dropped },
+	})
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest("GET", "/metrics", nil))
+	if !strings.Contains(recorder.Body.String(), "caslink_log_remote_dropped_events_total 3") {
+		t.Fatalf("remote log drop metric did not report the sink counter: %s", recorder.Body.String())
+	}
+}

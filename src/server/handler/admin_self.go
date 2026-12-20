@@ -73,7 +73,7 @@ func (h *AdminHandler) selfAdmin(w http.ResponseWriter, r *http.Request) (*servi
 	}
 	var admin service.Admin
 	var last sql.NullTime
-	err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE id = ?`, rec.OwnerID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
+	err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE id = ?`, rec.OwnerID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
 	if err != nil {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return nil, false
@@ -417,14 +417,16 @@ func (h *AdminHandler) AdminSelfSecurity(w http.ResponseWriter, r *http.Request)
 	}
 	h.renderer.Render(w, "template/admin/security.tmpl", struct {
 		adminPageData
-		Admin             *service.Admin
-		Credentials       []service.PasskeyCredential
-		Sessions          []adminSessionView
-		TOTPSecret        string
-		TOTPQR            template.URL
-		RecoveryKeys      []string
-		SecurityPublicKey string
-	}{data, admin, credentials, sessionViews, "", "", nil, publicKey})
+		Admin                    *service.Admin
+		Credentials              []service.PasskeyCredential
+		Sessions                 []adminSessionView
+		TOTPSecret               string
+		TOTPQR                   template.URL
+		RecoveryKeys             []string
+		SecurityPublicKey        string
+		TOTPEnrollmentAllowed    bool
+		PasskeyEnrollmentAllowed bool
+	}{data, admin, credentials, sessionViews, "", "", nil, publicKey, h.adminMFAMethodAllowed("totp"), h.adminMFAMethodAllowed("passkey")})
 }
 
 type adminSessionView struct {
@@ -543,6 +545,10 @@ func (h *AdminHandler) AdminTOTPSetup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, i18n.Tr(r, "errors.method_not_allowed"), http.StatusMethodNotAllowed)
 		return
 	}
+	if !h.adminMFAMethodAllowed("totp") {
+		h.refuseAdminMFAMethod(w, r)
+		return
+	}
 	if h.totpService == nil {
 		h.respondAdminSelfError(w, r, http.StatusServiceUnavailable, "TOTP is unavailable")
 		return
@@ -611,6 +617,10 @@ func (h *AdminHandler) AdminTOTPVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, i18n.Tr(r, "errors.method_not_allowed"), http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.adminMFAMethodAllowed("totp") {
+		h.refuseAdminMFAMethod(w, r)
 		return
 	}
 	if h.totpService == nil {
@@ -732,7 +742,10 @@ func (h *AdminHandler) AdminTOTPDisable(w http.ResponseWriter, r *http.Request) 
 		h.respondAdminSelfError(w, r, http.StatusUnauthorized, "Current TOTP code or recovery key is required")
 		return
 	}
-	if err := h.totpService.DisableTOTPFor("admin", admin.ID); err != nil {
+	if err := h.totpService.DisableTOTPForWithMFA("admin", admin.ID, h.cfg != nil && h.cfg.Security.MFA.Enabled, h.adminMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+		h.refuseLastAdminFactorRemoval(w, r)
+		return
+	} else if err != nil {
 		h.respondAdminSelfError(w, r, http.StatusInternalServerError, "Unable to disable TOTP")
 		return
 	}

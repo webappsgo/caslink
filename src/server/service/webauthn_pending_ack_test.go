@@ -15,6 +15,9 @@ func TestPendingAcknowledgementActivatesOnlyBoundPasskeyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save pending passkey: %v", err)
 	}
+	if _, err := svc.GenerateRecoveryKeys("1"); err != nil {
+		t.Fatalf("generate recovery keys: %v", err)
+	}
 	acknowledgementID, err := svc.CreatePendingAcknowledgement("1", credentialID)
 	if err != nil {
 		t.Fatalf("create acknowledgement: %v", err)
@@ -23,7 +26,7 @@ func TestPendingAcknowledgementActivatesOnlyBoundPasskeyOnce(t *testing.T) {
 		t.Fatalf("acknowledgement ID length = %d, want opaque random token", len(acknowledgementID))
 	}
 	var storedHash string
-	if err := st.UsersDB.QueryRow(`SELECT id_hash FROM passkey_pending_acknowledgements WHERE user_id=?`, "1").Scan(&storedHash); err != nil {
+	if err := st.UsersDB.QueryRow(`SELECT id_hash FROM recovery_acknowledgements WHERE user_type='user' AND user_id=? AND credential_kind='passkey'`, "1").Scan(&storedHash); err != nil {
 		t.Fatalf("load acknowledgement hash: %v", err)
 	}
 	if storedHash == acknowledgementID {
@@ -76,6 +79,9 @@ func TestPendingAcknowledgementIsBoundToUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save pending passkey: %v", err)
 	}
+	if _, err := svc.GenerateRecoveryKeys("1"); err != nil {
+		t.Fatalf("generate recovery keys: %v", err)
+	}
 	acknowledgementID, err := svc.CreatePendingAcknowledgement("1", credentialID)
 	if err != nil {
 		t.Fatalf("create acknowledgement: %v", err)
@@ -88,12 +94,15 @@ func TestPendingAcknowledgementIsBoundToUser(t *testing.T) {
 	}
 }
 
-func TestExpiredPendingAcknowledgementDeletesPendingPasskey(t *testing.T) {
+func TestExpiredAcknowledgementLeavesPendingPasskeyUntilItsExpiry(t *testing.T) {
 	svc, st := newWebAuthnTestService(t)
 	insertUser(t, st, "1", "alice")
 	credentialID, err := svc.saveCredentialWithID("1", "New key", newFakeCredential([]byte("expired-key"), 0), false)
 	if err != nil {
 		t.Fatalf("save pending passkey: %v", err)
+	}
+	if _, err := svc.GenerateRecoveryKeys("1"); err != nil {
+		t.Fatalf("generate recovery keys: %v", err)
 	}
 	acknowledgementID, err := svc.CreatePendingAcknowledgement("1", credentialID)
 	if err != nil {
@@ -101,18 +110,18 @@ func TestExpiredPendingAcknowledgementDeletesPendingPasskey(t *testing.T) {
 	}
 	hash := sha256.Sum256([]byte(acknowledgementID))
 	tokenHash := hex.EncodeToString(hash[:])
-	if _, err := st.UsersDB.Exec(`UPDATE passkey_pending_acknowledgements SET expires_at=? WHERE id_hash=?`, time.Now().UTC().Add(-time.Second).Unix(), tokenHash); err != nil {
+	if _, err := st.UsersDB.Exec(`UPDATE recovery_acknowledgements SET expires_at=? WHERE id_hash=?`, time.Now().UTC().Add(-time.Second).Unix(), tokenHash); err != nil {
 		t.Fatalf("expire acknowledgement: %v", err)
 	}
 	if err := svc.ActivatePendingCredential("1", acknowledgementID); !errors.Is(err, ErrPasskeyAcknowledgementExpired) {
 		t.Fatalf("expired acknowledgement error = %v, want expired", err)
 	}
 	pending, err := svc.HasPendingCredentials("1")
-	if err != nil || pending {
-		t.Fatalf("pending credential after expiry = %v, err=%v", pending, err)
+	if err != nil || !pending {
+		t.Fatalf("pending credential after acknowledgement expiry = %v, err=%v; want pending until credential expiry", pending, err)
 	}
 	var remaining int
-	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM passkey_pending_acknowledgements WHERE id_hash=?`, tokenHash).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("expired acknowledgement rows = %d, err=%v", remaining, err)
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM recovery_acknowledgements WHERE id_hash=?`, tokenHash).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("expired acknowledgement rows = %d, err=%v; want retained until scheduled cleanup", remaining, err)
 	}
 }

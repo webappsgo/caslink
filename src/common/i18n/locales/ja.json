@@ -6,7 +6,6 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
-
   "format": {
     "date": "2006/01/02",
     "time": "15:04",
@@ -15,7 +14,6 @@
     "pm": "午後",
     "digits": "0123456789"
   },
-
   "common": {
     "select_language": "言語を選択",
     "save": "保存",
@@ -82,13 +80,11 @@
     "contact": "連絡先",
     "expires_in_days": "有効期限（日）"
   },
-
   "theme": {
     "light": "ライト",
     "dark": "ダーク",
     "auto": "自動"
   },
-
   "auth": {
     "login": "サインイン",
     "logout": "ログアウト",
@@ -170,7 +166,6 @@
     "ldap_invalid_credentials": "認証情報が無効です。",
     "ldap_invalid_request": "サインイン要求が無効です。"
   },
-
   "nav": {
     "home": "ホーム",
     "about": "概要",
@@ -192,7 +187,6 @@
     "open_menu": "メニューを開く",
     "theme": "テーマを切り替え"
   },
-
   "preferences": {
     "title": "設定",
     "description": "サイトの表示方法と選択内容の保存方法を設定します。",
@@ -221,7 +215,6 @@
     "export_code": "エクスポートコード",
     "copy": "コピー"
   },
-
   "health": {
     "title": "ヘルスステータス",
     "enabled": "有効",
@@ -273,10 +266,12 @@
     },
     "all_operational": "すべてのシステムが正常に動作しています",
     "degraded": "パフォーマンス低下",
-    "degraded_reasons": "劣化の理由",
-    "degraded_reason": {
+    "degraded_reasons_title": "劣化の理由",
+    "degraded_reasons": {
       "server_token_invalid": "オペレータートークンが無効です",
-      "secrets_unreadable": "シークレットファイルを読み取れません"
+      "secrets_unreadable": "シークレットファイルを読み取れません",
+      "config_conflict": "旧設定の別名が競合しています",
+      "config_migration_failed": "旧設定値を移行できませんでした"
     },
     "unhealthy": "異常",
     "healthy": "正常",
@@ -341,7 +336,6 @@
       "member": "メンバー"
     }
   },
-
   "status_values": {
     "online": "オンライン",
     "offline": "オフライン",
@@ -352,7 +346,6 @@
     "good": "良好",
     "warn": "警告"
   },
-
   "contact": {
     "title": "お問い合わせ",
     "name": "名前",
@@ -434,7 +427,6 @@
     "form_details": "報告の詳細",
     "security_success_email_sent": "セキュリティ報告のコピーをメールアドレスに送信しました。"
   },
-
   "help": {
     "title": "ヘルプ",
     "more_help": "その他のヘルプ",
@@ -538,7 +530,6 @@
     "i2p_access": "I2P アクセス",
     "i2p_reachable": "この eepsite は I2P ネットワークからアクセスできます。"
   },
-
   "privacy": {
     "title": "プライバシーポリシー",
     "intro": "このポリシーでは、サービスによる個人情報の取り扱いとプライバシー設定について説明します。",
@@ -602,7 +593,6 @@
     "data_usage_if_sold_default": "**お客様のデータは、次の目的で使用される場合があります。**\n\n- **サービスの提供:** アカウント管理、認証、主要機能の提供\n- **利用体験の向上:** パフォーマンス最適化、バグ修正、機能改善\n- **セキュリティの確保:** 不正利用の防止、不正行為の検出、アカウントの保護\n- **連絡:** サービス更新とセキュリティ警告の通知、および同意がある場合の製品ニュースの配信\n- **第三者との共有:** 分析、広告、または下記の目的で、お客様のデータを第三者と共有または販売する場合があります\n\n**お客様の権利:**\n- アカウントのプライバシー設定からデータ販売を拒否できます\n- いつでもデータの削除を申請できます\n- 詳細は下記の「お客様の権利」をご覧ください",
     "data_security_default": "**データの保護方法:**\n\n- 特に記載がない限り、すべてのデータは第三者のクラウドサービスではなく当社のサーバーに保存されます\n- パスワードはArgon2id（メモリー負荷の高い標準アルゴリズム）でハッシュ化します\n- TLS経由でサイトを提供する場合、接続にはHTTPS/TLSを使用します。それ以外の場合、このページにはTLSなしで提供中と表示されます。信頼されたリバースプロキシのヘッダーも判定に含まれます\n- 定期的なセキュリティ監査と更新\n- 管理操作に対するアクセス制御と監査ログ"
   },
-
   "terms": {
     "title": "利用規約",
     "intro": "本規約では、サービスを利用する際のルールを説明します。",
@@ -623,7 +613,6 @@
     "changes_default": "本規約は変更されることがあります。このページに現在掲載されている内容が適用されます。",
     "governing_law_default": "運営者独自の規約で別の管轄が指定されない限り、抵触法の規則にかかわらず米国法が適用されます。"
   },
-
   "cookie_consent": {
     "title": "Cookie の設定",
     "message": "EU GDPRに基づき、このメッセージが表示されています。",
@@ -635,7 +624,6 @@
     "preference_description": "テーマ（ライト/ダーク）、言語、インターフェース設定などの設定を保存します。無効にすると毎回デフォルト値にリセットされます。",
     "analytics_description": "サイトの利用状況の把握に役立てます。"
   },
-
   "about": {
     "title": "概要",
     "version": "バージョン",
@@ -657,7 +645,6 @@
       "9": "外部依存のない単一の静的バイナリで、どこでも実行可能"
     }
   },
-
   "federation": {
     "public_title": "インポートしたリンク告知",
     "public_intro": "信頼されたフェデレーション相手から受信したリンク告知を確認できます。",
@@ -716,7 +703,6 @@
     "error_purge": "インポートした告知を消去できませんでした。",
     "error_announcements_load": "インポートした告知を読み込めませんでした。"
   },
-
   "announcements": {
     "title": "サイトのお知らせ",
     "description": "公開ページに表示する予定済みサービス通知を管理します。",
@@ -742,7 +728,6 @@
     "type_success": "成功",
     "dismiss": "お知らせを閉じる"
   },
-
   "pwa": {
     "install": "アプリをインストール",
     "installed": "アプリがインストールされました",
@@ -761,7 +746,6 @@
     "install_firefox_android": "AndroidのFirefox: メニューを開き、インストールを選びます。",
     "install_firefox_desktop": "デスクトップ版Firefoxはこのアプリのインストールに対応していません。"
   },
-
   "offline": {
     "title": "オフライン",
     "heading": "オフラインです",
@@ -771,7 +755,6 @@
     "unavailable_message": "サイトから応答がありません。再起動中の可能性があります。このページは自動的に再試行します。",
     "reload": "再試行"
   },
-
   "errors": {
     "required": "このフィールドは必須です",
     "invalid_email": "メールアドレスが無効です",
@@ -811,7 +794,6 @@
     "maintenance_attempts": "失敗した試行回数",
     "maintenance_admin_email_missing": "管理者のメールアドレスが設定されていないため、自動復旧の試行終了通知を送信できませんでした。"
   },
-
   "plurals": {
     "items": {
       "other": "{count} 件"
@@ -863,7 +845,6 @@
       }
     }
   },
-
   "admin": {
     "org_creation_codes": {
       "title": "組織作成コード",
@@ -908,6 +889,7 @@
       "url": "分析 URL",
       "preview": "生成されたトラッキングマークアップのプレビュー",
       "test_connection": "接続をテスト",
+      "test_succeeded": "接続を確認しました。",
       "none": "分析なし",
       "saved": "分析設定を保存しました。",
       "invalid": "分析設定が無効です。",
@@ -1215,7 +1197,7 @@
       "rate_limiting": "レート制限",
       "requests_per_window": "ウィンドウあたりのリクエスト数",
       "window": "ウィンドウ",
-      "cors": "CORS",
+      "cors": "CORS オリジン",
       "origins": "オリジン",
       "methods": "メソッド",
       "csp": "コンテンツセキュリティポリシー",
@@ -1233,7 +1215,34 @@
       "require_number": "数字を必須にする",
       "require_special": "特殊文字を必須にする",
       "require_mfa": "MFAを必須にする",
-      "allowed_mfa_methods": "許可するMFA方式"
+      "allowed_mfa_methods": "許可するMFA方式",
+      "duration_seconds": "秒",
+      "read_requests": "読み取りリクエスト",
+      "read_window": "読み取り期間（秒）",
+      "write_requests": "書き込みリクエスト",
+      "write_window": "書き込み期間（秒）",
+      "health_requests": "ヘルスリクエスト",
+      "health_window": "ヘルス期間（秒）",
+      "strict_requests": "重要な操作",
+      "strict_window": "重要な操作の期間（秒）",
+      "auth_failure_requests": "認証失敗",
+      "auth_failure_window": "認証期間（秒）",
+      "auth_prefix_requests": "トークン接頭辞の失敗",
+      "auth_global_requests": "全体の認証失敗",
+      "upload_requests": "ファイルアップロード",
+      "upload_window": "アップロード期間（秒）",
+      "global_burst": "全体バースト上限",
+      "csp_enabled": "コンテンツセキュリティポリシー",
+      "hsts_enabled": "HTTP Strict Transport Security",
+      "hsts_max_age": "HSTS 最大期限",
+      "mfa_enrollment_required": "MFA の登録が必要です",
+      "mfa_enrollment_instructions": "続行する前に、確認済みの TOTP 認証アプリまたはパスキーを設定してください。",
+      "password_max_age_days": "パスワード有効期限（日数）",
+      "password_history_count": "過去のパスワード数",
+      "mfa_method_totp": "TOTP 認証アプリ",
+      "mfa_method_passkey": "パスキー",
+      "mfa_last_factor_required": "MFA が必須の間は、最後の MFA 要素を削除できません。",
+      "mfa_method_not_allowed": "この MFA 方式は現在のセキュリティポリシーで許可されていません。"
     },
     "allowlist": {
       "title": "許可リスト（信頼済みIP）",
@@ -1550,6 +1559,16 @@
       "showing_recent_lines": "最新 {count} 行まで表示しています。",
       "truncated_notice": "ファイルが8 MiBの表示範囲を超えています。古い内容はダウンロードで確認できます。",
       "download_complete": "ログ全体をダウンロード",
+      "export_filtered": "絞り込んだログをエクスポート",
+      "export_format": "エクスポート形式",
+      "export_since": "開始日時（UTC RFC 3339）",
+      "export_until": "終了日時（UTC RFC 3339）",
+      "export_query": "検索文字列",
+      "export_limit": "最大エントリ数",
+      "export_help": "日時は任意です。UTC の RFC 3339 形式で入力してください（例：2026-12-16T14:30:00Z）。",
+      "export_text": "プレーンテキスト",
+      "export_json": "JSON Lines",
+      "export_cef": "CEF",
       "pages_label": "ログページ",
       "summary_title": "監査ログの概要",
       "retention_policy": "保持ポリシー: {retention}。",
@@ -1583,7 +1602,71 @@
       "unavailable": "ログファイルを利用できません",
       "read_failed": "監査ログを読み込めませんでした",
       "invalid_refresh": "自動更新の設定が無効です",
-      "search_too_long": "検索文字列が長すぎます"
+      "search_too_long": "検索文字列が長すぎます",
+      "settings_saved": "ログ設定を保存しました。",
+      "settings": {
+        "title": "ログ形式と syslog 設定",
+        "description": "各ログの形式と、任意の syslog 転送先を設定します。変更はすぐに適用されます。",
+        "compress": "ローテーション後のログを圧縮",
+        "formats": "ログ形式",
+        "format": "形式",
+        "custom_format": "アクセスログのカスタム形式",
+        "access_format": "アクセスログの形式",
+        "access_custom_format": "アクセスログ専用のカスタム形式",
+        "custom_help": "アクセスログ項目で使用する予備のカスタム形式です。",
+        "access_custom_help": "設定すると、予備のアクセス形式より優先されます。",
+        "syslog": "Syslog 転送先",
+        "enabled": "Syslog を有効にする",
+        "forward_debug": "デバッグ項目を転送する",
+        "address": "Syslog アドレス",
+        "transport": "転送方式",
+        "app_name": "アプリケーション名",
+        "facility": "Facility",
+        "tls_verify_peer": "TLS ピアを検証",
+        "tls_ca_file": "TLS CA ファイル名",
+        "tls_client_cert_file": "TLS クライアント証明書ファイル名",
+        "tls_client_key_file": "TLS クライアント鍵ファイル名",
+        "format_test": "ログ形式をテスト",
+        "format_test_help": "固定サンプルを 1 件生成します。ログには書き込まず、転送先にも接続しません。",
+        "test_type": "テストする形式",
+        "test_kind": "テストするログの種類",
+        "render_sample": "サンプルを生成",
+        "sample_line": "生成されたサンプル"
+      },
+      "fail2ban": {
+        "title": "Fail2ban ルール",
+        "description": "このサーバー用に生成されたフィルターと jail ファイルです。ホストへコピーまたはダウンロードしてください。このページは Fail2ban やファイアウォールをインストール・変更しません。",
+        "unavailable": "これらのファイルを生成するには、セキュリティログ形式を fail2ban に設定してください。",
+        "filter_file": "フィルターファイル",
+        "jail_file": "Jail ファイル",
+        "install_to": "インストール先",
+        "install_guidance": "インストール手順",
+        "install_instruction": "両方のファイルを表示されたディレクトリにコピーし、Fail2ban 管理ツールで jail を設定して有効にしてください。"
+      }
+    },
+    "database_settings": {
+      "title": "データベース設定",
+      "description": "接続設定は次回のサーバー起動時に適用されます。保存してもデータの移行や稼働中データベースの切り替えは行いません。",
+      "current_driver": "現在のドライバー",
+      "connection_settings": "接続設定",
+      "driver": "データベースドライバー",
+      "url": "接続 URL",
+      "url_help": "接続 URL を指定すると、ホスト、ポート、データベース名、ユーザー名、パスワードの各項目より優先されます。",
+      "url_secret_preserved": "認証情報を含む URL が設定されています。保持するにはこの欄を空のままにしてください。値が表示されることはありません。",
+      "clear_url": "保存済みの接続 URL を消去する",
+      "token": "libSQL トークン",
+      "token_help": "保存済みトークンを維持する場合は空欄にしてください。",
+      "token_saved": "トークンはすでに保存されています。",
+      "host": "データベースホスト",
+      "password_help": "保存済みパスワードを維持する場合は空欄にしてください。",
+      "password_saved": "パスワードはすでに保存されています。",
+      "ssl_mode": "SSL モード",
+      "test_connection": "接続をテスト",
+      "test_succeeded": "データベース接続を確認しました。",
+      "restart_notice": "設定を保存しました。新しい接続を使用するにはサーバーを再起動してください。",
+      "save_failed": "データベース設定を保存できませんでした。",
+      "test_failed": "接続を確認できませんでした。送信した設定を確認してください。",
+      "validation_failed": "データベース設定が 1 つ以上無効です。"
     },
     "setup": {
       "title": "初期設定が必要です",
@@ -2434,7 +2517,6 @@
       "reauthentication_failed": "再認証に失敗しました。"
     }
   },
-
   "notifications": {
     "title": "通知",
     "activity_title": "通知アクティビティ",
@@ -2517,7 +2599,6 @@
     "user_bearer_required": "ユーザー所有のAPIトークンが必要です。",
     "websocket_origin_mismatch": "WebSocketのオリジンがこのサイトと一致しません。"
   },
-
   "email": {
     "subjects": {
       "welcome": "{app_name} へようこそ",
@@ -2588,7 +2669,6 @@
       "pdpa_notice": "PDPA通知"
     }
   },
-
   "user_security": {
     "all_fields_required": "すべての項目を入力してください",
     "password_change_required": "続行する前にパスワードを変更してください。",
@@ -2633,14 +2713,12 @@
     "internal_error": "サーバー内部エラー",
     "passkey_operation_failed": "パスキー操作を完了できませんでした。"
   },
-
   "qr": {
     "short_code_required": "短縮コードが必要です",
     "url_not_found": "URL が見つかりません",
     "public_url_unavailable": "公開 URL を利用できません",
     "generation_failed": "QR コードを生成できませんでした"
   },
-
   "admin_cluster": {
     "title": "クラスターノード",
     "detail_title": "ノードの詳細",
@@ -2674,7 +2752,6 @@
     "settings_save_failed": "ノード ID 設定を保存できませんでした。",
     "settings_invalid": "ノード ID 設定が無効です。"
   },
-
   "admin_config": {
     "trusted_proxies_label": "信頼できるプロキシ",
     "security_read": "読み取り",
@@ -2696,7 +2773,7 @@
     "cluster_remove_confirm_question": "%s をクラスターから削除してもよろしいですか？",
     "cluster_remove_security_warning": "このノードが侵害された可能性がある場合、その秘密情報は漏えいしたものとして扱ってください。削除しても秘密情報は失効しません。",
     "cluster_remove_rotate_steps": "削除後、稼働中のノードで次の手順を実行してください：",
-    "cluster_remove_rotate_installation": "--maintenance secret rotate {name} を使って installation_secret と server.security.encryption_key をローテーションしてください。",
+    "cluster_remove_rotate_installation": "--maintenance secret rotate {name} を使って installation_secret と security.encryption_key をローテーションしてください。",
     "cluster_remove_rotate_password": "Server Admin のパスワードを変更してください。csrf_token_secret がローテーションされます。cookie_signing_key は90日ごとの予定に従ってローテーションされます。",
     "cluster_remove_rotate_pgp": "プロジェクトの PGP キーペアをローテーションしてください。",
     "cluster_remove_confirm_button": "はい、削除",
@@ -3019,6 +3096,16 @@
       "metrics_prometheus_token": "Prometheus トークン",
       "metrics_grafana_token": "Grafana トークン",
       "metrics_loki_token": "Loki トークン",
+      "metrics_loki_title": "リモート Loki 配信",
+      "metrics_loki_enabled": "Loki 転送を有効化",
+      "metrics_loki_url": "Loki プッシュ URL",
+      "metrics_loki_tenant": "テナント ID",
+      "metrics_loki_environment": "環境ラベル",
+      "metrics_loki_debug": "デバッグログを転送",
+      "metrics_loki_help": "/loki/api/v1/push で終わる完全な URL を指定します。HTTP はループバックまたはプライベートネットワークの宛先のみ許可されます。Bearer トークン、または Basic 認証のユーザー名とパスワードを設定してください。",
+      "metrics_loki_push_token": "プッシュ用 Bearer トークン",
+      "metrics_loki_username": "Basic 認証ユーザー名",
+      "metrics_loki_password": "Basic 認証パスワード",
       "metrics_allow_unauthenticated": "ファイアウォールで保護された内部ネットワークで未認証アクセスを許可",
       "metrics_unauthenticated_warning": "未認証アクセスは既定で無効です。公開サーバーでは有効にしないでください。",
       "metrics_save": "メトリクス設定を保存",
@@ -3065,7 +3152,8 @@
       "web_robots_intro": "クローラーがアクセスできる URL パスと避けるべきパスを選択します。",
       "web_security_intro": "脆弱性研究者に公開するセキュリティ連絡先と有効期限を設定します。",
       "web_well_known_intro": "公開 Well-Known リソースと現在の応答を確認します。",
-      "web_save": "変更を保存"
+      "web_save": "変更を保存",
+      "proxy_ip_header": "クライアント IP ヘッダー"
     },
     "cluster_nodes_load_failed": "クラスター ノードを一覧表示できませんでした。",
     "cluster_node_not_found": "クラスター ノードが見つかりません。",
@@ -3090,7 +3178,6 @@
     "rate_limit_global_burst": "全体のバースト上限",
     "cancel": "キャンセル"
   },
-
   "debug": {
     "gallery": {
       "title": "コンポーネントギャラリー",
@@ -3211,7 +3298,6 @@
       }
     }
   },
-
   "admin_auth_providers": {
     "title": "%s プロバイダー",
     "provider_created": "プロバイダーを作成しました。",
@@ -3293,7 +3379,6 @@
     "invalid_action": "不明な操作です。",
     "confirm_provider_name": "プロバイダー名を確認"
   },
-
   "admin_org_audit": {
     "title": "組織監査ログ",
     "page_title": "組織監査",
@@ -3325,7 +3410,6 @@
     "permission_required": "組織監査へのアクセス権限が必要です。",
     "owner_required": "監査保持期間を変更できるのは組織の所有者のみです。"
   },
-
   "swagger": {
     "title": "APIドキュメント — {app_name}",
     "description": "インタラクティブなREST APIエクスプローラー",
@@ -3389,7 +3473,6 @@
     "parameter_description": "リクエストパラメーター: {name}。",
     "schema_field_description": "{field} のスキーマ。"
   },
-
   "graphql": {
     "title": "GraphQLエクスプローラー — {app_name}",
     "description": "インタラクティブなGraphQLエクスプローラー",
@@ -3429,7 +3512,6 @@
     "noscript": "インタラクティブなエクスプローラーには JavaScript が必要です。GraphQL エンドポイントを直接使うか、以下にクエリを入力してください。",
     "load_error": "GraphiQL エクスプローラーを読み込めませんでした。"
   },
-
   "users": {
     "email_settings": {
       "title": "メール設定",
@@ -3669,7 +3751,6 @@
       "load_failed": "組織トークンを読み込めませんでした。"
     }
   },
-
   "cli": {
     "description": "{project_name} {projectversion} - {project_description}",
     "usage": "使用方法：",
@@ -3786,6 +3867,8 @@
       "channel_mismatch": "インストール済み CLI のチャネル {current} はサーバーチャネル {server} と一致しません。",
       "invalid_minimum_version": "cli_min_version {version} はサーバーチャネルに対して無効です。",
       "minimum_channel_mismatch": "cli_min_version のチャネル {minimum} はサーバーチャネル {server} と一致しません。",
+      "minimum_format_mismatch": "cli_min_version {minimum} はサーバーバージョン {server} とは異なるベータ形式を使用しています。",
+      "channel_warning": "この CLI はサーバーとは別のチャネルを使用しているため、最小バージョンを確認できません。",
       "request_prepare_failed": "更新リクエストを準備できませんでした。",
       "request_failed": "更新サーバーに接続できませんでした。",
       "download_request_failed": "CLI の更新をダウンロードできませんでした。",
@@ -3798,7 +3881,6 @@
       "invalid_flags": "CLI 更新オプションが無効です。"
     }
   },
-
   "agent": {
     "description": "{project_name}-agent {projectversion} - {project_name} のエージェント",
     "usage": "使用方法：",
@@ -3840,27 +3922,23 @@
     "report_failed": "レポートの送信に失敗しました：{error}、{delay} 後に再試行します",
     "offline_buffering": "サーバーに接続できません。バッファリング中（{count}/{max}）"
   },
-
   "version": {
     "name_version": "{project_name} {projectversion}",
     "built": "ビルド日時：{build_date}",
     "go": "Go：{go_version}",
     "os_arch": "OS/アーキテクチャ：{goos}/{goarch}"
   },
-
   "confirm": {
     "delete_title": "削除の確認",
     "delete_message": "このアイテムを削除してよろしいですか？",
     "action_irreversible": "この操作は元に戻せません。"
   },
-
   "form": {
     "required_field": "（必須）",
     "optional_field": "（任意）",
     "hint_email": "メールアドレスを共有することはありません。",
     "errors_count": "フォームに {count} 件のエラーがあります"
   },
-
   "a11y": {
     "skip_to_content": "メインコンテンツへスキップ",
     "skip_to_navigation": "ナビゲーションへスキップ",
@@ -3868,7 +3946,6 @@
     "item_saved": "アイテムを正常に保存しました",
     "search_results": "{count} 件の検索結果が見つかりました"
   },
-
   "security": {
     "title": "セキュリティ報告",
     "intro": "以下の窓口から脆弱性を非公開で報告してください。",
@@ -3911,7 +3988,6 @@
       "wont_fix": "修正予定なし"
     }
   },
-
   "org_audit": {
     "title": "組織監査ログ",
     "from": "開始日",
@@ -3938,7 +4014,6 @@
     "page": "{pages}ページ中{page}ページ",
     "pdf": "PDF"
   },
-
   "pages": {
     "dashboard": "ダッシュボード",
     "logged_in_as": "{username} としてログイン中",
@@ -3984,6 +4059,8 @@
     "remove": "削除",
     "remove_member_confirm": "このメンバーを削除しますか？",
     "update_role": "役割を更新",
+    "member_removed": "メンバーを削除しました。",
+    "role_updated": "メンバーの役割を更新しました。",
     "no_members": "メンバーはいません。",
     "invite_member": "メンバーを招待",
     "add_existing_member": "既存のメンバーを追加",
@@ -4301,7 +4378,6 @@
     "recovery_confirmation_failed": "リカバリーキーを確認できませんでした。",
     "passkey_sign_in_failed": "パスキーでサインインできませんでした。"
   },
-
   "billing": {
     "notice": {
       "general": "請求イベントが発生しました。",
@@ -4564,7 +4640,6 @@
       "webhook_rejected": "Webhookは拒否されました。"
     }
   },
-
   "setup": {
     "api": {
       "status_unavailable": "セットアップ状態を読み込めませんでした。",
@@ -4601,7 +4676,6 @@
       "session_required": "セットアップセッションが必要です。"
     }
   },
-
   "update": {
     "available": "更新を利用できます。",
     "now": "今すぐ更新",

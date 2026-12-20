@@ -6,7 +6,6 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
-
   "format": {
     "date": "01/02/2006",
     "time": "3:04 PM",
@@ -15,7 +14,6 @@
     "pm": "PM",
     "digits": "0123456789"
   },
-
   "common": {
     "select_language": "Select language",
     "save": "Save",
@@ -82,13 +80,11 @@
     "contact": "Contact",
     "expires_in_days": "Expires in days"
   },
-
   "theme": {
     "light": "Light",
     "dark": "Dark",
     "auto": "Auto"
   },
-
   "auth": {
     "login": "Sign In",
     "logout": "Log out",
@@ -170,7 +166,6 @@
     "ldap_invalid_credentials": "Invalid credentials.",
     "ldap_invalid_request": "Invalid sign-in request."
   },
-
   "nav": {
     "home": "Home",
     "about": "About",
@@ -192,7 +187,6 @@
     "open_menu": "Open menu",
     "theme": "Switch theme"
   },
-
   "preferences": {
     "title": "Preferences",
     "description": "Choose how this site appears and how it remembers your choices.",
@@ -221,7 +215,6 @@
     "export_code": "Export code",
     "copy": "Copy"
   },
-
   "health": {
     "title": "Health Status",
     "enabled": "Enabled",
@@ -273,10 +266,12 @@
     },
     "all_operational": "All systems operational",
     "degraded": "Degraded",
-    "degraded_reasons": "Degraded reasons",
-    "degraded_reason": {
+    "degraded_reasons_title": "Degraded reasons",
+    "degraded_reasons": {
       "server_token_invalid": "Operator token is invalid",
-      "secrets_unreadable": "Secrets file is unreadable"
+      "secrets_unreadable": "Secrets file is unreadable",
+      "config_conflict": "Legacy configuration aliases conflict",
+      "config_migration_failed": "A legacy configuration value could not be migrated"
     },
     "unhealthy": "Unhealthy",
     "healthy": "Healthy",
@@ -341,7 +336,6 @@
       "member": "Member"
     }
   },
-
   "status_values": {
     "online": "Online",
     "offline": "Offline",
@@ -352,7 +346,6 @@
     "good": "Good",
     "warn": "Warning"
   },
-
   "contact": {
     "title": "Contact",
     "name": "Name",
@@ -434,7 +427,6 @@
     "form_details": "Report details",
     "security_success_email_sent": "A copy of your security report has been sent to your email address."
   },
-
   "help": {
     "title": "Help",
     "more_help": "More help",
@@ -538,7 +530,6 @@
       "rate_limit": "You hit the rate limit. Wait 60 seconds and retry. Authenticated users have higher limits than anonymous visitors."
     }
   },
-
   "privacy": {
     "title": "Privacy Policy",
     "intro": "This policy explains how the service handles personal information and privacy choices.",
@@ -602,7 +593,6 @@
     "data_usage_if_sold_default": "**Your data may be used to:**\n\n- **Provide the service:** Account management, authentication, core functionality\n- **Improve the experience:** Performance optimization, bug fixes, feature improvements\n- **Ensure security:** Prevent abuse, detect fraud, protect your account\n- **Communicate:** Service updates, security alerts, and (with consent) product news\n- **Third-party sharing:** Your data may be shared with or sold to third parties for analytics, advertising, or other purposes as described below\n\n**Your rights:**\n- You can opt out of data sales via your account privacy settings\n- You can request deletion of your data at any time\n- See \"Your Rights\" section below for details",
     "data_security_default": "**How we protect your data:**\n\n- All data is stored on our servers (not third-party cloud services unless specified)\n- Passwords are hashed using Argon2id (industry-standard, memory-hard algorithm)\n- Connections use HTTPS/TLS when the site is served over TLS; otherwise, this page states that the site is served without TLS. Trusted reverse-proxy headers are included in this determination\n- Regular security audits and updates\n- Access controls and audit logging for admin actions"
   },
-
   "terms": {
     "title": "Terms of Service",
     "intro": "These terms describe the rules for using the service.",
@@ -623,7 +613,6 @@
     "changes_default": "These terms may change. The text currently published on this page applies.",
     "governing_law_default": "The laws of the United States apply, without regard to conflict-of-law rules, unless the operator's own terms name another jurisdiction."
   },
-
   "cookie_consent": {
     "title": "Cookie preferences",
     "message": "In accordance with EU GDPR law, this message is displayed.",
@@ -635,7 +624,6 @@
     "preference_description": "Remembers your settings such as theme (light/dark), language, and interface preferences. Disabling them resets defaults on every visit.",
     "analytics_description": "Help us understand how the site is used."
   },
-
   "about": {
     "title": "About",
     "version": "Version",
@@ -657,7 +645,6 @@
       "9": "Single static binary — zero external dependencies, runs anywhere"
     }
   },
-
   "federation": {
     "public_title": "Imported link announcements",
     "public_intro": "Read link announcements received from trusted federation peers.",
@@ -716,7 +703,6 @@
     "error_purge": "Could not purge imported announcements.",
     "error_announcements_load": "Could not load imported announcements."
   },
-
   "announcements": {
     "title": "Site announcements",
     "description": "Manage scheduled service notices shown across public pages.",
@@ -742,7 +728,6 @@
     "type_success": "Success",
     "dismiss": "Dismiss announcement"
   },
-
   "pwa": {
     "install": "Install app",
     "installed": "App installed",
@@ -761,7 +746,6 @@
     "install_firefox_android": "Firefox on Android: open the menu and choose Install.",
     "install_firefox_desktop": "Firefox on desktop does not support installing this app."
   },
-
   "offline": {
     "title": "Offline",
     "heading": "You are offline",
@@ -771,7 +755,6 @@
     "unavailable_message": "The site did not respond. It may be restarting; this page tries again automatically.",
     "reload": "Try again"
   },
-
   "errors": {
     "required": "This field is required",
     "invalid_email": "Invalid email address",
@@ -811,7 +794,6 @@
     "maintenance_attempts": "Failed attempts",
     "maintenance_admin_email_missing": "No administrator email address is configured, so no self-healing exhaustion notice could be sent."
   },
-
   "plurals": {
     "items": {
       "one": "{count} item",
@@ -878,7 +860,6 @@
       }
     }
   },
-
   "admin": {
     "org_creation_codes": {
       "title": "Organization creation codes",
@@ -965,6 +946,7 @@
       "url": "Analytics URL",
       "preview": "Generated tracking markup preview",
       "test_connection": "Test connection",
+      "test_succeeded": "The connection was verified successfully.",
       "none": "No analytics",
       "saved": "Analytics settings saved.",
       "invalid": "Invalid analytics settings.",
@@ -1268,11 +1250,11 @@
       "logo": "Logo"
     },
     "security": {
-      "title": "Security Settings",
+      "title": "Security settings",
       "rate_limiting": "Rate Limiting",
       "requests_per_window": "Requests per window",
       "window": "Window",
-      "cors": "CORS",
+      "cors": "CORS origins",
       "origins": "Origins",
       "methods": "Methods",
       "csp": "Content Security Policy",
@@ -1290,7 +1272,34 @@
       "require_number": "Require number",
       "require_special": "Require special character",
       "require_mfa": "Require MFA",
-      "allowed_mfa_methods": "Allowed MFA methods"
+      "allowed_mfa_methods": "Allowed MFA methods",
+      "duration_seconds": "seconds",
+      "read_requests": "Read requests",
+      "read_window": "Read window (seconds)",
+      "write_requests": "Write requests",
+      "write_window": "Write window (seconds)",
+      "health_requests": "Health requests",
+      "health_window": "Health window (seconds)",
+      "strict_requests": "Sensitive actions",
+      "strict_window": "Sensitive action window (seconds)",
+      "auth_failure_requests": "Authentication failures",
+      "auth_failure_window": "Authentication window (seconds)",
+      "auth_prefix_requests": "Token prefix failures",
+      "auth_global_requests": "Global authentication failures",
+      "upload_requests": "File uploads",
+      "upload_window": "Upload window (seconds)",
+      "global_burst": "Global burst limit",
+      "csp_enabled": "Content Security Policy",
+      "hsts_enabled": "HTTP Strict Transport Security",
+      "hsts_max_age": "HSTS maximum age",
+      "mfa_enrollment_required": "MFA enrollment required",
+      "mfa_enrollment_instructions": "Set up a verified TOTP authenticator or passkey before continuing.",
+      "password_max_age_days": "Password expiry in days",
+      "password_history_count": "Password history count",
+      "mfa_method_totp": "TOTP authenticator",
+      "mfa_method_passkey": "Passkey",
+      "mfa_last_factor_required": "You cannot remove the last MFA factor while MFA is required.",
+      "mfa_method_not_allowed": "This MFA method is not allowed by the current security policy."
     },
     "allowlist": {
       "title": "Allowlist (Trusted IPs)",
@@ -1607,6 +1616,16 @@
       "showing_recent_lines": "Showing up to {count} recent lines.",
       "truncated_notice": "The file exceeds the 8 MiB display window; older content is available in the download.",
       "download_complete": "Download complete log",
+      "export_filtered": "Export filtered log",
+      "export_format": "Export format",
+      "export_since": "From (UTC RFC 3339)",
+      "export_until": "Until (UTC RFC 3339)",
+      "export_query": "Search text",
+      "export_limit": "Maximum entries",
+      "export_help": "Enter optional timestamps in UTC using RFC 3339, for example 2026-12-16T14:30:00Z.",
+      "export_text": "Plain text",
+      "export_json": "JSON Lines",
+      "export_cef": "CEF",
       "pages_label": "Log pages",
       "summary_title": "Audit log summary",
       "retention_policy": "Retention policy: {retention}.",
@@ -1640,7 +1659,71 @@
       "unavailable": "Log files are unavailable",
       "read_failed": "Could not read audit log",
       "invalid_refresh": "Invalid auto-refresh setting",
-      "search_too_long": "Search text is too long"
+      "search_too_long": "Search text is too long",
+      "settings_saved": "Log settings saved.",
+      "settings": {
+        "title": "Log format and syslog settings",
+        "description": "Choose each log format and configure the optional syslog destination. Changes apply immediately.",
+        "compress": "Compress rotated logs",
+        "formats": "Log formats",
+        "format": "format",
+        "custom_format": "Custom access format",
+        "access_format": "Access log format",
+        "access_custom_format": "Access-specific custom format",
+        "custom_help": "Fallback custom format for access log entries.",
+        "access_custom_help": "When set, this format takes precedence over the fallback access format.",
+        "syslog": "Syslog destination",
+        "enabled": "Enable syslog",
+        "forward_debug": "Forward debug entries",
+        "address": "Syslog address",
+        "transport": "Transport",
+        "app_name": "Application name",
+        "facility": "Facility",
+        "tls_verify_peer": "Verify TLS peer",
+        "tls_ca_file": "TLS CA file name",
+        "tls_client_cert_file": "TLS client certificate file name",
+        "tls_client_key_file": "TLS client key file name",
+        "format_test": "Test a log format",
+        "format_test_help": "Render one fixed sample entry. The sample is not written to a log and no destination is contacted.",
+        "test_type": "Format to test",
+        "test_kind": "Log type to test",
+        "render_sample": "Render sample",
+        "sample_line": "Rendered sample"
+      },
+      "fail2ban": {
+        "title": "Fail2ban rules",
+        "description": "Generated filter and jail files for this server. Copy or download them to your host; this page never installs or changes Fail2ban or the firewall.",
+        "unavailable": "Security logging must use the fail2ban format to generate these files.",
+        "filter_file": "Filter file",
+        "jail_file": "Jail file",
+        "install_to": "Install to",
+        "install_guidance": "Installation guidance",
+        "install_instruction": "Copy both files into the listed directories, then configure and enable the jail with your Fail2ban administration tools."
+      }
+    },
+    "database_settings": {
+      "title": "Database settings",
+      "description": "Connection settings are saved for the next server start. Saving does not migrate data or switch the running database.",
+      "current_driver": "Current driver",
+      "connection_settings": "Connection settings",
+      "driver": "Database driver",
+      "url": "Connection URL",
+      "url_help": "A connection URL overrides the host, port, database name, username, and password fields.",
+      "url_secret_preserved": "A credential-bearing URL is configured. Leave this field blank to keep it; its value is never displayed.",
+      "clear_url": "Clear the saved connection URL",
+      "token": "libSQL token",
+      "token_help": "Leave blank to keep the saved token.",
+      "token_saved": "A token is already saved.",
+      "host": "Database host",
+      "password_help": "Leave blank to keep the saved password.",
+      "password_saved": "A password is already saved.",
+      "ssl_mode": "SSL mode",
+      "test_connection": "Test connection",
+      "test_succeeded": "Database connection verified successfully.",
+      "restart_notice": "Settings saved. Restart the server to use the new database connection.",
+      "save_failed": "Database settings could not be saved.",
+      "test_failed": "The connection could not be verified. Check the submitted settings.",
+      "validation_failed": "One or more database settings are invalid."
     },
     "setup": {
       "title": "SETUP REQUIRED",
@@ -2449,7 +2532,6 @@
       "reauthentication_failed": "Reauthentication failed."
     }
   },
-
   "notifications": {
     "title": "Notifications",
     "activity_title": "Notification activity",
@@ -2532,7 +2614,6 @@
     "user_bearer_required": "A user-owned API token is required.",
     "websocket_origin_mismatch": "WebSocket origin does not match this site."
   },
-
   "email": {
     "subjects": {
       "welcome": "Welcome to {app_name}",
@@ -2603,7 +2684,6 @@
       "pdpa_notice": "PDPA Notice"
     }
   },
-
   "user_security": {
     "all_fields_required": "All fields are required",
     "password_change_required": "Your password must be changed before you can continue.",
@@ -2648,14 +2728,12 @@
     "internal_error": "Internal server error",
     "passkey_operation_failed": "The passkey operation could not be completed."
   },
-
   "qr": {
     "short_code_required": "Short code required",
     "url_not_found": "URL not found",
     "public_url_unavailable": "Public URL is unavailable",
     "generation_failed": "Failed to generate QR code"
   },
-
   "admin_cluster": {
     "title": "Cluster node",
     "detail_title": "Node details",
@@ -2689,7 +2767,6 @@
     "settings_save_failed": "Could not save node identity settings.",
     "settings_invalid": "Node identity settings are invalid."
   },
-
   "admin_config": {
     "trusted_proxies_label": "Trusted proxies",
     "security_read": "Read",
@@ -2711,7 +2788,7 @@
     "cluster_remove_confirm_question": "Are you sure you want to remove %s from the cluster?",
     "cluster_remove_security_warning": "If this node may be compromised, assume its secrets are exposed. Removal does not revoke them.",
     "cluster_remove_rotate_steps": "After removal, perform these steps from a live node:",
-    "cluster_remove_rotate_installation": "Rotate installation_secret and server.security.encryption_key with --maintenance secret rotate {name}.",
+    "cluster_remove_rotate_installation": "Rotate installation_secret and security.encryption_key with --maintenance secret rotate {name}.",
     "cluster_remove_rotate_password": "Change the Server Admin password; this rotates csrf_token_secret. cookie_signing_key follows its 90-day rotation schedule.",
     "cluster_remove_rotate_pgp": "Rotate the project PGP keypair.",
     "cluster_remove_confirm_button": "Yes, Remove",
@@ -3078,9 +3155,20 @@
       "metrics_prometheus_token": "Prometheus token",
       "metrics_grafana_token": "Grafana token",
       "metrics_loki_token": "Loki token",
+      "metrics_loki_title": "Remote Loki delivery",
+      "metrics_loki_enabled": "Enable Loki forwarding",
+      "metrics_loki_url": "Loki push URL",
+      "metrics_loki_tenant": "Tenant ID",
+      "metrics_loki_environment": "Environment label",
+      "metrics_loki_debug": "Forward debug logs",
+      "metrics_loki_help": "Use a full push URL ending in /loki/api/v1/push. HTTP is allowed only for loopback or private-network destinations. Set either a bearer token or a complete Basic-authentication pair.",
+      "metrics_loki_push_token": "Push bearer token",
+      "metrics_loki_username": "Basic-auth username",
+      "metrics_loki_password": "Basic-auth password",
       "metrics_allow_unauthenticated": "Allow unauthenticated access on a firewalled internal network",
       "metrics_unauthenticated_warning": "Unauthenticated access is disabled by default. Never enable it on a publicly reachable server.",
-      "metrics_save": "Save Metrics Settings"
+      "metrics_save": "Save Metrics Settings",
+      "proxy_ip_header": "Client IP header"
     },
     "cluster_nodes_load_failed": "Unable to list cluster nodes.",
     "cluster_node_not_found": "Cluster node not found.",
@@ -3105,7 +3193,6 @@
     "rate_limit_global_burst": "Global burst limit",
     "cancel": "Cancel"
   },
-
   "debug": {
     "gallery": {
       "title": "Component Gallery",
@@ -3226,7 +3313,6 @@
       }
     }
   },
-
   "admin_auth_providers": {
     "title": "%s Providers",
     "provider_created": "Provider created.",
@@ -3308,7 +3394,6 @@
     "invalid_action": "Unknown action.",
     "confirm_provider_name": "Confirm provider name"
   },
-
   "admin_org_audit": {
     "title": "Organization audit log",
     "page_title": "Organization Audit",
@@ -3340,7 +3425,6 @@
     "permission_required": "Organization audit permission is required.",
     "owner_required": "Only the organization owner can change audit retention."
   },
-
   "swagger": {
     "title": "API Documentation — {app_name}",
     "description": "Interactive REST API Explorer",
@@ -3404,7 +3488,6 @@
     "parameter_description": "Request parameter: {name}.",
     "schema_field_description": "Schema for {field}."
   },
-
   "graphql": {
     "title": "GraphQL Explorer — {app_name}",
     "description": "Interactive GraphQL Explorer",
@@ -3444,7 +3527,6 @@
     "noscript": "The interactive explorer requires JavaScript. Use the GraphQL endpoint directly or enter a query below.",
     "load_error": "The GraphiQL explorer could not be loaded."
   },
-
   "users": {
     "email_settings": {
       "title": "Email settings",
@@ -3684,7 +3766,6 @@
       "load_failed": "Could not load organization tokens."
     }
   },
-
   "cli": {
     "description": "{project_name} {projectversion} - {project_description}",
     "usage": "Usage:",
@@ -3801,6 +3882,8 @@
       "channel_mismatch": "Installed CLI channel {current} does not match server channel {server}.",
       "invalid_minimum_version": "Invalid cli_min_version {version} for the server channel.",
       "minimum_channel_mismatch": "cli_min_version channel {minimum} does not match server channel {server}.",
+      "minimum_format_mismatch": "cli_min_version {minimum} uses another beta format than the server version {server}.",
+      "channel_warning": "This CLI is on another channel than the server; the minimum version cannot be checked.",
       "request_prepare_failed": "Unable to prepare the update request.",
       "request_failed": "Unable to contact the update server.",
       "download_request_failed": "Unable to download the CLI update.",
@@ -3813,7 +3896,6 @@
       "invalid_flags": "The CLI update options are invalid."
     }
   },
-
   "agent": {
     "description": "{project_name}-agent {projectversion} - Agent for {project_name}",
     "usage": "Usage:",
@@ -3855,27 +3937,23 @@
     "report_failed": "Failed to send report: {error}, retrying in {delay}",
     "offline_buffering": "Server unavailable, buffering ({count}/{max})"
   },
-
   "version": {
     "name_version": "{project_name} {projectversion}",
     "built": "Built: {build_date}",
     "go": "Go: {go_version}",
     "os_arch": "OS/Arch: {goos}/{goarch}"
   },
-
   "confirm": {
     "delete_title": "Confirm deletion",
     "delete_message": "Are you sure you want to delete this item?",
     "action_irreversible": "This action cannot be undone."
   },
-
   "form": {
     "required_field": "(required)",
     "optional_field": "(optional)",
     "hint_email": "We will never share your email.",
     "errors_count": "The form has {count} errors"
   },
-
   "a11y": {
     "skip_to_content": "Skip to main content",
     "skip_to_navigation": "Skip to navigation",
@@ -3883,7 +3961,6 @@
     "item_saved": "Item saved successfully",
     "search_results": "{count} search results found"
   },
-
   "security": {
     "title": "Security reporting",
     "intro": "Report vulnerabilities privately using the channels listed below.",
@@ -3926,7 +4003,6 @@
       "wont_fix": "Will not fix"
     }
   },
-
   "org_audit": {
     "title": "Organization audit log",
     "from": "From",
@@ -3953,7 +4029,6 @@
     "page": "Page {page} of {pages}",
     "pdf": "PDF"
   },
-
   "pages": {
     "dashboard": "Dashboard",
     "logged_in_as": "Logged in as {username}",
@@ -3999,6 +4074,8 @@
     "remove": "Remove",
     "remove_member_confirm": "Remove this member?",
     "update_role": "Update role",
+    "member_removed": "Member removed.",
+    "role_updated": "Member role updated.",
     "no_members": "No members yet.",
     "invite_member": "Invite member",
     "add_existing_member": "Add existing member",
@@ -4316,7 +4393,6 @@
     "recovery_confirmation_failed": "Unable to confirm recovery keys.",
     "passkey_sign_in_failed": "Passkey sign-in failed."
   },
-
   "billing": {
     "notice": {
       "general": "A billing event occurred.",
@@ -4579,7 +4655,6 @@
       "webhook_rejected": "Webhook was rejected."
     }
   },
-
   "setup": {
     "api": {
       "status_unavailable": "Unable to read setup status.",
@@ -4616,7 +4691,6 @@
       "session_required": "A setup session is required."
     }
   },
-
   "update": {
     "available": "An update is ready.",
     "now": "Update now",

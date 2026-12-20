@@ -319,6 +319,44 @@ func (r *Renderer) Render(w http.ResponseWriter, name string, data interface{}) 
 	_, _ = io.WriteString(w, output.String())
 }
 
+// RenderContent executes a page's content block for composition inside an
+// already-rendered page. The fragment still uses the page's escaping rules.
+func (r *Renderer) RenderContent(name string, data interface{}) (template.HTML, error) {
+	page, ok := r.pages[name]
+	if !ok {
+		return "", fmt.Errorf("template %q is not registered", name)
+	}
+	requestPage, err := page.Clone()
+	if err != nil {
+		return "", err
+	}
+	baseURL := ""
+	if scoped, ok := data.(interface{ TemplateBaseURL() string }); ok {
+		baseURL = scoped.TemplateBaseURL()
+	} else if values, ok := data.(map[string]interface{}); ok {
+		baseURL, _ = values["BaseURL"].(string)
+	} else if values, ok := data.(map[string]string); ok {
+		baseURL = values["BaseURL"]
+	}
+	buildStamp := ""
+	if stamped, ok := data.(interface{ TemplateBuildStamp() string }); ok {
+		buildStamp = stamped.TemplateBuildStamp()
+	} else if values, ok := data.(map[string]any); ok {
+		buildStamp, _ = values["BuildStamp"].(string)
+	} else if values, ok := data.(map[string]string); ok {
+		buildStamp = values["BuildStamp"]
+	}
+	requestPage.Funcs(template.FuncMap{
+		"path":  func(parts ...any) string { return TemplatePath(baseURL, parts...) },
+		"asset": func(parts ...any) string { return TemplateAsset(baseURL, buildStamp, parts...) },
+	})
+	var output strings.Builder
+	if err := requestPage.ExecuteTemplate(&output, "content", data); err != nil {
+		return "", err
+	}
+	return template.HTML(output.String()), nil
+}
+
 func (r *Renderer) renderError(w http.ResponseWriter) {
 	page, ok := r.pages["template/page/error.tmpl"]
 	if !ok {

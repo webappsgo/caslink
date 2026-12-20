@@ -42,17 +42,21 @@ func configurePool(db *sql.DB) {
 
 // OpenStoreWithRuntimeConfig opens the configured primary databases and cache.
 // It is used on startup and after a successful cluster join.
-func OpenStoreWithRuntimeConfig(dbCfg config.DatabaseConfig, cacheCfg config.CacheConfig, configDir, dataDir string) (*Store, error) {
+func OpenStoreWithRuntimeConfig(dbCfg config.DatabaseConfig, cacheCfg config.CacheConfig, configDir, dataDir string, backupDirs ...string) (*Store, error) {
+	backupDir := paths.GetDefaultBackupDir(dataDir)
+	if len(backupDirs) > 0 && strings.TrimSpace(backupDirs[0]) != "" {
+		backupDir = backupDirs[0]
+	}
 	driver, host, port, name, username, password, sslMode, connectionURL, err := resolveRuntimeDatabase(dbCfg)
 	if err != nil {
 		return nil, err
 	}
 	var st *Store
 	if strings.EqualFold(driver, "libsql") || strings.EqualFold(driver, "turso") {
-		st, err = openLibSQLStore(connectionURL, dbCfg.Token)
+		st, err = openLibSQLStore(connectionURL, dbCfg.Token, backupDir)
 	} else {
 		databaseDir := paths.GetDatabaseDir(dataDir)
-		st, err = openStoreWithDBDir(driver, host, port, name, username, password, sslMode, dataDir, databaseDir)
+		st, err = openStoreWithDBDir(driver, host, port, name, username, password, sslMode, dataDir, databaseDir, backupDir)
 	}
 	if err != nil {
 		return nil, err
@@ -143,7 +147,7 @@ func PrimaryAdminExistsReadOnly(ctx context.Context, dbCfg config.DatabaseConfig
 	return true, nil
 }
 
-func openLibSQLStore(connectionURL, token string) (*Store, error) {
+func openLibSQLStore(connectionURL, token string, backupDirs ...string) (*Store, error) {
 	serverObserver := &dbMetricsObserver{role: "server"}
 	usersObserver := &dbMetricsObserver{role: "users"}
 	serverDB, err := openLibSQLRole(connectionURL, token, "server", serverObserver)
@@ -156,6 +160,9 @@ func openLibSQLStore(connectionURL, token string) (*Store, error) {
 		return nil, fmt.Errorf("failed to open users db: %w", err)
 	}
 	store := &Store{serverWriteDB: serverDB, usersWriteDB: usersDB, driver: "libsql", cacheFallback: new(int32), metrics: []*dbMetricsObserver{serverObserver, usersObserver}}
+	if len(backupDirs) > 0 {
+		store.premigrationBackupDir = backupDirs[0]
+	}
 	store.ServerDB = &DBAccess{store: store, role: ServerRole}
 	store.UsersDB = &DBAccess{store: store, role: UsersRole}
 	if err := store.InitSchema(); err != nil {
@@ -703,7 +710,7 @@ func OpenStoreWithConfig(
 func openStoreWithDBDir(
 	driver, host string, port int,
 	baseName, username, password, sslMode string,
-	dataDir, databaseDir string,
+	dataDir, databaseDir string, backupDirs ...string,
 ) (*Store, error) {
 	var serverDB, usersDB, serverReadDB, usersReadDB, serverLockDB *sql.DB
 	serverObserver := &dbMetricsObserver{role: "server"}
@@ -776,6 +783,20 @@ func openStoreWithDBDir(
 	}
 
 	st := &Store{serverWriteDB: serverDB, usersWriteDB: usersDB, serverReadDB: serverReadDB, usersReadDB: usersReadDB, serverLockDB: serverLockDB, driver: drv, cacheFallback: new(int32), metrics: []*dbMetricsObserver{serverObserver, usersObserver}}
+	if len(backupDirs) > 0 {
+		st.premigrationBackupDir = backupDirs[0]
+	} else {
+		st.premigrationBackupDir = paths.GetDefaultBackupDir(dataDir)
+	}
+	if drv == "sqlite" || drv == "sqlite2" || drv == "sqlite3" || drv == "" {
+		serverPath := filepath.Join(databaseDir, "server.db")
+		usersPath := filepath.Join(databaseDir, "users.db")
+		if filepath.IsAbs(baseName) {
+			serverPath = filepath.Clean(baseName)
+			usersPath = filepath.Join(filepath.Dir(serverPath), "users.db")
+		}
+		st.serverDatabasePath, st.usersDatabasePath = serverPath, usersPath
+	}
 	st.ServerDB = &DBAccess{store: st, role: ServerRole}
 	st.UsersDB = &DBAccess{store: st, role: UsersRole}
 	if err := st.InitSchema(); err != nil {

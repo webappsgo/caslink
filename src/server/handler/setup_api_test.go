@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/logger"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -78,6 +80,60 @@ func setupAPIData(t *testing.T, w *httptest.ResponseRecorder) map[string]json.Ra
 		t.Fatalf("decode API data %q: %v", response.Data, err)
 	}
 	return data
+}
+
+func TestSetupCredentialsRecoveryAPIReplacesCredentialsAndAudits(t *testing.T) {
+	ctx := context.Background()
+	h, auth, tokens, _, configDir := newSetupAPITestHandler(t)
+	if err := auth.CreatePrimaryAdmin(ctx, "steward", "Original-Password-123!", "root@caslink.test"); err != nil {
+		t.Fatal(err)
+	}
+	adminID, err := auth.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldToken, err := tokens.CreateToken(ctx, adminID, "admin", "profile", []string{"global"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,admin_id,expires_at) VALUES('recovery-session',?,?)`, adminID, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	setupToken, err := config.CreateSetupRecoveryTokenForScope(configDir, "credentials")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditLogDir := t.TempDir()
+	appLogger, err := logger.New(auditLogDir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appLogger.Close()
+	h.store.SetAuditLogger(appLogger)
+	response := setupAPIRequest(t, h.Recover, http.MethodPost, "/api/v1/server/admin/setup/recovery", map[string]string{"password": "Replacement-Password-456!"}, &http.Cookie{Value: setupToken}, false)
+	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("credentials recovery = %d, cache=%q, body=%s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
+	}
+	var replacement string
+	if err := json.Unmarshal(setupAPIData(t, response)["token"], &replacement); err != nil || replacement == "" {
+		t.Fatalf("recovery token = %q, err=%v", replacement, err)
+	}
+	if _, err := tokens.ValidateToken(ctx, oldToken); !errors.Is(err, service.ErrTokenRevoked) {
+		t.Fatalf("old profile token error = %v, want revoked", err)
+	}
+	if _, err := tokens.ValidateToken(ctx, replacement); err != nil {
+		t.Fatalf("replacement profile token validation failed: %v", err)
+	}
+	if _, pending, err := config.ReadSetupRecoveryMarker(configDir); err != nil || pending {
+		t.Fatalf("recovery marker pending=%v err=%v after successful recovery", pending, err)
+	}
+	var sessions int
+	if err := h.store.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE admin_id=?`, adminID).Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("admin sessions remaining=%d err=%v", sessions, err)
+	}
+	if _, err := os.Stat(filepath.Join(auditLogDir, "audit.log")); err != nil {
+		t.Fatalf("audit log missing: %v", err)
+	}
 }
 
 func TestSetupAPIRejectsUnverifiedOrOutOfOrderSteps(t *testing.T) {
@@ -163,7 +219,7 @@ func TestSetupAPIRejectsUnverifiedOrOutOfOrderSteps(t *testing.T) {
 
 func TestSetupAPITOTPEnrollmentUsesTheSetupBearerToken(t *testing.T) {
 	adminHandler, auth, st := newAdminTestHandler(t)
-	adminHandler.SetAdminTOTPServices(service.NewTOTPService(st, nil, 0), nil)
+	adminHandler.SetAdminTOTPServices(service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1), nil)
 	tokens := service.NewTokenService(st)
 	configDir := t.TempDir()
 	cfg := config.DefaultConfig()
@@ -259,7 +315,7 @@ func TestSetupAPITOTPEnrollmentUsesTheSetupBearerToken(t *testing.T) {
 	acknowledged := httptest.NewRecorder()
 	resumed.TOTPRecoveryKeysAck(acknowledged, ack)
 	var enabled bool
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND enabled=1)`, adminID).Scan(&enabled); err != nil {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND state='active')`, adminID).Scan(&enabled); err != nil {
 		t.Fatal(err)
 	}
 	if acknowledged.Code != http.StatusOK || !enabled {
@@ -381,7 +437,7 @@ func TestSetupAPICompletesOrderedSetupAndConsumesCredentials(t *testing.T) {
 	if !loadedSetupConfig.Server.Backup.Encryption.Enabled {
 		t.Error("backup encryption setting was not persisted")
 	}
-	if secret, ok, err := config.GetSecretValue(configDir, "backup.encryption_password"); err != nil || !ok || !strings.HasPrefix(secret, "enc:v1:") {
+	if secret, ok, err := config.GetSecretValue(configDir, "backup.encryption.password"); err != nil || !ok || !strings.HasPrefix(secret, "enc:v1:") {
 		t.Errorf("stored backup password = %q, present=%v err=%v", secret, ok, err)
 	} else {
 		key, keyErr := appcrypto.DecodeKey(cfg.Server.Security.EncryptionKey)

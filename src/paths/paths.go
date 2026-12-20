@@ -225,16 +225,26 @@ func GetDefaultBackupDir(dataDir string) string {
 }
 
 // GetProjectTempRoot returns the stable OS-temp root reserved for caslink runs.
-func GetProjectTempRoot() string {
-	root := os.Getenv("TMPDIR")
-	if root == "" {
+func GetProjectTempRoot() (string, error) {
+	if root := os.Getenv("PROJECT_TMP_DIR"); root != "" {
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			return "", fmt.Errorf("create project temp root: %w", err)
+		}
+		return root, nil
+	}
+	base := os.Getenv("TMPDIR")
+	if base == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return ""
+			return "", fmt.Errorf("resolve home directory for temp root: %w", err)
 		}
-		root = filepath.Join(home, ".local", "tmp")
+		base = filepath.Join(home, ".local", "tmp")
 	}
-	return filepath.Join(root, projectOrg, projectName)
+	root := filepath.Join(base, projectOrg, projectName)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("create project temp root: %w", err)
+	}
+	return root, nil
 }
 
 func getBackupDir(dataDir string, elevated bool, systemDir string) string {

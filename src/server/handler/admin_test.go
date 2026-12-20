@@ -71,7 +71,7 @@ func newAdminTestHandlerWithScheduler(t *testing.T, startScheduler bool) (*Admin
 func seedAdminSession(t *testing.T, h *AdminHandler, authService *service.AuthService) *http.Cookie {
 	t.Helper()
 	now := time.Now().UTC()
-	result, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO admins (username,email,password_hash,password_changed_at,is_primary,created_at) VALUES(?,?,?,?,1,?)`, "steward", "admin@caslink.test", "", now, now)
+	result, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO admins (username,email,password_hash,password_changed_at,is_primary,created_at) VALUES(?,?,?,?,1,?)`, "steward", "admin@caslink.test", "", now.Unix(), now)
 	if err != nil {
 		t.Fatalf("insert admin session fixture: %v", err)
 	}

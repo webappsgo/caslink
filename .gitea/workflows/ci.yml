@@ -73,7 +73,7 @@ jobs:
           fi
       - name: Remove temporary coverage files
         if: always()
-        run: rm -rf -- "$COVDIR"
+        run: if [ -d "$COVDIR" ]; then rm -r -- "$COVDIR"; fi
 
   build:
     needs: [lint, test]

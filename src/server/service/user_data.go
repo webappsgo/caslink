@@ -22,6 +22,8 @@ import (
 
 var ErrUserDataRequestNotFound = errors.New("user data request not found")
 
+const userDataRequestColumns = `id,subject_ref,user_id,CASE kind WHEN 'delete' THEN 'deletion' ELSE kind END,status,created_at,updated_at,CASE WHEN kind='delete' AND status='queued' THEN run_after END,finished_at,CASE WHEN kind='export' AND status='ready' THEN run_after END,COALESCE(file_size,0),COALESCE(error_code,'')`
+
 func (s *UserDataService) UserOwnsOrganizations(ctx context.Context, userID int64) (bool, error) {
 	if s == nil || s.store == nil || userID <= 0 {
 		return false, errors.New("invalid user organization lookup")
@@ -66,6 +68,9 @@ func (s *UserDataService) SetBillingService(billing *BillingService) { s.billing
 
 func (s *UserDataService) DailyCleanup(ctx context.Context) error {
 	if err := s.CleanupRetention(ctx); err != nil {
+		return err
+	}
+	if err := s.ProcessPrivacyCleanupOutbox(ctx, ""); err != nil {
 		return err
 	}
 	return s.ProcessMaturedModeratorDeletions(ctx)
@@ -171,9 +176,10 @@ func (s *UserDataService) createRequest(ctx context.Context, userID int64, kind,
 		return UserDataRequest{}, false, errors.New("invalid user data request")
 	}
 	now := time.Now().UTC()
-	coolingUntil := any(nil)
+	dbKind := privacyRequestKind(kind)
+	runAfter := now.Unix()
 	if kind == "deletion" {
-		coolingUntil = now.Add(24 * time.Hour).Format(time.RFC3339Nano)
+		runAfter = now.Add(24 * time.Hour).Unix()
 	}
 	var request UserDataRequest
 	reused := false
@@ -181,23 +187,14 @@ func (s *UserDataService) createRequest(ctx context.Context, userID int64, kind,
 		var subjectID string
 		err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_subjects WHERE user_id=?`, userID).Scan(&subjectID)
 		if errors.Is(err, sql.ErrNoRows) {
-			// Keep the earliest legacy request's opaque ID when upgrading databases
-			// that predate the account-to-subject mapping.
-			err = tx.QueryRowContext(ctx, `SELECT subject_id FROM user_data_requests WHERE user_id=? ORDER BY created_at,id LIMIT 1`, userID).Scan(&subjectID)
-			if errors.Is(err, sql.ErrNoRows) {
-				subjectID = uuid.NewString()
-				err = nil
-			}
-			if err != nil {
-				return fmt.Errorf("find existing user data subject: %w", err)
-			}
+			subjectID = uuid.NewString()
 			if _, err := tx.ExecContext(ctx, `INSERT INTO privacy_subjects(subject_ref,user_id,created_at) VALUES(?,?,?)`, subjectID, userID, now.Unix()); err != nil {
 				return fmt.Errorf("create user data subject mapping: %w", err)
 			}
 		} else if err != nil {
 			return fmt.Errorf("load user data subject mapping: %w", err)
 		}
-		err = scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT id, subject_id, user_id, kind, status, created_at, updated_at, cooling_until, terminal_at, expires_at, export_size, error_code FROM user_data_requests WHERE user_id=? AND kind=? AND status IN ('queued','processing') ORDER BY created_at LIMIT 1`, userID, kind), &request)
+		err = scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE user_id=? AND kind=? AND status IN ('queued','processing') ORDER BY created_at LIMIT 1`, userID, dbKind), &request)
 		if err == nil {
 			reused = true
 			return nil
@@ -210,7 +207,8 @@ func (s *UserDataService) createRequest(ctx context.Context, userID int64, kind,
 			value := now.Add(24 * time.Hour)
 			request.CoolingUntil = &value
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO user_data_requests(id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,status_capability_hash) VALUES(?,?,?,?,?,?,?,?,?)`, request.ID, request.SubjectID, userID, kind, request.Status, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), coolingUntil, statusCapabilityHash)
+		activeKey := subjectID + ":" + dbKind
+		_, err = tx.ExecContext(ctx, `INSERT INTO privacy_requests(id,subject_ref,user_id,kind,status,active_key,attempts,run_after,status_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,0,?,?,?,?)`, request.ID, subjectID, userID, dbKind, request.Status, activeKey, runAfter, nullableStringValue(statusCapabilityHash), now.Unix(), now.Unix())
 		if err != nil {
 			return fmt.Errorf("create user data request: %w", err)
 		}
@@ -224,7 +222,7 @@ func (s *UserDataService) GetRequest(ctx context.Context, userID int64, requestI
 		return UserDataRequest{}, ErrUserDataRequestNotFound
 	}
 	var request UserDataRequest
-	err := scanUserDataRequest(s.store.UsersDB.QueryRowContext(ctx, `SELECT id, subject_id, user_id, kind, status, created_at, updated_at, cooling_until, terminal_at, expires_at, export_size, error_code FROM user_data_requests WHERE id=? AND user_id=?`, requestID, userID), &request)
+	err := scanUserDataRequest(s.store.UsersDB.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND user_id=?`, requestID, userID), &request)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UserDataRequest{}, ErrUserDataRequestNotFound
 	}
@@ -238,7 +236,7 @@ func (s *UserDataService) ListRequests(ctx context.Context, userID int64) ([]Use
 	if s == nil || s.store == nil || userID <= 0 {
 		return nil, errors.New("invalid user data request owner")
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,export_size,error_code FROM user_data_requests WHERE user_id=? ORDER BY created_at DESC,id DESC`, userID)
+	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE user_id=? ORDER BY created_at DESC,id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list user data requests: %w", err)
 	}
@@ -259,6 +257,20 @@ func (s *UserDataService) ListRequests(ctx context.Context, userID int64) ([]Use
 	return requests, nil
 }
 
+func privacyRequestKind(kind string) string {
+	if kind == "deletion" {
+		return "delete"
+	}
+	return kind
+}
+
+func nullableStringValue(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
 type PublicDeletionStatus struct {
 	RequestID  string
 	Status     string
@@ -272,8 +284,8 @@ func (s *UserDataService) GetPublicDeletionStatus(ctx context.Context, requestID
 		return PublicDeletionStatus{}, ErrUserDataRequestNotFound
 	}
 	var status PublicDeletionStatus
-	var terminalAt, expiresAt sql.NullString
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,status,terminal_at,status_capability_expires_at FROM user_data_requests WHERE id=? AND kind='deletion' AND user_id IS NULL AND terminal_at IS NOT NULL AND status_capability_hash<>''`, requestID).Scan(&status.RequestID, &status.Status, &terminalAt, &expiresAt)
+	var terminalAt, expiresAt sql.NullInt64
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,status,finished_at,status_expires_at FROM privacy_requests WHERE id=? AND kind='delete' AND user_id IS NULL AND finished_at IS NOT NULL AND status_hash IS NOT NULL AND status_hash<>''`, requestID).Scan(&status.RequestID, &status.Status, &terminalAt, &expiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicDeletionStatus{}, ErrUserDataRequestNotFound
 	}
@@ -283,12 +295,8 @@ func (s *UserDataService) GetPublicDeletionStatus(ctx context.Context, requestID
 	if !expiresAt.Valid || !terminalAt.Valid {
 		return PublicDeletionStatus{}, ErrUserDataRequestNotFound
 	}
-	status.TerminalAt, err = time.Parse(time.RFC3339Nano, terminalAt.String)
-	if err != nil {
-		return PublicDeletionStatus{}, fmt.Errorf("parse deletion terminal time: %w", err)
-	}
-	expires, err := time.Parse(time.RFC3339Nano, expiresAt.String)
-	if err != nil || !time.Now().UTC().Before(expires) {
+	status.TerminalAt = time.Unix(terminalAt.Int64, 0).UTC()
+	if !time.Now().UTC().Before(time.Unix(expiresAt.Int64, 0).UTC()) {
 		return PublicDeletionStatus{}, ErrUserDataRequestNotFound
 	}
 	return status, nil
@@ -305,19 +313,19 @@ func (s *UserDataService) ConsumeDeletionStatus(ctx context.Context, requestID, 
 	}
 	digest := sha256.Sum256([]byte(capability))
 	encodedDigest := hex.EncodeToString(digest[:])
-	now := time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC().Unix()
 	var status string
 	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var storedHash, expiresAt string
+		var storedHash string
+		var expiresAt sql.NullInt64
 		var subjectID string
-		if err := tx.QueryRowContext(ctx, `SELECT status,subject_id,status_capability_hash,status_capability_expires_at FROM user_data_requests WHERE id=? AND kind='deletion' AND user_id IS NULL AND terminal_at IS NOT NULL AND status_capability_consumed_at IS NULL`, requestID).Scan(&status, &subjectID, &storedHash, &expiresAt); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT status,subject_ref,status_hash,status_expires_at FROM privacy_requests WHERE id=? AND kind='delete' AND user_id IS NULL AND finished_at IS NOT NULL AND status_used_at IS NULL`, requestID).Scan(&status, &subjectID, &storedHash, &expiresAt); err != nil {
 			return ErrUserDataRequestNotFound
 		}
-		expires, err := time.Parse(time.RFC3339Nano, expiresAt)
-		if err != nil || !time.Now().UTC().Before(expires) || subtle.ConstantTimeCompare([]byte(storedHash), []byte(encodedDigest)) != 1 {
+		if !expiresAt.Valid || now >= expiresAt.Int64 || subtle.ConstantTimeCompare([]byte(storedHash), []byte(encodedDigest)) != 1 {
 			return ErrUserDataRequestNotFound
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status_capability_hash='',status_capability_consumed_at=? WHERE id=? AND status_capability_consumed_at IS NULL`, now, requestID)
+		result, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status_hash=NULL,status_used_at=?,updated_at=? WHERE id=? AND status_used_at IS NULL`, now, now, requestID)
 		if err != nil {
 			return fmt.Errorf("consume deletion status capability: %w", err)
 		}
@@ -343,18 +351,18 @@ func (s *UserDataService) CancelDeletion(ctx context.Context, userID int64, requ
 	if s == nil || s.store == nil || userID <= 0 || requestID == "" {
 		return ErrUserDataRequestNotFound
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	capabilityExpires := time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	now := time.Now().UTC().Unix()
+	capabilityExpires := now + int64((30 * 24 * time.Hour).Seconds())
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var request UserDataRequest
-		err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,export_size,error_code FROM user_data_requests WHERE id=? AND user_id=? AND kind='deletion' AND status='queued'`, requestID, userID), &request)
+		err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND user_id=? AND kind='delete' AND status='queued'`, requestID, userID), &request)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUserDataRequestNotFound
 		}
 		if err != nil {
 			return fmt.Errorf("read user data deletion: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='cancelled',updated_at=?,terminal_at=?,retry_after=NULL,status_capability_expires_at=CASE WHEN status_capability_hash<>'' THEN ? ELSE NULL END WHERE id=? AND user_id=? AND kind='deletion' AND status='queued'`, now, now, capabilityExpires, requestID, userID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='cancelled',updated_at=?,finished_at=?,run_after=?,active_key=subject_ref||':'||kind||':'||id,status_expires_at=CASE WHEN status_hash IS NOT NULL AND status_hash<>'' THEN ? ELSE NULL END WHERE id=? AND user_id=? AND kind='delete' AND status='queued'`, now, now, now, capabilityExpires, requestID, userID); err != nil {
 			return fmt.Errorf("cancel user data deletion: %w", err)
 		}
 		request.Status = "cancelled"
@@ -370,15 +378,18 @@ func (s *UserDataService) ClaimNextExport(ctx context.Context) (string, error) {
 	}
 	var requestID string
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		err := tx.QueryRowContext(ctx, `SELECT id FROM user_data_requests WHERE kind='export' AND status='queued' AND (retry_after IS NULL OR retry_after<=?) ORDER BY created_at,id LIMIT 1`, now).Scan(&requestID)
+		now := time.Now().UTC().Unix()
+		if err := requeueStalePrivacyRequests(ctx, tx, now); err != nil {
+			return err
+		}
+		err := tx.QueryRowContext(ctx, `SELECT id FROM privacy_requests WHERE kind='export' AND status='queued' AND run_after<=? ORDER BY created_at,id LIMIT 1`, now).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoPendingUserDataRequest
 		}
 		if err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='processing',updated_at=? WHERE id=? AND kind='export' AND status='queued'`, time.Now().UTC().Format(time.RFC3339Nano), requestID)
+		result, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='processing',updated_at=?,attempts=attempts+1,claimed_at=?,claimed_by='privacy-worker' WHERE id=? AND kind='export' AND status='queued'`, now, now, requestID)
 		if err != nil {
 			return err
 		}
@@ -390,7 +401,7 @@ func (s *UserDataService) ClaimNextExport(ctx context.Context) (string, error) {
 			return ErrNoPendingUserDataRequest
 		}
 		var subjectID string
-		if err := tx.QueryRowContext(ctx, `SELECT subject_id FROM user_data_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
 			return err
 		}
 		return s.recordRequestAudit(ctx, tx, UserDataRequest{ID: requestID, SubjectID: subjectID, Kind: "export"}, "compliance.data_export_processing", "processing", 0)
@@ -404,15 +415,18 @@ func (s *UserDataService) ClaimNextDeletion(ctx context.Context) (string, error)
 	}
 	var requestID string
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		err := tx.QueryRowContext(ctx, `SELECT id FROM user_data_requests WHERE kind='deletion' AND deletion_source='self' AND status='queued' AND cooling_until<=? AND (retry_after IS NULL OR retry_after<=?) ORDER BY created_at,id LIMIT 1`, now, now).Scan(&requestID)
+		now := time.Now().UTC().Unix()
+		if err := requeueStalePrivacyRequests(ctx, tx, now); err != nil {
+			return err
+		}
+		err := tx.QueryRowContext(ctx, `SELECT request.id FROM privacy_requests request JOIN users ON users.id=request.user_id WHERE request.kind='delete' AND request.status='queued' AND users.deleted_at IS NULL AND request.run_after<=? ORDER BY request.created_at,request.id LIMIT 1`, now).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoPendingUserDataRequest
 		}
 		if err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='processing',updated_at=? WHERE id=? AND kind='deletion' AND deletion_source='self' AND status='queued' AND cooling_until<=?`, now, requestID, now)
+		result, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='processing',updated_at=?,attempts=attempts+1,claimed_at=?,claimed_by='privacy-worker' WHERE id=? AND kind='delete' AND status='queued' AND run_after<=? AND EXISTS (SELECT 1 FROM users WHERE users.id=privacy_requests.user_id AND users.deleted_at IS NULL)`, now, now, requestID, now)
 		if err != nil {
 			return err
 		}
@@ -424,7 +438,7 @@ func (s *UserDataService) ClaimNextDeletion(ctx context.Context) (string, error)
 			return ErrNoPendingUserDataRequest
 		}
 		var subjectID string
-		if err := tx.QueryRowContext(ctx, `SELECT subject_id FROM user_data_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
 			return err
 		}
 		return s.recordRequestAudit(ctx, tx, UserDataRequest{ID: requestID, SubjectID: subjectID, Kind: "deletion"}, "compliance.data_deletion_processing", "processing", 0)
@@ -438,19 +452,22 @@ func (s *UserDataService) claimNextModeratorDeletion(ctx context.Context) (strin
 	}
 	var requestID string
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		err := tx.QueryRowContext(ctx, `SELECT request.id FROM user_data_requests request
-			WHERE request.kind='deletion' AND request.deletion_source='moderation' AND request.status='queued'
-			AND request.cooling_until<=? AND (request.retry_after IS NULL OR request.retry_after<=?)
+		now := time.Now().UTC().Unix()
+		if err := requeueStalePrivacyRequests(ctx, tx, now); err != nil {
+			return err
+		}
+		err := tx.QueryRowContext(ctx, `SELECT request.id FROM privacy_requests request JOIN users ON users.id=request.user_id
+			WHERE request.kind='delete' AND request.status='queued' AND request.user_id IS NOT NULL AND users.deleted_at IS NOT NULL
+			AND users.purge_after IS NOT NULL AND users.purge_after<=?
 			AND NOT EXISTS (SELECT 1 FROM organizations WHERE owner_id=request.user_id)
-			ORDER BY request.cooling_until,request.created_at,request.id LIMIT 1`, now, now).Scan(&requestID)
+			ORDER BY users.purge_after,request.created_at,request.id LIMIT 1`, now).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoPendingUserDataRequest
 		}
 		if err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='processing',updated_at=? WHERE id=? AND kind='deletion' AND deletion_source='moderation' AND status='queued' AND cooling_until<=?`, now, requestID, now)
+		result, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='processing',updated_at=?,attempts=attempts+1,claimed_at=?,claimed_by='privacy-worker' WHERE id=? AND kind='delete' AND status='queued' AND run_after<=?`, now, now, requestID, now)
 		if err != nil {
 			return err
 		}
@@ -462,7 +479,7 @@ func (s *UserDataService) claimNextModeratorDeletion(ctx context.Context) (strin
 			return ErrNoPendingUserDataRequest
 		}
 		var subjectID string
-		if err := tx.QueryRowContext(ctx, `SELECT subject_id FROM user_data_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
 			return err
 		}
 		return s.recordRequestAudit(ctx, tx, UserDataRequest{ID: requestID, SubjectID: subjectID, Kind: "deletion"}, "compliance.data_deletion_processing", "processing", 0)
@@ -477,9 +494,10 @@ func (s *UserDataService) RetryTransientRequest(ctx context.Context, requestID, 
 		return errors.New("invalid transient user data retry")
 	}
 	now := time.Now().UTC()
+	dbKind := privacyRequestKind(kind)
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var retryCount int
-		if err := tx.QueryRowContext(ctx, `SELECT retry_count FROM user_data_requests WHERE id=? AND kind=? AND status='processing'`, requestID, kind).Scan(&retryCount); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT attempts FROM privacy_requests WHERE id=? AND kind=? AND status='processing'`, requestID, dbKind).Scan(&retryCount); err != nil {
 			return fmt.Errorf("read user data retry count: %w", err)
 		}
 		delay := time.Minute
@@ -489,7 +507,7 @@ func (s *UserDataService) RetryTransientRequest(ctx context.Context, requestID, 
 		if delay > 24*time.Hour {
 			delay = 24 * time.Hour
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='queued',updated_at=?,retry_count=retry_count+1,retry_after=?,error_code='' WHERE id=? AND kind=? AND status='processing'`, now.Format(time.RFC3339Nano), now.Add(delay).Format(time.RFC3339Nano), requestID, kind)
+		_, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='queued',updated_at=?,run_after=?,error_code=NULL,claimed_at=NULL,claimed_by=NULL WHERE id=? AND kind=? AND status='processing'`, now.Unix(), now.Add(delay).Unix(), requestID, dbKind)
 		if err != nil {
 			return fmt.Errorf("schedule user data retry: %w", err)
 		}
@@ -528,18 +546,19 @@ func (s *UserDataService) FailRequest(ctx context.Context, requestID, kind, code
 	if s == nil || s.store == nil || (kind != "export" && kind != "deletion") || (code != "EXPORT_GENERATION_FAILED" && code != "DELETION_FAILED") {
 		return errors.New("invalid user data failure")
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	capabilityExpires := time.Now().UTC().Add(30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	now := time.Now().UTC().Unix()
+	capabilityExpires := now + int64((30 * 24 * time.Hour).Seconds())
+	dbKind := privacyRequestKind(kind)
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var request UserDataRequest
-		err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,export_size,error_code FROM user_data_requests WHERE id=? AND kind=? AND status='processing'`, requestID, kind), &request)
+		err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND kind=? AND status='processing'`, requestID, dbKind), &request)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUserDataRequestNotFound
 		}
 		if err != nil {
 			return fmt.Errorf("read failed user data request: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='failed',updated_at=?,terminal_at=?,error_code=?,retry_after=NULL,status_capability_expires_at=CASE WHEN kind='deletion' AND status_capability_hash<>'' THEN ? ELSE status_capability_expires_at END WHERE id=? AND kind=? AND status='processing'`, now, now, code, capabilityExpires, requestID, kind); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='failed',updated_at=?,finished_at=?,run_after=?,active_key=subject_ref||':'||kind||':'||id,error_code=?,status_expires_at=CASE WHEN kind='delete' AND status_hash IS NOT NULL AND status_hash<>'' THEN ? ELSE status_expires_at END,claimed_at=NULL,claimed_by=NULL WHERE id=? AND kind=? AND status='processing'`, now, now, now, code, capabilityExpires, requestID, dbKind); err != nil {
 			return fmt.Errorf("mark user data request failed: %w", err)
 		}
 		request.Status, request.ErrorCode = "failed", code
@@ -571,26 +590,34 @@ func (s *UserDataService) recordRequestAudit(ctx context.Context, tx *sql.Tx, re
 }
 
 func scanUserDataRequest(row interface{ Scan(...any) error }, request *UserDataRequest) error {
-	var createdAt, updatedAt string
-	var coolingUntil, terminalAt, expiresAt sql.NullString
-	err := row.Scan(&request.ID, &request.SubjectID, &request.UserID, &request.Kind, &request.Status, &createdAt, &updatedAt, &coolingUntil, &terminalAt, &expiresAt, &request.ExportSize, &request.ErrorCode)
+	var userID sql.NullInt64
+	var createdAt, updatedAt int64
+	var coolingUntil, terminalAt, expiresAt sql.NullInt64
+	err := row.Scan(&request.ID, &request.SubjectID, &userID, &request.Kind, &request.Status, &createdAt, &updatedAt, &coolingUntil, &terminalAt, &expiresAt, &request.ExportSize, &request.ErrorCode)
 	if err != nil {
 		return err
 	}
-	if request.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt); err != nil {
-		return fmt.Errorf("parse request creation time: %w", err)
-	}
-	if request.UpdatedAt, err = time.Parse(time.RFC3339Nano, updatedAt); err != nil {
-		return fmt.Errorf("parse request update time: %w", err)
-	}
-	for source, target := range map[sql.NullString]**time.Time{coolingUntil: &request.CoolingUntil, terminalAt: &request.TerminalAt, expiresAt: &request.ExpiresAt} {
+	request.UserID = userID.Int64
+	request.CreatedAt = time.Unix(createdAt, 0).UTC()
+	request.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+	for source, target := range map[sql.NullInt64]**time.Time{coolingUntil: &request.CoolingUntil, terminalAt: &request.TerminalAt, expiresAt: &request.ExpiresAt} {
 		if source.Valid {
-			parsed, parseErr := time.Parse(time.RFC3339Nano, source.String)
-			if parseErr != nil {
-				return fmt.Errorf("parse request timestamp: %w", parseErr)
-			}
+			parsed := time.Unix(source.Int64, 0).UTC()
 			*target = &parsed
 		}
+	}
+	return nil
+}
+
+func requeueStalePrivacyRequests(ctx context.Context, tx *sql.Tx, now int64) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status=CASE WHEN attempts>=3 THEN 'failed' ELSE 'queued' END,
+		updated_at=?,run_after=?,finished_at=CASE WHEN attempts>=3 THEN ? ELSE finished_at END,
+		status_expires_at=CASE WHEN attempts>=3 AND kind='delete' AND status_hash IS NOT NULL AND status_hash<>'' THEN ? ELSE status_expires_at END,
+		error_code=CASE WHEN attempts>=3 THEN 'worker_lost' ELSE error_code END,
+		active_key=CASE WHEN attempts>=3 THEN subject_ref||':'||kind||':'||id ELSE active_key END,
+		claimed_at=NULL,claimed_by=NULL
+		WHERE status='processing' AND claimed_at IS NOT NULL AND claimed_at<=?`, now, now, now, now+int64((30*24*time.Hour).Seconds()), now-int64((15*time.Minute).Seconds())); err != nil {
+		return fmt.Errorf("recover stale privacy requests: %w", err)
 	}
 	return nil
 }

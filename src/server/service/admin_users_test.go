@@ -354,10 +354,9 @@ func TestForceRegenerateRecoveryKeys(t *testing.T) {
 		}
 
 		var count int
-		userIDStr := fmt.Sprintf("%d", userID)
 		if err := st.UsersDB.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM recovery_keys WHERE user_id = ? AND used = 0`,
-			userIDStr,
+			`SELECT COUNT(*) FROM recovery_keys WHERE user_type='user' AND user_id = ? AND state='active' AND used_at IS NULL`,
+			userID,
 		).Scan(&count); err != nil {
 			t.Fatalf("failed to count recovery keys: %v", err)
 		}
@@ -392,7 +391,8 @@ func TestForceRegenerateRecoveryKeys(t *testing.T) {
 
 		var count int
 		if err := st.UsersDB.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM recovery_keys WHERE used = 0`,
+			`SELECT COUNT(*) FROM recovery_keys WHERE user_type='user' AND user_id=? AND state='active' AND used_at IS NULL`,
+			userID,
 		).Scan(&count); err != nil {
 			t.Fatalf("failed to count recovery keys: %v", err)
 		}
@@ -432,13 +432,13 @@ func TestDisableUserMFARemovesTOTPRecoveryAndSessionsButKeepsPasskeys(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'encrypted-secret',1,'[]',1,0)`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'enc:v1:encrypted','active',1)`, user.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO recovery_keys(id,user_id,key_hash) VALUES('recovery-id',?,'sha256-hash')`, fmt.Sprintf("%d", user.ID)); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO recovery_keys(user_type,user_id,set_id,key_hash,state) VALUES('user',?,'existing-set','sha256-hash','active')`, user.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkey_credentials(id,user_id,credential_id,public_key) VALUES('passkey-id',?,'credential-id',?)`, fmt.Sprintf("%d", user.ID), []byte("public-key")); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkeys(id,user_type,user_id,credential_id,public_key,name,rp_id,credential_json,state) VALUES('passkey-id','user',?,'credential-id','public-key','Key','caslink.test','{}','active')`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := auth.CreateUserSession(ctx, user.ID, false); err != nil {
@@ -471,7 +471,7 @@ func TestDisableUserMFARemovesTOTPRecoveryAndSessionsButKeepsPasskeys(t *testing
 		}
 	}
 	var passkeys int
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkey_credentials WHERE user_id=?`, fmt.Sprintf("%d", user.ID)).Scan(&passkeys); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type='user' AND user_id=?`, user.ID).Scan(&passkeys); err != nil {
 		t.Fatal(err)
 	}
 	if passkeys != 1 {

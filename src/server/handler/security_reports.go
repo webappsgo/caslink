@@ -102,7 +102,7 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 		log.Printf("security.report_view_audit_failed tracking_id=%s", id)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, `<h1>%s: %s</h1><dl>`, template.HTMLEscapeString(t("detail_title")), template.HTMLEscapeString(id))
+	fmt.Fprintf(&b, `<nav class="breadcrumb" aria-label="%s"><a href="/server/%s/security/reports">%s</a></nav><h1 class="page-title">%s: %s</h1><dl>`, template.HTMLEscapeString(i18n.Tr(r, "nav.breadcrumb")), template.HTMLEscapeString(h.adminPath), template.HTMLEscapeString(t("page_title")), template.HTMLEscapeString(t("detail_title")), template.HTMLEscapeString(id))
 	for _, field := range []string{"summary", "component", "endpoint", "severity", "steps", "impact", "suggested_fix", "researcher_gpg", "cve_requested", "disclosure_timeline"} {
 		value := fmt.Sprint(body[field])
 		if value != "<nil>" {

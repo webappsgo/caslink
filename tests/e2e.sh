@@ -103,7 +103,14 @@ __cleanup() {
   fi
   docker rm -f "$RUNNER_CONTAINER" "$CHROME_CONTAINER" "$SERVER_CONTAINER" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  if [ "$status" -eq 0 ]; then rm -rf -- "$ARTIFACT_DIR"; else echo "E2E failure artifacts retained at $ARTIFACT_DIR" >&2; fi
+  if [ "$status" -eq 0 ]; then
+    if ! rm -r -- "$ARTIFACT_DIR"; then
+      echo "ERROR: could not remove E2E run directory $ARTIFACT_DIR" >&2
+      exit 1
+    fi
+  else
+    echo "E2E failure artifacts retained at $ARTIFACT_DIR" >&2
+  fi
 }
 trap __cleanup 0 INT TERM
 
@@ -130,22 +137,18 @@ server:
     registration:
       enabled: true
       mode: open
-  rate_limit:
-    read: { requests: 10000, window: 60 }
-    write: { requests: 10000, window: 60 }
-    health: { requests: 10000, window: 60 }
-    strict: { requests: 10000, window: 900 }
-    file_upload: { requests: 10000, window: 3600 }
-    global_burst: 100000
-    auth_failures:
-      requests: 10000
-      window: 900
-      prefix_requests: 10000
-      global_requests: 10000
-    auth:
-      login: { requests: 10000, window: 900 }
-      password_reset: { requests: 10000, window: 3600 }
-      registration: { requests: 10000, window: 3600 }
+limit:
+  read: { requests: 1000000, window: 60 }
+  write: { requests: 1000000, window: 60 }
+  health: { requests: 1000000, window: 60 }
+  strict: { requests: 1000000, window: 900 }
+  file_upload: { requests: 1000000, window: 3600 }
+  auth_failures:
+    requests: 1000000
+    window: 900
+    prefix_requests: 1000000
+    global_requests: 1000000
+  global_burst: 1000000
 EOF
 SERVER_PORT="${CASLINK_E2E_PORT:-64581}"
 network_created=0
@@ -162,6 +165,11 @@ if [ "$network_created" -ne 1 ]; then
   echo 'ERROR: could not allocate an isolated Docker subnet for E2E' >&2
   exit 1
 fi
+cat >>"$ARTIFACT_DIR/config/server.yml" <<EOF
+proxy:
+  trusted:
+    - "$subnet"
+EOF
 SERVER_START_COMMAND="exec \"/app/$PROJECT_NAME\""
 SERVER_START_COMMAND="$SERVER_START_COMMAND --config /testdata/config"
 SERVER_START_COMMAND="$SERVER_START_COMMAND --data /testdata/data"
@@ -189,9 +197,13 @@ docker exec "$SERVER_CONTAINER" sh -c "echo $SERVER_PORT > /testdata/port"
 SERVER_IP="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$SERVER_CONTAINER")"
 printf '%s %s\n' "$SERVER_IP" "$TEST_DOMAIN" >"$ARTIFACT_DIR/hosts"
 CHROME_IP=""
-docker run -d --name "$CHROME_CONTAINER" --network "$NETWORK" --network-alias chromium --add-host "$TEST_DOMAIN:$SERVER_IP" \
+docker run -d --name "$CHROME_CONTAINER" --network "$NETWORK" \
+  --network-alias chromium --add-host "$TEST_DOMAIN:$SERVER_IP" \
   --entrypoint /bin/bash chromedp/headless-shell:latest \
-  -c 'exec socat TCP4-LISTEN:9222,fork TCP4:127.0.0.1:9223 & exec /headless-shell/headless-shell --no-sandbox --use-gl=angle --use-angle=swiftshader --remote-debugging-address=0.0.0.0 --remote-debugging-port=9223 "$@"' \
+  -c 'exec socat TCP4-LISTEN:9222,fork TCP4:127.0.0.1:9223 &
+    exec /headless-shell/headless-shell --no-sandbox --use-gl=angle \
+      --use-angle=swiftshader --remote-debugging-address=0.0.0.0 \
+      --remote-debugging-port=9223 "$@"' \
   caslink-chrome --disable-dev-shm-usage "--host-resolver-rules=MAP $TEST_DOMAIN $SERVER_IP" >/dev/null
 CHROME_IP="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CHROME_CONTAINER")"
 if [ -z "$SERVER_IP" ] || [ -z "$CHROME_IP" ]; then

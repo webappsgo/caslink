@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -41,6 +42,19 @@ func newUserSecurityTestFixture(t *testing.T) *userSecurityTestFixture {
 	return buildUserSecurityFixture(t, true)
 }
 
+func TestAPITOTPStartRejectsMethodExcludedByMFASettings(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "totp-policy", "totp-policy@caslink.test", "correct-horse-battery-staple")
+	f.handler.config.Security.MFA.Methods = []string{"passkey"}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))
+	request = withSecurityAPIOwner(request, user)
+	response := httptest.NewRecorder()
+	f.handler.APITOTPStart(response, request)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "MFA_METHOD_NOT_ALLOWED") {
+		t.Fatalf("TOTP start with disallowed method status/body = %d %s", response.Code, response.Body.String())
+	}
+}
+
 // newUserSecurityTestFixtureNoWebAuthn builds a fixture with a nil
 // WebAuthnService, mirroring a server that has not configured WebAuthn
 // (rpid/origin unset) per NewUserSecurityHandler's optional dependency.
@@ -54,9 +68,8 @@ func buildUserSecurityFixture(t *testing.T, withWebAuthn bool) *userSecurityTest
 
 	st := newSchemaTestStore(t)
 	authService := service.NewAuthService(st)
-	// Nil encryption key: TOTP secrets stored/read in plaintext, deterministic
-	// for tests; encryption itself is covered by service/totp_test.go.
-	totpService := service.NewTOTPService(st, nil, 0)
+	// The fixture uses a fixed test-only key so TOTP secrets follow the canonical encrypted storage path.
+	totpService := service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1)
 	qrService := service.NewQRService(st)
 	cfg := config.DefaultConfig()
 	emailService := service.NewEmailService(cfg)
@@ -88,7 +101,9 @@ func buildUserSecurityFixture(t *testing.T, withWebAuthn bool) *userSecurityTest
 }
 
 func withSecurityAPIOwner(r *http.Request, user *service.User) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), BearerContextKey, &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}))
+	ctx := context.WithValue(r.Context(), BearerContextKey, &service.TokenRecord{OwnerType: "user", OwnerID: user.ID})
+	ctx = context.WithValue(ctx, CredentialFingerprintContextKey, strings.Repeat("0", 64))
+	return r.WithContext(ctx)
 }
 
 func (f *userSecurityTestFixture) registerUser(t *testing.T, username, email, password string) *service.User {
@@ -110,7 +125,8 @@ func passkeyBeginRequest(user *service.User, password string) *http.Request {
 	body, _ := json.Marshal(map[string]string{"current_password": password})
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/begin-register", strings.NewReader(string(body)))
 	r.Header.Set("Content-Type", "application/json")
-	return withUser(r, user)
+	r = withUser(r, user)
+	return r.WithContext(context.WithValue(r.Context(), CredentialFingerprintContextKey, strings.Repeat("0", 64)))
 }
 
 // ---------------------------------------------------------------------
@@ -679,6 +695,25 @@ func TestPasskeysGetRendersWithNoCredentials(t *testing.T) {
 	}
 }
 
+func TestPasskeysPageRendersPasswordConfirmedRevokeForm(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkeys (id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES (?,?,?,?,?,?,?,'{}','active')`, "passkey-record", "laptop-key", "user", user.ID, "Laptop", "a2V5", "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	r := withUser(httptest.NewRequest(http.MethodGet, "/users/security/passkeys", nil), user)
+	w := httptest.NewRecorder()
+	f.handler.Passkeys(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("passkeys page status = %d: %s", w.Code, w.Body.String())
+	}
+	for _, fragment := range []string{`/users/security/passkeys/passkey-record/revoke`, `name="current_password"`, `autocomplete="current-password"`, `method="POST"`} {
+		if !strings.Contains(w.Body.String(), fragment) {
+			t.Errorf("passkeys page missing revoke form fragment %q", fragment)
+		}
+	}
+}
+
 func TestPasskeysGetRendersWhenWebAuthnNotConfigured(t *testing.T) {
 	f := newUserSecurityTestFixtureNoWebAuthn(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
@@ -753,7 +788,7 @@ func TestPasskeyActionDeleteNoSuchCredentialFails(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", "action=delete&credential_id=does-not-exist"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", "action=delete&credential_id=does-not-exist&current_password=correct-horse-battery-staple"), user)
 	w := httptest.NewRecorder()
 	f.handler.Passkeys(w, r)
 
@@ -773,6 +808,52 @@ func TestPasskeyActionDeleteNoSuchCredentialFails(t *testing.T) {
 	}
 	if env.OK || env.Error != "BAD_REQUEST" || env.Message == "" {
 		t.Errorf("unexpected envelope: %+v", env)
+	}
+}
+
+func TestPasskeyRevocationRequiresCurrentPassword(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys/missing/revoke", ""), user)
+	w := httptest.NewRecorder()
+	f.handler.Passkeys(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing current password status = %d, want %d", w.Code, http.StatusBadRequest)
+	}
+}
+
+func TestAPIRevokePasskeyRequiresCurrentPassword(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodDelete, "/api/v1/users/security/passkeys/missing", strings.NewReader(`{}`)), user)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("passkey_id", "missing")
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
+	w := httptest.NewRecorder()
+	f.handler.APIRevokePasskey(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing current password status = %d, want %d", w.Code, http.StatusBadRequest)
+	}
+}
+
+func TestAPIRevokePasskeyUsesPasswordAndReturnsNoContent(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkeys (id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES (?,?,?,?,?,?,?,'{}','active')`, "passkey-record", "laptop-key", "user", user.ID, "Laptop", "a2V5", "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := f.webauthnSvc.GetCredentials(strconv.FormatInt(user.ID, 10))
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("GetCredentials() = %d, %v", len(credentials), err)
+	}
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodDelete, "/api/v1/users/security/passkeys/"+credentials[0].ID, strings.NewReader(`{"current_password":"correct-horse-battery-staple"}`)), user)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("passkey_id", credentials[0].ID)
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
+	w := httptest.NewRecorder()
+	f.handler.APIRevokePasskey(w, r)
+	if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+		t.Fatalf("API revoke response = %d %q, want empty 204", w.Code, w.Body.String())
 	}
 }
 
@@ -881,6 +962,7 @@ func TestPasskeyFinishRegisterSessionUserMismatch(t *testing.T) {
 	}
 
 	finishReq := withUser(httptest.NewRequest(http.MethodPost, "/api/v1/users/passkeys/finish-register", nil), intruder)
+	finishReq = finishReq.WithContext(context.WithValue(finishReq.Context(), CredentialFingerprintContextKey, strings.Repeat("0", 64)))
 	finishReq.AddCookie(&http.Cookie{Name: "wa_reg_session", Value: cookieValue})
 	finishW := httptest.NewRecorder()
 	f.handler.PasskeyFinishRegister(finishW, finishReq)
@@ -894,8 +976,11 @@ func TestPasskeyRecoveryAcknowledgmentActivatesPendingCredential(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "passkey-owner", "passkey-owner@caslink.test", "correct-horse-battery-staple")
 	userID := strconv.FormatInt(user.ID, 10)
-	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkey_credentials (id,user_id,credential_id,public_key,name,active) VALUES (?,?,?,?,?,0)`, "pending-passkey", userID, "pending-credential", []byte("{}"), "New passkey"); err != nil {
+	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkeys (id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state,pending_expires_at) VALUES (?,?,?,?,?,?,?,'{}','pending_ack',?)`, "pending-passkey", "pending-credential", "user", user.ID, "New passkey", "e30=", "localhost", time.Now().UTC().Add(15*time.Minute).Unix()); err != nil {
 		t.Fatalf("insert pending credential: %v", err)
+	}
+	if _, err := f.webauthnSvc.GenerateRecoveryKeys(userID); err != nil {
+		t.Fatalf("generate pending recovery keys: %v", err)
 	}
 	acknowledgementID, err := f.webauthnSvc.CreatePendingAcknowledgement(userID, "pending-credential")
 	if err != nil {
@@ -1205,5 +1290,65 @@ func TestUserSecurityAPIPasskeysListAndRegistration(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), `"challenge_id"`) {
 		t.Fatalf("passkey registration start omitted its one-time challenge ID: %s", w.Body.String())
+	}
+}
+
+func TestUserCannotDisableRequiredLastTOTPFactor(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "mfauser", "mfauser@example.test", "StrongPassword123!")
+	f.handler.SetMFARequirement(func() bool { return true })
+	secret, err := f.totpService.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("generate TOTP secret: %v", err)
+	}
+	if _, err := f.totpService.EnableTOTP(user.ID, secret); err != nil {
+		t.Fatalf("enable TOTP: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/disable", strings.NewReader(`{"password":"StrongPassword123!"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request = withSecurityAPIOwner(request, user)
+	response := httptest.NewRecorder()
+	f.handler.APITOTPDisable(response, request)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "MFA_REQUIRED") {
+		t.Fatalf("disable last required TOTP status/body = %d %s", response.Code, response.Body.String())
+	}
+	if !f.totpService.HasTOTP(user.ID) {
+		t.Fatal("TOTP was removed despite MFA_REQUIRED")
+	}
+}
+
+func TestUserMFAEnrollmentHonorsAllowSetting(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "no2fa", "no2fa@example.test", "StrongPassword123!")
+	f.handler.SetMFAAllowed(func() bool { return false })
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"current_password":"StrongPassword123!"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request = withSecurityAPIOwner(request, user)
+	response := httptest.NewRecorder()
+	f.handler.APITOTPStart(response, request)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "MFA_METHOD_NOT_ALLOWED") {
+		t.Fatalf("disabled user MFA enrollment status/body = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestUserSecurityPagesHideEnrollmentWhenMFAIsDisallowed(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "mfaoff", "mfaoff@example.test", "StrongPassword123!")
+	f.handler.SetMFAAllowed(func() bool { return false })
+
+	twoFactorRequest := httptest.NewRequest(http.MethodGet, "/users/security/2fa", nil)
+	twoFactorRequest = withUser(twoFactorRequest, user)
+	twoFactorResponse := httptest.NewRecorder()
+	f.handler.TwoFactor(twoFactorResponse, twoFactorRequest)
+	if twoFactorResponse.Code != http.StatusOK || !strings.Contains(twoFactorResponse.Body.String(), i18n.T("en", "admin.security.mfa_method_not_allowed")) || strings.Contains(twoFactorResponse.Body.String(), `name="action" value="enable"`) {
+		t.Fatalf("2FA page did not hide disallowed enrollment: status=%d body=%s", twoFactorResponse.Code, twoFactorResponse.Body.String())
+	}
+
+	passkeysRequest := httptest.NewRequest(http.MethodGet, "/users/security/passkeys", nil)
+	passkeysRequest = withUser(passkeysRequest, user)
+	passkeysResponse := httptest.NewRecorder()
+	f.handler.Passkeys(passkeysResponse, passkeysRequest)
+	if passkeysResponse.Code != http.StatusOK || strings.Contains(passkeysResponse.Body.String(), `id="register-section"`) || !strings.Contains(passkeysResponse.Body.String(), i18n.T("en", "admin.security.mfa_method_not_allowed")) {
+		t.Fatalf("passkeys page did not hide disallowed enrollment: status=%d body=%s", passkeysResponse.Code, passkeysResponse.Body.String())
 	}
 }

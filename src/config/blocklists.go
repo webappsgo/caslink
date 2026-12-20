@@ -12,11 +12,11 @@ var blocklistIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func validateBlocklists(policy *BlocklistsConfig) {
 	if policy.Action != "reject" && policy.Action != "drop" {
-		fmt.Fprintln(os.Stderr, "config: server.security.blocklists.action is invalid — defaulting to reject")
+		fmt.Fprintln(os.Stderr, "config: security.blocklists.action is invalid — defaulting to reject")
 		policy.Action = "reject"
 	}
 	if len(policy.RejectMessage) > 512 {
-		fmt.Fprintln(os.Stderr, "config: server.security.blocklists.reject_message exceeds 512 bytes — clearing it")
+		fmt.Fprintln(os.Stderr, "config: security.blocklists.reject_message exceeds 512 bytes — clearing it")
 		policy.RejectMessage = ""
 	}
 	if policy.ExtraSources == nil {
@@ -34,7 +34,7 @@ func validateBlocklists(policy *BlocklistsConfig) {
 		}
 		parsed, err := url.Parse(source.URL)
 		if !blocklistIDPattern.MatchString(source.ID) || source.ID == "firehol_level1" || source.Type != "ip" && source.Type != "domain" || err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" || !validBlocklistFormat(source.Format) || (source.Format == "cidr" || source.Format == "hosts") && source.Type != "ip" {
-			fmt.Fprintln(os.Stderr, "config: invalid server.security.blocklists.extra_sources entry — skipping")
+			fmt.Fprintln(os.Stderr, "config: invalid security.blocklists.extra_sources entry — skipping")
 			continue
 		}
 		if _, exists := seen[source.ID]; exists {

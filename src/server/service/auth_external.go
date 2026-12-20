@@ -26,7 +26,7 @@ func (s *AuthService) FindExternalAccount(ctx context.Context, source, externalI
 	var account ExternalAccount
 	var admin Admin
 	var last sql.NullTime
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE auth_source = ? AND external_id = ?`, source, externalID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE auth_source = ? AND external_id = ?`, source, externalID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
 	if err == nil {
 		if last.Valid {
 			admin.LastLogin = &last.Time
@@ -36,7 +36,7 @@ func (s *AuthService) FindExternalAccount(ctx context.Context, source, externalI
 		return ExternalAccount{}, fmt.Errorf("find external administrator: %w", err)
 	}
 	var user User
-	err = s.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, email_verified, display_name, bio, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.enabled=1) THEN 1 ELSE 0 END, created_at, last_login FROM users WHERE auth_source = ? AND external_id = ?`, source, externalID).Scan(&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin)
+	err = s.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, email_verified, display_name, bio, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM users WHERE auth_source = ? AND external_id = ?`, source, externalID).Scan(&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return account, nil
 	}

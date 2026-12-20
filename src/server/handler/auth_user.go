@@ -492,8 +492,8 @@ func (h *AuthUserHandler) ChangeRequiredPasswordPage(w http.ResponseWriter, r *h
 	http.Error(w, i18n.Tr(r, "errors.forbidden"), http.StatusForbidden)
 }
 
-// ChangeRequiredPassword applies the forced password change for a restricted
-// browser session or its API cookie-based mirror.
+// ChangeRequiredPassword updates an account using its restricted browser
+// session or API bearer token.
 func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.Request) {
 	var newPassword string
 	api := strings.HasPrefix(r.URL.Path, h.cfg.Server.APIBasePath()+"/")
@@ -515,7 +515,15 @@ func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.
 	}
 	accountKind, accountID := "", int64(0)
 	var sessionID string
+	bearer, hasBearer := getBearerFromRequest(r)
+	bearerFlow := api && hasBearer && bearer != nil && (bearer.OwnerType == "admin" || bearer.OwnerType == "user")
+	if bearerFlow {
+		accountKind, accountID = bearer.OwnerType, bearer.OwnerID
+	}
 	for _, kind := range []string{"admin", "user"} {
+		if bearerFlow {
+			break
+		}
 		cookie, err := r.Cookie(h.authService.SessionCookieName(kind))
 		if err != nil || cookie.Value == "" {
 			continue
@@ -538,14 +546,28 @@ func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-	required, err := h.authService.SessionMustChangePassword(r.Context(), accountKind, sessionID)
-	if err != nil || !required {
+	required := false
+	var err error
+	if bearerFlow {
+		required, err = h.authService.PasswordChangeRequired(r.Context(), accountKind, accountID)
+	} else {
+		required, err = h.authService.SessionMustChangePassword(r.Context(), accountKind, sessionID)
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+		return
+	}
+	if !required {
+		if bearerFlow {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+			return
+		}
 		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
 	if message := (&SetupHandler{cfg: h.cfg}).validatePassword(newPassword, i18n.LangFromContext(r.Context())); message != "" {
 		if api {
-			respondError(w, http.StatusBadRequest, message)
+			respondError(w, http.StatusUnprocessableEntity, message)
 		} else {
 			h.renderForcedPasswordChange(w, r, message)
 		}
@@ -557,9 +579,9 @@ func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.
 		err = h.authService.ChangePassword(accountID, newPassword)
 	}
 	if err != nil {
-		status := http.StatusBadRequest
+		status := http.StatusInternalServerError
 		if errors.Is(err, service.ErrPasswordRecentlyUsed) {
-			status = http.StatusBadRequest
+			status = http.StatusUnprocessableEntity
 		}
 		if api {
 			respondError(w, status, i18n.Tr(r, "errors.bad_request"))
@@ -572,14 +594,16 @@ func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.
 	if accountKind == "user" && h.adminHandler != nil {
 		recordUserEvent(r, h.adminHandler.auditService, accountID, "user.password_changed", "user:"+strconv.FormatInt(accountID, 10), "method=direct")
 	}
-	rotated, err := h.authService.CompletePasswordChangeSession(r.Context(), accountKind, sessionID)
-	if err != nil {
-		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
-		return
-	}
-	secure, httpOnly, sameSite := sessionCookieSettings(r, h.cfg.Server.Session)
-	if !writeSignedSessionCookie(w, r, h.authService, accountKind, &http.Cookie{Name: h.authService.SessionCookieName(accountKind), Value: rotated.ID, Path: "/", MaxAge: int(h.authService.SessionMaxAge(accountKind).Seconds()), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite}) {
-		return
+	if !bearerFlow {
+		rotated, err := h.authService.CompletePasswordChangeSession(r.Context(), accountKind, sessionID)
+		if err != nil {
+			respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+			return
+		}
+		secure, httpOnly, sameSite := sessionCookieSettings(r, h.cfg.Server.Session)
+		if !writeSignedSessionCookie(w, r, h.authService, accountKind, &http.Cookie{Name: h.authService.SessionCookieName(accountKind), Value: rotated.ID, Path: "/", MaxAge: int(h.authService.SessionMaxAge(accountKind).Seconds()), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite}) {
+			return
+		}
 	}
 	if api {
 		respondJSON(w, http.StatusOK, map[string]bool{"changed": true})
@@ -750,15 +774,28 @@ func (h *AuthUserHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if passwordChangeRequired {
-		if err := h.createBrowserSessionWithAuthMethod(w, r, accountType, accountID, loginAuthMethod); err != nil {
-			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
-			return
-		}
 		if isForm {
+			if err := h.createBrowserSessionWithAuthMethod(w, r, accountType, accountID, loginAuthMethod); err != nil {
+				respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+				return
+			}
 			h.renderForcedPasswordChange(w, r, i18n.T(i18n.LangFromContext(r.Context()), "user_security.password_change_required"))
 			return
 		}
-		respondJSON(w, http.StatusOK, map[string]bool{"must_change_password": true})
+		if h.tokenService == nil {
+			respondError(w, http.StatusInternalServerError, i18n.T(i18n.LangFromContext(r.Context()), "auth.login_token_failed"))
+			return
+		}
+		expiresAt := time.Now().UTC().Add(24 * time.Hour)
+		token, err := h.tokenService.CreateToken(ctx, accountID, accountType, "login", []string{"global"}, &expiresAt)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.T(i18n.LangFromContext(r.Context()), "auth.login_token_failed"))
+			return
+		}
+		if h.adminHandler != nil {
+			recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, loginAuthMethod, "")
+		}
+		respondJSON(w, http.StatusOK, map[string]any{"token": token, "must_change_password": true})
 		return
 	}
 	if isForm {

@@ -51,7 +51,7 @@
     "standard": "hipaa",
     "requirement": "PHI encryption",
     "kind": "Server",
-    "detail": "sensitive fields are encrypted at rest as an `enc:v1:` value (AES-256-GCM under `server.security.encryption_key`, PART 11 \"Encryption at rest\"); there are no per-record keys"
+    "detail": "sensitive fields are encrypted at rest as an `enc:v1:` value (AES-256-GCM under `security.encryption_key`, PART 11 \"Encryption at rest\"); there are no per-record keys"
   },
   {
     "standard": "hipaa",

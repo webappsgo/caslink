@@ -171,14 +171,101 @@ func (*PayPalProvider) Capture(context.Context, string, int64, string, string, m
 func (*PayPalProvider) CreateProviderSubscription(context.Context, BillingCheckoutRequest, map[string]string, bool) (string, error) {
 	return "", ErrBillingUnsupported
 }
-func (*PayPalProvider) CancelProviderSubscription(context.Context, string, map[string]string, bool) error {
-	return ErrBillingUnsupported
+func (p *PayPalProvider) CancelProviderSubscription(ctx context.Context, reference string, credentials map[string]string, testMode bool) error {
+	if strings.TrimSpace(reference) == "" {
+		return ErrBillingInvalid
+	}
+	token, err := p.accessToken(ctx, credentials, testMode)
+	if err != nil {
+		return err
+	}
+	lookup, err := http.NewRequestWithContext(ctx, http.MethodGet, p.apiBase(testMode)+"/v1/billing/subscriptions/"+url.PathEscape(reference), nil)
+	if err != nil {
+		return err
+	}
+	lookup.Header.Set("Authorization", "Bearer "+token)
+	lookupResponse, err := p.client.Do(lookup)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	if lookupResponse.StatusCode == http.StatusNotFound {
+		_ = lookupResponse.Body.Close()
+		return nil
+	}
+	if lookupResponse.StatusCode < 200 || lookupResponse.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(lookupResponse.Body, 1<<20))
+		_ = lookupResponse.Body.Close()
+		return ErrBillingProvider
+	}
+	var subscription struct {
+		Status string `json:"status"`
+	}
+	decodeErr := json.NewDecoder(io.LimitReader(lookupResponse.Body, 1<<20)).Decode(&subscription)
+	_ = lookupResponse.Body.Close()
+	if decodeErr != nil || subscription.Status == "" {
+		return ErrBillingProvider
+	}
+	if strings.EqualFold(subscription.Status, "CANCELLED") || strings.EqualFold(subscription.Status, "EXPIRED") {
+		return nil
+	}
+	body, _ := json.Marshal(map[string]string{"reason": "Account deletion"})
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, p.apiBase(testMode)+"/v1/billing/subscriptions/"+url.PathEscape(reference)+"/cancel", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
 }
 func (*PayPalProvider) LookupTransaction(context.Context, string, map[string]string, bool) (BillingTransaction, error) {
 	return BillingTransaction{}, ErrBillingUnsupported
 }
 func (*PayPalProvider) ListTransactions(context.Context, string, map[string]string, bool) ([]BillingTransaction, error) {
 	return nil, ErrBillingUnsupported
+}
+
+func (p *PayPalProvider) DeleteBillingCustomer(context.Context, string, map[string]string, bool) error {
+	return ErrBillingUnsupported
+}
+
+func (p *PayPalProvider) DeleteBillingPaymentMethod(ctx context.Context, reference string, credentials map[string]string, testMode bool) error {
+	if strings.TrimSpace(reference) == "" {
+		return ErrBillingInvalid
+	}
+	token, err := p.accessToken(ctx, credentials, testMode)
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, p.apiBase(testMode)+"/v3/vault/payment-tokens/"+url.PathEscape(reference), nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
 }
 
 func (p *PayPalProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {

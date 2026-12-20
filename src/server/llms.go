@@ -101,9 +101,9 @@ func (s *Server) buildLLMS(r *http.Request) string {
 	fmt.Fprintf(&out, "# %s\n> %s\n\n", name, description)
 	fmt.Fprintf(&out, "## API\nBase URL: %s\nAuthentication: Bearer token (create via POST %s/users/tokens)\n", apiBase, apiBase)
 	fmt.Fprintf(&out, "Rate limits: read %d/%ds, write %d/%ds, health %d/%ds; authenticated requests are limited per token and anonymous requests per client IP.\n",
-		s.config.Server.RateLimit.Read.Requests, s.config.Server.RateLimit.Read.Window,
-		s.config.Server.RateLimit.Write.Requests, s.config.Server.RateLimit.Write.Window,
-		s.config.Server.RateLimit.Health.Requests, s.config.Server.RateLimit.Health.Window)
+		s.config.RateLimit.Read.Requests, s.config.RateLimit.Read.Window,
+		s.config.RateLimit.Write.Requests, s.config.RateLimit.Write.Window,
+		s.config.RateLimit.Health.Requests, s.config.RateLimit.Health.Window)
 	fmt.Fprintf(&out, "MCP: %s/mcp (Streamable HTTP; same Bearer token as the API)\n\n", baseURL)
 	if s.config.Web.LLMS.IncludeEndpoints {
 		out.WriteString("## Endpoints\n")

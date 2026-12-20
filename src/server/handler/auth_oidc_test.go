@@ -756,7 +756,7 @@ func TestOIDCNativeLoginReturnsMFAChallengeWhenAccountRequiresIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'test-secret',1,'[]',1,0)`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'test-secret','active',1)`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	client := &mockOIDCFlow{identity: extauth.OIDCIdentity{Subject: "subject-456", IDToken: "verified-id-token"}}

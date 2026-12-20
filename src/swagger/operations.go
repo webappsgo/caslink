@@ -394,6 +394,9 @@ func isInternalPath(path string) bool {
 }
 
 func describeOperation(method, path string) string {
+	if method == http.MethodPatch && path == "/server/admin/metrics" {
+		return "Updates validated metrics and remote Loki settings. Credential fields are write-only and stored in secrets.yml; unknown fields and invalid values are rejected."
+	}
 	if path == "/server/mcp" || path == "/api/mcp" || path == "/mcp" {
 		return "MCP Streamable HTTP endpoint. Requires the same Bearer token as the REST API; accepts JSON-RPC 2.0 requests and returns JSON or an accepted progress stream."
 	}
@@ -515,6 +518,19 @@ func operationSummary(method, path string) string {
 }
 
 func operationInputSchema(method, path string) map[string]interface{} {
+	if strings.EqualFold(method, http.MethodPatch) && path == "/server/admin/metrics" {
+		properties := map[string]interface{}{}
+		for _, name := range []string{"enabled", "root_enabled", "include_system", "include_runtime", "allow_unauthenticated", "loki_enabled", "loki_debug"} {
+			properties[name] = map[string]interface{}{"type": "boolean"}
+		}
+		for _, name := range []string{"prometheus_token", "grafana_token", "loki_token", "loki_push_token", "loki_username", "loki_password"} {
+			properties[name] = map[string]interface{}{"type": "string", "writeOnly": true}
+		}
+		properties["loki_url"] = map[string]interface{}{"type": "string", "format": "uri"}
+		properties["loki_tenant"] = map[string]interface{}{"type": "string", "maxLength": 2048}
+		properties["loki_environment"] = map[string]interface{}{"type": "string", "maxLength": 2048}
+		return map[string]interface{}{"type": "object", "properties": properties, "additionalProperties": false}
+	}
 	if strings.EqualFold(method, http.MethodPost) && path == "/users/tokens" {
 		return map[string]interface{}{
 			"type": "object",

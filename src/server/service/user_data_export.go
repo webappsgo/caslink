@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -167,6 +168,7 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 	if s == nil || s.store == nil || userID <= 0 {
 		return nil, errors.New("invalid user data export owner")
 	}
+	exportGroups := privacyOwnershipExportGroups()
 	var profile userDataExportProfile
 	var displayName, bio, avatarURL, lastLogin sql.NullString
 	var createdAt string
@@ -193,7 +195,9 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 	}
 	preferences := json.RawMessage(`{}`)
 	var storedPreferences string
-	err = s.store.UsersDB.QueryRowContext(ctx, `SELECT preferences FROM user_preferences WHERE user_id=?`, userID).Scan(&storedPreferences)
+	if exportGroups["preferences"] {
+		err = s.store.UsersDB.QueryRowContext(ctx, `SELECT preferences FROM user_preferences WHERE user_id=?`, userID).Scan(&storedPreferences)
+	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("load user data export preferences: %w", err)
 	}
@@ -203,52 +207,85 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 		}
 		preferences = json.RawMessage(storedPreferences)
 	}
-	consents, err := NewUserConsentService(s.store, nil).List(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export consents: %w", err)
+	consents := []UserConsent{}
+	if exportGroups["consents"] {
+		consents, err = NewUserConsentService(s.store, nil).List(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export consents: %w", err)
+		}
 	}
-	links, err := s.loadExportLinks(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export links: %w", err)
+	links := []userDataExportLink{}
+	if exportGroups["links"] {
+		links, err = s.loadExportLinks(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export links: %w", err)
+		}
 	}
-	dailyStats, err := s.loadExportDailyStats(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export daily click statistics: %w", err)
+	dailyStats := []userDataExportDailyStat{}
+	if exportGroups["daily_stats"] {
+		dailyStats, err = s.loadExportDailyStats(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export daily click statistics: %w", err)
+		}
 	}
-	qrCodes, err := s.loadExportQRCodes(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export QR codes: %w", err)
+	qrCodes := []userDataExportQRCode{}
+	if exportGroups["qr_codes"] {
+		qrCodes, err = s.loadExportQRCodes(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export QR codes: %w", err)
+		}
 	}
-	memberships, err := s.loadExportMemberships(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export organization memberships: %w", err)
+	memberships := []userDataExportMembership{}
+	if exportGroups["memberships"] {
+		memberships, err = s.loadExportMemberships(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export organization memberships: %w", err)
+		}
 	}
-	domains, err := s.loadExportCustomDomains(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export custom domains: %w", err)
+	domains := []userDataExportCustomDomain{}
+	if exportGroups["custom_domains"] {
+		domains, err = s.loadExportCustomDomains(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export custom domains: %w", err)
+		}
 	}
-	notifications, err := s.loadExportNotifications(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export notifications: %w", err)
+	notifications := []userDataExportNotification{}
+	if exportGroups["notifications"] {
+		notifications, err = s.loadExportNotifications(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export notifications: %w", err)
+		}
 	}
-	requests, err := s.loadExportRequests(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export request history: %w", err)
+	requests := []userDataExportRequest{}
+	if exportGroups["requests"] {
+		requests, err = s.loadExportRequests(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export request history: %w", err)
+		}
 	}
-	sessions, err := s.loadExportSessions(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export session history: %w", err)
+	sessions := []userDataExportSession{}
+	if exportGroups["sessions"] {
+		sessions, err = s.loadExportSessions(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export session history: %w", err)
+		}
 	}
-	passkeys, err := s.loadExportPasskeys(ctx, userID)
-	if err != nil {
-		return nil, fmt.Errorf("load user data export passkeys: %w", err)
+	passkeys := []userDataExportPasskey{}
+	if exportGroups["passkeys"] {
+		passkeys, err = s.loadExportPasskeys(ctx, userID)
+		if err != nil {
+			return nil, fmt.Errorf("load user data export passkeys: %w", err)
+		}
 	}
-	assets, err := s.readProfileAssets(userID, profile.AvatarType)
-	if err != nil {
-		return nil, err
+	assets := []userDataExportAsset{}
+	if exportGroups["profile_assets"] {
+		assets, err = s.readProfileAssets(userID, profile.AvatarType)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var billing *userDataExportBilling
-	if s.billing != nil {
+	if s.billing != nil && exportGroups["billing"] {
 		billing, err = s.billing.exportUserData(ctx, userID)
 		if err != nil {
 			return nil, fmt.Errorf("load user data export billing: %w", err)
@@ -258,7 +295,7 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 }
 
 func (s *UserDataService) loadExportPasskeys(ctx context.Context, userID int64) ([]userDataExportPasskey, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT name,created_at,last_used FROM passkey_credentials WHERE user_id=? ORDER BY created_at,id`, fmt.Sprint(userID))
+	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT name,created_at,last_used FROM passkeys WHERE user_type='user' AND user_id=? AND state='active' ORDER BY created_at,id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -266,11 +303,16 @@ func (s *UserDataService) loadExportPasskeys(ctx context.Context, userID int64) 
 	result := make([]userDataExportPasskey, 0)
 	for rows.Next() {
 		var item userDataExportPasskey
-		var lastUsed sql.NullString
-		if err := rows.Scan(&item.Name, &item.CreatedAt, &lastUsed); err != nil {
+		var createdAt int64
+		var lastUsed sql.NullInt64
+		if err := rows.Scan(&item.Name, &createdAt, &lastUsed); err != nil {
 			return nil, err
 		}
-		item.LastUsed = nullableStringPointer(lastUsed)
+		item.CreatedAt = time.Unix(createdAt, 0).UTC().Format(time.RFC3339)
+		if lastUsed.Valid {
+			formatted := time.Unix(lastUsed.Int64, 0).UTC().Format(time.RFC3339)
+			item.LastUsed = &formatted
+		}
 		result = append(result, item)
 	}
 	return result, rows.Err()
@@ -372,7 +414,7 @@ func (s *UserDataService) loadExportNotifications(ctx context.Context, userID in
 }
 
 func (s *UserDataService) loadExportRequests(ctx context.Context, userID int64) ([]userDataExportRequest, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,export_size,error_code FROM user_data_requests WHERE user_id=? ORDER BY created_at,id`, userID)
+	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,CASE kind WHEN 'delete' THEN 'deletion' ELSE kind END,status,created_at,updated_at,CASE WHEN kind='delete' AND status='queued' THEN run_after END,finished_at,CASE WHEN kind='export' AND status='ready' THEN run_after END,COALESCE(file_size,0),COALESCE(error_code,'') FROM privacy_requests WHERE user_id=? ORDER BY created_at,id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -380,13 +422,25 @@ func (s *UserDataService) loadExportRequests(ctx context.Context, userID int64) 
 	result := make([]userDataExportRequest, 0)
 	for rows.Next() {
 		var item userDataExportRequest
-		var coolingUntil, terminalAt, expiresAt sql.NullString
-		if err := rows.Scan(&item.ID, &item.Kind, &item.Status, &item.CreatedAt, &item.UpdatedAt, &coolingUntil, &terminalAt, &expiresAt, &item.ExportSize, &item.ErrorCode); err != nil {
+		var createdAt, updatedAt int64
+		var coolingUntil, terminalAt, expiresAt sql.NullInt64
+		if err := rows.Scan(&item.ID, &item.Kind, &item.Status, &createdAt, &updatedAt, &coolingUntil, &terminalAt, &expiresAt, &item.ExportSize, &item.ErrorCode); err != nil {
 			return nil, err
 		}
-		item.CoolingUntil = nullableStringPointer(coolingUntil)
-		item.TerminalAt = nullableStringPointer(terminalAt)
-		item.ExpiresAt = nullableStringPointer(expiresAt)
+		item.CreatedAt = time.Unix(createdAt, 0).UTC().Format(time.RFC3339)
+		item.UpdatedAt = time.Unix(updatedAt, 0).UTC().Format(time.RFC3339)
+		if coolingUntil.Valid {
+			value := time.Unix(coolingUntil.Int64, 0).UTC().Format(time.RFC3339)
+			item.CoolingUntil = &value
+		}
+		if terminalAt.Valid {
+			value := time.Unix(terminalAt.Int64, 0).UTC().Format(time.RFC3339)
+			item.TerminalAt = &value
+		}
+		if expiresAt.Valid {
+			value := time.Unix(expiresAt.Int64, 0).UTC().Format(time.RFC3339)
+			item.ExpiresAt = &value
+		}
 		result = append(result, item)
 	}
 	return result, rows.Err()
@@ -452,7 +506,7 @@ func (s *UserDataService) ProcessNextExport(ctx context.Context) error {
 		return err
 	}
 	var userID int64
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT user_id FROM user_data_requests WHERE id=? AND kind='export' AND status='processing'`, requestID).Scan(&userID); err != nil {
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT user_id FROM privacy_requests WHERE id=? AND kind='export' AND status='processing'`, requestID).Scan(&userID); err != nil {
 		return s.finishRequestFailure(ctx, requestID, "export", "EXPORT_GENERATION_FAILED", fmt.Errorf("load export request owner: %w", err))
 	}
 	payload, err := s.BuildExportPayload(ctx, userID)
@@ -514,7 +568,7 @@ func (s *UserDataService) CompleteExport(ctx context.Context, requestID string, 
 		return errors.New("invalid export request ID")
 	}
 	var status string
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT status FROM user_data_requests WHERE id=? AND kind='export'`, requestID).Scan(&status); err != nil || status != "processing" {
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT status FROM privacy_requests WHERE id=? AND kind='export'`, requestID).Scan(&status); err != nil || status != "processing" {
 		return ErrUserDataExportUnavailable
 	}
 	if err := os.MkdirAll(exportDir, 0700); err != nil {
@@ -560,12 +614,13 @@ func (s *UserDataService) CompleteExport(ctx context.Context, requestID string, 
 	}
 	now := time.Now().UTC()
 	expires := now.Add(7 * 24 * time.Hour)
+	nowUnix, expiresUnix := now.Unix(), expires.Unix()
 	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var request UserDataRequest
-		if err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,export_size,error_code FROM user_data_requests WHERE id=? AND kind='export' AND status='processing'`, requestID), &request); err != nil {
+		if err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND kind='export' AND status='processing'`, requestID), &request); err != nil {
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='ready',updated_at=?,expires_at=?,file_path=?,export_size=?,error_code='',retry_after=NULL,terminal_at=? WHERE id=? AND kind='export' AND status='processing'`, now.Format(time.RFC3339Nano), expires.Format(time.RFC3339Nano), filePath, len(payload), now.Format(time.RFC3339Nano), requestID)
+		result, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='ready',updated_at=?,run_after=?,active_key=subject_ref||':'||kind||':'||id,file_path=?,file_size=?,error_code=NULL,finished_at=?,claimed_at=NULL,claimed_by=NULL WHERE id=? AND kind='export' AND status='processing'`, nowUnix, expiresUnix, filePath, len(payload), nowUnix, requestID)
 		if err != nil {
 			return err
 		}
@@ -592,15 +647,14 @@ func (s *UserDataService) DownloadExport(ctx context.Context, userID int64, requ
 		return nil, ErrUserDataExportUnavailable
 	}
 	var filePath, status string
-	var expires sql.NullString
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT file_path,status,expires_at FROM user_data_requests WHERE id=? AND user_id=? AND kind='export'`, requestID, userID).Scan(&filePath, &status, &expires)
+	var expires sql.NullInt64
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT file_path,status,run_after FROM privacy_requests WHERE id=? AND user_id=? AND kind='export'`, requestID, userID).Scan(&filePath, &status, &expires)
 	if err != nil || status != "ready" || !expires.Valid {
 		return nil, ErrUserDataExportUnavailable
 	}
-	expiresAt, err := time.Parse(time.RFC3339Nano, expires.String)
-	if err != nil || !time.Now().UTC().Before(expiresAt) {
-		if expiredPath, updateErr := s.expireExport(ctx, userID, requestID); updateErr == nil {
-			_ = os.Remove(expiredPath)
+	if !time.Now().UTC().Before(time.Unix(expires.Int64, 0).UTC()) {
+		if _, err := s.expireExport(ctx, userID, requestID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			slog.Warn("could not expire user data export", "request_id", requestID, "error", err)
 		}
 		return nil, ErrUserDataExportUnavailable
 	}
@@ -628,17 +682,24 @@ func (s *UserDataService) expireExport(ctx context.Context, userID int64, reques
 	var filePath string
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var request UserDataRequest
-		if err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,export_size,error_code FROM user_data_requests WHERE id=? AND user_id=? AND kind='export' AND status='ready'`, requestID, userID), &request); err != nil {
+		if err := scanUserDataRequest(tx.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND user_id=? AND kind='export' AND status='ready'`, requestID, userID), &request); err != nil {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT file_path FROM user_data_requests WHERE id=? AND user_id=?`, requestID, userID).Scan(&filePath); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT file_path FROM privacy_requests WHERE id=? AND user_id=?`, requestID, userID).Scan(&filePath); err != nil {
 			return err
 		}
 		exportDir, _ := s.exportStorageSnapshot()
 		if filePath != filepath.Join(exportDir, requestID+".json.gcm") {
 			return errors.New("stored export path does not match its request ID")
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE user_data_requests SET status='expired',updated_at=?,terminal_at=?,file_path='' WHERE id=? AND user_id=? AND kind='export' AND status='ready'`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano), requestID, userID); err != nil {
+		entry, ok := privacyOwnershipEntryFor("privacy_exports")
+		if !ok || entry.cleanupAction != "file" {
+			return errors.New("privacy export cleanup is not registered")
+		}
+		if err := enqueuePrivacyCleanup(ctx, tx, requestID, request.SubjectID, "file", entry.database+"."+entry.table, entry.cleanupAction, s.exportStorageSnapshotKey(), privacyCleanupReference{OwnerColumn: entry.ownerColumn, OwnerValue: requestID, Resource: filePath}, now.Unix()); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE privacy_requests SET status='expired',updated_at=?,finished_at=?,run_after=?,active_key=subject_ref||':'||kind||':'||id,file_path=NULL WHERE id=? AND user_id=? AND kind='export' AND status='ready'`, now.Unix(), now.Unix(), now.Unix(), requestID, userID); err != nil {
 			return err
 		}
 		request.Status = "expired"
@@ -654,7 +715,7 @@ func (s *UserDataService) CleanupRetention(ctx context.Context) error {
 		return errors.New("user data service unavailable")
 	}
 	now := time.Now().UTC()
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,user_id FROM user_data_requests WHERE kind='export' AND status='ready' AND expires_at<=?`, now.Format(time.RFC3339Nano))
+	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,user_id FROM privacy_requests WHERE kind='export' AND status='ready' AND run_after<=?`, now.Unix())
 	if err != nil {
 		return fmt.Errorf("find expired user data exports: %w", err)
 	}
@@ -676,22 +737,17 @@ func (s *UserDataService) CleanupRetention(ctx context.Context) error {
 		return errors.Join(rowErr, closeErr)
 	}
 	for _, request := range exports {
-		filePath, err := s.expireExport(ctx, request.userID, request.id)
+		_, err := s.expireExport(ctx, request.userID, request.id)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("expire user data export: %w", err)
 		}
-		if filePath != "" {
-			if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("remove expired user data export: %w", err)
-			}
-		}
 	}
-	cutoff := now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano)
+	cutoff := now.Add(-30 * 24 * time.Hour).Unix()
 	if err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM user_data_requests WHERE terminal_at IS NOT NULL AND terminal_at<=?`, cutoff); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM privacy_requests WHERE finished_at IS NOT NULL AND finished_at<=? AND NOT EXISTS (SELECT 1 FROM privacy_cleanup_outbox WHERE request_id=privacy_requests.id)`, cutoff); err != nil {
 			return fmt.Errorf("delete retained user data request metadata: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM user_reauthentication_proofs WHERE expires_at<=?`, now.Format(time.RFC3339Nano)); err != nil {

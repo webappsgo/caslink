@@ -97,7 +97,7 @@ func runPageLayoutConformance(t *testing.T, scenarios []pageLayoutScenario) {
 	})); err != nil {
 		t.Fatalf("enable browser instrumentation: %v", err)
 	}
-	shiftObserver := `new PerformanceObserver((items)=>{for(const item of items.getEntries()){if(!item.hadRecentInput){window.__pageLayoutCLS=(window.__pageLayoutCLS||0)+item.value;window.__pageLayoutCLSDetails=(window.__pageLayoutCLSDetails||[]).concat(item.sources.map(source=>{const node=source.node;return (node?node.tagName.toLowerCase()+"."+String(node.className||"").trim().replace(/\s+/g,"."):"unknown")+" "+JSON.stringify({previous:source.previousRect,current:source.currentRect})}))}}}).observe({type:"layout-shift",buffered:true});`
+	shiftObserver := `new PerformanceObserver((items)=>{for(const item of items.getEntries()){if(!item.hadRecentInput){window.__pageLayoutCLS=(window.__pageLayoutCLS||0)+item.value;window.__pageLayoutCLSDetails=(window.__pageLayoutCLSDetails||[]).concat((item.sources||[]).map(source=>{const node=source.node;const tag=node&&typeof node.tagName==="string"?node.tagName.toLowerCase():"unknown";return (tag+(node&&node.className?"."+String(node.className).trim().replace(/\s+/g,"."):""))+" "+JSON.stringify({previous:source.previousRect,current:source.currentRect})}))}}}).observe({type:"layout-shift",buffered:true});`
 	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: shiftObserver}); err != nil {
 		t.Fatalf("install layout shift observer: %v", err)
 	}

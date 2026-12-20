@@ -3,7 +3,7 @@
   <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/users/security"}}">{{t .Lang "pages.back_security"}}</a></nav>
   <header class="page-header"><h1 class="page-title">{{t .Lang "pages.passkeys"}}</h1><p>{{t .Lang "pages.passkeys_help"}}</p></header>
 
-  <section class="section-card mb-4" aria-labelledby="{{if .Credentials}}passkeys-list-title{{else}}add-passkey-title{{end}}">
+  <section class="section-card mb-4" aria-labelledby="{{if .Credentials}}passkeys-list-title{{else if .MFAEnrollmentAllowed}}add-passkey-title{{else}}passkeys-policy-title{{end}}">
     {{if .Credentials}}
     <div class="mb-4">
       <h2 id="passkeys-list-title">{{t .Lang "pages.registered_passkeys"}}</h2>
@@ -17,10 +17,10 @@
             <span class="text-muted">· {{t $.Lang "pages.last_used"}} {{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .LastUsed}}</span>
             {{end}}
           </div>
-          <form method="POST" action="{{path "/users/security/passkeys"}}" data-confirm="{{t $.Lang "pages.remove_passkey"}}">
+          <form method="POST" action="{{path $.BaseURL (printf "/users/security/passkeys/%s/revoke" .ID)}}" data-confirm="{{t $.Lang "pages.remove_passkey"}}">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-            <input type="hidden" name="action" value="delete">
-            <input type="hidden" name="credential_id" value="{{.ID}}">
+            <label for="passkey-current-password-{{.ID}}">{{t $.Lang "pages.current_password"}}</label>
+            <input type="password" id="passkey-current-password-{{.ID}}" name="current_password" autocomplete="current-password" required>
             <button type="submit" class="btn btn-sm btn-danger">{{t $.Lang "pages.remove"}}</button>
           </form>
         </li>
@@ -29,6 +29,7 @@
     </div>
     {{end}}
 
+    {{if .MFAEnrollmentAllowed}}
     <div id="register-section" data-confirm-url="{{path .BaseURL "/users/security/recovery-keys/ack"}}" data-csrf-token="{{.CSRFToken}}" data-passkey-default-name="{{t .Lang "pages.passkey_default_name"}}" data-passkey-waiting-label="{{t .Lang "pages.passkey_waiting"}}" data-passkey-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}" data-passkey-success-label="{{t .Lang "pages.passkey_registered"}}" data-passkey-failure-label="{{t .Lang "pages.passkey_register_failed"}}" data-passkey-register-label="{{t .Lang "pages.register_passkey"}}" data-confirm-error-label="{{t .Lang "pages.recovery_confirmation_failed"}}">
       <h2 id="add-passkey-title">{{t .Lang "pages.add_passkey"}}</h2>
       <p class="text-muted mb-3">
@@ -58,6 +59,11 @@
         <button type="button" class="btn btn-primary" id="passkey-activate" disabled>{{t .Lang "pages.confirm_passkey_activation"}}</button>
       </div>
     </div>
+    {{else}}
+    <div>
+      <h2 id="passkeys-policy-title">{{t .Lang "admin.security.mfa_method_not_allowed"}}</h2>
+    </div>
+    {{end}}
   </section>
 
   <section class="section-card" aria-labelledby="passkey-about-title">

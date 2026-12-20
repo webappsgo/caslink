@@ -266,7 +266,7 @@ func (h *AdminHandler) apiAdminSSLDNSCredentialsUpdate(w http.ResponseWriter, r 
 		changedNames = append(changedNames, name)
 	}
 	sort.Strings(changedNames)
-	h.recordAudit(r, adminID, "config.updated", "server.ssl.letsencrypt.dns_credentials", "variables="+strings.Join(changedNames, ","))
+	h.recordAudit(r, adminID, "config.updated", "ssl.letsencrypt.dns_credentials", "variables="+strings.Join(changedNames, ","))
 	status, err := h.dnsCredentialStatus(r.Context())
 	if err != nil {
 		jsonAdminErr(w, http.StatusInternalServerError, "READ_FAILED", "Credentials were saved but status could not be loaded")
@@ -402,12 +402,12 @@ func (h *AdminHandler) apiAdminSSLUpdate(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	values := map[string]any{
-		"server.ssl.enabled":                  updated.Enabled,
-		"server.ssl.letsencrypt.enabled":      updated.LetsEncrypt.Enabled,
-		"server.ssl.letsencrypt.email":        updated.LetsEncrypt.Email,
-		"server.ssl.letsencrypt.challenge":    updated.LetsEncrypt.Challenge,
-		"server.ssl.letsencrypt.dns_provider": updated.LetsEncrypt.DNSProvider,
-		"server.ssl.letsencrypt.domains":      updated.LetsEncrypt.Domains,
+		"ssl.enabled":                  updated.Enabled,
+		"ssl.letsencrypt.enabled":      updated.LetsEncrypt.Enabled,
+		"ssl.letsencrypt.email":        updated.LetsEncrypt.Email,
+		"ssl.letsencrypt.challenge":    updated.LetsEncrypt.Challenge,
+		"ssl.letsencrypt.dns_provider": updated.LetsEncrypt.DNSProvider,
+		"ssl.letsencrypt.domains":      updated.LetsEncrypt.Domains,
 	}
 	if err := config.SetServerValues(h.configDir, values); err != nil {
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save SSL settings")
@@ -415,7 +415,7 @@ func (h *AdminHandler) apiAdminSSLUpdate(w http.ResponseWriter, r *http.Request)
 	}
 	h.cfg.Server.SSL = updated
 	restartRequired := updated.Enabled != current.Enabled
-	h.recordAudit(r, adminActorID(r), "ssl_settings_updated", "server.ssl", "TLS listener or certificate settings updated")
+	h.recordAudit(r, adminActorID(r), "ssl_settings_updated", "ssl", "TLS listener or certificate settings updated")
 	status := http.StatusOK
 	if restartRequired {
 		h.markRestartSettings("ssl.enabled")

@@ -9,6 +9,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -289,6 +291,39 @@ func TestCreateTLSConfigCarriesCertificateAndCipherSuites(t *testing.T) {
 	}
 	if len(cfg.CipherSuites) == 0 {
 		t.Error("expected a non-empty cipher suite allowlist")
+	}
+}
+
+func TestTLSDefaultNegotiatesHybridAndClassicalKeyExchange(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	server.StartTLS()
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name   string
+		curves []tls.CurveID
+	}{
+		{name: "hybrid", curves: []tls.CurveID{tls.X25519MLKEM768}},
+		{name: "classical", curves: []tls.CurveID{tls.X25519}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := server.Client()
+			client.Transport.(*http.Transport).TLSClientConfig.CurvePreferences = tc.curves
+			response, err := client.Get(server.URL)
+			if err != nil {
+				t.Fatalf("TLS request with %s key exchange failed: %v", tc.name, err)
+			}
+			defer func() {
+				if err := response.Body.Close(); err != nil {
+					t.Errorf("close response body: %v", err)
+				}
+			}()
+			if response.StatusCode != http.StatusNoContent {
+				t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusNoContent)
+			}
+		})
 	}
 }
 

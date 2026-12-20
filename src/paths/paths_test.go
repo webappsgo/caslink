@@ -7,6 +7,40 @@ import (
 	"testing"
 )
 
+func TestGetProjectTempRootUsesExplicitOverride(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "project-temp")
+	t.Setenv("PROJECT_TMP_DIR", root)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "ignored-tmp"))
+	got, err := GetProjectTempRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != root {
+		t.Fatalf("GetProjectTempRoot() = %q, want %q", got, root)
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		t.Fatalf("stat project temp root: %v", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("project temp root mode = %04o, want private permissions", info.Mode().Perm())
+	}
+}
+
+func TestGetProjectTempRootUsesTMPDIRAndProjectNames(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("PROJECT_TMP_DIR", "")
+	t.Setenv("TMPDIR", base)
+	got, err := GetProjectTempRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(base, projectOrg, projectName)
+	if got != want {
+		t.Fatalf("GetProjectTempRoot() = %q, want %q", got, want)
+	}
+}
+
 func TestGetDatabaseDirResolvesOverrideAndDefaults(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	t.Setenv("HOME", t.TempDir())

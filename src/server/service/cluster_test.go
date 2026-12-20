@@ -154,7 +154,7 @@ func TestHeartbeatVersionsReportSharedAndLocalVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secrets := []byte("server:\n  security:\n    encryption_key: " + encryptionKey + "\n    encryption_key_version: 7\n")
+	secrets := []byte("security:\n  encryption_key: " + encryptionKey + "\n  encryption_key_version: 7\n")
 	if err := os.WriteFile(filepath.Join(configDir, "secrets.yml"), secrets, 0600); err != nil {
 		t.Fatal(err)
 	}

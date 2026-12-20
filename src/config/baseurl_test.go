@@ -624,3 +624,21 @@ func TestActivationBaseURLUsesConfiguredOriginInsteadOfRequestHost(t *testing.T)
 		t.Fatalf("ActivationBaseURL() without configured origin = %q, want empty", got)
 	}
 }
+
+func TestStartupOriginIncludesResolvedNonDefaultListenerPort(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		cfg  *ServerConfig
+		want string
+	}{
+		{name: "configured listener", cfg: &ServerConfig{Server: ServerSettings{Domains: []string{"links.example.com"}, Port: 64581}}, want: "http://links.example.com:64581"},
+		{name: "default listener", cfg: &ServerConfig{Server: ServerSettings{Domains: []string{"links.example.com"}, Port: 80}}, want: "http://links.example.com"},
+		{name: "fixed public origin", cfg: &ServerConfig{Server: ServerSettings{Domains: []string{"links.example.com"}, Port: 64581, PublicOrigin: "https://fixed.example.com:8443"}}, want: "https://fixed.example.com:8443"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := StartupOrigin(test.cfg); got != test.want {
+				t.Fatalf("StartupOrigin() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}

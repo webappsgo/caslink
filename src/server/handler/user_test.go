@@ -1232,7 +1232,7 @@ func TestAPISecurityReflectsTOTPState(t *testing.T) {
 		t.Error("expected totp_enabled=false before TOTP is enabled")
 	}
 
-	totpService := service.NewTOTPService(st, nil, 0)
+	totpService := service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1)
 	secret, err := totpService.GenerateTOTPSecret()
 	if err != nil {
 		t.Fatalf("GenerateTOTPSecret failed: %v", err)

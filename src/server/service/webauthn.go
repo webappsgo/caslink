@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -35,6 +37,7 @@ const (
 )
 
 var ErrPasskeyNotFound = errors.New("passkey not found")
+var ErrLastMFAFactor = errors.New("cannot remove the last required MFA factor")
 
 // PasskeyCredential is a stored WebAuthn credential record returned to callers.
 type PasskeyCredential struct {
@@ -78,6 +81,9 @@ type WebAuthnService struct {
 // rpid must be a bare domain (e.g. "caslink.test"); origin must be the fully
 // qualified origin (e.g. "https://caslink.test").
 func NewWebAuthnService(st *store.Store, rpid, origin string) (*WebAuthnService, error) {
+	if st == nil {
+		return nil, fmt.Errorf("WebAuthn store is unavailable")
+	}
 	wauth, err := webauthn.New(&webauthn.Config{
 		RPDisplayName: "Caslink URL Shortener",
 		RPID:          rpid,
@@ -85,6 +91,9 @@ func NewWebAuthnService(st *store.Store, rpid, origin string) (*WebAuthnService,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WebAuthn instance: %w", err)
+	}
+	if err := st.MigrateLegacyPasskeys(rpid); err != nil {
+		return nil, fmt.Errorf("migrate legacy WebAuthn credentials: %w", err)
 	}
 
 	return &WebAuthnService{
@@ -97,9 +106,34 @@ func NewWebAuthnService(st *store.Store, rpid, origin string) (*WebAuthnService,
 
 // StoreSession persists WebAuthn ceremony state in the shared user database so
 // any cluster node can finish the assertion or registration.
-func (s *WebAuthnService) StoreSession(userID string, data *webauthn.SessionData) (string, error) {
+func (s *WebAuthnService) StoreSession(userID string, data *webauthn.SessionData, binding ...string) (string, error) {
+	if len(binding) > 1 || (len(binding) == 1 && strings.TrimSpace(binding[0]) == "") {
+		return "", fmt.Errorf("webauthn: invalid ceremony binding")
+	}
+	var bindingHash any
+	if len(binding) == 1 {
+		hash := sha256.Sum256([]byte(binding[0]))
+		bindingHash = hex.EncodeToString(hash[:])
+	}
+	return s.storeSession(userID, data, bindingHash)
+}
+
+// StoreSessionWithBindingHash persists a ceremony bound to an already hashed
+// authenticated session or token fingerprint.
+func (s *WebAuthnService) StoreSessionWithBindingHash(userID string, data *webauthn.SessionData, bindingHash string) (string, error) {
+	if !validSHA256Hex(bindingHash) {
+		return "", fmt.Errorf("webauthn: invalid ceremony binding hash")
+	}
+	return s.storeSession(userID, data, bindingHash)
+}
+
+func (s *WebAuthnService) storeSession(userID string, data *webauthn.SessionData, bindingHash any) (string, error) {
 	if strings.TrimSpace(userID) == "" || data == nil {
 		return "", fmt.Errorf("webauthn: invalid ceremony session")
+	}
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return "", err
 	}
 	sessID := uuid.NewString()
 	payload, err := json.Marshal(data)
@@ -107,36 +141,88 @@ func (s *WebAuthnService) StoreSession(userID string, data *webauthn.SessionData
 		return "", fmt.Errorf("webauthn: encode ceremony session: %w", err)
 	}
 	expires := time.Now().UTC().Add(webauthnSessionTTL).Unix()
-	if _, err := s.store.UsersDB.Exec(`DELETE FROM webauthn_sessions WHERE expires_at <= ?`, time.Now().UTC().Unix()); err != nil {
-		return "", fmt.Errorf("webauthn: prune ceremony sessions: %w", err)
+	purpose := "register"
+	if len(data.AllowedCredentialIDs) > 0 {
+		purpose = "login"
 	}
-	if _, err := s.store.UsersDB.Exec(`DELETE FROM webauthn_sessions WHERE user_id=?`, userID); err != nil {
-		return "", fmt.Errorf("webauthn: replace prior ceremony session: %w", err)
-	}
-	if _, err := s.store.UsersDB.Exec(`INSERT INTO webauthn_sessions(id,user_id,session_data,expires_at) VALUES(?,?,?,?)`, sessID, userID, payload, expires); err != nil {
-		return "", fmt.Errorf("webauthn: persist ceremony session: %w", err)
+	err = s.store.WriteUsers(context.Background(), func(tx *sql.Tx) error {
+		now := time.Now().UTC().Unix()
+		if _, err := tx.Exec(`DELETE FROM webauthn_challenges WHERE expires_at<=? OR used_at IS NOT NULL`, now); err != nil {
+			return fmt.Errorf("webauthn: prune ceremony challenges: %w", err)
+		}
+		deleteQuery := `DELETE FROM webauthn_challenges WHERE user_type=? AND user_id=? AND purpose=? AND binding IS NULL`
+		deleteArgs := []any{userType, accountID, purpose}
+		if bindingHash != nil {
+			deleteQuery = `DELETE FROM webauthn_challenges WHERE user_type=? AND user_id=? AND purpose=? AND binding=?`
+			deleteArgs = append(deleteArgs, bindingHash)
+		}
+		if _, err := tx.Exec(deleteQuery, deleteArgs...); err != nil {
+			return fmt.Errorf("webauthn: replace prior ceremony challenge: %w", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO webauthn_challenges(id,purpose,user_type,user_id,binding,challenge,rp_id,origin,session_data,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, sessID, purpose, userType, accountID, bindingHash, data.Challenge, s.rpid, s.origin, payload, expires); err != nil {
+			return fmt.Errorf("webauthn: persist ceremony challenge: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
 	}
 	return sessID, nil
 }
 
 // LoadSession retrieves and removes the WebAuthn ceremony session keyed by
 // sessID. Returns (nil, "", nil) when the session does not exist or has expired.
-func (s *WebAuthnService) LoadSession(sessID string) (*webauthn.SessionData, string, error) {
+func (s *WebAuthnService) LoadSession(sessID string, binding ...string) (*webauthn.SessionData, string, error) {
+	if len(binding) > 1 || (len(binding) == 1 && strings.TrimSpace(binding[0]) == "") {
+		return nil, "", fmt.Errorf("webauthn: invalid ceremony binding")
+	}
+	var bindingHash any
+	if len(binding) == 1 {
+		hash := sha256.Sum256([]byte(binding[0]))
+		bindingHash = hex.EncodeToString(hash[:])
+	}
+	return s.loadSession(sessID, bindingHash)
+}
+
+// LoadSessionWithBindingHash consumes a ceremony only for its authenticated
+// session or token fingerprint.
+func (s *WebAuthnService) LoadSessionWithBindingHash(sessID, bindingHash string) (*webauthn.SessionData, string, error) {
+	if !validSHA256Hex(bindingHash) {
+		return nil, "", fmt.Errorf("webauthn: invalid ceremony binding hash")
+	}
+	return s.loadSession(sessID, bindingHash)
+}
+
+func (s *WebAuthnService) loadSession(sessID string, bindingHash any) (*webauthn.SessionData, string, error) {
 	if strings.TrimSpace(sessID) == "" {
 		return nil, "", nil
 	}
-	var userID string
+	var userType string
+	var accountID int64
 	var payload []byte
 	var expires int64
 	consumed := false
+	now := time.Now().UTC().Unix()
 	err := s.store.WriteUsers(context.Background(), func(tx *sql.Tx) error {
-		if err := tx.QueryRow(`SELECT user_id,session_data,expires_at FROM webauthn_sessions WHERE id=?`, sessID).Scan(&userID, &payload, &expires); err != nil {
+		query := `SELECT user_type,user_id,session_data,expires_at FROM webauthn_challenges WHERE id=? AND purpose IN ('register','login') AND used_at IS NULL AND expires_at>? AND binding IS NULL`
+		queryArgs := []any{sessID, now}
+		if bindingHash != nil {
+			query = `SELECT user_type,user_id,session_data,expires_at FROM webauthn_challenges WHERE id=? AND purpose IN ('register','login') AND used_at IS NULL AND expires_at>? AND binding=?`
+			queryArgs = append(queryArgs, bindingHash)
+		}
+		if err := tx.QueryRow(query, queryArgs...).Scan(&userType, &accountID, &payload, &expires); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
 			return fmt.Errorf("webauthn: load ceremony session: %w", err)
 		}
-		result, err := tx.Exec(`DELETE FROM webauthn_sessions WHERE id=? AND expires_at>?`, sessID, time.Now().UTC().Unix())
+		consumeQuery := `UPDATE webauthn_challenges SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>? AND binding IS NULL`
+		consumeArgs := []any{now, sessID, now}
+		if bindingHash != nil {
+			consumeQuery = `UPDATE webauthn_challenges SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>? AND binding=?`
+			consumeArgs = append(consumeArgs, bindingHash)
+		}
+		result, err := tx.Exec(consumeQuery, consumeArgs...)
 		if err != nil {
 			return fmt.Errorf("webauthn: consume ceremony session: %w", err)
 		}
@@ -160,7 +246,7 @@ func (s *WebAuthnService) LoadSession(sessID string) (*webauthn.SessionData, str
 	if err := json.Unmarshal(payload, &data); err != nil {
 		return nil, "", fmt.Errorf("webauthn: decode ceremony session: %w", err)
 	}
-	return &data, userID, nil
+	return &data, webAuthnAccountKey(userType, accountID), nil
 }
 
 // WebAuthnSessionCookieAge is the Max-Age (seconds) to use for the ceremony cookie.
@@ -170,13 +256,21 @@ const WebAuthnSessionCookieAge = webauthnSessionCookieAge
 // the options that must be delivered to the browser along with session data the
 // caller must persist (e.g. in the HTTP session) until FinishRegistration.
 func (s *WebAuthnService) BeginRegistration(userID, username, displayName string) (*protocol.CredentialCreation, *webauthn.SessionData, error) {
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	userHandle, err := s.userHandle(userType, accountID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("webauthn: load account handle: %w", err)
+	}
 	credentials, err := s.loadAllCredentials(userID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load credentials for registration: %w", err)
 	}
 
 	user := &webAuthnUser{
-		id:          []byte(userID),
+		id:          userHandle,
 		name:        username,
 		displayName: displayName,
 		credentials: credentials,
@@ -208,13 +302,21 @@ func (s *WebAuthnService) finishRegistrationWithCredentialID(userID, credentialN
 	if sessionData == nil {
 		return "", fmt.Errorf("webauthn: missing or expired registration session")
 	}
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return "", err
+	}
+	userHandle, err := s.userHandle(userType, accountID)
+	if err != nil {
+		return "", fmt.Errorf("webauthn: load account handle: %w", err)
+	}
 	credentials, err := s.loadAllCredentials(userID)
 	if err != nil {
 		return "", fmt.Errorf("failed to load credentials for finish registration: %w", err)
 	}
 
 	user := &webAuthnUser{
-		id:          []byte(userID),
+		id:          userHandle,
 		credentials: credentials,
 	}
 
@@ -241,35 +343,36 @@ func (s *WebAuthnService) CreatePendingAcknowledgement(userID, credentialID stri
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 	now := time.Now().UTC()
-	credentialTable := passkeyCredentialTable(userID)
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return "", err
+	}
 	if err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var expired []string
-		rows, err := tx.QueryContext(ctx, `SELECT credential_id FROM passkey_pending_acknowledgements WHERE user_id=? AND expires_at<=?`, userID, now.Unix())
+		var storedID, setID string
+		var expiresAt int64
+		if err := tx.QueryRowContext(ctx, `SELECT id,pending_expires_at FROM passkeys WHERE user_type=? AND user_id=? AND state='pending_ack' AND (id=? OR credential_id=?)`, userType, accountID, credentialID, credentialID).Scan(&storedID, &expiresAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrPasskeyAcknowledgementInvalid
+			}
+			return fmt.Errorf("webauthn: load pending passkey: %w", err)
+		}
+		if expiresAt <= now.Unix() {
+			return ErrPasskeyAcknowledgementExpired
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT set_id FROM recovery_keys WHERE user_type=? AND user_id=? AND state='pending_ack' GROUP BY set_id ORDER BY MAX(id) DESC LIMIT 1`, userType, accountID).Scan(&setID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrPasskeyAcknowledgementInvalid
+			}
+			return fmt.Errorf("webauthn: load pending recovery-key set: %w", err)
+		}
+		digest, err := recoveryKeySetDigest(ctx, tx, userType, accountID, setID)
 		if err != nil {
-			return fmt.Errorf("webauthn: inspect expired acknowledgements: %w", err)
+			return fmt.Errorf("webauthn: digest pending recovery-key set: %w", err)
 		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				return fmt.Errorf("webauthn: read expired acknowledgement: %w", errors.Join(err, rows.Close()))
-			}
-			expired = append(expired, id)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_acknowledgements WHERE user_type=? AND user_id=?`, userType, accountID); err != nil {
+			return fmt.Errorf("webauthn: replace prior acknowledgement: %w", err)
 		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("webauthn: iterate expired acknowledgement rows: %w", errors.Join(err, rows.Close()))
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("webauthn: close expired acknowledgement rows: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM passkey_pending_acknowledgements WHERE user_id=? AND expires_at<=?`, userID, now.Unix()); err != nil {
-			return fmt.Errorf("webauthn: remove expired acknowledgements: %w", err)
-		}
-		for _, expiredID := range expired {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+credentialTable+` WHERE user_id=? AND credential_id=? AND active=0`, userID, expiredID); err != nil {
-				return fmt.Errorf("webauthn: remove expired pending passkey: %w", err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO passkey_pending_acknowledgements(id_hash,user_id,credential_id,expires_at) VALUES(?,?,?,?)`, hex.EncodeToString(tokenHash[:]), userID, credentialID, now.Add(passkeyAcknowledgementTTL).Unix()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_acknowledgements(id_hash,user_type,user_id,credential_kind,credential_id,set_id,set_digest,expires_at) VALUES(?,?,?,'passkey',?,?,?,?)`, hex.EncodeToString(tokenHash[:]), userType, accountID, storedID, setID, digest, expiresAt); err != nil {
 			return fmt.Errorf("webauthn: store pending acknowledgement: %w", err)
 		}
 		return nil
@@ -289,26 +392,39 @@ func (s *WebAuthnService) ActivatePendingCredential(userID, acknowledgementID st
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 	var expired bool
-	credentialTable := passkeyCredentialTable(userID)
-	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var credentialID string
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return ErrPasskeyAcknowledgementInvalid
+	}
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var credentialID, setID, expectedDigest string
 		var expiresAt int64
-		err := tx.QueryRowContext(ctx, `SELECT credential_id,expires_at FROM passkey_pending_acknowledgements WHERE id_hash=? AND user_id=?`, hex.EncodeToString(tokenHash[:]), userID).Scan(&credentialID, &expiresAt)
+		err := tx.QueryRowContext(ctx, `SELECT credential_id,set_id,set_digest,expires_at FROM recovery_acknowledgements WHERE id_hash=? AND user_type=? AND user_id=? AND credential_kind='passkey' AND used_at IS NULL`, hex.EncodeToString(tokenHash[:]), userType, accountID).Scan(&credentialID, &setID, &expectedDigest, &expiresAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrPasskeyAcknowledgementInvalid
 		}
 		if err != nil {
 			return fmt.Errorf("webauthn: load pending acknowledgement: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM passkey_pending_acknowledgements WHERE id_hash=?`, hex.EncodeToString(tokenHash[:])); err != nil {
-			return fmt.Errorf("webauthn: consume pending acknowledgement: %w", err)
-		}
 		if time.Now().UTC().Unix() >= expiresAt {
 			expired = true
-			_, err := tx.ExecContext(ctx, `DELETE FROM `+credentialTable+` WHERE user_id=? AND credential_id=? AND active=0`, userID, credentialID)
-			return err
+			return nil
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE `+credentialTable+` SET active=1 WHERE user_id=? AND credential_id=? AND active=0`, userID, credentialID)
+		actualDigest, err := recoveryKeySetDigest(ctx, tx, userType, accountID, setID)
+		if err != nil {
+			return fmt.Errorf("webauthn: verify pending recovery-key set: %w", err)
+		}
+		if subtle.ConstantTimeCompare([]byte(actualDigest), []byte(expectedDigest)) != 1 {
+			return ErrPasskeyAcknowledgementInvalid
+		}
+		var setCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_keys WHERE user_type=? AND user_id=? AND set_id=? AND state='pending_ack'`, userType, accountID, setID).Scan(&setCount); err != nil || setCount == 0 {
+			if err != nil {
+				return fmt.Errorf("webauthn: verify pending recovery-key set: %w", err)
+			}
+			return ErrPasskeyAcknowledgementInvalid
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE passkeys SET state='active',pending_expires_at=NULL WHERE user_type=? AND user_id=? AND id=? AND state='pending_ack' AND pending_expires_at>?`, userType, accountID, credentialID, time.Now().UTC().Unix())
 		if err != nil {
 			return fmt.Errorf("webauthn: activate acknowledged passkey: %w", err)
 		}
@@ -317,6 +433,29 @@ func (s *WebAuthnService) ActivatePendingCredential(userID, acknowledgementID st
 			return fmt.Errorf("webauthn: check passkey activation: %w", err)
 		}
 		if count != 1 {
+			return ErrPasskeyAcknowledgementInvalid
+		}
+		result, err = tx.ExecContext(ctx, `UPDATE recovery_keys SET state='active' WHERE user_type=? AND user_id=? AND set_id=? AND state='pending_ack'`, userType, accountID, setID)
+		if err != nil {
+			return fmt.Errorf("webauthn: activate recovery-key set: %w", err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count == 0 {
+			if err != nil {
+				return fmt.Errorf("webauthn: verify activated recovery-key set: %w", err)
+			}
+			return ErrPasskeyAcknowledgementInvalid
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=? AND set_id<>?`, userType, accountID, setID); err != nil {
+			return fmt.Errorf("webauthn: replace prior recovery-key sets: %w", err)
+		}
+		result, err = tx.ExecContext(ctx, `UPDATE recovery_acknowledgements SET used_at=? WHERE id_hash=? AND used_at IS NULL`, time.Now().UTC().Unix(), hex.EncodeToString(tokenHash[:]))
+		if err != nil {
+			return fmt.Errorf("webauthn: consume pending acknowledgement: %w", err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			if err != nil {
+				return fmt.Errorf("webauthn: confirm acknowledgement consumption: %w", err)
+			}
 			return ErrPasskeyAcknowledgementInvalid
 		}
 		return nil
@@ -338,6 +477,14 @@ var (
 // BeginLogin starts an assertion ceremony for a specific user and returns the
 // options to send to the browser and session data to persist until FinishLogin.
 func (s *WebAuthnService) BeginLogin(userID, username string) (*protocol.CredentialAssertion, *webauthn.SessionData, error) {
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	userHandle, err := s.userHandle(userType, accountID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("webauthn: load account handle: %w", err)
+	}
 	credentials, err := s.loadCredentials(userID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load credentials for login: %w", err)
@@ -348,7 +495,7 @@ func (s *WebAuthnService) BeginLogin(userID, username string) (*protocol.Credent
 	}
 
 	user := &webAuthnUser{
-		id:          []byte(userID),
+		id:          userHandle,
 		name:        username,
 		displayName: username,
 		credentials: credentials,
@@ -369,6 +516,10 @@ func (s *WebAuthnService) BeginReauthentication(userID, username, credentialFing
 	if strings.TrimSpace(credentialFingerprint) == "" {
 		return "", nil, fmt.Errorf("webauthn: credential fingerprint is required")
 	}
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return "", nil, err
+	}
 	options, sessionData, err := s.BeginLogin(userID, username)
 	if err != nil {
 		return "", nil, err
@@ -377,15 +528,16 @@ func (s *WebAuthnService) BeginReauthentication(userID, username, credentialFing
 	if err != nil {
 		return "", nil, fmt.Errorf("webauthn: encode reauthentication session: %w", err)
 	}
-	fingerprintHash := sha256.Sum256([]byte(credentialFingerprint))
 	now := time.Now().UTC()
 	challengeID := uuid.NewString()
+	credentialBinding := sha256.Sum256([]byte(credentialFingerprint))
+	bindingHash := hex.EncodeToString(credentialBinding[:])
 	if err := s.store.WriteUsers(context.Background(), func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`DELETE FROM webauthn_sessions WHERE expires_at<=?`, now.Unix()); err != nil {
+		if _, err := tx.Exec(`DELETE FROM webauthn_challenges WHERE expires_at<=? OR used_at IS NOT NULL`, now.Unix()); err != nil {
 			return fmt.Errorf("webauthn: remove expired reauthentication sessions: %w", err)
 		}
-		if _, err := tx.Exec(`INSERT INTO webauthn_sessions(id,user_id,session_data,expires_at,purpose,binding_hash,origin,rp_id) VALUES(?,?,?,?,?,?,?,?)`,
-			challengeID, userID, payload, now.Add(webauthnSessionTTL).Unix(), "reauthentication", hex.EncodeToString(fingerprintHash[:]), s.origin, s.rpid); err != nil {
+		if _, err := tx.Exec(`INSERT INTO webauthn_challenges(id,purpose,user_type,user_id,binding,challenge,rp_id,origin,session_data,expires_at) VALUES(?,'reauth',?,?,?,?,?,?,?,?)`,
+			challengeID, userType, accountID, bindingHash, sessionData.Challenge, s.rpid, s.origin, payload, now.Add(webauthnSessionTTL).Unix()); err != nil {
 			return fmt.Errorf("webauthn: store reauthentication session: %w", err)
 		}
 		return nil
@@ -424,14 +576,19 @@ func (s *WebAuthnService) VerifyReauthentication(userID, challengeID, credential
 	if err := json.Unmarshal(clientDataJSON, &clientData); err != nil || clientData.Type != "webauthn.get" || clientData.Challenge == "" || clientData.Origin != s.origin {
 		return fmt.Errorf("webauthn: invalid reauthentication client data")
 	}
-	fingerprintHash := sha256.Sum256([]byte(credentialFingerprint))
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
+	}
+	credentialBinding := sha256.Sum256([]byte(credentialFingerprint))
+	bindingHash := hex.EncodeToString(credentialBinding[:])
 	var sessionData *webauthn.SessionData
 	consumed := false
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id, session_data, origin, rp_id FROM webauthn_sessions WHERE id=? AND user_id=? AND purpose=? AND binding_hash=? AND expires_at>?`,
-			challengeID, userID, "reauthentication", hex.EncodeToString(fingerprintHash[:]), time.Now().UTC().Unix())
+		rows, err := tx.QueryContext(ctx, `SELECT id,session_data,origin,rp_id FROM webauthn_challenges WHERE id=? AND user_type=? AND user_id=? AND purpose='reauth' AND binding=? AND used_at IS NULL AND expires_at>?`,
+			challengeID, userType, accountID, bindingHash, time.Now().UTC().Unix())
 		if err != nil {
 			return fmt.Errorf("webauthn: find bound reauthentication challenge: %w", err)
 		}
@@ -463,8 +620,8 @@ func (s *WebAuthnService) VerifyReauthentication(userID, challengeID, credential
 			if json.Unmarshal(item.payload, &decoded) != nil || subtle.ConstantTimeCompare([]byte(decoded.Challenge), []byte(clientData.Challenge)) != 1 {
 				continue
 			}
-			result, err := tx.ExecContext(ctx, `DELETE FROM webauthn_sessions WHERE id=? AND user_id=? AND purpose=? AND binding_hash=? AND expires_at>?`,
-				item.id, userID, "reauthentication", hex.EncodeToString(fingerprintHash[:]), time.Now().UTC().Unix())
+			result, err := tx.ExecContext(ctx, `UPDATE webauthn_challenges SET used_at=? WHERE id=? AND user_type=? AND user_id=? AND purpose='reauth' AND binding=? AND used_at IS NULL AND expires_at>?`,
+				time.Now().UTC().Unix(), item.id, userType, accountID, bindingHash, time.Now().UTC().Unix())
 			if err != nil {
 				return fmt.Errorf("webauthn: consume reauthentication challenge: %w", err)
 			}
@@ -496,14 +653,14 @@ func (s *WebAuthnService) VerifyReauthentication(userID, challengeID, credential
 // HasCredentials reports whether the account has at least one registered
 // passkey. Admin account keys use the reserved `admin:<id>` namespace.
 func (s *WebAuthnService) HasCredentials(userID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
-		return false, fmt.Errorf("webauthn: empty account id")
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return false, err
 	}
-	table := passkeyCredentialTable(userID)
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 	var count int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE user_id=?`, userID).Scan(&count); err != nil {
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active'`, userType, accountID).Scan(&count); err != nil {
 		return false, fmt.Errorf("webauthn: check credentials: %w", err)
 	}
 	return count > 0, nil
@@ -512,14 +669,14 @@ func (s *WebAuthnService) HasCredentials(userID string) (bool, error) {
 // HasPendingCredentials reports whether the account must acknowledge its
 // one-time recovery keys before a newly registered passkey can be used.
 func (s *WebAuthnService) HasPendingCredentials(userID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
-		return false, fmt.Errorf("webauthn: empty account id")
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return false, err
 	}
-	table := passkeyCredentialTable(userID)
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 	var count int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE user_id=? AND active=0`, userID).Scan(&count); err != nil {
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='pending_ack' AND pending_expires_at>?`, userType, accountID, time.Now().UTC().Unix()).Scan(&count); err != nil {
 		return false, fmt.Errorf("webauthn: check pending credentials: %w", err)
 	}
 	return count > 0, nil
@@ -528,37 +685,76 @@ func (s *WebAuthnService) HasPendingCredentials(userID string) (bool, error) {
 // DiscardPendingEnrollment removes unconfirmed passkeys and their unused
 // recovery keys when first-enrollment setup cannot be completed.
 func (s *WebAuthnService) DiscardPendingEnrollment(userID string) error {
-	if strings.TrimSpace(userID) == "" {
-		return fmt.Errorf("webauthn: empty account id")
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
 	}
-	table := passkeyCredentialTable(userID)
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var pending int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE user_id=? AND active=0`, userID).Scan(&pending); err != nil {
-			return fmt.Errorf("webauthn: inspect pending credentials: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM passkey_pending_acknowledgements WHERE user_id=?`, userID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_acknowledgements WHERE user_type=? AND user_id=?`, userType, accountID); err != nil {
 			return fmt.Errorf("webauthn: remove pending acknowledgements: %w", err)
 		}
-		if pending > 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_id=? AND used=0`, userID); err != nil {
-				return fmt.Errorf("webauthn: remove unused pending recovery keys: %w", err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE user_id=? AND active=0`, userID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM passkeys WHERE user_type=? AND user_id=? AND state='pending_ack'`, userType, accountID); err != nil {
 			return fmt.Errorf("webauthn: remove pending credentials: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=? AND state='pending_ack'`, userType, accountID); err != nil {
+			return fmt.Errorf("webauthn: remove pending recovery-key set: %w", err)
 		}
 		return nil
 	})
 }
 
-func passkeyCredentialTable(userID string) string {
-	if strings.HasPrefix(userID, "admin:") {
-		return "admin_passkey_credentials"
+func parseWebAuthnAccountID(accountKey string) (string, int64, error) {
+	accountType := "user"
+	accountID := accountKey
+	if strings.HasPrefix(accountKey, "admin:") {
+		accountType = "admin"
+		accountID = strings.TrimPrefix(accountKey, "admin:")
 	}
-	return "passkey_credentials"
+	id, err := strconv.ParseInt(accountID, 10, 64)
+	if err != nil || id <= 0 || (accountType == "admin" && accountID == "") {
+		return "", 0, fmt.Errorf("webauthn: invalid account id")
+	}
+	return accountType, id, nil
+}
+
+func webAuthnAccountKey(userType string, userID int64) string {
+	if userType == "admin" {
+		return "admin:" + strconv.FormatInt(userID, 10)
+	}
+	return strconv.FormatInt(userID, 10)
+}
+
+func (s *WebAuthnService) userHandle(userType string, userID int64) ([]byte, error) {
+	var handle string
+	if err := s.store.UsersDB.QueryRow(`SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle); err == nil {
+		decoded, err := base64.RawURLEncoding.DecodeString(handle)
+		if err != nil || len(decoded) != 32 {
+			return nil, fmt.Errorf("stored WebAuthn user handle is invalid")
+		}
+		return decoded, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	randomHandle := make([]byte, 32)
+	if _, err := rand.Read(randomHandle); err != nil {
+		return nil, fmt.Errorf("generate WebAuthn user handle: %w", err)
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(randomHandle)
+	if _, err := s.store.UsersDB.Exec(`INSERT INTO webauthn_users(user_type,user_id,rp_id,user_handle) VALUES(?,?,?,?)`, userType, userID, s.rpid, encoded); err != nil {
+		if queryErr := s.store.UsersDB.QueryRow(`SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle); queryErr != nil {
+			return nil, errors.Join(err, queryErr)
+		}
+	}
+	if err := s.store.UsersDB.QueryRow(`SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle); err != nil {
+		return nil, err
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(handle)
+	if err != nil || len(decoded) != 32 {
+		return nil, fmt.Errorf("stored WebAuthn user handle is invalid")
+	}
+	return decoded, nil
 }
 
 // FinishLogin validates the assertion response and updates the credential's
@@ -567,13 +763,21 @@ func (s *WebAuthnService) FinishLogin(userID string, sessionData *webauthn.Sessi
 	if sessionData == nil {
 		return fmt.Errorf("webauthn: missing or expired login session")
 	}
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
+	}
+	userHandle, err := s.userHandle(userType, accountID)
+	if err != nil {
+		return fmt.Errorf("webauthn: load account handle: %w", err)
+	}
 	credentials, err := s.loadCredentials(userID)
 	if err != nil {
 		return fmt.Errorf("failed to load credentials for finish login: %w", err)
 	}
 
 	user := &webAuthnUser{
-		id:          []byte(userID),
+		id:          userHandle,
 		credentials: credentials,
 	}
 
@@ -609,40 +813,45 @@ func cloneWarningError(cred *webauthn.Credential) error {
 
 // GetCredentials returns all passkey credentials stored for userID.
 func (s *WebAuthnService) GetCredentials(userID string) ([]PasskeyCredential, error) {
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 
-	table := passkeyCredentialTable(userID)
-	query := `SELECT id, user_id, credential_id, name, aaguid, sign_count,
-	                 user_verified, backup_eligible, backup_state, created_at, last_used
-	          FROM ` + table + `
-		          WHERE user_id = ? AND active=1
-	          ORDER BY created_at DESC`
-
-	rows, err := s.store.UsersDB.QueryContext(ctx, query, userID)
+	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,name,credential_id,aaguid,sign_count,credential_json,created_at,last_used FROM passkeys WHERE user_type=? AND user_id=? AND state='active' ORDER BY created_at DESC`, userType, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query passkey credentials: %w", err)
 	}
 	var result []PasskeyCredential
 	for rows.Next() {
 		var pc PasskeyCredential
-		var userVerified, backupEligible, backupState int
-		var lastUsed sql.NullTime
+		var credentialJSON []byte
+		var createdAt int64
+		var lastUsed sql.NullInt64
+		var aaguid sql.NullString
 
-		err := rows.Scan(
-			&pc.ID, &pc.UserID, &pc.CredentialID, &pc.Name, &pc.AAGUID,
-			&pc.SignCount, &userVerified, &backupEligible, &backupState,
-			&pc.CreatedAt, &lastUsed,
-		)
+		err := rows.Scan(&pc.ID, &pc.Name, &pc.CredentialID, &aaguid, &pc.SignCount, &credentialJSON, &createdAt, &lastUsed)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan passkey credential: %w", errors.Join(err, rows.Close()))
 		}
-
-		pc.UserVerified = userVerified != 0
-		pc.BackupEligible = backupEligible != 0
-		pc.BackupState = backupState != 0
+		if aaguid.Valid {
+			pc.AAGUID = aaguid.String
+		}
+		var credential webauthn.Credential
+		if err := json.Unmarshal(credentialJSON, &credential); err != nil {
+			return nil, fmt.Errorf("failed to decode passkey credential: %w", errors.Join(err, rows.Close()))
+		}
+		pc.UserID = userID
+		pc.SignCount = credential.Authenticator.SignCount
+		pc.UserVerified = credential.Flags.UserVerified
+		pc.BackupEligible = credential.Flags.BackupEligible
+		pc.BackupState = credential.Flags.BackupState
+		pc.CreatedAt = time.Unix(createdAt, 0).UTC()
 		if lastUsed.Valid {
-			pc.LastUsed = &lastUsed.Time
+			last := time.Unix(lastUsed.Int64, 0).UTC()
+			pc.LastUsed = &last
 		}
 
 		result = append(result, pc)
@@ -660,11 +869,14 @@ func (s *WebAuthnService) GetCredentials(userID string) ([]PasskeyCredential, er
 
 // DeleteCredential removes a passkey credential belonging to userID by its record ID.
 func (s *WebAuthnService) DeleteCredential(userID, credentialID string) error {
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 
-	query := `DELETE FROM ` + passkeyCredentialTable(userID) + ` WHERE user_id = ? AND id = ?`
-	result, err := s.store.UsersDB.ExecContext(ctx, query, userID, credentialID)
+	result, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM passkeys WHERE user_type=? AND user_id=? AND id=?`, userType, accountID, credentialID)
 	if err != nil {
 		return fmt.Errorf("failed to delete passkey credential: %w", err)
 	}
@@ -680,6 +892,63 @@ func (s *WebAuthnService) DeleteCredential(userID, credentialID string) error {
 	return nil
 }
 
+// DeleteCredentialWithMFA atomically checks that a required account retains
+// an active factor before deleting its passkey.
+func (s *WebAuthnService) DeleteCredentialWithMFA(userID, credentialID string, required bool, methodPolicy ...[]string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
+	defer cancel()
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
+	}
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var targetCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND id=? AND state='active'`, userType, accountID, credentialID).Scan(&targetCount); err != nil {
+			return fmt.Errorf("check passkey ownership: %w", err)
+		}
+		if targetCount == 0 {
+			return ErrPasskeyNotFound
+		}
+		if required {
+			methods := []string{"totp", "passkey"}
+			if len(methodPolicy) > 0 {
+				methods = methodPolicy[0]
+			}
+			totpAllowed, passkeyAllowed := false, false
+			for _, method := range methods {
+				totpAllowed = totpAllowed || method == "totp"
+				passkeyAllowed = passkeyAllowed || method == "passkey"
+			}
+			var totpCount, passkeyCount int
+			if totpAllowed {
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM totp_secrets WHERE user_type=? AND user_id=? AND state='active'`, userType, accountID).Scan(&totpCount); err != nil {
+					return fmt.Errorf("check active TOTP factor: %w", err)
+				}
+			}
+			if passkeyAllowed {
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active' AND id<>?`, userType, accountID, credentialID).Scan(&passkeyCount); err != nil {
+					return fmt.Errorf("check remaining passkey factors: %w", err)
+				}
+			}
+			if passkeyAllowed && totpCount == 0 && passkeyCount == 0 {
+				return ErrLastMFAFactor
+			}
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM passkeys WHERE user_type=? AND user_id=? AND id=? AND state='active'`, userType, accountID, credentialID)
+		if err != nil {
+			return fmt.Errorf("delete passkey credential: %w", err)
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("confirm passkey deletion: %w", err)
+		}
+		if deleted == 0 {
+			return ErrPasskeyNotFound
+		}
+		return nil
+	})
+}
+
 // RenameCredential changes the display name of an active passkey owned by userID.
 func (s *WebAuthnService) RenameCredential(userID, credentialID, name string) error {
 	name = strings.TrimSpace(name)
@@ -688,8 +957,11 @@ func (s *WebAuthnService) RenameCredential(userID, credentialID, name string) er
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
-	query := `UPDATE ` + passkeyCredentialTable(userID) + ` SET name=? WHERE user_id=? AND id=? AND active=1`
-	result, err := s.store.UsersDB.ExecContext(ctx, query, name, userID, credentialID)
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
+	}
+	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE passkeys SET name=? WHERE user_type=? AND user_id=? AND id=? AND state='active'`, name, userType, accountID, credentialID)
 	if err != nil {
 		return fmt.Errorf("failed to rename passkey: %w", err)
 	}
@@ -721,13 +993,18 @@ func (s *WebAuthnService) GenerateRecoveryKeys(userID string) ([]string, error) 
 
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return nil, err
+	}
+	setID := uuid.NewString()
 
-	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_id = ? AND used = 0`, userID); err != nil {
-			return fmt.Errorf("failed to clear existing recovery keys: %w", err)
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=? AND state='pending_ack'`, userType, accountID); err != nil {
+			return fmt.Errorf("failed to clear prior pending recovery keys: %w", err)
 		}
 		for _, key := range plainKeys {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys (id, user_id, key_hash, used, created_at) VALUES (?, ?, ?, 0, CURRENT_TIMESTAMP)`, uuid.New().String(), userID, hashRecoveryKey(key)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys (user_type,user_id,set_id,key_hash,state) VALUES(?,?,?,?,'pending_ack')`, userType, accountID, setID, hashRecoveryKey(key)); err != nil {
 				return fmt.Errorf("failed to insert recovery key: %w", err)
 			}
 		}
@@ -750,17 +1027,28 @@ func (s *WebAuthnService) ValidateRecoveryKey(userID, key string) (bool, error) 
 
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return false, err
+	}
 
 	valid := false
-	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var recordID string
-		if err := tx.QueryRowContext(ctx, `SELECT id FROM recovery_keys WHERE user_id = ? AND key_hash = ? AND used = 0`, userID, hash).Scan(&recordID); err == sql.ErrNoRows {
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var recordID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM recovery_keys WHERE user_type=? AND user_id=? AND key_hash=? AND state='active' AND used_at IS NULL`, userType, accountID, hash).Scan(&recordID); errors.Is(err, sql.ErrNoRows) {
 			return nil
 		} else if err != nil {
 			return fmt.Errorf("failed to query recovery key: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE recovery_keys SET used = 1, used_at = CURRENT_TIMESTAMP WHERE id = ?`, recordID); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE recovery_keys SET used_at=? WHERE id=? AND user_type=? AND user_id=? AND state='active' AND used_at IS NULL`, time.Now().UTC().Unix(), recordID, userType, accountID)
+		if err != nil {
 			return fmt.Errorf("failed to mark recovery key as used: %w", err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			if err != nil {
+				return err
+			}
+			return nil
 		}
 		valid = true
 		return nil
@@ -772,11 +1060,15 @@ func (s *WebAuthnService) ValidateRecoveryKey(userID, key string) (bool, error) 
 func (s *WebAuthnService) GetRecoveryKeyCount(userID string) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return 0, err
+	}
 
 	var count int
-	err := s.store.UsersDB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM recovery_keys WHERE user_id = ? AND used = 0`,
-		userID,
+	err = s.store.UsersDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM recovery_keys WHERE user_type=? AND user_id=? AND state='active' AND used_at IS NULL`,
+		userType, accountID,
 	).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count recovery keys: %w", err)
@@ -785,8 +1077,7 @@ func (s *WebAuthnService) GetRecoveryKeyCount(userID string) (int, error) {
 	return count, nil
 }
 
-// loadCredentials fetches all persisted webauthn.Credential values for userID
-// by deserialising the JSON blob stored in the public_key column.
+// loadCredentials fetches all persisted WebAuthn credential records for userID.
 func (s *WebAuthnService) loadCredentials(userID string) ([]webauthn.Credential, error) {
 	return s.loadCredentialRows(userID, true)
 }
@@ -796,26 +1087,30 @@ func (s *WebAuthnService) loadAllCredentials(userID string) ([]webauthn.Credenti
 }
 
 func (s *WebAuthnService) loadCredentialRows(userID string, activeOnly bool) ([]webauthn.Credential, error) {
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 
-	query := `SELECT public_key FROM ` + passkeyCredentialTable(userID) + ` WHERE user_id = ?`
+	query := `SELECT credential_json FROM passkeys WHERE user_type=? AND user_id=?`
 	if activeOnly {
-		query += ` AND active=1`
+		query += ` AND state='active'`
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, query, userID)
+	rows, err := s.store.UsersDB.QueryContext(ctx, query, userType, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query credentials: %w", err)
 	}
 	var credentials []webauthn.Credential
 	for rows.Next() {
-		var blob []byte
-		if err := rows.Scan(&blob); err != nil {
+		var credentialJSON []byte
+		if err := rows.Scan(&credentialJSON); err != nil {
 			return nil, fmt.Errorf("failed to scan credential blob: %w", errors.Join(err, rows.Close()))
 		}
 
 		var cred webauthn.Credential
-		if err := json.Unmarshal(blob, &cred); err != nil {
+		if err := json.Unmarshal(credentialJSON, &cred); err != nil {
 			return nil, fmt.Errorf("failed to deserialise credential: %w", errors.Join(err, rows.Close()))
 		}
 
@@ -845,40 +1140,33 @@ func (s *WebAuthnService) saveCredentialWithID(userID, credentialName string, cr
 
 	aaguid := base64.StdEncoding.EncodeToString(cred.Authenticator.AAGUID)
 
-	userVerified := 0
-	if cred.Flags.UserVerified {
-		userVerified = 1
-	}
-
-	backupEligible := 0
-	if cred.Flags.BackupEligible {
-		backupEligible = 1
-	}
-
-	backupState := 0
-	if cred.Flags.BackupState {
-		backupState = 1
-	}
-	activeValue := 0
+	state := "pending_ack"
 	if active {
-		activeValue = 1
+		state = "active"
 	}
 
 	id := uuid.New().String()
-	credentialID := base64.URLEncoding.EncodeToString(cred.ID)
+	credentialID := base64.RawURLEncoding.EncodeToString(cred.ID)
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return "", err
+	}
+	transports, err := json.Marshal(cred.Transport)
+	if err != nil {
+		return "", fmt.Errorf("failed to serialize authenticator transports: %w", err)
+	}
+	expiresAt := any(nil)
+	if state == "pending_ack" {
+		expiresAt = time.Now().UTC().Add(passkeyAcknowledgementTTL).Unix()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 
 	_, err = s.store.UsersDB.ExecContext(ctx,
-		`INSERT INTO `+passkeyCredentialTable(userID)+`
-		 (id, user_id, credential_id, public_key, attestation_type, aaguid,
-		  sign_count, user_verified, backup_eligible, backup_state, name, active, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		id, userID, credentialID, blob,
-		cred.AttestationType, aaguid,
-		cred.Authenticator.SignCount, userVerified, backupEligible, backupState,
-		credentialName, activeValue,
+		`INSERT INTO passkeys(id,user_type,user_id,credential_id,public_key,sign_count,transports,aaguid,rp_id,credential_json,state,pending_expires_at,name,created_at)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		id, userType, accountID, credentialID, base64.StdEncoding.EncodeToString(cred.PublicKey), cred.Authenticator.SignCount, string(transports), aaguid, s.rpid, string(blob), state, expiresAt, credentialName, time.Now().UTC().Unix(),
 	)
 	if err != nil {
 		return "", fmt.Errorf("failed to save passkey credential: %w", err)
@@ -895,27 +1183,56 @@ func (s *WebAuthnService) updateCredentialAfterLogin(userID string, cred *webaut
 		return fmt.Errorf("failed to serialise updated credential: %w", err)
 	}
 
-	backupState := 0
-	if cred.Flags.BackupState {
-		backupState = 1
+	credentialID := base64.RawURLEncoding.EncodeToString(cred.ID)
+	userType, accountID, err := parseWebAuthnAccountID(userID)
+	if err != nil {
+		return err
 	}
-
-	credentialID := base64.URLEncoding.EncodeToString(cred.ID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), recoveryKeyDBTimeout)
 	defer cancel()
 
 	_, err = s.store.UsersDB.ExecContext(ctx,
-		`UPDATE `+passkeyCredentialTable(userID)+`
-		 SET public_key = ?, sign_count = ?, backup_state = ?, last_used = CURRENT_TIMESTAMP
-		 WHERE user_id = ? AND credential_id = ?`,
-		blob, cred.Authenticator.SignCount, backupState, userID, credentialID,
+		`UPDATE passkeys SET public_key=?,sign_count=?,credential_json=?,last_used=? WHERE user_type=? AND user_id=? AND credential_id=? AND state='active'`,
+		base64.StdEncoding.EncodeToString(cred.PublicKey), cred.Authenticator.SignCount, string(blob), time.Now().UTC().Unix(), userType, accountID, credentialID,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update credential after login: %w", err)
 	}
 
 	return nil
+}
+
+func validSHA256Hex(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size
+}
+
+func recoveryKeySetDigest(ctx context.Context, tx *sql.Tx, userType string, userID int64, setID string) (string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT key_hash FROM recovery_keys WHERE user_type=? AND user_id=? AND set_id=? ORDER BY key_hash`, userType, userID, setID)
+	if err != nil {
+		return "", err
+	}
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return "", errors.Join(err, rows.Close())
+		}
+		hashes = append(hashes, hash)
+	}
+	if err := rows.Err(); err != nil {
+		return "", errors.Join(err, rows.Close())
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if len(hashes) == 0 {
+		return "", sql.ErrNoRows
+	}
+	sort.Strings(hashes)
+	digest := sha256.Sum256([]byte(strings.Join(hashes, "\n")))
+	return hex.EncodeToString(digest[:]), nil
 }
 
 // generateRecoveryKey returns one cryptographically random recovery key in the

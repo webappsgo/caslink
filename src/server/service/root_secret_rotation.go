@@ -126,7 +126,7 @@ func (s *RootSecretRotationService) recoverPendingSecret(ctx context.Context, na
 			if err := os.Rename(staged, filepath.Join(s.configDir, "secrets.yml")); err != nil {
 				return err
 			}
-			if err := s.reencryptDependentData(ctx, s.encryptionKey, next); err != nil {
+			if err := s.reencryptDependentData(ctx, s.encryptionKey, next, version); err != nil {
 				return err
 			}
 			s.encryptionKey = append([]byte(nil), next...)
@@ -188,7 +188,11 @@ func (s *RootSecretRotationService) recoverPendingSecret(ctx context.Context, na
 		if err != nil {
 			return err
 		}
-		if err := s.reencryptDependentData(ctx, old, current); err != nil {
+		version, err := readStagedKeyVersion(filepath.Join(s.configDir, "secrets.yml"))
+		if err != nil {
+			return err
+		}
+		if err := s.reencryptDependentData(ctx, old, current, version); err != nil {
 			return err
 		}
 		s.encryptionKey = append([]byte(nil), current...)
@@ -386,7 +390,7 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 		if err != nil {
 			return result, err
 		}
-		if err := s.reencryptDependentData(ctx, previous, next); err != nil {
+		if err := s.reencryptDependentData(ctx, previous, next, nextVersion); err != nil {
 			return result, fmt.Errorf("reencrypt dependent data: %w", err)
 		}
 		s.encryptionKey = append([]byte(nil), next...)
@@ -413,8 +417,7 @@ func (s *RootSecretRotationService) stageEncryptionKey(request RootSecretRotatio
 		return "", 0, errors.New("secrets.yml root must be a mapping")
 	}
 	root := document.Content[0]
-	server := mappingValue(root, "server", true)
-	security := mappingValue(server, "security", true)
+	security := mappingValue(root, "security", true)
 	version := 1
 	versionNode := mappingValue(security, "encryption_key_version", false)
 	if versionNode != nil {
@@ -541,8 +544,7 @@ func readStagedKey(path string) ([]byte, error) {
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, err
 	}
-	server, _ := root["server"].(map[string]any)
-	security, _ := server["security"].(map[string]any)
+	security, _ := root["security"].(map[string]any)
 	encoded, _ := security["encryption_key"].(string)
 	key, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || len(key) != 32 {
@@ -560,8 +562,7 @@ func readStagedKeyVersion(path string) (int, error) {
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return 0, err
 	}
-	server, _ := root["server"].(map[string]any)
-	security, _ := server["security"].(map[string]any)
+	security, _ := root["security"].(map[string]any)
 	switch v := security["encryption_key_version"].(type) {
 	case int:
 		return v, nil
@@ -596,8 +597,7 @@ func (s *RootSecretRotationService) readCurrentEncryptionKey() ([]byte, error) {
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil, err
 	}
-	server, _ := root["server"].(map[string]any)
-	security, _ := server["security"].(map[string]any)
+	security, _ := root["security"].(map[string]any)
 	encoded, _ := security["encryption_key"].(string)
 	value, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || len(value) != 32 {
@@ -724,21 +724,8 @@ func (s *RootSecretRotationService) rebaseInstallationSecret(ctx context.Context
 	return manager.RebaseInstallationSecret(next)
 }
 
-func (s *RootSecretRotationService) reencryptDependentData(ctx context.Context, previous, next []byte) error {
-	version := 1
-	if data, err := os.ReadFile(filepath.Join(s.configDir, "secrets.yml")); err == nil {
-		var root map[string]any
-		if yaml.Unmarshal(data, &root) == nil {
-			server, _ := root["server"].(map[string]any)
-			security, _ := server["security"].(map[string]any)
-			if text, ok := security["encryption_key_version"].(string); ok {
-				version, _ = strconv.Atoi(text)
-			} else if n, ok := security["encryption_key_version"].(int); ok {
-				version = n
-			}
-		}
-	}
-	if err := reencryptTOTP(ctx, s.store, previous, next, version); err != nil {
+func (s *RootSecretRotationService) reencryptDependentData(ctx context.Context, previous, next []byte, version int) error {
+	if err := reencryptTOTP(ctx, s.store, previous, next); err != nil {
 		return err
 	}
 	if err := reencryptCustomDomains(ctx, s.store, previous, next); err != nil {
@@ -751,7 +738,7 @@ func (s *RootSecretRotationService) reencryptDependentData(ctx context.Context, 
 		return err
 	}
 	var pendingExports int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_data_requests WHERE kind='export' AND status='ready' AND file_path<>''`).Scan(&pendingExports); err != nil {
+	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM privacy_requests WHERE kind='export' AND status='ready' AND file_path IS NOT NULL AND file_path<>''`).Scan(&pendingExports); err != nil {
 		return fmt.Errorf("check encrypted privacy exports: %w", err)
 	}
 	if pendingExports > 0 && s.keyChangeHook == nil {
@@ -766,17 +753,35 @@ func (s *RootSecretRotationService) reencryptDependentData(ctx context.Context, 
 }
 
 func reencryptBillingData(ctx context.Context, st *store.Store, previous, next []byte) error {
-	for _, table := range []struct{ name, id, column string }{
-		{"billing_providers", "id", "credentials_ciphertext"},
-		{"billing_tax_provider_credentials", "provider_id", "credentials_ciphertext"},
-		{"billing_payment_methods", "id", "provider_reference"},
-		{"billing_webhook_events", "id", "payload_ciphertext"},
+	for _, table := range []struct{ name, id, column, where string }{
+		{"billing_providers", "id", "credentials_ciphertext", ""},
+		{"billing_tax_provider_credentials", "provider_id", "credentials_ciphertext", ""},
+		{"billing_payment_methods", "id", "provider_reference", ""},
+		{"billing_webhook_events", "id", "payload_ciphertext", ""},
+		{"privacy_cleanup_outbox", "id", "resource_path", "action='provider' AND resource_path<>''"},
+		{"privacy_cleanup_outbox", "id", "reference_enc", "reference_enc<>''"},
 	} {
+		if table.name == "privacy_cleanup_outbox" && table.column == "resource_path" {
+			exists, err := st.UsersTableHasColumn(ctx, table.name, table.column)
+			if err != nil {
+				return fmt.Errorf("inspect legacy privacy cleanup reference column: %w", err)
+			}
+			if !exists {
+				continue
+			}
+		}
 		type item struct{ id, value string }
 		if err := rotateRowsInBatches(ctx, func(ctx context.Context, cursor any) (*sql.Rows, error) {
-			query := fmt.Sprintf("SELECT %s,%s FROM %s ORDER BY %s", table.id, table.column, table.name, table.id)
+			query := fmt.Sprintf("SELECT %s,%s FROM %s", table.id, table.column, table.name)
+			if table.where != "" {
+				query += " WHERE " + table.where
+			}
+			query += " ORDER BY " + table.id
 			if cursor != nil {
 				query = fmt.Sprintf("SELECT %s,%s FROM %s WHERE %s>? ORDER BY %s", table.id, table.column, table.name, table.id, table.id)
+				if table.where != "" {
+					query = fmt.Sprintf("SELECT %s,%s FROM %s WHERE %s AND %s>? ORDER BY %s", table.id, table.column, table.name, table.where, table.id, table.id)
+				}
 				return st.UsersDB.QueryContext(ctx, query, cursor)
 			}
 			return st.UsersDB.QueryContext(ctx, query)
@@ -790,12 +795,18 @@ func reencryptBillingData(ctx context.Context, st *store.Store, previous, next [
 			}
 			updates := make([]update, 0, len(rows))
 			for _, row := range rows {
-				sealed, changed, err := reencryptValue(previous, next, row.value)
+				prefix := ""
+				value := row.value
+				if table.name == "privacy_cleanup_outbox" && strings.HasPrefix(value, "enc:v1:") {
+					prefix = "enc:v1:"
+					value = strings.TrimPrefix(value, prefix)
+				}
+				sealed, changed, err := reencryptValue(previous, next, value)
 				if err != nil {
 					return fmt.Errorf("decrypt billing row %s in %s: %w", row.id, table.name, err)
 				}
 				if changed {
-					updates = append(updates, update{id: row.id, value: sealed})
+					updates = append(updates, update{id: row.id, value: prefix + sealed})
 				}
 			}
 			query := fmt.Sprintf("UPDATE %s SET %s=? WHERE %s=?", table.name, table.column, table.id)
@@ -878,45 +889,57 @@ func rotateRowsInBatches[T any](
 	}
 }
 
-func reencryptTOTP(ctx context.Context, st *store.Store, previous, next []byte, version int) error {
+func reencryptTOTP(ctx context.Context, st *store.Store, previous, next []byte) error {
 	type item struct {
-		id      int64
-		secret  string
-		version int
+		id       int64
+		secret   string
+		original string
 	}
 	return rotateRowsInBatches(ctx, func(ctx context.Context, cursor any) (*sql.Rows, error) {
 		if cursor == nil {
-			return st.UsersDB.QueryContext(ctx, `SELECT id,secret,key_version FROM totp_secrets WHERE key_version<>? ORDER BY id`, version)
+			return st.UsersDB.QueryContext(ctx, `SELECT id,secret FROM totp_secrets ORDER BY id`)
 		}
-		return st.UsersDB.QueryContext(ctx, `SELECT id,secret,key_version FROM totp_secrets WHERE id>? AND key_version<>? ORDER BY id`, cursor, version)
+		return st.UsersDB.QueryContext(ctx, `SELECT id,secret FROM totp_secrets WHERE id>? ORDER BY id`, cursor)
 	}, func(row item) any { return row.id }, func(rows *sql.Rows) (item, error) {
 		var row item
-		err := rows.Scan(&row.id, &row.secret, &row.version)
+		err := rows.Scan(&row.id, &row.secret)
+		row.original = row.secret
 		return row, err
 	}, func(rows []item) error {
 		updates := make([]item, 0, len(rows))
 		for _, row := range rows {
-			if row.version == 0 {
-				sealed, err := appcrypto.EncryptGCM(next, []byte(row.secret))
-				if err != nil {
-					return fmt.Errorf("encrypt legacy TOTP row %d during key rotation: %w", row.id, err)
+			if row.secret == "" {
+				continue
+			}
+			const envelope = "enc:v1:"
+			var sealed string
+			if strings.HasPrefix(row.secret, envelope) {
+				ciphertext := strings.TrimPrefix(row.secret, envelope)
+				if _, err := appcrypto.DecryptGCM(next, ciphertext); err == nil {
+					continue
 				}
-				row.secret = sealed
-			} else {
-				sealed, changed, err := reencryptValue(previous, next, row.secret)
+				plaintext, err := appcrypto.DecryptGCM(previous, ciphertext)
 				if err != nil {
 					return fmt.Errorf("decrypt TOTP row %d during key rotation: %w", row.id, err)
 				}
-				if !changed {
-					continue
+				ciphertext, err = appcrypto.EncryptGCM(next, plaintext)
+				if err != nil {
+					return fmt.Errorf("encrypt TOTP row %d during key rotation: %w", row.id, err)
 				}
-				row.secret = sealed
+				sealed = envelope + ciphertext
+			} else {
+				ciphertext, err := appcrypto.EncryptGCM(next, []byte(row.secret))
+				if err != nil {
+					return fmt.Errorf("encrypt legacy TOTP row %d during key rotation: %w", row.id, err)
+				}
+				sealed = envelope + ciphertext
 			}
+			row.secret = sealed
 			updates = append(updates, row)
 		}
 		return st.WriteUsers(ctx, func(tx *sql.Tx) error {
 			for _, row := range updates {
-				if _, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET secret=?,key_version=? WHERE id=?`, row.secret, version, row.id); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET secret=? WHERE id=? AND secret=?`, row.secret, row.id, row.original); err != nil {
 					return err
 				}
 			}

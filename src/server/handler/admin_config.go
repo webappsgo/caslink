@@ -27,6 +27,7 @@ import (
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
+	appmetrics "github.com/webappsgo/caslink/src/metrics"
 	"github.com/webappsgo/caslink/src/scheduler"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -144,6 +145,7 @@ func (h *AdminHandler) adminNav(activePath, lang string) []adminNavItem {
 		{Label: i18n.T(lang, "admin.nav.scheduler"), URL: configBase + "/scheduler", Icon: "⏰"},
 		{Label: i18n.T(lang, "admin.nav.email"), URL: configBase + "/email", Icon: "📧"},
 		{Label: i18n.T(lang, "admin.notifications.settings_title"), URL: configBase + "/notifications", Icon: "🔔"},
+		{Label: i18n.T(lang, "admin.database_settings.title"), URL: configBase + "/database", Icon: "🗄️"},
 		{Label: i18n.T(lang, "admin.nav.logs"), URL: configBase + "/logs", Icon: "📋"},
 		{Label: i18n.T(lang, "admin.nav.backup"), URL: configBase + "/backup", Icon: "💾"},
 		{Label: i18n.T(lang, "admin.nav.maintenance"), URL: configBase + "/maintenance", Icon: "🔧"},
@@ -716,19 +718,19 @@ func (h *AdminHandler) ConfigSSLSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := config.SetServerValues(h.configDir, map[string]any{
-		"server.ssl.enabled":                  updated.Enabled,
-		"server.ssl.letsencrypt.enabled":      updated.LetsEncrypt.Enabled,
-		"server.ssl.letsencrypt.email":        updated.LetsEncrypt.Email,
-		"server.ssl.letsencrypt.challenge":    updated.LetsEncrypt.Challenge,
-		"server.ssl.letsencrypt.dns_provider": updated.LetsEncrypt.DNSProvider,
-		"server.ssl.letsencrypt.domains":      updated.LetsEncrypt.Domains,
+		"ssl.enabled":                  updated.Enabled,
+		"ssl.letsencrypt.enabled":      updated.LetsEncrypt.Enabled,
+		"ssl.letsencrypt.email":        updated.LetsEncrypt.Email,
+		"ssl.letsencrypt.challenge":    updated.LetsEncrypt.Challenge,
+		"ssl.letsencrypt.dns_provider": updated.LetsEncrypt.DNSProvider,
+		"ssl.letsencrypt.domains":      updated.LetsEncrypt.Domains,
 	}); err != nil {
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
 	changed := updated.Enabled != h.cfg.Server.SSL.Enabled
 	h.cfg.Server.SSL = updated
-	h.recordAudit(r, adminActorID(r), "ssl_settings_updated", "server.ssl", "TLS listener or certificate settings updated")
+	h.recordAudit(r, adminActorID(r), "ssl_settings_updated", "ssl", "TLS listener or certificate settings updated")
 	if changed {
 		h.scheduleServerRestart()
 	}
@@ -1196,7 +1198,7 @@ func (h *AdminHandler) ConfigEmailSave(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if password := r.FormValue("smtp_password"); password != "" {
-		if err := config.SetSecretValue(h.configDir, "notifications.email.smtp.password", password); err != nil {
+		if err := config.SetSecretValue(h.configDir, "notify.email.smtp_password", password); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.email"), "/email", "", "", i18n.Tr(r, "admin_config.save_failed"))
 			return
 		}
@@ -1492,7 +1494,7 @@ func (h *AdminHandler) ConfigBackupAction(w http.ResponseWriter, r *http.Request
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "Could not encrypt the backup password.")
 			return
 		}
-		if err := config.SetSecretValue(h.configDir, "backup.encryption_password", encrypted); err != nil {
+		if err := config.SetSecretValue(h.configDir, "backup.encryption.password", encrypted); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "Could not save the backup encryption password.")
 			return
 		}
@@ -1511,7 +1513,7 @@ func (h *AdminHandler) ConfigBackupAction(w http.ResponseWriter, r *http.Request
 	}
 	password := r.FormValue("password")
 	if password == "" && h.cfg.Server.Backup.Encryption.Enabled {
-		storedPassword, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password")
+		storedPassword, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 		if err != nil || !found || storedPassword == "" {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "Backup encryption is enabled but its password is unavailable.")
 			return
@@ -1903,6 +1905,13 @@ func (h *AdminHandler) ConfigInfo(w http.ResponseWriter, r *http.Request) {
 // ConfigMetrics handles GET /server/{adminPath}/metrics.
 func (h *AdminHandler) ConfigMetrics(w http.ResponseWriter, r *http.Request) {
 	m := h.cfg.Server.Metrics
+	_, hasPushToken, pushErr := config.GetSecretValue(h.configDir, "metrics.loki.token.push")
+	_, hasLokiUsername, userErr := config.GetSecretValue(h.configDir, "metrics.loki.username")
+	_, hasLokiPassword, passwordErr := config.GetSecretValue(h.configDir, "metrics.loki.password")
+	if pushErr != nil || userErr != nil || passwordErr != nil {
+		http.Error(w, "Metrics credentials are unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	flash := ""
 	if r.URL.Query().Get("saved") == "1" {
 		flash = i18n.Tr(r, "admin_config.ui.settings_saved")
@@ -1925,6 +1934,18 @@ func (h *AdminHandler) ConfigMetrics(w http.ResponseWriter, r *http.Request) {
   <label><input type="checkbox" name="root_enabled" value="1"%s> Enable root aliases</label>
 </div>
 <div class="card">
+  <h2>Remote Loki delivery</h2>
+  <label><input type="checkbox" name="loki_enabled" value="1"%s> Enable Loki forwarding</label>
+  <label>Push URL <input type="url" name="loki_url" value="%s" maxlength="2048" placeholder="https://logs.example/loki/api/v1/push"></label>
+  <label>Tenant ID <input type="text" name="loki_tenant" value="%s" maxlength="2048"></label>
+  <label>Environment label <input type="text" name="loki_environment" value="%s" maxlength="128"></label>
+  <label><input type="checkbox" name="loki_debug" value="1"%s> Forward debug logs</label>
+  <p>Use a full push URL ending in <code>/loki/api/v1/push</code>. HTTP is allowed only for loopback or private-network destinations. Set either a bearer token or a complete Basic-authentication pair.</p>
+  <label>Push bearer token <input type="password" name="loki_push_token" value="%s" autocomplete="new-password"></label>
+  <label>Basic-auth username <input type="password" name="loki_username" value="%s" autocomplete="new-password"></label>
+  <label>Basic-auth password <input type="password" name="loki_password" value="%s" autocomplete="new-password"></label>
+</div>
+<div class="card">
   <h2>Included Metric Groups</h2>
   <label><input type="checkbox" name="include_system" value="1"%s> Include system metrics</label>
   <label><input type="checkbox" name="include_runtime" value="1"%s> Include Go runtime metrics</label>
@@ -1942,7 +1963,10 @@ func (h *AdminHandler) ConfigMetrics(w http.ResponseWriter, r *http.Request) {
 <button type="submit">Save Metrics Settings</button>
 </form>`,
 		h.basePath(),
-		checkedIf(m.Enabled), checkedIf(m.Root.Enabled), checkedIf(m.IncludeSystem), checkedIf(m.IncludeRuntime), checkedIf(m.Auth.AllowUnauthenticated),
+		checkedIf(m.Enabled), checkedIf(m.Root.Enabled), checkedIf(m.Loki.Enabled),
+		template.HTMLEscapeString(m.Loki.URL), template.HTMLEscapeString(m.Loki.Tenant), template.HTMLEscapeString(m.Loki.Environment), checkedIf(m.Loki.Debug),
+		maskedSecretValue(hasPushToken), maskedSecretValue(hasLokiUsername), maskedSecretValue(hasLokiPassword),
+		checkedIf(m.IncludeSystem), checkedIf(m.IncludeRuntime), checkedIf(m.Auth.AllowUnauthenticated),
 	)
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.metrics"), "/metrics", template.HTML(localizeAdminHeadings(r, content)), flash, errorMessage)
 }
@@ -1959,17 +1983,67 @@ func (h *AdminHandler) ConfigMetricsSave(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
 		return
 	}
+	loki := h.cfg.Server.Metrics.Loki
+	loki.Enabled = formChecked(r.FormValue("loki_enabled"))
+	loki.Debug = formChecked(r.FormValue("loki_debug"))
+	loki.URL = strings.TrimSpace(r.FormValue("loki_url"))
+	loki.Tenant = strings.TrimSpace(r.FormValue("loki_tenant"))
+	loki.Environment = strings.TrimSpace(r.FormValue("loki_environment"))
+	if len(loki.URL) > 2048 || len(loki.Tenant) > 2048 || len(loki.Environment) > 128 || strings.ContainsAny(loki.URL+loki.Tenant+loki.Environment, "\x00\r\n") || (loki.Enabled || loki.URL != "") && appmetrics.ValidateLokiPushURL(loki.URL) != nil {
+		http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
+		return
+	}
+	lokiSecrets := map[string]string{}
+	for field, key := range map[string]string{"loki_push_token": "metrics.loki.token.push", "loki_username": "metrics.loki.username", "loki_password": "metrics.loki.password"} {
+		value := r.FormValue(field)
+		if value == "xxxxx" {
+			continue
+		}
+		if len(value) > 4096 || strings.ContainsAny(value, "\x00\r\n") {
+			http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
+			return
+		}
+		lokiSecrets[key] = value
+	}
+	if err := validateLokiAdminCredentials(h.configDir, lokiSecrets); err != nil {
+		http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
+		return
+	}
 	values := map[string]bool{
 		"enabled":                    formChecked(r.FormValue("enabled")),
 		"root.enabled":               formChecked(r.FormValue("root_enabled")),
 		"include_system":             formChecked(r.FormValue("include_system")),
 		"include_runtime":            formChecked(r.FormValue("include_runtime")),
 		"auth.allow_unauthenticated": formChecked(r.FormValue("allow_unauthenticated")),
+		"loki.enabled":               loki.Enabled,
+		"loki.debug":                 loki.Debug,
 	}
 	admin := h.getAdminFromSession(r)
 	username := "unknown"
 	if admin != nil {
 		username = admin.Username
+	}
+	for key, value := range map[string]string{"url": loki.URL, "tenant": loki.Tenant, "environment": loki.Environment} {
+		if err := config.SetDropInValue(h.configDir, "metrics.yml", []string{"metrics", "loki", key}, value); err != nil {
+			http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
+			return
+		}
+		if err := h.store.SetConfigValue("metrics.loki."+key, value, username); err != nil {
+			http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
+			return
+		}
+	}
+	for key, value := range lokiSecrets {
+		var err error
+		if value == "" {
+			err = config.RemoveSecretValue(h.configDir, key)
+		} else {
+			err = config.SetSecretValue(h.configDir, key, value)
+		}
+		if err != nil {
+			http.Redirect(w, r, h.basePath()+"/metrics?error=1", http.StatusSeeOther)
+			return
+		}
 	}
 	for key, value := range values {
 		parts := append([]string{"metrics"}, strings.Split(key, ".")...)
@@ -2014,8 +2088,17 @@ func (h *AdminHandler) ConfigMetricsSave(w http.ResponseWriter, r *http.Request)
 	m.IncludeRuntime = values["include_runtime"]
 	m.Auth.AllowUnauthenticated = values["auth.allow_unauthenticated"]
 	m.Auth.Tokens = tokens
+	m.Loki = loki
+	h.recordAudit(r, adminActorID(r), "config.updated", "metrics", "metrics settings updated")
 	h.scheduleServerRestart()
 	http.Redirect(w, r, h.basePath()+"/metrics?saved=1", http.StatusSeeOther)
+}
+
+func maskedSecretValue(present bool) string {
+	if present {
+		return "xxxxx"
+	}
+	return ""
 }
 
 func formChecked(value string) bool {
@@ -2301,148 +2384,6 @@ func (h *AdminHandler) ConfigSecurityAuthSave(w http.ResponseWriter, r *http.Req
 
 // AdminSecuritySettingsAPI exposes the shared lockout and IP-block policy to
 // authenticated administrator API clients.
-func (h *AdminHandler) AdminSecuritySettingsAPI(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet {
-		lock := h.cfg.Server.Security.AccountLockout
-		if lock.SoftLockAttempts == 0 {
-			lock = config.AccountLockoutConfig{SoftLockAttempts: 5, SoftLockWindow: "15m", SoftLockDuration: "15m", HardLockAttempts: 10, HardLockWindow: "1h", HardLockDuration: "1h", PermanentLockAttempts: 15, PermanentLockWindow: "24h"}
-		}
-		settings := map[string]string{"security.account_lockout.soft_lock_attempts": strconv.Itoa(lock.SoftLockAttempts), "security.account_lockout.soft_lock_window": lock.SoftLockWindow, "security.account_lockout.soft_lock_duration": lock.SoftLockDuration, "security.account_lockout.hard_lock_attempts": strconv.Itoa(lock.HardLockAttempts), "security.account_lockout.hard_lock_window": lock.HardLockWindow, "security.account_lockout.hard_lock_duration": lock.HardLockDuration, "security.account_lockout.permanent_lock_attempts": strconv.Itoa(lock.PermanentLockAttempts), "security.account_lockout.permanent_lock_window": lock.PermanentLockWindow, "security.ip_block.enabled": "true", "security.ip_block.escalation": "true", "security.ip_block.first_duration": "1h", "security.ip_block.max_duration": "168h"}
-		for key := range settings {
-			if value, ok, _ := h.store.GetConfigValue(key); ok {
-				settings[key] = value
-			}
-		}
-		respondJSON(w, http.StatusOK, settings)
-		return
-	}
-	if r.Method != http.MethodPatch {
-		http.Error(w, i18n.Tr(r, "notifications.method_not_allowed"), http.StatusMethodNotAllowed)
-		return
-	}
-	var rawUpdates map[string]json.RawMessage
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&rawUpdates) != nil {
-		respondError(w, http.StatusBadRequest, i18n.Tr(r, "admin_config.invalid_settings"))
-		return
-	}
-	updates := make(map[string]string, len(rawUpdates))
-	allowed := map[string]bool{"security.account_lockout.soft_lock_attempts": true, "security.account_lockout.soft_lock_window": true, "security.account_lockout.soft_lock_duration": true, "security.account_lockout.hard_lock_attempts": true, "security.account_lockout.hard_lock_window": true, "security.account_lockout.hard_lock_duration": true, "security.account_lockout.permanent_lock_attempts": true, "security.account_lockout.permanent_lock_window": true, "security.ip_block.enabled": true, "security.ip_block.escalation": true, "security.ip_block.first_duration": true, "security.ip_block.max_duration": true}
-	admin := h.getAdminFromSession(r)
-	actor := "api"
-	if admin != nil {
-		actor = admin.Username
-	} else if id := adminActorID(r); id != nil {
-		actor = strconv.FormatInt(*id, 10)
-	}
-	for key, raw := range rawUpdates {
-		if !allowed[key] {
-			respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "admin_config.unsupported_security_setting"))
-			return
-		}
-		if strings.HasSuffix(key, "attempts") {
-			var n int
-			if json.Unmarshal(raw, &n) != nil || n < 1 {
-				respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "admin_config.attempt_limits_positive"))
-				return
-			}
-			updates[key] = strconv.Itoa(n)
-		} else if strings.HasSuffix(key, "duration") || strings.HasSuffix(key, "window") {
-			var value string
-			if json.Unmarshal(raw, &value) != nil {
-				respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "admin_config.security_duration_string"))
-				return
-			}
-			d, e := time.ParseDuration(value)
-			if e != nil || d <= 0 {
-				respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "admin_config.security_duration_invalid"))
-				return
-			}
-			updates[key] = value
-		} else {
-			var value bool
-			if json.Unmarshal(raw, &value) != nil {
-				respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "admin_config.boolean_settings_invalid"))
-				return
-			}
-			updates[key] = strconv.FormatBool(value)
-		}
-	}
-	for key, value := range updates {
-		if err := h.store.SetConfigValue(key, value, actor); err != nil {
-			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "admin_config.security_save_failed"))
-			return
-		}
-	}
-	policy := service.DefaultAccountLockoutPolicy()
-	lock := h.cfg.Server.Security.AccountLockout
-	if lock.SoftLockAttempts == 0 {
-		lock = config.AccountLockoutConfig{SoftLockAttempts: 5, SoftLockWindow: "15m", SoftLockDuration: "15m", HardLockAttempts: 10, HardLockWindow: "1h", HardLockDuration: "1h", PermanentLockAttempts: 15, PermanentLockWindow: "24h"}
-	}
-	for key, target := range map[string]*string{"security.account_lockout.soft_lock_window": &lock.SoftLockWindow, "security.account_lockout.soft_lock_duration": &lock.SoftLockDuration, "security.account_lockout.hard_lock_window": &lock.HardLockWindow, "security.account_lockout.hard_lock_duration": &lock.HardLockDuration, "security.account_lockout.permanent_lock_window": &lock.PermanentLockWindow} {
-		if value, ok, _ := h.store.GetConfigValue(key); ok {
-			*target = value
-		}
-	}
-	for key, target := range map[string]*int{"security.account_lockout.soft_lock_attempts": &lock.SoftLockAttempts, "security.account_lockout.hard_lock_attempts": &lock.HardLockAttempts, "security.account_lockout.permanent_lock_attempts": &lock.PermanentLockAttempts} {
-		if value, ok, _ := h.store.GetConfigValue(key); ok {
-			if n, e := strconv.Atoi(value); e == nil && n > 0 {
-				*target = n
-			}
-		}
-	}
-	if v, ok := updates["security.account_lockout.soft_lock_attempts"]; ok {
-		lock.SoftLockAttempts, _ = strconv.Atoi(v)
-	}
-	if v, ok := updates["security.account_lockout.hard_lock_attempts"]; ok {
-		lock.HardLockAttempts, _ = strconv.Atoi(v)
-	}
-	if v, ok := updates["security.account_lockout.permanent_lock_attempts"]; ok {
-		lock.PermanentLockAttempts, _ = strconv.Atoi(v)
-	}
-	if v, ok := updates["security.account_lockout.soft_lock_window"]; ok {
-		lock.SoftLockWindow = v
-	}
-	if v, ok := updates["security.account_lockout.soft_lock_duration"]; ok {
-		lock.SoftLockDuration = v
-	}
-	if v, ok := updates["security.account_lockout.hard_lock_window"]; ok {
-		lock.HardLockWindow = v
-	}
-	if v, ok := updates["security.account_lockout.hard_lock_duration"]; ok {
-		lock.HardLockDuration = v
-	}
-	if v, ok := updates["security.account_lockout.permanent_lock_window"]; ok {
-		lock.PermanentLockWindow = v
-	}
-	h.cfg.Server.Security.AccountLockout = lock
-	if lock.SoftLockAttempts > 0 {
-		policy.SoftAttempts = lock.SoftLockAttempts
-	}
-	if lock.HardLockAttempts > 0 {
-		policy.HardAttempts = lock.HardLockAttempts
-	}
-	if lock.PermanentLockAttempts > 0 {
-		policy.PermanentAttempts = lock.PermanentLockAttempts
-	}
-	if d, e := time.ParseDuration(lock.SoftLockWindow); e == nil {
-		policy.SoftWindow = d
-	}
-	if d, e := time.ParseDuration(lock.SoftLockDuration); e == nil {
-		policy.SoftDuration = d
-	}
-	if d, e := time.ParseDuration(lock.HardLockWindow); e == nil {
-		policy.HardWindow = d
-	}
-	if d, e := time.ParseDuration(lock.HardLockDuration); e == nil {
-		policy.HardDuration = d
-	}
-	if d, e := time.ParseDuration(lock.PermanentLockWindow); e == nil {
-		policy.PermanentWindow = d
-	}
-	h.authService.SetAccountLockoutPolicy(policy)
-	respondJSON(w, http.StatusOK, map[string]any{"updated": true, "settings": updates})
-}
-
 // --------------------------------------------------------------------------
 // Security — API Tokens
 // --------------------------------------------------------------------------
@@ -2587,14 +2528,13 @@ func (h *AdminHandler) ConfigSecurityRateLimit(w http.ResponseWriter, r *http.Re
 	if r.URL.Query().Get("saved") == "1" {
 		flash = i18n.Tr(r, "admin_config.ui.rate_saved")
 	}
-	fields := rateLimitFormFields(h.cfg.Server.RateLimit)
+	fields := rateLimitFormFields(h.cfg.RateLimit)
 	var content strings.Builder
 	fmt.Fprintf(&content, `<h1 class="page-title">%s</h1><form method="post" action="%s/security/ratelimit"><input type="hidden" name="csrf_token" value="%s">`, template.HTMLEscapeString(i18n.Tr(r, "admin_config.rate_limit_title")), h.basePath(), template.HTMLEscapeString(csrfToken(r)))
 	for _, group := range []struct{ name, title string }{
 		{"read", i18n.Tr(r, "admin_config.rate_limit_read")}, {"write", i18n.Tr(r, "admin_config.rate_limit_write")},
 		{"health", i18n.Tr(r, "admin_config.rate_limit_health")}, {"strict", i18n.Tr(r, "admin_config.rate_limit_strict")},
 		{"auth_failures", i18n.Tr(r, "admin_config.rate_limit_auth_failures")}, {"file_upload", i18n.Tr(r, "admin_config.rate_limit_file_upload")},
-		{"auth", i18n.Tr(r, "admin_config.rate_limit_auth")},
 	} {
 		fmt.Fprintf(&content, `<section class="card"><h2>%s</h2>`, template.HTMLEscapeString(group.title))
 		for _, field := range fields {
@@ -2605,12 +2545,13 @@ func (h *AdminHandler) ConfigSecurityRateLimit(w http.ResponseWriter, r *http.Re
 			if strings.HasSuffix(field.path, ".window") {
 				maxValue = config.MaxRateLimitWindow
 			}
-			fmt.Fprintf(&content, `<div class="form-group"><label for="rate-%s">%s</label><input class="input" id="rate-%s" type="number" name="%s" value="%d" min="1" max="%d" required></div>`, template.HTMLEscapeString(field.path), template.HTMLEscapeString(rateLimitFieldLabel(r, field.path, field.label)), template.HTMLEscapeString(field.path), template.HTMLEscapeString(field.path), field.value, maxValue)
+			name := "limit." + field.path
+			fmt.Fprintf(&content, `<div class="form-group"><label for="rate-%s">%s</label><input class="input" id="rate-%s" type="number" name="%s" value="%d" min="1" max="%d" required></div>`, template.HTMLEscapeString(name), template.HTMLEscapeString(rateLimitFieldLabel(r, field.path, field.label)), template.HTMLEscapeString(name), template.HTMLEscapeString(name), field.value, maxValue)
 		}
 		content.WriteString(`</section>`)
 	}
-	fmt.Fprintf(&content, `<section class="card"><h2>%s</h2><div class="form-group"><label for="rate-global-burst">%s</label><input class="input" id="rate-global-burst" type="number" name="global_burst" value="%d" min="1" max="%d" required></div></section><div><button type="submit" class="btn btn-primary">%s</button><a href="%s/security/ratelimit" class="btn btn-secondary">%s</a></div></form>`,
-		template.HTMLEscapeString(i18n.Tr(r, "admin_config.rate_limit_global")), template.HTMLEscapeString(i18n.Tr(r, "admin_config.rate_limit_global_burst")), h.cfg.Server.RateLimit.GlobalBurst,
+	fmt.Fprintf(&content, `<section class="card"><h2>%s</h2><div class="form-group"><label for="rate-limit-global-burst">%s</label><input class="input" id="rate-limit-global-burst" type="number" name="limit.global_burst" value="%d" min="1" max="%d" required></div></section><div><button type="submit" class="btn btn-primary">%s</button><a href="%s/security/ratelimit" class="btn btn-secondary">%s</a></div></form>`,
+		template.HTMLEscapeString(i18n.Tr(r, "admin_config.rate_limit_global")), template.HTMLEscapeString(i18n.Tr(r, "admin_config.rate_limit_global_burst")), h.cfg.RateLimit.GlobalBurst,
 		config.MaxRateLimitRequests, template.HTMLEscapeString(i18n.Tr(r, "admin_config.save_rate_limits")), h.basePath(), template.HTMLEscapeString(i18n.Tr(r, "admin_config.cancel")))
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.rate_limiting"), "/security/ratelimit", template.HTML(content.String()), flash, "")
 }
@@ -2621,11 +2562,11 @@ func (h *AdminHandler) ConfigSecurityRateLimitSave(w http.ResponseWriter, r *htt
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.rate_limiting"), "/security/ratelimit", "", "", i18n.Tr(r, "admin_config.invalid_form"))
 		return
 	}
-	policy := h.cfg.Server.RateLimit
+	policy := h.cfg.RateLimit
 	fields := rateLimitPolicyPointers(&policy)
 	values := make(map[string]any, len(fields)+1)
 	for path, target := range fields {
-		value, err := strconv.ParseInt(r.FormValue(path), 10, 64)
+		value, err := strconv.ParseInt(r.FormValue("limit."+path), 10, 64)
 		maximum := int64(config.MaxRateLimitRequests)
 		if strings.HasSuffix(path, ".window") {
 			maximum = int64(config.MaxRateLimitWindow)
@@ -2635,25 +2576,25 @@ func (h *AdminHandler) ConfigSecurityRateLimitSave(w http.ResponseWriter, r *htt
 			return
 		}
 		*target = int(value)
-		values["server.rate_limit."+path] = int(value)
+		values["limit."+path] = int(value)
 	}
-	burst, err := strconv.ParseInt(r.FormValue("global_burst"), 10, 64)
+	burst, err := strconv.ParseInt(r.FormValue("limit.global_burst"), 10, 64)
 	if err != nil || burst <= 0 || burst > int64(config.MaxRateLimitRequests) {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.rate_limiting"), "/security/ratelimit", "", "", i18n.Tr(r, "admin_config.rate_limit_invalid"))
 		return
 	}
 	policy.GlobalBurst = int(burst)
-	values["server.rate_limit.global_burst"] = int(burst)
+	values["limit.global_burst"] = int(burst)
 	if err := config.SetDropInValues(h.configDir, "security.yml", values); err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.rate_limiting"), "/security/ratelimit", "", "", i18n.Tr(r, "admin_config.save_failed"))
 		return
 	}
-	h.cfg.Server.RateLimit = policy
+	h.cfg.RateLimit = policy
 	if h.updateRateLimit != nil {
 		h.updateRateLimit(policy)
 	}
 	if admin := h.getAdminFromSession(r); admin != nil {
-		h.recordAudit(r, &admin.ID, "configuration.rate_limit_updated", "server.rate_limit", "endpoint-class rate limits updated")
+		h.recordAudit(r, &admin.ID, "configuration.rate_limit_updated", "limit", "endpoint-class rate limits updated")
 	}
 	http.Redirect(w, r, h.basePath()+"/security/ratelimit?saved=1", http.StatusSeeOther)
 }
@@ -2672,9 +2613,6 @@ func rateLimitFormFields(policy config.RateLimitConfig) []rateLimitFormField {
 		{"auth_failures.requests", "Per-IP failed requests", policy.AuthFailures.Requests}, {"auth_failures.window", "Window (seconds)", policy.AuthFailures.Window},
 		{"auth_failures.prefix_requests", "Failed comparisons per token prefix", policy.AuthFailures.PrefixRequests}, {"auth_failures.global_requests", "Failed requests server-wide", policy.AuthFailures.GlobalRequests},
 		{"file_upload.requests", "Requests", policy.FileUpload.Requests}, {"file_upload.window", "Window (seconds)", policy.FileUpload.Window},
-		{"auth.login.requests", "Login requests", policy.Auth.Login.Requests}, {"auth.login.window", "Login window (seconds)", policy.Auth.Login.Window},
-		{"auth.password_reset.requests", "Password reset requests", policy.Auth.PasswordReset.Requests}, {"auth.password_reset.window", "Password reset window (seconds)", policy.Auth.PasswordReset.Window},
-		{"auth.registration.requests", "Registration requests", policy.Auth.Registration.Requests}, {"auth.registration.window", "Registration window (seconds)", policy.Auth.Registration.Window},
 	}
 }
 
@@ -2703,9 +2641,6 @@ func rateLimitPolicyPointers(policy *config.RateLimitConfig) map[string]*int {
 		"auth_failures.requests": &policy.AuthFailures.Requests, "auth_failures.window": &policy.AuthFailures.Window,
 		"auth_failures.prefix_requests": &policy.AuthFailures.PrefixRequests, "auth_failures.global_requests": &policy.AuthFailures.GlobalRequests,
 		"file_upload.requests": &policy.FileUpload.Requests, "file_upload.window": &policy.FileUpload.Window,
-		"auth.login.requests": &policy.Auth.Login.Requests, "auth.login.window": &policy.Auth.Login.Window,
-		"auth.password_reset.requests": &policy.Auth.PasswordReset.Requests, "auth.password_reset.window": &policy.Auth.PasswordReset.Window,
-		"auth.registration.requests": &policy.Auth.Registration.Requests, "auth.registration.window": &policy.Auth.Registration.Window,
 	}
 }
 
@@ -4152,7 +4087,7 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 	if err != nil || len(key) != 32 {
 		return errors.New("cluster encryption key is invalid")
 	}
-	setClusterSecret(sharedSecrets, "server.security.encryption_key", string(key))
+	setClusterSecret(sharedSecrets, "security.encryption_key", string(key))
 	tlsJSON, err := decrypt(payload.TLSFiles.Encrypted, "tls_files.encrypted")
 	if err != nil {
 		return errors.New("connection TLS files could not be decrypted")
@@ -4238,7 +4173,7 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 			return errors.New("could not prepare connection TLS files")
 		}
 	}
-	remoteStore, err := store.OpenStoreWithRuntimeConfig(databaseConfig, cacheConfig, joinTempDir, h.cfg.Paths.Data)
+	remoteStore, err := store.OpenStoreWithRuntimeConfig(databaseConfig, cacheConfig, joinTempDir, h.cfg.Paths.Data, h.cfg.Paths.Backup)
 	if err != nil {
 		return errors.New("could not connect to the cluster database and cache")
 	}
@@ -4913,6 +4848,12 @@ func localizeAdminCopy(r *http.Request, content string) string {
 		"Include system metrics": "admin_config.ui.system_metrics", "Include Go runtime metrics": "admin_config.ui.go_runtime_metrics",
 		"Service Authentication": "admin_config.ui.metrics_service_auth", "Current values are masked. Leave a field as <code>xxxxx</code> to keep it; clear it to rotate the token, or enter an <code>mtr_</code> token with 32 base62 characters.": "admin_config.ui.metrics_tokens_help",
 		"Prometheus token": "admin_config.ui.metrics_prometheus_token", "Grafana token": "admin_config.ui.metrics_grafana_token", "Loki token": "admin_config.ui.metrics_loki_token",
+		"Remote Loki delivery": "admin_config.ui.metrics_loki_title", "Enable Loki forwarding": "admin_config.ui.metrics_loki_enabled",
+		"Push URL": "admin_config.ui.metrics_loki_url", "Tenant ID": "admin_config.ui.metrics_loki_tenant",
+		"Environment label": "admin_config.ui.metrics_loki_environment", "Forward debug logs": "admin_config.ui.metrics_loki_debug",
+		"Use a full push URL ending in <code>/loki/api/v1/push</code>. HTTP is allowed only for loopback or private-network destinations. Set either a bearer token or a complete Basic-authentication pair.": "admin_config.ui.metrics_loki_help",
+		"Push bearer token": "admin_config.ui.metrics_loki_push_token", "Basic-auth username": "admin_config.ui.metrics_loki_username",
+		"Basic-auth password": "admin_config.ui.metrics_loki_password",
 		"Allow unauthenticated access on a firewalled internal network":                                  "admin_config.ui.metrics_allow_unauthenticated",
 		"Unauthenticated access is disabled by default. Never enable it on a publicly reachable server.": "admin_config.ui.metrics_unauthenticated_warning",
 		"Save Metrics Settings":     "admin_config.ui.metrics_save",

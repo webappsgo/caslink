@@ -9,13 +9,25 @@ import (
 )
 
 func replaceClientBinary(currentPath, downloadedPath string) error {
-	oldPath := currentPath + ".old"
-	_ = os.Remove(oldPath)
-	if err := os.Rename(currentPath, oldPath); err != nil {
+	stagedPath, err := stageClientBinary(currentPath, downloadedPath)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(downloadedPath, currentPath); err != nil {
-		_ = os.Rename(oldPath, currentPath)
+	oldPath := currentPath + ".old"
+	if err := os.Remove(oldPath); err != nil && !os.IsNotExist(err) {
+		_ = os.Remove(stagedPath)
+		return err
+	}
+	if err := os.Rename(currentPath, oldPath); err != nil {
+		_ = os.Remove(stagedPath)
+		return err
+	}
+	if err := os.Rename(stagedPath, currentPath); err != nil {
+		if restoreErr := os.Rename(oldPath, currentPath); restoreErr != nil {
+			_ = os.Remove(stagedPath)
+			return fmt.Errorf("install replacement: %v; restore previous binary: %w", err, restoreErr)
+		}
+		_ = os.Remove(stagedPath)
 		return err
 	}
 	_ = os.Remove(oldPath)

@@ -317,6 +317,28 @@ func ActivationBaseURL(cfg *ServerConfig) string {
 	return ""
 }
 
+// StartupOrigin resolves the startup origin used by URL-bound protocols.
+func StartupOrigin(cfg *ServerConfig) string {
+	if cfg == nil {
+		return ""
+	}
+	if startupURL := ActivationBaseURL(cfg); startupURL != "" {
+		if parsed, err := url.Parse(startupURL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			return parsed.Scheme + "://" + parsed.Host
+		}
+	}
+	scheme := SchemeWithoutRequest(cfg.Server)
+	host := StartupFQDN(cfg.Server.Domains, cfg.Server.Mode)
+	if host == "" {
+		return ""
+	}
+	port := cfg.Server.EffectivePortForProto(scheme)
+	if port > 0 && (scheme != "https" || port != 443) && (scheme != "http" || port != 80) {
+		host = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return scheme + "://" + host
+}
+
 func cleanBaseURL(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {

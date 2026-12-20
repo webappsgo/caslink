@@ -10,7 +10,7 @@
     <span class="status-icon" aria-hidden="true">{{.StatusIcon}}</span>
     <span class="status-text">{{.StatusLabel}}</span>
     {{if .PendingRestart}}<ul aria-label="{{t .Lang "health.restart_required"}}">{{range .RestartReason}}<li>{{.}}</li>{{end}}</ul>{{end}}
-    {{if .DegradedReasons}}<ul aria-label="{{t .Lang "health.degraded_reasons"}}">{{range .DegradedReasons}}<li>{{t $.Lang (printf "health.degraded_reason.%s" .)}}</li>{{end}}</ul>{{end}}
+    {{if .DegradedReasons}}<ul aria-label="{{t .Lang "health.degraded_reasons_title"}}">{{range .DegradedReasons}}<li>{{t $.Lang (printf "health.degraded_reasons.%s" .)}}</li>{{end}}</ul>{{end}}
     {{if .Maintenance}}<p>{{t .Lang "health.failure_message"}}</p><p>{{t .Lang (printf "health.maintenance_reason.%s" .Maintenance.Reason)}} · {{count .Lang .Maintenance.SelfHealing.Attempts}}</p>{{end}}
   </div>
 

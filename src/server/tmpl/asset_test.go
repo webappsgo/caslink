@@ -38,6 +38,15 @@ func TestRenderUsesAssetHelperForStampedStaticAssets(t *testing.T) {
 	if !strings.Contains(response.Body.String(), `href="/project/static/css/common.css?v=1.2.3-abc123"`) {
 		t.Fatalf("rendered page missing stamped, base-path-aware asset URL: %s", response.Body.String())
 	}
+	for _, expected := range []string{
+		`<meta name="application-name" content="Caslink">`,
+		`<meta name="build-stamp" content="1.2.3-abc123">`,
+		`<link rel="manifest" href="/project/manifest.json">`,
+	} {
+		if !strings.Contains(response.Body.String(), expected) {
+			t.Errorf("rendered page missing PWA metadata %q", expected)
+		}
+	}
 	if strings.Contains(response.Body.String(), `name="offline-variant"`) {
 		t.Fatal("page without an eligible offline variant rendered the offline-variant metadata")
 	}

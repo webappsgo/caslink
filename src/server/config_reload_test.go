@@ -107,13 +107,31 @@ func TestAuditConfigReloadRejectedOmitsErrorContents(t *testing.T) {
 func TestApplyReloadableSettingsUpdatesRateLimitPolicy(t *testing.T) {
 	server := &Server{rateLimiter: NewRateLimiter()}
 	updated := config.DefaultConfig()
-	updated.Server.RateLimit.Read.Requests = 37
+	updated.RateLimit.Read.Requests = 37
 	if err := server.applyReloadableSettings(updated); err != nil {
 		t.Fatalf("apply reloadable settings: %v", err)
 	}
 	policy, _, _, _ := server.rateLimiter.getPolicyAndAuth()
 	if policy.Read.Requests != 37 {
 		t.Fatalf("live read rate limit = %d, want 37", policy.Read.Requests)
+	}
+}
+
+func TestApplyReloadableSettingsUpdatesTrustedProxyPolicy(t *testing.T) {
+	resolver := config.NewTrustedProxyResolver(nil)
+	server := &Server{trustedProxies: resolver}
+	updated := config.DefaultConfig()
+	updated.Server.TrustedProxies.Additional = []string{"203.0.113.0/24"}
+	updated.Server.TrustedProxies.ClientIPHeader = "X-Real-IP"
+	updated.Proxy = config.ProxyConfigFromTrustedProxies(updated.Server.TrustedProxies)
+	if err := server.applyReloadableSettings(updated); err != nil {
+		t.Fatalf("apply reloadable settings: %v", err)
+	}
+	if !resolver.IsTrusted("203.0.113.11") || resolver.ClientIPHeader() != "X-Real-IP" {
+		t.Fatalf("live proxy config was not applied: trusted=%t header=%q", resolver.IsTrusted("203.0.113.11"), resolver.ClientIPHeader())
+	}
+	if got := unappliedReloadConfigKeys(config.DefaultConfig(), updated); len(got) != 0 {
+		t.Fatalf("reloadable proxy settings were classified as unapplied: %v", got)
 	}
 }
 
@@ -143,6 +161,28 @@ func TestWatchedConfigChangeRecomputesAndClearsRestartRequirements(t *testing.T)
 	}
 	if got := server.restartRequiredKeysSnapshot(); len(got) != 0 {
 		t.Fatalf("restart reasons after reverting port = %v, want none", got)
+	}
+}
+
+func TestFirstRunEncryptionKeyIsStableDuringConfigurationReload(t *testing.T) {
+	configDir := t.TempDir()
+	serverPath := filepath.Join(configDir, "server.yml")
+	if err := os.WriteFile(serverPath, []byte("server:\n  port: 8080\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	initial := loadConfigWithStartupPaths(t, configDir)
+	if stored, found, err := config.GetSecretValue(configDir, "security.encryption_key"); err != nil || !found || stored != initial.Server.Security.EncryptionKey {
+		t.Fatalf("generated encryption key was not persisted: found=%t matches_config=%t error=%v", found, stored == initial.Server.Security.EncryptionKey, err)
+	}
+	server := &Server{configDir: configDir, config: initial, initialConfig: *initial}
+	if err := os.WriteFile(serverPath, []byte("server:\n  port: 8081\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.handleWatchedConfigChange(context.Background(), []string{serverPath}); err != nil {
+		t.Fatalf("reload changed configuration: %v", err)
+	}
+	if got := server.restartRequiredKeysSnapshot(); !reflect.DeepEqual(got, []string{"server.port"}) {
+		t.Fatalf("restart reasons after port change = %v", got)
 	}
 }
 

@@ -61,10 +61,8 @@ func newTwoFactorTestFixture(t *testing.T) *twoFactorTestFixture {
 
 	st := newSchemaTestStore(t)
 	authService := service.NewAuthService(st)
-	// Pass nil encryption key so the TOTP secret is stored (and read back)
-	// in plaintext — deterministic and dependency-free for these handler
-	// tests; encryption itself is covered by service/totp_test.go.
-	totpService := service.NewTOTPService(st, nil, 0)
+	// Use a fixed test-only key so the fixture exercises encrypted TOTP storage.
+	totpService := service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1)
 
 	user, err := authService.RegisterUser(context.Background(), "bob", "bob@caslink.test", "correct-horse-battery-staple")
 	if err != nil {

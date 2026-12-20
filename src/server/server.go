@@ -41,7 +41,6 @@ import (
 
 	"github.com/webappsgo/caslink/src/backup"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
-	"github.com/webappsgo/caslink/src/common/display"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/geoip"
@@ -198,8 +197,7 @@ type Server struct {
 	diskCerts                       sync.Map // host -> diskCertEntry: PART 15 disk-discovered cert memo
 	serverSSLCertMu                 sync.Mutex
 
-	trustedProxies             *config.TrustedProxyResolver // X-Forwarded-* trust gate, hostname-aware
-	stopProxyRefresh           context.CancelFunc           // cancels the trusted-proxy refresh loop
+	trustedProxies             *config.TrustedProxyResolver // X-Forwarded-* trust gate
 	maintenance                *maintenanceRuntime
 	pendingMaintenanceRecovery *maintenanceRecoveryState
 
@@ -648,7 +646,7 @@ func New(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir, pidFile s
 		audit := cfg.Logs.Audit
 		appLogger.ConfigureAudit(logger.AuditConfig{
 			Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
-			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.Compress,
+			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.AuditCompression(cfg.Logs.Compress),
 		})
 	}
 	config.ConfigureURLDetection(cfg.Server.URLDetection, cfg.Server.Domains...)
@@ -681,7 +679,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		log.Printf("ERROR secrets.yml unreadable: %v", secretsStatusErr)
 	}
 	if configDir != "" && secretsReadable {
-		captchaSecret, found, err := config.GetSecretValue(configDir, "pages.contact.captcha_secret_key")
+		captchaSecret, found, err := config.GetSecretValue(configDir, "page.contact.captcha_secret_key")
 		if err != nil {
 			return nil, fmt.Errorf("load contact captcha secret: %w", err)
 		}
@@ -691,7 +689,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	}
 	// Open database and cache from the persisted runtime configuration. Cluster
 	// mode requires both a remote database and a shared Valkey/Redis cache.
-	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir)
+	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, backupDir)
 	if err != nil {
 		return nil, databaseStartupFailure("failed to open database", err)
 	}
@@ -752,7 +750,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 			_ = db.Close()
 			return nil, fmt.Errorf("recover pending root-secret rotation: %w", recoverErr)
 		}
-		if encodedKey, found, secretErr := config.GetSecretValue(configDir, "server.security.encryption_key"); secretErr != nil {
+		if encodedKey, found, secretErr := config.GetSecretValue(configDir, "security.encryption_key"); secretErr != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("reload encryption key after rotation recovery: %w", secretErr)
 		} else if !found {
@@ -761,7 +759,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		} else {
 			cfg.Server.Security.SetRuntimeEncryptionKey(encodedKey, cfg.Server.Security.RuntimeEncryptionKeyVersion())
 		}
-		if rawVersion, found, secretErr := config.GetSecretValue(configDir, "server.security.encryption_key_version"); secretErr != nil {
+		if rawVersion, found, secretErr := config.GetSecretValue(configDir, "security.encryption_key_version"); secretErr != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("reload encryption key version after rotation recovery: %w", secretErr)
 		} else if found {
@@ -802,10 +800,14 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	}
 	var setupToken string
 	if secretsReadable {
-		setupToken, err = config.EnsureSetupToken(configDir, setupNeeded)
-		if err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("initialize setup token: %w", err)
+		if db.ClusterEnabled() && !setupNeeded {
+			setupToken = ""
+		} else {
+			setupToken, err = config.EnsureSetupToken(configDir, setupNeeded)
+			if err != nil {
+				_ = db.Close()
+				return nil, fmt.Errorf("initialize setup token: %w", err)
+			}
 		}
 	}
 	operatorTokenValid := config.ValidOperatorToken(operatorToken)
@@ -816,11 +818,17 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	} else if secretsReadable {
 		log.Printf("ERROR server.token is invalid; operator authentication is disabled")
 	}
-	healthDegradedReasons := make([]string, 0, 2)
+	healthDegradedReasons := make([]string, 0, 5)
 	if !secretsReadable {
 		healthDegradedReasons = append(healthDegradedReasons, "secrets_unreadable")
 	} else if !operatorTokenValid {
 		healthDegradedReasons = append(healthDegradedReasons, "server_token_invalid")
+	}
+	if cfg.ConfigConflict {
+		healthDegradedReasons = append(healthDegradedReasons, "config_conflict")
+	}
+	if cfg.ConfigMigrationFailed {
+		healthDegradedReasons = append(healthDegradedReasons, "config_migration_failed")
 	}
 	webhookDispatcher, err := notify.NewWebhookDispatcherWithSecretState(db.ServerDB, cfg, configDir, version, officialSite, secretsReadable)
 	if err != nil {
@@ -890,6 +898,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 
 	cfg.Server.Scheduler.UpdateBuildEpoch = cfg.BuildEpoch
 	sched := scheduler.New(db, logDir, configDir, dataDir, backupDir, version, geoSvc, cfg.Server.Security, cfg.Server.Compliance.IsEnabled(), cfg.Server.Backup.Retention, cfg.Server.Scheduler, cfg.Logs.Audit.Filename)
+	sched.SetLogRotationConfig(cfg.Logs)
 	sched.SetDataConfig(cfg.Data)
 	pruneAfter, _ := config.ParseClusterPruneAfter(cfg.Server.Cluster.PruneAfter)
 	sched.SetClusterPruneAfter(pruneAfter)
@@ -897,7 +906,6 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		sched.SetLogger(appLogger.Scheduler)
 	}
 	sched.SetBackupDiskThreshold(cfg.Server.Maintenance.Cleanup.DiskThreshold)
-	sched.SetLogRetentionDays(cfg.Server.Maintenance.Cleanup.LogRetentionDays)
 	if appLogger != nil {
 		sched.SetAuditLogRotator(appLogger.RotateAudit)
 	}
@@ -915,14 +923,24 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	// credentials persisted in secrets.yml.
 	metricsOptions := appmetrics.Options{
 		AllowUnauthenticated: cfg.Server.Metrics.Auth.AllowUnauthenticated,
-		LogDir:               logDir,
-		AuditLogFile:         cfg.Logs.Audit.Filename,
-		LokiMaxEntries:       cfg.Server.Metrics.Loki.MaxEntries,
 		DurationBuckets:      cfg.Server.Metrics.DurationBuckets,
 		SizeBuckets:          cfg.Server.Metrics.SizeBuckets,
 		DatabaseStats: func() appmetrics.DatabaseStats {
 			serverStats, usersStats := db.ServerDB.Stats(), db.UsersDB.Stats()
 			return appmetrics.DatabaseStats{OpenConnections: serverStats.OpenConnections + usersStats.OpenConnections, InUse: serverStats.InUse + usersStats.InUse}
+		},
+		SyslogDroppedEvents: func() float64 {
+			if appLogger == nil {
+				return 0
+			}
+			return float64(appLogger.RemoteLogDroppedEvents())
+		},
+		LokiStatus: func() map[string]any {
+			if appLogger == nil {
+				var sink *appmetrics.LokiSink
+				return sink.Status()
+			}
+			return appLogger.LokiStatus()
 		},
 		TokenLookup: func(service string) string {
 			switch service {
@@ -936,9 +954,6 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 				return ""
 			}
 		},
-	}
-	if maxAge, err := time.ParseDuration(cfg.Server.Metrics.Loki.MaxAge); err == nil {
-		metricsOptions.LokiMaxAge = maxAge
 	}
 	var tokens config.MetricsServiceTokens
 	var generated []string
@@ -1190,7 +1205,7 @@ func startMixedModeReplication(cfg *config.ServerConfig, st *store.Store, dataDi
 	if cfg == nil || st == nil || !cfg.Server.Database.Sync.Enabled || len(cfg.Server.Database.Replicas) == 0 {
 		return nil
 	}
-	targets, err := store.OpenReplicationTargets(st.DriverName(), cfg.Server.Database.Sync.Enabled, cfg.Server.Database.Replicas, dataDir)
+	targets, err := store.OpenReplicationTargets(st.DriverName(), cfg.Server.Database.Sync.Enabled, cfg.Server.Database.Replicas, dataDir, cfg.Paths.Backup)
 	if err != nil {
 		return err
 	}
@@ -1327,22 +1342,9 @@ func (s *Server) setupMiddleware() {
 	s.router.Use(baseURLPathMiddleware(s.config.Server.BaseURL))
 	s.router.Use(s.blocklistMiddleware)
 
-	// Access logging middleware. Spec PART 11 wants structured access
-	// logs in both development and production for the audit trail.
-	// Development uses chi's verbose colored logger; production uses
-	// a compact single-line format suitable for log aggregators. Both loggers
-	// redact one-shot URL tokens before writing request paths.
-	if s.mode.IsDevelopment() {
-		var forceColor *bool
-		if s.config.CLI.ColorFlagSet {
-			value := s.config.CLI.ColorMode == "yes"
-			forceColor = &value
-		}
-		formatter := &middleware.DefaultLogFormatter{Logger: log.New(os.Stdout, "", log.LstdFlags), NoColor: !display.ColorEnabled(forceColor)}
-		s.router.Use(middleware.RequestLogger(redactingLogFormatter{delegate: formatter}))
-	} else {
-		s.router.Use(accessLogMiddleware(s.log))
-	}
+	// Access logging always uses the configured format; successful health checks
+	// are suppressed by the shared middleware in every runtime mode.
+	s.router.Use(accessLogMiddleware(s.log))
 
 	// URL normalization and path security per AI.md PART 5.
 	// Order matters: normalize first, then block traversal on the cleaned path.
@@ -1436,7 +1438,7 @@ func clusterRemovedAllowedPath(path, adminPath string) bool {
 			return true
 		}
 	}
-	for _, suffix := range []string{"/setup", "/setup/verify", "/setup/account", "/setup/token", "/setup/config", "/setup/security", "/setup/services", "/setup/complete"} {
+	for _, suffix := range []string{"/setup", "/setup/verify", "/setup/account", "/setup/token", "/setup/config", "/setup/security", "/setup/services", "/setup/complete", "/setup/recovery"} {
 		if strings.HasSuffix(path, "/server/"+adminPath+suffix) {
 			return true
 		}
@@ -1499,7 +1501,7 @@ func (s *Server) setupRoutes() error {
 
 	// Create the always-on per-class rate limiter.
 	rateLimiter := NewRateLimiter()
-	rateLimiter.SetPolicy(s.config.Server.RateLimit)
+	rateLimiter.SetPolicy(s.config.RateLimit)
 	rateLimiter.SetMetrics(s.metrics)
 	if err := rateLimiter.StartPersistence(context.Background(), s.store); err != nil {
 		return err
@@ -1539,6 +1541,7 @@ func (s *Server) setupRoutes() error {
 	}
 	s.router.Use(PrivacySignalMiddleware(auditService, s.log, s.config.Web.Headers))
 	s.router.Use(SessionCookieMiddleware(authService))
+	s.router.Use(PasswordChangeRestrictionMiddleware(authService, s.config.Server.APIBasePath()))
 	s.router.Use(IPBlockMiddleware(authService))
 	lockout := s.config.Server.Security.AccountLockout
 	policy := service.DefaultAccountLockoutPolicy()
@@ -1576,8 +1579,11 @@ func (s *Server) setupRoutes() error {
 	var encryptionKey []byte
 	if k, err := appcrypto.DecodeKey(s.config.Server.Security.RuntimeEncryptionKey()); err == nil {
 		encryptionKey = k
+		if err := s.store.SetMFAEncryptionKey(encryptionKey); err != nil {
+			return fmt.Errorf("migrate stored MFA secrets: %w", err)
+		}
 	} else {
-		log.Printf("Warning: server.security.encryption_key is not configured/valid — TOTP secrets will be stored in plaintext: %v", err)
+		log.Printf("Warning: security.encryption_key is not configured/valid — TOTP operations are unavailable: %v", err)
 	}
 	totpService := service.NewTOTPService(s.store, encryptionKey, s.config.Server.Security.RuntimeEncryptionKeyVersion())
 	s.totpService = totpService
@@ -1673,7 +1679,10 @@ func (s *Server) setupRoutes() error {
 		if s.config.Server.SSL.Enabled {
 			scheme = "https"
 		}
-		origin := scheme + "://" + fqdn
+		origin := config.StartupOrigin(s.config)
+		if origin == "" {
+			origin = scheme + "://" + fqdn
+		}
 		var webauthnErr error
 		webauthnSvc, webauthnErr = service.NewWebAuthnService(s.store, fqdn, origin)
 		if webauthnErr != nil {
@@ -1790,9 +1799,9 @@ func (s *Server) setupRoutes() error {
 		return certificate.Leaf.NotAfter, nil
 	})
 	adminHandler.SetRateLimitUpdateCallback(rateLimiter.SetPolicy)
-	adminHandler.SetTrustedProxyUpdateCallback(func(proxies []string) {
-		s.trustedProxies.UpdateAdditional(proxies)
-		go s.trustedProxies.Refresh(context.Background())
+	adminHandler.SetTrustedProxyUpdateCallback(func(trusted config.TrustedProxiesConfig) {
+		s.trustedProxies.UpdateAdditional(trusted.Additional)
+		s.trustedProxies.UpdateClientIPHeader(trusted.ClientIPHeader)
 	})
 	adminHandler.SetRenderer(s.renderer)
 	adminHandler.SetNotificationService(notificationService)
@@ -1843,6 +1852,10 @@ func (s *Server) setupRoutes() error {
 	}
 	setupHandler := handler.NewSetupHandler(authService, s.config, s.Version)
 	setupHandler.SetConfigDir(s.configDir)
+	var recoveryClusterService *service.ClusterService
+	if s.store != nil && s.store.ClusterEnabled() {
+		recoveryClusterService = service.NewClusterService(s.store)
+	}
 	setupAPI := handler.NewSetupAPIHandler(authService, tokenService, s.config, s.configDir)
 	setupAPI.SetAdminHandler(adminHandler)
 	setupAPI.SetStore(s.store)
@@ -2120,7 +2133,7 @@ func (s *Server) setupRoutes() error {
 	// The server-rendered console embeds GraphiQL for browsers and a GET
 	// endpoint form for text browsers; query execution uses the public API.
 	graphqlConsole := handler.GraphQLConsole(s.renderer, s.config, s.Version)
-	s.router.With(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking)).Get("/server/docs/graphql", graphqlConsole)
+	s.router.With(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web)).Get("/server/docs/graphql", graphqlConsole)
 	// Unversioned alias — mounts the SAME handler as the versioned canonical
 	// route below, never a redirect (per PART 14 Route Migration Rule).
 	s.router.Get("/api/graphql", graphql.QueryHandler(graphqlResolver))
@@ -2128,7 +2141,7 @@ func (s *Server) setupRoutes() error {
 
 	// Auth routes — /server/auth/* per spec PART 17
 	s.router.Route("/server/auth", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 		r.Use(RateLimitMiddleware(rateLimiter))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 
@@ -2196,8 +2209,9 @@ func (s *Server) setupRoutes() error {
 
 	// User routes — /users/* per spec PART 17 (requires auth)
 	s.router.Route("/users", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 		r.Use(UserAuthMiddleware(authService))
+		r.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 
 		r.Get("/", userHandler.Profile)
@@ -2229,6 +2243,8 @@ func (s *Server) setupRoutes() error {
 
 		// Security sub-routes per spec PART 23
 		userSecurityHandler := handler.NewUserSecurityHandler(authService, totpService, qrService, emailService, webauthnSvc, s.renderer, s.config)
+		userSecurityHandler.SetMFARequirement(func() bool { return s.config.User.Auth.Require2FA })
+		userSecurityHandler.SetMFAAllowed(func() bool { return s.config.User.Auth.Allow2FA })
 		userSecurityHandler.SetNotificationService(notificationService)
 		userSecurityHandler.SetAuditService(auditService)
 		r.Get("/security/password", userSecurityHandler.Password)
@@ -2238,7 +2254,7 @@ func (s *Server) setupRoutes() error {
 		r.Get("/security/2fa", userSecurityHandler.TwoFactor)
 		r.Post("/security/2fa", userSecurityHandler.TwoFactor)
 		r.Get("/security/passkeys", userSecurityHandler.Passkeys)
-		r.Post("/security/passkeys", userSecurityHandler.Passkeys)
+		r.Post("/security/passkeys/{passkey_id}/revoke", userSecurityHandler.Passkeys)
 		r.Get("/security/recovery", userSecurityHandler.Recovery)
 		r.Post("/security/recovery/regenerate", userSecurityHandler.Recovery)
 		r.Post("/security/recovery/confirm", userSecurityHandler.RecoveryConfirm)
@@ -2268,12 +2284,13 @@ func (s *Server) setupRoutes() error {
 	// Register public profiles after static user routes so names such as
 	// "tokens" resolve to the authenticated token-management page.
 	userPageMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
 		UserAuthMiddleware(authService),
+		MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	deletionStatusMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	s.router.With(userPageMiddleware...).Get("/users/dashboard", userHandler.Dashboard)
@@ -2316,8 +2333,9 @@ func (s *Server) setupRoutes() error {
 
 	// Organization routes — /orgs/* per spec PART 17 (requires auth)
 	orgWebMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
 		UserAuthMiddleware(authService),
+		MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	s.router.With(orgWebMiddleware...).Get("/orgs", orgHandler.ListOrgs)
@@ -2330,7 +2348,7 @@ func (s *Server) setupRoutes() error {
 	s.router.With(orgWebMiddleware...).Post("/orgs/{slug}/email", orgHandler.OrgEmailAction)
 	s.router.With(orgWebMiddleware...).Post("/orgs/{slug}/email/preferences", orgHandler.OrgEmailPreferencesAction)
 	orgEmailVerifyMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	s.router.With(orgEmailVerifyMiddleware...).Get("/orgs/{slug}/email/verify/{token}", orgHandler.OrgEmailVerify)
@@ -2340,8 +2358,12 @@ func (s *Server) setupRoutes() error {
 	orgMemberPage.Post("/orgs/{slug}/urls", urlHandler.WebCreateOrgURL)
 	orgMemberPage.Get("/orgs/{slug}/settings", orgHandler.OrgSettings)
 	orgMemberPage.Post("/orgs/{slug}/settings", orgHandler.OrgSettingsSave)
+	orgMemberPage.Post("/orgs/{slug}/delete", orgHandler.OrgDeleteAction)
+	orgMemberPage.Post("/orgs/{slug}/avatar", orgHandler.OrgAvatarAction)
+	orgMemberPage.Post("/orgs/{slug}/avatar/reset", orgHandler.OrgAvatarResetAction)
 	orgMemberPage.Get("/orgs/{slug}/tokens", orgHandler.OrgTokensPage)
 	orgMemberPage.Post("/orgs/{slug}/tokens", orgHandler.OrgTokensPage)
+	orgMemberPage.Post("/orgs/{slug}/tokens/{tokenID}/revoke", orgHandler.OrgTokenRevokeAction)
 	orgMemberPage.Post("/orgs/{slug}/tokens/{tokenID}/rotate", orgHandler.OrgTokenRotateAction)
 	orgMemberPage.Get("/orgs/{slug}/members", orgHandler.OrgMembers)
 	orgMemberPage.Get("/orgs/{slug}/security", orgHandler.OrgSecurityPage)
@@ -2349,6 +2371,8 @@ func (s *Server) setupRoutes() error {
 	orgMemberPage.Post("/orgs/{slug}/security/sessions/{session_id}/revoke", orgHandler.OrgRevokeSessionAction)
 	orgMemberPage.Post("/orgs/{slug}/security/sessions/{session_id}/revoke", orgHandler.OrgRevokeSessionAction)
 	orgMemberPage.Post("/orgs/{slug}/members", orgHandler.OrgMembersAction)
+	orgMemberPage.Post("/orgs/{slug}/members/{memberID}/role", orgHandler.OrgMemberRoleAction)
+	orgMemberPage.Post("/orgs/{slug}/members/{memberID}/remove", orgHandler.OrgMemberRemoveAction)
 	orgMemberPage.Get("/orgs/{slug}/members/invite", orgHandler.OrgMemberInvitePage)
 	orgMemberPage.Post("/orgs/{slug}/invites", orgHandler.OrgMemberInviteAction)
 	orgMemberPage.Post("/orgs/{slug}/members/leave", orgHandler.OrgMemberLeaveAction)
@@ -2376,8 +2400,8 @@ func (s *Server) setupRoutes() error {
 	s.router.Get("/server", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/server/about", http.StatusMovedPermanently)
 	})
-	publicPage := s.router.With(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
-	publicOfflinePage := s.router.With(offlinePublicPage(s.config), SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
+	publicPage := s.router.With(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
+	publicOfflinePage := s.router.With(offlinePublicPage(s.config), SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 	publicPage.Get("/server/tracking.js", pagesHandler.TrackingJS)
 	publicOfflinePage.Get("/server/about", pagesHandler.About)
 	publicOfflinePage.Get("/server/help", pagesHandler.Help)
@@ -2391,7 +2415,7 @@ func (s *Server) setupRoutes() error {
 	publicPage.Get("/server/security/report/{tracking_id}", pagesHandler.SecurityReportStatus)
 	publicPage.Get("/server/dpo", pagesHandler.DPO)
 	s.router.Route("/server/preferences", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 		r.Get("/", pagesHandler.Preferences)
 		r.Post("/", pagesHandler.SavePreferences)
@@ -2399,12 +2423,12 @@ func (s *Server) setupRoutes() error {
 		r.Post("/sync", pagesHandler.PreferencesSyncPost)
 		r.Get("/sync/import", pagesHandler.PreferencesSyncImport)
 		if handler.PreferenceTokensEnabled(s.config) {
-			r.With(UserAuthMiddleware(authService)).Get("/tokens", userHandler.Tokens)
-			r.With(UserAuthMiddleware(authService)).Post("/tokens", userHandler.Tokens)
+			r.With(UserAuthMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/tokens", userHandler.Tokens)
+			r.With(UserAuthMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Post("/tokens", userHandler.Tokens)
 		}
 	})
 	s.router.Route("/server/contact", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 		r.Get("/", pagesHandler.Contact)
 		r.Post("/", pagesHandler.ContactSubmit)
@@ -2417,7 +2441,7 @@ func (s *Server) setupRoutes() error {
 
 	// Server-admin management uses direct PART 17 section paths; the admin root is dashboard-only.
 	s.router.Route("/server/"+adminPath, func(r chi.Router) {
-		r.Use(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 		r.Get("/announcements", adminHandler.AdminAnnouncements)
 		r.Post("/announcements", adminHandler.AdminAnnouncementsSave)
@@ -2439,21 +2463,29 @@ func (s *Server) setupRoutes() error {
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/setup/totp/recovery-keys/ack", setupHandler.Setup)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/setup/services", setupHandler.Setup)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/setup/complete", setupHandler.Setup)
+		r.With(RateLimitMiddleware(rateLimiter)).Post("/setup/recovery", setupHandler.Setup)
 
 		// Authenticated admin routes (require admin_session cookie per spec PART 23)
 		r.Group(func(ar chi.Router) {
-			ar.Use(AdminAuthMiddleware(authService, adminPath))
+			ar.Use(AdminAuthMiddlewareWithCluster(authService, adminPath, s.configDir, recoveryClusterService))
+			ar.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 			ar.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 			ar.Get("/", adminHandler.Dashboard)
 			ar.Get("/admins", adminHandler.AdminServerAdmins)
 			ar.Post("/admins/manage", adminHandler.AdminServerAdminManage)
 			ar.Post("/admins/invite", adminHandler.AdminServerInvitePage)
 			ar.Post("/admins/invites/{id}/revoke", adminHandler.AdminServerInviteRevoke)
-			ar.Get("/users/roles", adminHandler.AdminRolesPage)
-			ar.Post("/users/roles", adminHandler.AdminRolesPage)
-			ar.Get("/users/roles/{id}", adminHandler.AdminRoleDetail)
-			ar.Post("/users/roles/{id}", adminHandler.AdminRoleUpdate)
-			ar.Post("/users/roles/{id}/delete", adminHandler.AdminRoleDelete)
+			if s.config.Server.Users.Enabled {
+				ar.Get("/users/roles", adminHandler.AdminRolesPage)
+				ar.Post("/users/roles", adminHandler.AdminRolesPage)
+				ar.Get("/users/roles/{id}", adminHandler.AdminRoleDetail)
+				ar.Post("/users/roles/{id}", adminHandler.AdminRoleUpdate)
+				ar.Post("/users/roles/{id}/delete", adminHandler.AdminRoleDelete)
+				ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.ConfigModerationUserSessionsRevoke)
+				ar.Post("/moderation/users/{id}/password-reset", adminHandler.ConfigModerationUserPasswordReset)
+				ar.Post("/moderation/users/{id}/role", adminHandler.ConfigModerationUserRole)
+				ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.ConfigModerationUserDisableTOTP)
+			}
 			if s.config.Server.Features.Billing.Enabled {
 				ar.Get("/billing", adminHandler.BillingPage)
 				ar.Get("/billing/plans", adminHandler.BillingPage)
@@ -2515,6 +2547,9 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/url", adminHandler.AdminURLSettingsSave)
 			ar.Get("/notifications", adminHandler.ConfigNotifications)
 			ar.Post("/notifications", adminHandler.ConfigNotifications)
+			ar.Get("/database", adminHandler.AdminDatabasePage)
+			ar.Post("/database", adminHandler.AdminDatabaseSave)
+			ar.Post("/database/test", adminHandler.AdminDatabaseTest)
 
 			// Branding
 			ar.Get("/branding", adminHandler.ConfigBranding)
@@ -2588,8 +2623,13 @@ func (s *Server) setupRoutes() error {
 			// Logs
 			ar.Get("/logs", adminHandler.AdminLogFiles)
 			ar.Get("/logs/audit", adminHandler.AdminLogAudit)
+			ar.Get("/logs/security/fail2ban", adminHandler.AdminLogFail2banPage)
+			ar.Get("/logs/security/fail2ban/download", adminHandler.AdminLogFail2banDownload)
+			ar.Get("/logs/{type}/export", adminHandler.AdminLogExport)
 			ar.Get("/logs/{type}/download", adminHandler.APIAdminLogDownload)
 			ar.Get("/logs/{type}", adminHandler.AdminLogEntries)
+			ar.Post("/logs/settings", adminHandler.AdminLogSettingsSave)
+			ar.Post("/logs/test-format", adminHandler.AdminLogFormatTestPage)
 			ar.Post("/logs/{type}/clear", adminHandler.AdminLogTruncate)
 
 			// Backup/restore
@@ -2624,8 +2664,8 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/metrics", adminHandler.ConfigMetricsSave)
 
 			// Security — auth
-			ar.Get("/security/auth", adminHandler.ConfigSecurityAuth)
-			ar.Post("/security/auth", adminHandler.ConfigSecurityAuthSave)
+			ar.Get("/security/auth", adminHandler.AdminAuthSettingsPage)
+			ar.Post("/security/auth", adminHandler.AdminAuthSettingsPage)
 
 			for _, providerType := range []string{"oidc", "ldap", "saml"} {
 				ar.Get("/security/auth/"+providerType, adminHandler.ConfigAuthProvidersForType(providerType, ""))
@@ -2724,19 +2764,27 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/domains/{domain}/unsuspend", adminHandler.ConfigDomainUnsuspend)
 			ar.Post("/domains/{domain}/delete", adminHandler.ConfigDomainDelete)
 
-			// User moderation
-			ar.Get("/users", adminHandler.UserList)
-			ar.Post("/users", adminHandler.CreateUser)
+			if s.config.Server.Users.Enabled {
+				// User moderation
+				ar.Get("/users", adminHandler.UserList)
+				ar.Post("/users", adminHandler.CreateUser)
 
-			// User invites
-			ar.Get("/users/invites", adminHandler.ConfigUsersInvites)
-			ar.Post("/users/invites", adminHandler.ConfigUsersInvitesAction)
-			ar.Post("/users/invites/{id}/revoke", adminHandler.ConfigUsersInvitesRevoke)
+				// User invites
+				ar.Get("/users/invites", adminHandler.ConfigUsersInvites)
+				ar.Post("/users/invites", adminHandler.ConfigUsersInvitesAction)
+				ar.Post("/users/invites/{id}/revoke", adminHandler.ConfigUsersInvitesRevoke)
+
+				// Moderation queue
+				ar.Get("/moderation/users", adminHandler.ConfigModerationUsers)
+				ar.Get("/moderation/users/{id}", adminHandler.ConfigModerationUserDetail)
+				ar.Post("/moderation/users/{id}/disable", adminHandler.ConfigModerationUserDisable)
+				ar.Post("/moderation/users/{id}/enable", adminHandler.ConfigModerationUserEnable)
+				ar.Post("/moderation/users/{id}/delete", adminHandler.ConfigModerationUserDelete)
+			}
 
 			// Organization audit pages
 			ar.Get("/orgs/{slug}/security/audit", adminHandler.AdminOrgAudit)
 
-			// Moderation queue
 			if s.config.Server.Orgs.Enabled {
 				ar.Get("/moderation/orgs", adminHandler.ConfigModerationOrgs)
 				ar.Get("/moderation/orgs/{slug}", adminHandler.ConfigModerationOrgDetail)
@@ -2753,16 +2801,6 @@ func (s *Server) setupRoutes() error {
 					ar.Post("/moderation/orgs/invites/{invite_id}/revoke", adminHandler.ConfigModerationOrgInviteRevoke)
 				}
 			}
-			ar.Get("/moderation/users", adminHandler.ConfigModerationUsers)
-			ar.Get("/moderation/users/{id}", adminHandler.ConfigModerationUserDetail)
-			ar.Post("/moderation/users/{id}/disable", adminHandler.ConfigModerationUserDisable)
-			ar.Post("/moderation/users/{id}/enable", adminHandler.ConfigModerationUserEnable)
-			ar.Post("/moderation/users/{id}/delete", adminHandler.ConfigModerationUserDelete)
-			ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.ConfigModerationUserSessionsRevoke)
-			ar.Post("/moderation/users/{id}/password-reset", adminHandler.ConfigModerationUserPasswordReset)
-			ar.Post("/moderation/users/{id}/role", adminHandler.ConfigModerationUserRole)
-			ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.ConfigModerationUserDisableTOTP)
-
 			// Cluster
 			ar.Get("/nodes", adminHandler.ConfigClusterNodes)
 			ar.Get("/nodes/remove", adminHandler.ConfigClusterRemoveSelf)
@@ -2778,7 +2816,10 @@ func (s *Server) setupRoutes() error {
 	})
 
 	// Bearer token middleware factory for API routes
-	bearerMiddleware := BearerAuthMiddlewareWithOperatorSource(tokenService, s.operatorHashSnapshot, service.NewClusterService(s.store))
+	baseBearerMiddleware := BearerAuthMiddlewareWithOperatorSource(tokenService, s.operatorHashSnapshot, service.NewClusterService(s.store))
+	bearerMiddleware := func(next http.Handler) http.Handler {
+		return baseBearerMiddleware(PrimaryAdminRecoveryMiddleware(s.configDir, tokenService, recoveryClusterService)(next))
+	}
 
 	// /api/autodiscover — NOT versioned; clients call this before knowing the API version (AI.md PART 14).
 	autodiscover := handler.AutodiscoverHandlerWithCLIVersions(s.Version, s.config, func() *apktor.TorManager { return s.torManager }, func() *i2psvc.Manager { return s.i2pManager }, func() map[string]any {
@@ -2802,13 +2843,13 @@ func (s *Server) setupRoutes() error {
 	browserReports := handler.NewBrowserReportHandler(s.log)
 	browserReports.SetPolicy(s.config.Web.CSP.ReportsSampleRate, s.config.Web.Reports.RateLimitPerMinute, s.config.Server.Privacy.HashReportIPs, []byte(s.config.Server.Security.RuntimeEncryptionKey()))
 	s.router.Route(s.config.Server.APIBasePath(), func(r chi.Router) {
-		r.Use(SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath()))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 		if s.config.Server.Metrics.Enabled {
 			mountMetricsRoutes(r, "/server/metrics", s.metricsHandler)
 		}
 		cliDownload := http.Handler(s.cliBinaryHandler)
 		if s.config.Client.BinaryDownload.RequireAuth {
-			cliDownload = bearerMiddleware(cliDownload)
+			cliDownload = bearerMiddleware(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })(cliDownload))
 		}
 		r.With(RateLimitMiddleware(rateLimiter)).Method(http.MethodGet, "/cli/binaries/{filename}", cliDownload)
 		clusterJoin := handler.NewClusterJoinHandler(service.NewClusterService(s.store), s.config, s.configDir, s.Version)
@@ -2821,6 +2862,7 @@ func (s *Server) setupRoutes() error {
 		r.Get("/federation/announcements", federationHandler.Feed)
 		r.Get("/server/"+adminPath+"/setup", setupAPI.Status)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/verify", setupAPI.Verify)
+		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/recovery", setupAPI.Recover)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/account", setupAPI.Account)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/token", setupAPI.Token)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/config", setupAPI.SaveConfig)
@@ -2868,7 +2910,7 @@ func (s *Server) setupRoutes() error {
 				ar.Post("/saml/{provider}/exchange", oidcHandler.SAMLExchange)
 				ar.With(bearerMiddleware).Post("/saml/{provider}/slo", oidcHandler.SAMLAPILogout)
 			}
-			ar.Post("/password/change-required", authUserHandler.ChangeRequiredPassword)
+			ar.With(bearerMiddleware).Post("/password/change-required", authUserHandler.ChangeRequiredPassword)
 			ar.Post("/refresh", authUserHandler.APIRefreshSession)
 			ar.With(bearerMiddleware).Post("/logout", authUserHandler.APILogout)
 			ar.Post("/2fa", twoFactorHandler.Verify)
@@ -2899,7 +2941,7 @@ func (s *Server) setupRoutes() error {
 					ar.Post("/ldap/{provider}/exchange", oidcHandler.APILDAPExchange)
 				}
 			}
-			ar.With(bearerMiddleware).Get("/check", pagesHandler.APIAuthCheck)
+			ar.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/check", pagesHandler.APIAuthCheck)
 		})
 
 		// Admin API — /api/v1/server/{adminPath}/*
@@ -2909,6 +2951,7 @@ func (s *Server) setupRoutes() error {
 			// usr_/org_ token must never reach server management (PART 24).
 			ar.Use(RequireBearerAdmin)
 			ar.Use(RequireAdminTokenScope)
+			ar.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 			ar.Get("/status", s.APIAdminStatus)
 			ar.Get("/stats", s.APIAdminStats)
 			ar.Get("/nodes", adminHandler.APIClusterNodes)
@@ -2960,16 +3003,18 @@ func (s *Server) setupRoutes() error {
 			ar.Patch("/security/settings", adminHandler.AdminSecuritySettingsAPI)
 			ar.Get("/security/ratelimit", adminHandler.APIServerRateLimits)
 			ar.Patch("/security/ratelimit", adminHandler.APIServerRateLimits)
-			ar.Get("/roles", adminHandler.APIServerRoles)
-			ar.Post("/roles", adminHandler.APIServerRoles)
-			ar.Get("/roles/{id}", adminHandler.APIServerRole)
-			ar.Patch("/roles/{id}", adminHandler.APIServerRole)
-			ar.Delete("/roles/{id}", adminHandler.APIServerRole)
+			if s.config.Server.Users.Enabled {
+				ar.Get("/roles", adminHandler.APIServerRoles)
+				ar.Post("/roles", adminHandler.APIServerRoles)
+				ar.Get("/roles/{id}", adminHandler.APIServerRole)
+				ar.Patch("/roles/{id}", adminHandler.APIServerRole)
+				ar.Delete("/roles/{id}", adminHandler.APIServerRole)
+			}
 			ar.Get("/security/tokens", adminHandler.APIAdminTokens)
 			ar.Delete("/security/tokens/{id}", adminHandler.APIRevokeAdminToken)
 			ar.Post("/security/tokens/{id}/rotate", adminHandler.APIRotateAdminToken)
-			ar.Get("/security/auth", adminHandler.AdminSecuritySettingsAPI)
-			ar.Patch("/security/auth", adminHandler.AdminSecuritySettingsAPI)
+			ar.Get("/security/auth", adminHandler.AdminAuthSettingsAPI)
+			ar.Patch("/security/auth", adminHandler.AdminAuthSettingsAPI)
 			ar.Get("/security/allowlist", adminHandler.APIAllowlist)
 			ar.Post("/security/allowlist", adminHandler.APIAllowlist)
 			ar.Delete("/security/allowlist/{id}", adminHandler.APIAllowlist)
@@ -3008,17 +3053,23 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/admins/invites", adminHandler.APIAdminInvites)
 			ar.Delete("/admins/invites/{id}", adminHandler.APIRevokeAdminInvite)
 			ar.Post("/restart", adminHandler.APIAdminRestart)
-			ar.Get("/users", adminHandler.APIUserList)
-			ar.Post("/users", adminHandler.APICreateUser)
-			ar.Get("/moderation/users", adminHandler.APIUserList)
-			ar.Get("/moderation/users/{id}", adminHandler.APIUserDetail)
-			ar.Post("/moderation/users/{id}/disable", adminHandler.APIDisableUser)
-			ar.Post("/moderation/users/{id}/enable", adminHandler.APIEnableUser)
-			ar.Delete("/moderation/users/{id}", adminHandler.APIDeleteModeratedUser)
-			ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.APIRevokeModeratedUserSessions)
-			ar.Put("/moderation/users/{id}/role", adminHandler.APIAssignModeratedUserRole)
-			ar.Post("/moderation/users/{id}/password-reset", adminHandler.APISendModeratedUserPasswordReset)
-			ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.APIDisableModeratedUserTOTP)
+			if s.config.Server.Users.Enabled {
+				ar.Get("/users", adminHandler.APIUserList)
+				ar.Post("/users", adminHandler.APICreateUser)
+				ar.Get("/moderation/users", adminHandler.APIUserList)
+				ar.Get("/moderation/users/{id}", adminHandler.APIUserDetail)
+				ar.Post("/moderation/users/{id}/disable", adminHandler.APIDisableUser)
+				ar.Post("/moderation/users/{id}/enable", adminHandler.APIEnableUser)
+				ar.Delete("/moderation/users/{id}", adminHandler.APIDeleteModeratedUser)
+				ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.APIRevokeModeratedUserSessions)
+				ar.Put("/moderation/users/{id}/role", adminHandler.APIAssignModeratedUserRole)
+				ar.Post("/moderation/users/{id}/password-reset", adminHandler.APISendModeratedUserPasswordReset)
+				ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.APIDisableModeratedUserTOTP)
+				ar.Get("/users/invites", adminHandler.APIUserInvites)
+				ar.Post("/users/invites", adminHandler.APICreateUserInvite)
+				ar.Get("/users/invites/{id}", adminHandler.APIGetUserInvite)
+				ar.Delete("/users/invites/{id}", adminHandler.APIRevokeUserInvite)
+			}
 			if s.config.Server.Orgs.Enabled {
 				ar.Get("/moderation/orgs", adminHandler.APIModerationOrgs)
 				ar.Get("/moderation/orgs/{slug}", adminHandler.APIModerationOrgDetail)
@@ -3034,10 +3085,6 @@ func (s *Server) setupRoutes() error {
 					ar.Delete("/moderation/orgs/invites/{invite_id}", adminHandler.APIModerationOrgInviteRevoke)
 				}
 			}
-			ar.Get("/users/invites", adminHandler.APIUserInvites)
-			ar.Post("/users/invites", adminHandler.APICreateUserInvite)
-			ar.Get("/users/invites/{id}", adminHandler.APIGetUserInvite)
-			ar.Delete("/users/invites/{id}", adminHandler.APIRevokeUserInvite)
 			ar.Get("/security/locked-accounts", adminHandler.ConfigLockedAccounts)
 			ar.Get("/security/reports", adminHandler.APISecurityReports)
 			ar.Get("/security/reports/{tracking_id}", adminHandler.APISecurityReport)
@@ -3057,6 +3104,8 @@ func (s *Server) setupRoutes() error {
 			// Server settings API
 			ar.Get("/settings", adminHandler.APIConfigSettings)
 			ar.Patch("/settings", adminHandler.APIConfigSettingsSave)
+			ar.Put("/settings/database", adminHandler.APIDatabaseSettings)
+			ar.Post("/settings/database/test", adminHandler.APIDatabaseSettingsTest)
 			ar.Get("/notifications", adminHandler.APIAdminNotifications)
 			ar.Patch("/notifications", adminHandler.APIAdminNotifications)
 			ar.Get("/privacy", adminHandler.APIAdminPrivacy)
@@ -3144,6 +3193,11 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/info", adminHandler.APIConfigInfo)
 			// Log API
 			ar.Get("/logs", adminHandler.APIAdminLogFiles)
+			ar.Get("/logs/settings", adminHandler.APIAdminLogSettings)
+			ar.Patch("/logs/settings", adminHandler.APIAdminLogSettings)
+			ar.Get("/logs/security/fail2ban", adminHandler.APIAdminLogFail2ban)
+			ar.Get("/logs/{type}/export", adminHandler.APIAdminLogExport)
+			ar.Post("/logs/test-format", adminHandler.APIAdminLogFormatTest)
 			ar.Get("/logs/{type}/download", adminHandler.APIAdminLogDownload)
 			ar.Get("/logs/{type}", adminHandler.APIAdminLogEntries)
 			ar.Delete("/logs/{type}", adminHandler.APIAdminLogTruncate)
@@ -3219,6 +3273,7 @@ func (s *Server) setupRoutes() error {
 		// URL management endpoints (require Bearer auth per spec)
 		r.Group(func(ar chi.Router) {
 			ar.Use(bearerMiddleware)
+			ar.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 			ar.Get("/urls", urlHandler.ListURLs)
 			ar.Post("/urls", urlHandler.CreateURL)
 			ar.Patch("/urls/{code}", urlHandler.UpdateURL)
@@ -3228,20 +3283,19 @@ func (s *Server) setupRoutes() error {
 		// Public read endpoints
 		r.Get("/urls/{code}", urlHandler.GetURL)
 		r.Get("/urls/{code}/stats", urlHandler.Stats)
-		r.With(bearerMiddleware).Get("/resources/resolve/{name}", urlHandler.ResolveResourceName)
+		r.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/resources/resolve/{name}", urlHandler.ResolveResourceName)
 
 		// QR code endpoints
 		r.Get("/qr/{code}", qrHandler.GenerateQR)
 
 		// Users API — /api/v1/users/*
-		userProfileAPI := bearerMiddleware(http.HandlerFunc(userHandler.APIProfile))
-		userUpdateAPI := bearerMiddleware(http.HandlerFunc(userHandler.APIUpdateProfile))
-		r.Get("/users", userProfileAPI.ServeHTTP)
-		r.Patch("/users", userUpdateAPI.ServeHTTP)
+		r.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/users", userHandler.APIProfile)
+		r.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Patch("/users", userHandler.APIUpdateProfile)
 		r.Get("/users/{username}", userHandler.APIPublicProfile)
 		r.Route("/users", func(ar chi.Router) {
 			ar.Use(bearerMiddleware)
 			ar.Use(BearerUserContextMiddleware(authService))
+			ar.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 			ar.Post("/reauthenticate", userHandler.APIReauthenticate)
 			ar.Post("/reauthenticate/passkey/challenge", userHandler.APIReauthenticationPasskeyChallenge)
 			ar.Post("/data/export", userHandler.APIRequestDataExport)
@@ -3251,6 +3305,8 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/data/delete/{request_id}/cancel", userHandler.APICancelUserDataDeletion)
 			ar.Post("/urls/{code}/federation", federationHandler.Publish)
 			userSecurityAPIHandler := handler.NewUserSecurityHandler(authService, totpService, qrService, emailService, webauthnSvc, s.renderer, s.config)
+			userSecurityAPIHandler.SetMFARequirement(func() bool { return s.config.User.Auth.Require2FA })
+			userSecurityAPIHandler.SetMFAAllowed(func() bool { return s.config.User.Auth.Allow2FA })
 			userSecurityAPIHandler.SetNotificationService(notificationService)
 			userSecurityAPIHandler.SetAuditService(auditService)
 			ar.Get("/notifications", userHandler.APINotifications)
@@ -3322,6 +3378,7 @@ func (s *Server) setupRoutes() error {
 		r.Route("/billing", func(ar chi.Router) {
 			ar.Use(bearerMiddleware)
 			ar.Use(BearerUserContextMiddleware(authService))
+			ar.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 			ar.Get("/accounts", userHandler.APIUserBillingAccount)
 			ar.Post("/accounts", userHandler.APIUserBillingAccount)
 			ar.Get("/accounts/{account_id}", userHandler.APIUserBillingAccount)
@@ -3349,6 +3406,7 @@ func (s *Server) setupRoutes() error {
 		r.Route("/orgs", func(ar chi.Router) {
 			ar.Use(bearerMiddleware)
 			ar.Use(BearerUserContextMiddleware(authService))
+			ar.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 			// Scoped link CRUD is authorized by org membership, independent of the token's default context.
 			ar.With(urlHandler.ScopeOrgURLs).Get("/{slug}/urls", urlHandler.ListURLs)
 			ar.With(urlHandler.ScopeOrgURLs).Post("/{slug}/urls", urlHandler.CreateURL)
@@ -3406,15 +3464,15 @@ func (s *Server) setupRoutes() error {
 			ar.Delete("/{slug}/domains/{domain}", domainHandler.APIDeleteOrgDomain)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/{slug}/domains/{domain}/verify", domainHandler.APIVerifyOrgDomain)
 		})
-		r.With(bearerMiddleware, BearerUserContextMiddleware(authService)).Get("/orgs", orgHandler.APIListOrgs)
-		r.With(bearerMiddleware, BearerUserContextMiddleware(authService)).Post("/orgs", orgHandler.APICreateOrg)
+		r.With(bearerMiddleware, BearerUserContextMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/orgs", orgHandler.APIListOrgs)
+		r.With(bearerMiddleware, BearerUserContextMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Post("/orgs", orgHandler.APICreateOrg)
 	})
 
 	// MCP is a stateless authenticated API endpoint at the versioned route and
 	// both direct aliases. Tool calls re-enter the router with the same Bearer
 	// credential so existing authorization and route middleware remain active.
 	mcpHandler := s.mcpHandler(s.config.Server.APIBasePath(), tokenService)
-	mcpRoute := s.router.With(RateLimitMiddleware(rateLimiter), SecurityHeadersMiddleware(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath()))
+	mcpRoute := s.router.With(RateLimitMiddleware(rateLimiter), SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
 	mcpRoute.Post(s.config.Server.APIBasePath()+"/server/mcp", mcpHandler.ServeHTTP)
 	mcpRoute.Post("/api/mcp", mcpHandler.ServeHTTP)
 	mcpRoute.Post("/mcp", mcpHandler.ServeHTTP)
@@ -3427,9 +3485,9 @@ func (s *Server) setupRoutes() error {
 	// operator's URL policy; every submission still passes CSRF and rate limits.
 	createURLRoute := s.router.With(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 	if s.config.Caslink.URL.AllowAnonymousCreation {
-		createURLRoute.With(OptionalUserAuthMiddleware(authService)).Post("/urls", urlHandler.WebCreateURL)
+		createURLRoute.With(OptionalUserAuthMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Post("/urls", urlHandler.WebCreateURL)
 	} else {
-		createURLRoute.With(UserAuthMiddleware(authService)).Post("/urls", urlHandler.WebCreateURL)
+		createURLRoute.With(UserAuthMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Post("/urls", urlHandler.WebCreateURL)
 	}
 
 	// SEO endpoints — registered before the short-URL catch-all so they are
@@ -4513,9 +4571,6 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 					if s.webhookCancel != nil {
 						s.webhookCancel()
 					}
-					if s.stopProxyRefresh != nil {
-						s.stopProxyRefresh()
-					}
 					if s.store != nil {
 						_ = s.store.Close()
 					}
@@ -4536,13 +4591,6 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 		defer s.webhookWG.Done()
 		s.webhookDispatcher.Run(webhookCtx)
 	}()
-
-	// Resolve any hostname entries in trusted_proxies.additional on a
-	// background cycle (config-rules.md: refreshed every 5 min). Runs an
-	// initial resolution immediately, then re-resolves until shutdown.
-	proxyCtx, cancelProxy := context.WithCancel(context.Background())
-	s.stopProxyRefresh = cancelProxy
-	go s.trustedProxies.Start(proxyCtx, config.TrustedProxyRefreshInterval)
 
 	// Serve on the already-bound listener (bound as root above, served as the
 	// dropped user).
@@ -4648,10 +4696,6 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 		}
 	}
 
-	// Stop the trusted-proxy hostname refresh loop.
-	if s.stopProxyRefresh != nil {
-		s.stopProxyRefresh()
-	}
 	if s.clusterCancel != nil {
 		s.clusterCancel()
 	}
@@ -4770,7 +4814,7 @@ func (s *Server) queueBackupRestore(_ context.Context, name, password, scheduled
 		if err != nil {
 			return fmt.Errorf("load restored configuration: %w", err)
 		}
-		db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, s.configDir, s.dataDir)
+		db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, s.configDir, s.dataDir, s.config.Paths.Backup)
 		if err != nil {
 			return fmt.Errorf("open restored application database: %w", err)
 		}

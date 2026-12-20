@@ -202,9 +202,14 @@ func TestAccessWritesApacheCommonLogFormat(t *testing.T) {
 	if !strings.Contains(line, `"GET /healthz HTTP/1.1"`) {
 		t.Errorf("access line missing request line: %q", line)
 	}
-	if !strings.Contains(line, " 200 1234 0.150") {
-		t.Errorf("access line missing status/bytes/duration fields: %q", line)
+	if !strings.Contains(line, ` 200 1234 "-" "-" "-"`) {
+		t.Errorf("access line missing status/bytes/referrer/user-agent/request-ID fields: %q", line)
 	}
+}
+
+func TestAccessRequestOnNilLoggerIsIgnored(t *testing.T) {
+	var logger *Logger
+	logger.AccessRequest(AccessRequest{Method: "GET", Path: "/healthz", Status: 200})
 }
 
 // TestAccessMultipleLinesAreAppended verifies successive Access() calls
@@ -351,12 +356,12 @@ func TestSecurityEventFormat(t *testing.T) {
 	got := readFile(t, filepath.Join(dir, "security.log"))
 	line := strings.TrimRight(got, "\n")
 
-	if !strings.Contains(line, "[WARN] Failed login for user bob from 198.51.100.7") {
-		t.Errorf("security line missing level/message: %q", line)
+	if !strings.Contains(line, "[security] Failed login for user bob from 198.51.100.7") {
+		t.Errorf("security line missing security marker/message: %q", line)
 	}
 
-	// The timestamp is everything before " [WARN]"; verify it parses as RFC3339.
-	idx := strings.Index(line, " [WARN]")
+	// The timestamp is everything before " [security]"; verify it parses as RFC3339.
+	idx := strings.Index(line, " [security]")
 	if idx <= 0 {
 		t.Fatalf("could not locate level marker in %q", line)
 	}
@@ -369,6 +374,21 @@ func TestSecurityEventFormat(t *testing.T) {
 // TestServerAndErrorLoggersWriteToTheirFiles verifies the Server and Error
 // stdlib loggers append their output to server.log and error.log
 // respectively (in addition to stderr).
+func TestErrorJSONIncludesMessageAndErrorFields(t *testing.T) {
+	var output strings.Builder
+	writer := &levelWriter{output: &output, threshold: debugLevel, defaultSeverity: errorLevel, format: "json"}
+	if _, err := writer.Write([]byte("error 2026/12/16 12:00:00 Database connection failed: timeout\n")); err != nil {
+		t.Fatal(err)
+	}
+	var record map[string]string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output.String())), &record); err != nil {
+		t.Fatalf("error log is not JSON: %v", err)
+	}
+	if record["level"] != "ERROR" || record["msg"] != "Database connection failed" || record["error"] != "timeout" {
+		t.Fatalf("error JSON fields = %#v", record)
+	}
+}
+
 func TestServerAndErrorLoggersWriteToTheirFiles(t *testing.T) {
 	dir := t.TempDir()
 	l, err := New(dir, false)

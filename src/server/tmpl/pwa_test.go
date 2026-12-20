@@ -172,11 +172,11 @@ func TestPWAUpdatePromptIsLimitedToInstalledApps(t *testing.T) {
 	}
 	source := string(appJS)
 	for _, expected := range []string{
-		"function isInstalledPWA()",
+		"function isInstalledApp()",
 		"window.matchMedia('(display-mode: standalone)').matches",
 		"window.navigator.standalone === true",
 		"function showOrActivatePWAUpdate(registration)",
-		"if (isInstalledPWA()) {\n      showPWAUpdate(registration);",
+		"if (isInstalledApp()) {\n      showPWAUpdate(registration);",
 		"registration.waiting.postMessage({ type: 'SKIP_WAITING' });",
 		"showOrActivatePWAUpdate(registration);",
 	} {

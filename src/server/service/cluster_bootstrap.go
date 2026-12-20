@@ -160,7 +160,7 @@ func (s *ClusterService) BuildBootstrapPayload(ctx context.Context, cfg *config.
 	if err != nil {
 		return payload, err
 	}
-	setBootstrapSecret(secrets, "server.security.encryption_key_version", cfg.Server.Security.RuntimeEncryptionKeyVersion())
+	setBootstrapSecret(secrets, "security.encryption_key_version", cfg.Server.Security.RuntimeEncryptionKeyVersion())
 	appSecrets, err := s.sharedAppSecrets(ctx)
 	if err != nil {
 		return payload, err
@@ -321,7 +321,7 @@ func (s *ClusterService) sharedSecrets(ctx context.Context, encryptionKey string
 	}
 	out := make(map[string]any, len(rows))
 	for _, row := range rows {
-		if row.Key == "server.security.encryption_key" {
+		if row.Key == "security.encryption_key" {
 			continue
 		}
 		value, err := config.DecryptSecretValue(key, row.ValueEnc)

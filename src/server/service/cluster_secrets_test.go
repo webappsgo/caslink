@@ -18,11 +18,11 @@ func TestAuditClusterSecretInsertConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	conflict := store.ErrClusterSecretRevisionConflict
-	if err := svc.auditClusterSecretConflict(context.Background(), "server.sample.credential", conflict); err != conflict {
+	if err := svc.auditClusterSecretConflict(context.Background(), "sample.credential", conflict); err != conflict {
 		t.Fatalf("auditClusterSecretConflict error=%v, want original revision conflict", err)
 	}
 	var count int
-	if err := svc.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='config.secret_changed' AND target_id=? AND details LIKE '%conflict=true%'`, "server.sample.credential").Scan(&count); err != nil {
+	if err := svc.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='config.secret_changed' AND target_id=? AND details LIKE '%conflict=true%'`, "sample.credential").Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
@@ -49,7 +49,7 @@ func TestSyncSecretsSeedsEncryptedValuesAndAppliesSharedSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	svc.SetConfigDir(dir)
 	path := filepath.Join(dir, "secrets.yml")
-	contents := "# keep this comment\nserver:\n  security:\n    encryption_key: " + key + "\n  sample:\n    credential: first-secret\n    enabled: true\n"
+	contents := "# keep this comment\nsecurity:\n  encryption_key: " + key + "\nsample:\n  credential: first-secret\n  enabled: true\n"
 	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestSyncSecretsSeedsEncryptedValuesAndAppliesSharedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	value, err := svc.store.SetClusterSecret(context.Background(), "server.sample.credential", encoded, ClusterNodeID(), nil)
+	value, err := svc.store.SetClusterSecret(context.Background(), "sample.credential", encoded, ClusterNodeID(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestSyncSecretsSeedsEncryptedValuesAndAppliesSharedSnapshot(t *testing.T) {
 	}
 	foundEdited := false
 	for _, row := range rows {
-		if row.Key == "server.sample.credential" {
+		if row.Key == "sample.credential" {
 			decoded, err := config.DecryptSecretValue(decodedKey, row.ValueEnc)
 			if err != nil || strings.TrimSpace(decoded) != "hand-edited" {
 				t.Fatalf("shared local edit = %q, err=%v", decoded, err)
@@ -131,7 +131,7 @@ func TestSyncSecretsSeedsEncryptedValuesAndAppliesSharedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, row := range rows {
-		if row.Key == "server.sample.credential" {
+		if row.Key == "sample.credential" {
 			t.Fatal("removed local secret remains in the shared database")
 		}
 	}
@@ -142,7 +142,7 @@ func TestSyncSecretsSeedsEncryptedValuesAndAppliesSharedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.store.SetClusterSecret(context.Background(), "server.sample.credential", encoded, "node-b", nil); err != nil {
+	if _, err := svc.store.SetClusterSecret(context.Background(), "sample.credential", encoded, "node-b", nil); err != nil {
 		t.Fatalf("write competing cluster secret: %v", err)
 	}
 	if err := svc.SyncSecrets(context.Background()); err != nil {

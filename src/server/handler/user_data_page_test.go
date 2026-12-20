@@ -121,7 +121,7 @@ func TestUserDataDeletionStatusFormConsumesCapabilityWithoutAccountSession(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(context.Background(), `UPDATE user_data_requests SET cooling_until='2000-01-01T00:00:00Z' WHERE id=?`, requestRecord.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(context.Background(), `UPDATE privacy_requests SET run_after=? WHERE id=?`, int64(946684800), requestRecord.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := data.ProcessNextDeletion(context.Background()); err != nil {
@@ -171,7 +171,7 @@ func TestUserDataDeletionBrowserShowsNewCapabilityOnce(t *testing.T) {
 		t.Fatalf("deletion requests = %+v, err %v", requests, err)
 	}
 	var storedHash string
-	if err := st.UsersDB.QueryRowContext(context.Background(), `SELECT status_capability_hash FROM user_data_requests WHERE id=?`, requests[0].ID).Scan(&storedHash); err != nil {
+	if err := st.UsersDB.QueryRowContext(context.Background(), `SELECT status_hash FROM privacy_requests WHERE id=?`, requests[0].ID).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if len(storedHash) != 64 || strings.Contains(response.Body.String(), storedHash) {

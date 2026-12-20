@@ -69,6 +69,25 @@ func TestUserTokenCreateOpenAPISchemaDocumentsCanonicalScopes(t *testing.T) {
 	}
 }
 
+func TestAdminMetricsOpenAPISchemaDocumentsLokiFieldsAsWriteOnly(t *testing.T) {
+	schema := operationInputSchema(http.MethodPatch, "/server/admin/metrics")
+	properties, ok := schema["properties"].(map[string]interface{})
+	if !ok || schema["additionalProperties"] != false {
+		t.Fatalf("metrics schema = %#v", schema)
+	}
+	for _, name := range []string{"loki_enabled", "loki_url", "loki_tenant", "loki_environment", "loki_debug", "loki_push_token", "loki_username", "loki_password"} {
+		if _, exists := properties[name]; !exists {
+			t.Errorf("metrics schema omits %q", name)
+		}
+	}
+	for _, name := range []string{"prometheus_token", "grafana_token", "loki_token", "loki_push_token", "loki_username", "loki_password"} {
+		field, _ := properties[name].(map[string]interface{})
+		if field["writeOnly"] != true {
+			t.Errorf("metrics credential %q is not writeOnly: %#v", name, field)
+		}
+	}
+}
+
 func TestNativeLDAPOpenAPISchemasDescribeCredentialAndExchangeBodies(t *testing.T) {
 	login := operationInputSchema(http.MethodPost, "/server/auth/ldap/{provider}")
 	loginProperties, _ := login["properties"].(map[string]interface{})

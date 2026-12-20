@@ -57,6 +57,40 @@ func TestLegacySchedulerCanonicalScheduleWins(t *testing.T) {
 	}
 }
 
+func TestLegacySSLSectionMigratesInPlaceAndCanonicalValuesWin(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yml")
+	original := []byte("ssl:\n  enabled: false\n  letsencrypt:\n    email: canonical@example.test\nserver:\n  ssl:\n    enabled: true\n    cert: /etc/caslink/cert.pem\n    letsencrypt:\n      email: legacy@example.test\n      challenge: dns-01\n")
+	if err := os.WriteFile(path, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacySSLSection([]string{path}); err != nil {
+		t.Fatalf("migrate legacy SSL settings: %v", err)
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil || string(backup) != string(original) {
+		t.Fatalf("legacy backup = %q, err=%v; want original %q", backup, err, original)
+	}
+	cfg, err := LoadServerConfigFromDir(dir)
+	if err != nil {
+		t.Fatalf("load migrated SSL settings: %v", err)
+	}
+	if cfg.Server.SSL.Enabled || cfg.Server.SSL.Cert != "/etc/caslink/cert.pem" || cfg.Server.SSL.LetsEncrypt.Email != "canonical@example.test" || cfg.Server.SSL.LetsEncrypt.Challenge != "dns-01" {
+		t.Fatalf("migrated SSL config = %+v", cfg.Server.SSL)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := configPathValue(root, "server.ssl"); exists {
+		t.Fatalf("nested server.ssl remains after migration: %s", data)
+	}
+}
+
 func TestLegacySchedulerSymlinkUsesReadOnlyFallback(t *testing.T) {
 	root := t.TempDir()
 	configDir := filepath.Join(root, "config")

@@ -83,7 +83,7 @@ func (s *Store) advanceClusterConfigVersion(ctx context.Context, tx *sql.Tx) err
 // SetClusterSecret stores an encrypted value and advances both its row
 // revision and the shared configuration version in one transaction.
 func (s *Store) SetClusterSecret(ctx context.Context, key, valueEnc, updatedBy string, expectedVersion *int64) (int64, error) {
-	if key == "server.security.encryption_key" {
+	if key == "security.encryption_key" {
 		return 0, ErrClusterEncryptionKeyNotShared
 	}
 	if strings.TrimSpace(key) == "" || len(key) > 255 || updatedBy == "" || !strings.HasPrefix(valueEnc, "enc:v1:") {
@@ -135,7 +135,7 @@ func (s *Store) SetClusterSecret(ctx context.Context, key, valueEnc, updatedBy s
 // DeleteClusterSecret removes one shared secret and advances the shared
 // configuration version so every node rewrites its local secrets file.
 func (s *Store) DeleteClusterSecret(ctx context.Context, key string, expectedVersion *int64) error {
-	if key == "server.security.encryption_key" {
+	if key == "security.encryption_key" {
 		return ErrClusterEncryptionKeyNotShared
 	}
 	if strings.TrimSpace(key) == "" {

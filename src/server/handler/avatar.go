@@ -648,7 +648,11 @@ func (h *OrgHandler) updateOrgAvatarFromForm(w http.ResponseWriter, r *http.Requ
 		return err
 	}
 	var settings service.AvatarSettings
-	switch r.PostFormValue("avatar_action") {
+	avatarType := r.PostFormValue("type")
+	if avatarType == "" {
+		avatarType = r.PostFormValue("avatar_action")
+	}
+	switch avatarType {
 	case "upload":
 		assets, err := readAvatarUpload(w, r)
 		if err != nil {
@@ -658,6 +662,8 @@ func (h *OrgHandler) updateOrgAvatarFromForm(w http.ResponseWriter, r *http.Requ
 			return err
 		}
 		settings.Type = "upload"
+	case "gravatar":
+		settings.Type = "gravatar"
 	case "select":
 		settings, err = avatarSettingsFromForm(r)
 		if err != nil {
@@ -678,6 +684,34 @@ func (h *OrgHandler) updateOrgAvatarFromForm(w http.ResponseWriter, r *http.Requ
 		removeAvatarAssets(h.avatarDirectory(), "org", org.ID)
 	}
 	return nil
+}
+
+// OrgAvatarAction handles the organization avatar selection or upload form.
+func (h *OrgHandler) OrgAvatarAction(w http.ResponseWriter, r *http.Request) {
+	r.PostForm = make(map[string][]string)
+	if err := parseAvatarSettingsForm(w, r); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+		return
+	}
+	r.PostForm.Set("action", "avatar")
+	if r.PostFormValue("type") == "upload" {
+		r.PostForm.Set("avatar_action", "upload")
+	} else {
+		r.PostForm.Set("avatar_action", "gravatar")
+	}
+	h.OrgSettingsSave(w, r)
+}
+
+// OrgAvatarResetAction handles the default organization avatar form.
+func (h *OrgHandler) OrgAvatarResetAction(w http.ResponseWriter, r *http.Request) {
+	r.PostForm = make(map[string][]string)
+	if err := parseAvatarSettingsForm(w, r); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
+		return
+	}
+	r.PostForm.Set("action", "avatar")
+	r.PostForm.Set("avatar_action", "reset")
+	h.OrgSettingsSave(w, r)
 }
 
 func bmpDecode(data io.Reader) (image.Image, error) {

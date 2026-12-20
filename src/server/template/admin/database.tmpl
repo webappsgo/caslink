@@ -1,0 +1,82 @@
+{{define "content"}}
+<header class="page-header">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav>
+  <h1 class="page-title">{{t .Lang "admin.database_settings.title"}}</h1>
+  <p class="page-lead">{{t .Lang "admin.database_settings.description"}}</p>
+</header>
+{{if .Flash}}<section class="section-card" aria-labelledby="database-status-title"><h2 id="database-status-title">{{t .Lang "common.status"}}</h2><div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div></section>{{end}}
+{{if .Error}}<section class="section-card" aria-labelledby="database-error-title"><h2 id="database-error-title">{{t .Lang "common.error"}}</h2><div class="alert alert-error" role="alert">{{.Error}}</div></section>{{end}}
+{{if .TestResult}}<section class="section-card" aria-labelledby="database-test-title"><h2 id="database-test-title">{{t .Lang "admin.database_settings.test_connection"}}</h2><div class="alert alert-info" role="status" aria-live="polite">{{.TestResult}}</div></section>{{end}}
+<section class="section-card" aria-labelledby="database-current-title">
+  <h2 id="database-current-title">{{t .Lang "admin.database_settings.current_driver"}}</h2>
+  <p><code>{{.CurrentDriver}}</code></p>
+  {{if .RestartRequired}}<p class="alert alert-warning" role="status">{{t .Lang "admin.database_settings.restart_notice"}}</p>{{end}}
+</section>
+<section class="section-card" aria-labelledby="database-connection-title">
+  <h2 id="database-connection-title">{{t .Lang "admin.database_settings.connection_settings"}}</h2>
+  <form method="get" action="{{path .BasePath "/database"}}">
+    <fieldset>
+      <legend>{{t .Lang "admin.database_settings.connection_settings"}}</legend>
+      <label for="database-driver-selection">{{t .Lang "admin.database_settings.driver"}}</label>
+      <select id="database-driver-selection" name="driver" class="input" required>
+        <option value="sqlite"{{if eq .Driver "sqlite"}} selected{{end}}>SQLite</option>
+        <option value="libsql"{{if eq .Driver "libsql"}} selected{{end}}>libSQL</option>
+        <option value="postgres"{{if eq .Driver "postgres"}} selected{{end}}>PostgreSQL</option>
+        <option value="mysql"{{if eq .Driver "mysql"}} selected{{end}}>MySQL</option>
+        <option value="mariadb"{{if eq .Driver "mariadb"}} selected{{end}}>MariaDB</option>
+        <option value="mssql"{{if eq .Driver "mssql"}} selected{{end}}>Microsoft SQL Server</option>
+      </select>
+      <div class="form-actions">
+        <button class="btn" type="submit">{{t .Lang "common.next"}}</button>
+      </div>
+    </fieldset>
+  </form>
+  <form method="post" action="{{path .BasePath "/database"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="driver" value="{{.Driver}}">
+    <fieldset>
+      <legend>{{t .Lang "admin.database_settings.connection_settings"}}</legend>
+      <label for="database-url">{{t .Lang "admin.database_settings.url"}}</label>
+      <input id="database-url" name="url" type="text" value="{{.URL}}" autocomplete="url" class="input" aria-describedby="database-url-help">
+      <p id="database-url-help" class="form-group-help text-muted">{{t .Lang "admin.database_settings.url_help"}}</p>
+      {{if .URLSecretConfigured}}
+      <p id="database-url-secret-help" class="form-group-help text-muted">{{t .Lang "admin.database_settings.url_secret_preserved"}}</p>
+      <label class="form-group" for="database-clear-url"><input id="database-clear-url" name="clear_url" type="checkbox" value="true"> {{t .Lang "admin.database_settings.clear_url"}}</label>
+      {{end}}
+      {{if .ShowLibSQL}}
+      <label for="database-token">{{t .Lang "admin.database_settings.token"}}</label>
+      <input id="database-token" name="token" type="password" value="" autocomplete="new-password" class="input" aria-describedby="database-token-help">
+      <p id="database-token-help" class="form-group-help text-muted">{{t .Lang "admin.database_settings.token_help"}}{{if .TokenConfigured}} {{t .Lang "admin.database_settings.token_saved"}}{{end}}</p>
+      {{end}}
+      {{if .ShowRemote}}
+      <label for="database-host">{{t .Lang "admin.database_settings.host"}}</label>
+      <input id="database-host" name="host" type="text" value="{{.Host}}" autocomplete="off" class="input">
+      <label for="database-port">{{t .Lang "admin_config.ui.port"}}</label>
+      <input id="database-port" name="port" type="number" min="1" max="65535" value="{{.Port}}" inputmode="numeric" class="input">
+      <label for="database-name">{{t .Lang "common.name"}}</label>
+      <input id="database-name" name="name" type="text" value="{{.Name}}" autocomplete="off" class="input">
+      <label for="database-username">{{t .Lang "common.username"}}</label>
+      <input id="database-username" name="username" type="text" value="{{.DBUsername}}" autocomplete="username" class="input">
+      <label for="database-password">{{t .Lang "common.password"}}</label>
+      <input id="database-password" name="password" type="password" value="" autocomplete="new-password" class="input" aria-describedby="database-password-help">
+      <p id="database-password-help" class="form-group-help text-muted">{{t .Lang "admin.database_settings.password_help"}}{{if .PasswordConfigured}} {{t .Lang "admin.database_settings.password_saved"}}{{end}}</p>
+      {{end}}
+      {{if .ShowSSL}}
+      <label for="database-ssl-mode">{{t .Lang "admin.database_settings.ssl_mode"}}</label>
+      <select id="database-ssl-mode" name="ssl_mode" class="input">
+        <option value="disable"{{if eq .SSLMode "disable"}} selected{{end}}>disable</option>
+        <option value="require"{{if eq .SSLMode "require"}} selected{{end}}>require</option>
+        <option value="verify-full"{{if eq .SSLMode "verify-full"}} selected{{end}}>verify-full</option>
+        {{if eq .SSLMode "prefer"}}<option value="prefer" selected>prefer</option>{{end}}
+        {{if eq .SSLMode "verify-ca"}}<option value="verify-ca" selected>verify-ca</option>{{end}}
+      </select>
+      {{end}}
+    </fieldset>
+    {{range $field, $message := .FieldErrors}}<p class="form-group-error" role="alert"><strong>{{$field}}:</strong> {{$message}}</p>{{end}}
+    <div class="form-actions">
+      <button class="btn" type="submit" formaction="{{path .BasePath "/database/test"}}">{{t .Lang "admin.database_settings.test_connection"}}</button>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.save"}}</button>
+    </div>
+  </form>
+</section>
+{{end}}

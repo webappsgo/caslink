@@ -31,6 +31,62 @@ type UserSecurityHandler struct {
 	notificationService *service.NotificationService
 	renderer            *tmpl.Renderer
 	config              *config.ServerConfig
+	requireMFA          func() bool
+	allowMFA            func() bool
+}
+
+func (h *UserSecurityHandler) SetMFARequirement(requireMFA func() bool) {
+	h.requireMFA = requireMFA
+}
+
+func (h *UserSecurityHandler) SetMFAAllowed(allowMFA func() bool) {
+	h.allowMFA = allowMFA
+}
+
+func (h *UserSecurityHandler) userMFAEnrollmentAllowed() bool {
+	return h.allowMFA == nil || h.allowMFA() || h.requireMFAForUsers()
+}
+
+func (h *UserSecurityHandler) userMFAMethodAllowed(method string) bool {
+	for _, allowed := range h.userMFAMethods() {
+		if allowed == method {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *UserSecurityHandler) userMFAMethods() []string {
+	if h.config == nil {
+		return nil
+	}
+	return h.config.Security.MFA.Methods
+}
+
+func (h *UserSecurityHandler) userMFAEnrollmentMethodAllowed(method string) bool {
+	return h.userMFAEnrollmentAllowed() && h.userMFAMethodAllowed(method)
+}
+
+func (h *UserSecurityHandler) refuseUserMFAEnrollment(w http.ResponseWriter, r *http.Request) {
+	message := i18n.Tr(r, "admin.security.mfa_method_not_allowed")
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		respondJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "MFA_METHOD_NOT_ALLOWED", "message": message})
+		return
+	}
+	http.Error(w, message, http.StatusUnprocessableEntity)
+}
+
+func (h *UserSecurityHandler) requireMFAForUsers() bool {
+	return h.requireMFA != nil && h.requireMFA()
+}
+
+func (h *UserSecurityHandler) refuseLastUserFactorRemoval(w http.ResponseWriter, r *http.Request) {
+	message := i18n.Tr(r, "admin.security.mfa_last_factor_required")
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "MFA_REQUIRED", "message": message})
+		return
+	}
+	http.Error(w, message, http.StatusConflict)
 }
 
 func (h *UserSecurityHandler) SetAuditService(auditService *service.AuditService) {
@@ -299,6 +355,10 @@ func (h *UserSecurityHandler) APITOTPStart(w http.ResponseWriter, r *http.Reques
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
 		return
 	}
+	if !h.userMFAEnrollmentMethodAllowed("totp") {
+		h.refuseUserMFAEnrollment(w, r)
+		return
+	}
 	if r.Method != http.MethodPost {
 		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "notifications.method_not_allowed"))
 		return
@@ -358,6 +418,10 @@ func (h *UserSecurityHandler) APITOTPVerify(w http.ResponseWriter, r *http.Reque
 	user, ok := h.apiUser(r)
 	if !ok {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if !h.userMFAEnrollmentMethodAllowed("totp") {
+		h.refuseUserMFAEnrollment(w, r)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -563,7 +627,10 @@ func (h *UserSecurityHandler) APITOTPDisable(w http.ResponseWriter, r *http.Requ
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "auth.invalid_credentials"))
 		return
 	}
-	if err := h.totpService.DisableTOTP(user.ID); err != nil {
+	if err := h.totpService.DisableTOTPForWithMFA("user", user.ID, h.requireMFAForUsers(), h.userMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+		h.refuseLastUserFactorRemoval(w, r)
+		return
+	} else if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.totp_disable_failed"))
 		return
 	}
@@ -692,11 +759,25 @@ func (h *UserSecurityHandler) APIRevokePasskey(w http.ResponseWriter, r *http.Re
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
-	if err := h.webauthnService.DeleteCredential(strconv.FormatInt(user.ID, 10), passkeyID); err != nil {
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || body.CurrentPassword == "" {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.password_required_disable_totp"))
+		return
+	}
+	if err := h.authService.VerifyPassword(user.ID, body.CurrentPassword); err != nil {
+		respondError(w, http.StatusForbidden, i18n.Tr(r, "auth.invalid_credentials"))
+		return
+	}
+	if err := h.webauthnService.DeleteCredentialWithMFA(strconv.FormatInt(user.ID, 10), passkeyID, h.requireMFAForUsers(), h.userMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+		h.refuseLastUserFactorRemoval(w, r)
+		return
+	} else if err != nil {
 		respondError(w, http.StatusNotFound, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // renderTwoFactorPage renders the 2FA setup/management page.
@@ -713,10 +794,12 @@ func (h *UserSecurityHandler) renderTwoFactorPage(w http.ResponseWriter, r *http
 		QRDataURL             template.URL
 		TOTPSecret            string
 		RecoveryKeysRemaining int
+		MFAEnrollmentAllowed  bool
 	}{
 		Data:                  h.pageData(r, i18n.Tr(r, "pages.two_factor_authentication"), user),
 		TOTPEnabled:           has2FA,
 		RecoveryKeysRemaining: recoveryKeysRemaining,
+		MFAEnrollmentAllowed:  h.userMFAEnrollmentAllowed(),
 	}
 	h.renderer.Render(w, "template/user/security/2fa.tmpl", data)
 }
@@ -744,6 +827,10 @@ func (h *UserSecurityHandler) handleTwoFactorAction(w http.ResponseWriter, r *ht
 
 // handleTOTPEnable generates TOTP secret and shows QR code per PART 23 line 20082-20106
 func (h *UserSecurityHandler) handleTOTPEnable(w http.ResponseWriter, r *http.Request, user *service.User) {
+	if !h.userMFAEnrollmentMethodAllowed("totp") {
+		h.refuseUserMFAEnrollment(w, r)
+		return
+	}
 	// Step 1: Verify password (per PART 23 line 20141-20142)
 	password := strings.TrimSpace(r.FormValue("password"))
 	if password == "" {
@@ -796,8 +883,10 @@ func (h *UserSecurityHandler) renderTOTPPasswordConfirm(w http.ResponseWriter, r
 		QRDataURL             template.URL
 		TOTPSecret            string
 		RecoveryKeysRemaining int
+		MFAEnrollmentAllowed  bool
 	}{
-		Data: h.pageData(r, i18n.Tr(r, "pages.enable_two_factor"), user),
+		Data:                 h.pageData(r, i18n.Tr(r, "pages.enable_two_factor"), user),
+		MFAEnrollmentAllowed: h.userMFAEnrollmentAllowed(),
 	}
 	h.renderer.Render(w, "template/user/security/2fa.tmpl", data)
 }
@@ -821,10 +910,12 @@ func (h *UserSecurityHandler) renderTOTPSetup(w http.ResponseWriter, r *http.Req
 		QRDataURL             template.URL
 		TOTPSecret            string
 		RecoveryKeysRemaining int
+		MFAEnrollmentAllowed  bool
 	}{
-		Data:       h.pageData(r, i18n.Tr(r, "pages.enable_two_factor"), user),
-		QRDataURL:  qrDataURL,
-		TOTPSecret: secret,
+		Data:                 h.pageData(r, i18n.Tr(r, "pages.enable_two_factor"), user),
+		QRDataURL:            qrDataURL,
+		TOTPSecret:           secret,
+		MFAEnrollmentAllowed: h.userMFAEnrollmentAllowed(),
 	}
 	h.renderer.Render(w, "template/user/security/2fa.tmpl", data)
 }
@@ -896,7 +987,10 @@ func (h *UserSecurityHandler) handleTOTPDisable(w http.ResponseWriter, r *http.R
 	}
 
 	// Disable TOTP
-	if err := h.totpService.DisableTOTP(user.ID); err != nil {
+	if err := h.totpService.DisableTOTPForWithMFA("user", user.ID, h.requireMFAForUsers(), h.userMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+		h.refuseLastUserFactorRemoval(w, r)
+		return
+	} else if err != nil {
 		http.Error(w, i18n.Tr(r, "user_security.totp_disable_failed"), http.StatusInternalServerError)
 		return
 	}
@@ -933,7 +1027,8 @@ func (h *UserSecurityHandler) Passkeys(w http.ResponseWriter, r *http.Request) {
 // passkeysPageData extends the base page data with credential list.
 type passkeysPageData struct {
 	tmpl.Data
-	Credentials []service.PasskeyCredential
+	Credentials          []service.PasskeyCredential
+	MFAEnrollmentAllowed bool
 }
 
 // renderPasskeysPage renders the passkey management page.
@@ -949,8 +1044,9 @@ func (h *UserSecurityHandler) renderPasskeysPage(w http.ResponseWriter, r *http.
 	}
 
 	data := passkeysPageData{
-		Data:        h.pageData(r, i18n.Tr(r, "pages.passkeys"), user),
-		Credentials: creds,
+		Data:                 h.pageData(r, i18n.Tr(r, "pages.passkeys"), user),
+		Credentials:          creds,
+		MFAEnrollmentAllowed: h.userMFAEnrollmentAllowed(),
 	}
 	h.renderer.Render(w, "template/user/security/passkeys.tmpl", data)
 }
@@ -968,23 +1064,35 @@ func (h *UserSecurityHandler) handlePasskeyAction(w http.ResponseWriter, r *http
 		return
 	}
 
-	action := strings.TrimSpace(r.FormValue("action"))
-
-	switch action {
-	case "delete":
-		credID := strings.TrimSpace(r.FormValue("credential_id"))
+	credID := strings.TrimSpace(chi.URLParam(r, "passkey_id"))
+	if credID == "" {
+		credID = strings.TrimSpace(r.FormValue("credential_id"))
+	}
+	if credID != "" {
+		password := r.FormValue("current_password")
+		if password == "" {
+			http.Error(w, i18n.Tr(r, "user_security.password_required_disable_totp"), http.StatusBadRequest)
+			return
+		}
+		if err := h.authService.VerifyPassword(user.ID, password); err != nil {
+			http.Error(w, i18n.Tr(r, "auth.invalid_credentials"), http.StatusForbidden)
+			return
+		}
 		if credID == "" {
 			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
-		if err := h.webauthnService.DeleteCredential(strconv.FormatInt(user.ID, 10), credID); err != nil {
+		if err := h.webauthnService.DeleteCredentialWithMFA(strconv.FormatInt(user.ID, 10), credID, h.requireMFAForUsers(), h.userMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+			h.refuseLastUserFactorRemoval(w, r)
+			return
+		} else if err != nil {
 			respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.passkey_operation_failed"))
 			return
 		}
 		http.Redirect(w, r, "/users/security/passkeys", http.StatusSeeOther)
-	default:
-		http.Error(w, i18n.Tr(r, "notifications.invalid_action"), http.StatusBadRequest)
+		return
 	}
+	http.Error(w, i18n.Tr(r, "notifications.invalid_action"), http.StatusBadRequest)
 }
 
 // PasskeyBeginRegister handles POST /api/v1/users/passkeys/begin-register.
@@ -999,6 +1107,10 @@ func (h *UserSecurityHandler) PasskeyBeginRegister(w http.ResponseWriter, r *htt
 	user, ok := h.apiUser(r)
 	if !ok {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	if !h.userMFAEnrollmentMethodAllowed("passkey") {
+		h.refuseUserMFAEnrollment(w, r)
 		return
 	}
 	var body struct {
@@ -1031,7 +1143,12 @@ func (h *UserSecurityHandler) PasskeyBeginRegister(w http.ResponseWriter, r *htt
 		return
 	}
 
-	sessID, err := h.webauthnService.StoreSession(userIDStr, sessionData)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessID, err := h.webauthnService.StoreSessionWithBindingHash(userIDStr, sessionData, fingerprint)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
@@ -1063,6 +1180,10 @@ func (h *UserSecurityHandler) PasskeyFinishRegister(w http.ResponseWriter, r *ht
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
+	if !h.userMFAEnrollmentMethodAllowed("passkey") {
+		h.refuseUserMFAEnrollment(w, r)
+		return
+	}
 
 	cookie, err := r.Cookie("wa_reg_session")
 	if err != nil {
@@ -1070,7 +1191,12 @@ func (h *UserSecurityHandler) PasskeyFinishRegister(w http.ResponseWriter, r *ht
 		return
 	}
 
-	sessionData, storedUserID, err := h.webauthnService.LoadSession(cookie.Value)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessionData, storedUserID, err := h.webauthnService.LoadSessionWithBindingHash(cookie.Value, fingerprint)
 	if err != nil || sessionData == nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.registration_session_invalid"))
 		return
@@ -1134,7 +1260,12 @@ func (h *UserSecurityHandler) PasskeyBeginLogin(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	sessID, err := h.webauthnService.StoreSession(userIDStr, sessionData)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessID, err := h.webauthnService.StoreSessionWithBindingHash(userIDStr, sessionData, fingerprint)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
@@ -1173,7 +1304,12 @@ func (h *UserSecurityHandler) PasskeyFinishLogin(w http.ResponseWriter, r *http.
 		return
 	}
 
-	sessionData, storedUserID, err := h.webauthnService.LoadSession(cookie.Value)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	sessionData, storedUserID, err := h.webauthnService.LoadSessionWithBindingHash(cookie.Value, fingerprint)
 	if err != nil || sessionData == nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.login_session_invalid"))
 		return

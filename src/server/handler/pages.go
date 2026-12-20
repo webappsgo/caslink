@@ -1034,6 +1034,8 @@ func AdminPageMetadata(cfg *config.ServerConfig, adminPath string) []routecontra
 		{"/scheduler", "admin.nav.scheduler", "scheduler"},
 		{"/email", "admin.nav.email", "email"},
 		{"/logs", "admin.nav.logs", "logs"},
+		{"/logs/security/fail2ban", "admin.logs.fail2ban.title", "logs"},
+		{"/database", "admin.database_settings.title", "settings"},
 		{"/logs/audit", "admin.logs.audit", "logs"},
 		{"/logs/{type}", "admin.nav.logs", "logs"},
 		{"/backup", "admin.nav.backup", "backup"},
@@ -2790,7 +2792,7 @@ func (h *PagesHandler) securityAPIValidationError(w http.ResponseWriter, r *http
 func securityReviewHiddenFields(fields map[string]string) map[string]string {
 	hidden := make(map[string]string, len(fields))
 	for key, value := range fields {
-		if key != "security_id" {
+		if key != "security_id" && (key != "type" || fields["security_id"] == "") {
 			hidden[key] = value
 		}
 	}

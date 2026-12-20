@@ -36,8 +36,6 @@ jobs:
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
-      volumes:
-        - /home/runner/.local/tmp/webappsgo/caslink:/root/.local/tmp/webappsgo/caslink
     env:
       TMPDIR: /root/.local/tmp
       GOMODCACHE: /root/.local/tmp/webappsgo/caslink/go/mod
@@ -58,8 +56,6 @@ jobs:
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
-      volumes:
-        - /home/runner/.local/tmp/webappsgo/caslink:/root/.local/tmp/webappsgo/caslink
     env:
       CGO_ENABLED: "0"
       TMPDIR: /root/.local/tmp
@@ -87,7 +83,7 @@ jobs:
           fi
       - name: Remove temporary coverage files
         if: always()
-        run: rm -rf -- "$COVDIR"
+        run: if [ -d "$COVDIR" ]; then rm -r -- "$COVDIR"; fi
 
   build:
     needs: [lint, test]
@@ -96,8 +92,6 @@ jobs:
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
-      volumes:
-        - /home/runner/.local/tmp/webappsgo/caslink:/root/.local/tmp/webappsgo/caslink
     env:
       CGO_ENABLED: "0"
       TMPDIR: /root/.local/tmp
@@ -112,8 +106,6 @@ jobs:
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
-      volumes:
-        - /home/runner/.local/tmp/webappsgo/caslink:/root/.local/tmp/webappsgo/caslink
     env:
       TMPDIR: /root/.local/tmp
       GOMODCACHE: /root/.local/tmp/webappsgo/caslink/go/mod
@@ -159,8 +151,6 @@ jobs:
     container:
       image: casjaysdev/go:latest
       options: "--user 0:0"
-      volumes:
-        - /home/runner/.local/tmp/webappsgo/caslink:/root/.local/tmp/webappsgo/caslink
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify third-party Actions are SHA-pinned

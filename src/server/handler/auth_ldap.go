@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -315,13 +316,21 @@ func (h *OIDCHandler) completeLDAPAPILogin(w http.ResponseWriter, r *http.Reques
 	if h.tokenService == nil {
 		return errors.New("API token service is unavailable")
 	}
+	required, err := h.authService.PasswordChangeRequired(r.Context(), userType, userID)
+	if err != nil {
+		return fmt.Errorf("check LDAP password lifecycle: %w", err)
+	}
 	expires := time.Now().UTC().Add(24 * time.Hour)
 	token, err := h.tokenService.CreateToken(r.Context(), userID, userType, "login", []string{"global"}, &expires)
 	if err != nil {
 		return err
 	}
 	recordLoginAudit(r, h.authService, h.auditService, userType, userID, "ldap", "")
-	respondJSON(w, http.StatusOK, map[string]any{"token": token})
+	response := map[string]any{"token": token}
+	if required {
+		response["must_change_password"] = true
+	}
+	respondJSON(w, http.StatusOK, response)
 	return nil
 }
 

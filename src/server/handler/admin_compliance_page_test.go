@@ -138,6 +138,26 @@ func TestConfigComplianceRendersAdminPageWithAssessmentAndReportForm(t *testing.
 	}
 }
 
+func TestConfigComplianceShowsCanonicalPrivacyCleanupFailure(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO privacy_requests(id,kind,user_id,subject_ref,status,active_key,error_code,created_at,updated_at,run_after) VALUES(?,?,?,?,?,?,?,?,?,?)`, "privacy-request-1", "delete", nil, "opaque-subject", "processing", "opaque-subject:delete:privacy-request-1", "cleanup_failed", int64(1770450000), int64(1770450000), int64(1770450000)); err != nil {
+		t.Fatal(err)
+	}
+	cookie := seedAdminSession(t, h, auth)
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/compliance", nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.ConfigCompliance(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", response.Code, response.Body.String())
+	}
+	for _, expected := range []string{"privacy-request-1", "deletion", "processing (cleanup_failed)"} {
+		if !strings.Contains(response.Body.String(), expected) {
+			t.Errorf("compliance dashboard missing privacy request detail %q", expected)
+		}
+	}
+}
+
 func TestConfigComplianceStandardSavePersistsAndRedirects(t *testing.T) {
 	configDir := t.TempDir()
 	h, _, _ := newAdminTestHandler(t)

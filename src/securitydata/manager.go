@@ -39,6 +39,7 @@ type Config struct {
 	NVD     NVDConfig
 	Trivy   TrivyConfig
 	DataDir string
+	Warnf   func(string, ...any)
 }
 type Manager struct {
 	cfg         Config
@@ -69,7 +70,15 @@ type nvdEnvelope struct {
 	} `json:"vulnerabilities"`
 }
 type cveRecord struct {
-	ID string `json:"id"`
+	ID           string `json:"id"`
+	Published    string `json:"published"`
+	LastModified string `json:"lastModified"`
+}
+
+type nvdWindowResult struct {
+	records      map[string]json.RawMessage
+	skipped      int
+	firstSkipped string
 }
 type trivyManifest struct {
 	SchemaVersion int    `json:"schemaVersion"`
@@ -125,10 +134,12 @@ func (m *Manager) updateNVD(ctx context.Context) error {
 		return fmt.Errorf("read last-good NVD file: %w", oldFileErr)
 	}
 	oldIDs := make(map[string]json.RawMessage)
+	oldDatasetValid := false
 	if oldFileErr == nil {
 		_, records, parseErr := readCVEFile(path)
 		if parseErr == nil {
 			oldIDs = records
+			oldDatasetValid = true
 		}
 	}
 	marker, markerErr := os.ReadFile(filepath.Join(dir, ".last_updated"))
@@ -137,7 +148,7 @@ func (m *Manager) updateNVD(ctx context.Context) error {
 	}
 	start := m.now().UTC()
 	windows := make([][2]time.Time, 0)
-	if len(oldIDs) == 0 || len(marker) == 0 {
+	if !oldDatasetValid || len(marker) == 0 {
 		windows = append(windows, [2]time.Time{{}, start})
 	} else if parsed, e := time.Parse(time.RFC3339, string(marker)); e == nil {
 		from := parsed.UTC()
@@ -153,21 +164,26 @@ func (m *Manager) updateNVD(ctx context.Context) error {
 		windows = append(windows, [2]time.Time{{}, start})
 	}
 	merged := make(map[string]json.RawMessage, len(oldIDs))
+	skippedRecords := 0
+	firstSkippedID := ""
 	for id, rec := range oldIDs {
 		merged[id] = rec
 	}
 	for _, window := range windows {
-		pageRecords, e := m.fetchWindow(ctx, window[0], window[1])
+		result, e := m.fetchWindow(ctx, window[0], window[1])
+		skippedRecords += result.skipped
+		if firstSkippedID == "" {
+			firstSkippedID = result.firstSkipped
+		}
 		if e != nil {
+			m.warnNVDSkipped(skippedRecords, firstSkippedID)
 			return e
 		}
-		for id, record := range pageRecords {
+		for id, record := range result.records {
 			merged[id] = record
 		}
 	}
-	if len(merged) == 0 {
-		return errors.New("NVD response contained no valid CVE records")
-	}
+	m.warnNVDSkipped(skippedRecords, firstSkippedID)
 	ids := make([]string, 0, len(merged))
 	for id := range merged {
 		ids = append(ids, id)
@@ -181,27 +197,38 @@ func (m *Manager) updateNVD(ctx context.Context) error {
 		return err
 	}
 	if err := atomicWrite(filepath.Join(dir, ".last_updated"), []byte(m.now().UTC().Format(time.RFC3339)), 0600); err != nil {
+		markerErr := fmt.Errorf("write NVD freshness marker: %w", err)
 		if len(oldFile) > 0 {
-			_ = atomicWrite(path, oldFile, 0600)
+			if restoreErr := atomicWrite(path, oldFile, 0600); restoreErr != nil {
+				return errors.Join(markerErr, fmt.Errorf("restore last-good NVD data: %w", restoreErr))
+			}
 		} else {
-			_ = os.Remove(path)
+			if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return errors.Join(markerErr, fmt.Errorf("remove incomplete first NVD dataset: %w", removeErr))
+			}
 		}
-		return err
+		return markerErr
 	}
 	return nil
 }
 
-func (m *Manager) fetchWindow(ctx context.Context, from, to time.Time) (map[string]json.RawMessage, error) {
-	out := map[string]json.RawMessage{}
+func (m *Manager) warnNVDSkipped(count int, firstID string) {
+	if count > 0 && m.cfg.Warnf != nil {
+		m.cfg.Warnf("WARN cve_update: skipped %d NVD records with invalid timestamps; first CVE id %s", count, firstID)
+	}
+}
+
+func (m *Manager) fetchWindow(ctx context.Context, from, to time.Time) (nvdWindowResult, error) {
+	out := nvdWindowResult{records: map[string]json.RawMessage{}}
 	start := 0
 	total := -1
 	for total < 0 || start < total {
 		if err := m.waitRate(ctx); err != nil {
-			return nil, err
+			return nvdWindowResult{}, err
 		}
 		u, err := url.Parse(m.cfg.NVD.Source)
 		if err != nil {
-			return nil, errors.New("invalid NVD source URL")
+			return nvdWindowResult{}, errors.New("invalid NVD source URL")
 		}
 		q := u.Query()
 		q.Set("resultsPerPage", strconv.Itoa(pageSize))
@@ -213,7 +240,7 @@ func (m *Manager) fetchWindow(ctx context.Context, from, to time.Time) (map[stri
 		u.RawQuery = q.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {
-			return nil, err
+			return nvdWindowResult{}, err
 		}
 		if m.cfg.NVD.APIKey != "" {
 			req.Header.Set("apiKey", m.cfg.NVD.APIKey)
@@ -222,50 +249,70 @@ func (m *Manager) fetchWindow(ctx context.Context, from, to time.Time) (map[stri
 		if err != nil {
 			var networkErr net.Error
 			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
-				return nil, retryable(fmt.Errorf("NVD request timed out: %w", err))
+				return nvdWindowResult{}, retryable(fmt.Errorf("NVD request timed out: %w", err))
 			}
-			return nil, fmt.Errorf("NVD request failed: %w", err)
+			return nvdWindowResult{}, fmt.Errorf("NVD request failed: %w", err)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
 		closeErr := resp.Body.Close()
 		if readErr != nil {
-			return nil, retryable(fmt.Errorf("NVD response body read failed: %w", readErr))
+			return nvdWindowResult{}, retryable(fmt.Errorf("NVD response body read failed: %w", readErr))
 		}
 		if closeErr != nil {
-			return nil, retryable(fmt.Errorf("NVD response body close failed: %w", closeErr))
+			return nvdWindowResult{}, retryable(fmt.Errorf("NVD response body close failed: %w", closeErr))
 		}
 		if len(body) > 64<<20 {
-			return nil, retryable(errors.New("oversized NVD response body"))
+			return nvdWindowResult{}, retryable(errors.New("oversized NVD response body"))
 		}
 		if resp.ContentLength > int64(len(body)) {
-			return nil, retryable(errors.New("short NVD response body"))
+			return nvdWindowResult{}, retryable(errors.New("short NVD response body"))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			statusErr := fmt.Errorf("NVD returned HTTP %d", resp.StatusCode)
 			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-				return nil, retryable(statusErr)
+				return nvdWindowResult{}, retryable(statusErr)
 			}
-			return nil, statusErr
+			return nvdWindowResult{}, statusErr
 		}
 		var page nvdEnvelope
 		if err := json.Unmarshal(body, &page); err != nil {
-			return nil, fmt.Errorf("invalid NVD response: %w", err)
+			return nvdWindowResult{}, fmt.Errorf("invalid NVD response: %w", err)
 		}
 		if page.StartIndex != start || page.TotalResults < 0 || start+len(page.Vulnerabilities) > page.TotalResults || (len(page.Vulnerabilities) == 0 && start < page.TotalResults) {
-			return nil, errors.New("incomplete NVD pagination response")
+			return nvdWindowResult{}, errors.New("incomplete NVD pagination response")
 		}
 		if total < 0 {
 			total = page.TotalResults
 		}
 		if total != page.TotalResults {
-			return nil, errors.New("NVD total changed during pagination")
+			return nvdWindowResult{}, errors.New("NVD total changed during pagination")
 		}
+		validOnPage := 0
 		for _, entry := range page.Vulnerabilities {
 			var record cveRecord
-			if err := json.Unmarshal(entry.CVE, &record); err != nil || strings.TrimSpace(record.ID) == "" {
-				return nil, errors.New("NVD record is missing cve.id")
+			if err := json.Unmarshal(entry.CVE, &record); err != nil {
+				out.skipped++
+				if out.firstSkipped == "" {
+					out.firstSkipped = "unknown"
+				}
+				continue
 			}
-			out[record.ID] = append(json.RawMessage(nil), entry.CVE...)
+			id := strings.TrimSpace(record.ID)
+			if id == "" || !validNVDTimestamp(record.Published) || !validNVDTimestamp(record.LastModified) {
+				out.skipped++
+				if out.firstSkipped == "" {
+					out.firstSkipped = id
+					if out.firstSkipped == "" {
+						out.firstSkipped = "unknown"
+					}
+				}
+				continue
+			}
+			out.records[id] = append(json.RawMessage(nil), entry.CVE...)
+			validOnPage++
+		}
+		if len(page.Vulnerabilities) > 0 && validOnPage == 0 {
+			return out, errors.New("NVD page contained no records with valid timestamps")
 		}
 		start += len(page.Vulnerabilities)
 		if len(page.Vulnerabilities) == 0 && total == 0 {
@@ -273,6 +320,16 @@ func (m *Manager) fetchWindow(ctx context.Context, from, to time.Time) (map[stri
 		}
 	}
 	return out, nil
+}
+
+func validNVDTimestamp(value string) bool {
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05"} {
+		if _, err := time.Parse(layout, value); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) waitRate(ctx context.Context) error {
@@ -407,17 +464,32 @@ func (m *Manager) updateTrivy(ctx context.Context) error {
 	if err := os.Remove(oldDir); err != nil {
 		return err
 	}
-	if err := os.Rename(dir, oldDir); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	hadOldDir := true
+	if err := os.Rename(dir, oldDir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		hadOldDir = false
 	}
 	if err := os.Rename(stage, dir); err != nil {
-		_ = os.Rename(oldDir, dir)
+		if hadOldDir {
+			if restoreErr := os.Rename(oldDir, dir); restoreErr != nil {
+				return errors.Join(err, fmt.Errorf("restore last-good Trivy database: %w", restoreErr))
+			}
+		}
 		return err
 	}
 	if err := atomicWrite(filepath.Join(dir, ".last_updated"), []byte(m.now().UTC().Format(time.RFC3339)), 0600); err != nil {
-		_ = os.RemoveAll(dir)
-		_ = os.Rename(oldDir, dir)
-		return err
+		markerErr := fmt.Errorf("write Trivy freshness marker: %w", err)
+		if removeErr := os.RemoveAll(dir); removeErr != nil {
+			return errors.Join(markerErr, fmt.Errorf("remove incomplete Trivy database: %w", removeErr))
+		}
+		if hadOldDir {
+			if restoreErr := os.Rename(oldDir, dir); restoreErr != nil {
+				return errors.Join(markerErr, fmt.Errorf("restore last-good Trivy database: %w", restoreErr))
+			}
+		}
+		return markerErr
 	}
 	if _, err := os.Stat(oldDir); err == nil {
 		if err := os.RemoveAll(oldDir); err != nil {
@@ -566,9 +638,6 @@ func readCVEFile(path string) ([]json.RawMessage, map[string]json.RawMessage, er
 	var records []json.RawMessage
 	if err := json.Unmarshal(data, &records); err != nil {
 		return nil, nil, err
-	}
-	if len(records) == 0 {
-		return nil, nil, errors.New("stored NVD data has no records")
 	}
 	byID := make(map[string]json.RawMessage, len(records))
 	for _, raw := range records {

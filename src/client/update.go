@@ -13,7 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	clientcfg "github.com/webappsgo/caslink/src/client/config"
@@ -41,6 +43,8 @@ type clientUpdateError struct {
 	message string
 	cause   error
 }
+
+var clientVersionChannelWarning sync.Once
 
 func (e clientUpdateError) Error() string { return e.message }
 
@@ -140,8 +144,13 @@ func checkClientUpdateWithInstaller(cfg *clientcfg.CLIConfig, args []string, int
 	if err := validateClientUpdateVersions(Version, published, minimum); err != nil {
 		return false, err
 	}
-	belowMinimum := minimum != "" && compareVersions(Version, minimum) < 0
-	newer := available && release.Version != "" && compareVersions(Version, release.Version) < 0
+	serverVersion := published
+	if serverVersion == "" {
+		serverVersion = minimum
+	}
+	warnClientChannelMismatch(lang, Version, serverVersion)
+	belowMinimum := minimum != "" && clientMinimumApplies(Version, minimum) && compareVersions(Version, minimum) < 0
+	newer := available && release.Version != "" && clientUpdateAvailable(Version, release.Version)
 	if !newer {
 		if belowMinimum {
 			message := updateText(lang, "too_old", "version", minimum)
@@ -207,7 +216,9 @@ func runUpdateCommand(cfg *clientcfg.CLIConfig, args []string) error {
 			return err
 		}
 		fmt.Println(updateText(lang, "unavailable", "platform", platformKey()))
-		if disc.Data.CLIMinVersion != "" && compareVersions(Version, disc.Data.CLIMinVersion) < 0 {
+		warnClientChannelMismatch(lang, Version, disc.Data.CLIMinVersion)
+		if disc.Data.CLIMinVersion != "" && clientMinimumApplies(Version, disc.Data.CLIMinVersion) && compareVersions(Version, disc.Data.CLIMinVersion) < 0 {
+			logUpdateEvent(cfg, "cli.update_forced", map[string]string{"current_version": Version, "minimum": disc.Data.CLIMinVersion})
 			return errors.New(updateText(lang, "too_old", "version", disc.Data.CLIMinVersion))
 		}
 		return nil
@@ -215,7 +226,8 @@ func runUpdateCommand(cfg *clientcfg.CLIConfig, args []string) error {
 	if err := validateClientUpdateVersions(Version, release.Version, disc.Data.CLIMinVersion); err != nil {
 		return err
 	}
-	if compareVersions(Version, release.Version) >= 0 {
+	warnClientChannelMismatch(lang, Version, release.Version)
+	if !clientUpdateAvailable(Version, release.Version) {
 		fmt.Println(updateText(lang, "current"))
 		if sub == "yes" && disc.Data.CLIMinVersion != "" && compareVersions(Version, disc.Data.CLIMinVersion) < 0 {
 			return errors.New(updateText(lang, "minimum_exceeds_published", "minimum", disc.Data.CLIMinVersion, "published", release.Version))
@@ -244,27 +256,55 @@ func runUpdateCommand(cfg *clientcfg.CLIConfig, args []string) error {
 }
 
 func installClientUpdate(cfg *clientcfg.CLIConfig, disc clientDiscovery, release clientRelease) error {
+	binaryPath, err := os.Executable()
+	if err != nil {
+		return clientUpdateFailure(clientUpdateLanguage(cfg, nil), "binary_path_failed", err)
+	}
+	return installClientUpdateWith(cfg, disc, release, &http.Client{Timeout: 2 * time.Minute}, binaryPath, restartClient)
+}
+
+func installClientUpdateWith(cfg *clientcfg.CLIConfig, disc clientDiscovery, release clientRelease, client *http.Client, binaryPath string, restart func([]string) error) error {
 	lang := clientUpdateLanguage(cfg, nil)
-	tmpPath, err := downloadClientUpdate(cfg, disc, release, &http.Client{Timeout: 2 * time.Minute})
+	tmpPath, err := downloadClientUpdate(cfg, disc, release, client)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(filepath.Dir(tmpPath)) }()
-	binaryPath, err := os.Executable()
-	if err != nil {
-		return clientUpdateFailure(lang, "binary_path_failed", err)
-	}
 	if err := replaceClientBinary(binaryPath, tmpPath); err != nil {
 		if os.IsPermission(err) {
 			return errors.New(updateText(lang, "permission", "path", binaryPath))
 		}
 		return clientUpdateFailure(lang, "binary_replace_failed", err)
 	}
-	logUpdateEvent(cfg, "cli.update_completed", map[string]string{"old_version": Version, "new_version": release.Version, "os_arch": platformKey()})
-	if err := restartClient(os.Args); err != nil {
+	if err := os.Setenv("CASLINK_CLI_UPDATE_OLD_VERSION", Version); err != nil {
 		return clientUpdateFailure(lang, "restart_failed", err)
 	}
+	if err := os.Setenv("CASLINK_CLI_UPDATE_NEW_VERSION", release.Version); err != nil {
+		_ = os.Unsetenv("CASLINK_CLI_UPDATE_OLD_VERSION")
+		return clientUpdateFailure(lang, "restart_failed", err)
+	}
+	if err := restart(os.Args); err != nil {
+		_ = os.Unsetenv("CASLINK_CLI_UPDATE_OLD_VERSION")
+		_ = os.Unsetenv("CASLINK_CLI_UPDATE_NEW_VERSION")
+		return clientUpdateFailure(lang, "restart_failed", err)
+	}
+	_ = os.Unsetenv("CASLINK_CLI_UPDATE_OLD_VERSION")
+	_ = os.Unsetenv("CASLINK_CLI_UPDATE_NEW_VERSION")
+	logUpdateEvent(cfg, "cli.update_completed", map[string]string{"old_version": Version, "new_version": release.Version, "os_arch": platformKey()})
 	return nil
+}
+
+func logPendingClientUpdate(cfg *clientcfg.CLIConfig) {
+	oldVersion, newVersion := os.Getenv("CASLINK_CLI_UPDATE_OLD_VERSION"), os.Getenv("CASLINK_CLI_UPDATE_NEW_VERSION")
+	if oldVersion == "" && newVersion == "" {
+		return
+	}
+	_ = os.Unsetenv("CASLINK_CLI_UPDATE_OLD_VERSION")
+	_ = os.Unsetenv("CASLINK_CLI_UPDATE_NEW_VERSION")
+	if oldVersion == "" || newVersion != Version {
+		return
+	}
+	logUpdateEvent(cfg, "cli.update_completed", map[string]string{"old_version": oldVersion, "new_version": newVersion, "os_arch": platformKey()})
 }
 
 func downloadClientUpdate(cfg *clientcfg.CLIConfig, disc clientDiscovery, release clientRelease, client *http.Client) (string, error) {
@@ -399,13 +439,13 @@ func validClientPathSegment(value string) bool {
 func compareVersions(a, b string) int {
 	type releaseVersion struct {
 		kind  int
-		core  [3]int
+		core  [3]uint64
 		pre   string
 		beta  string
 		devel string
 	}
 	parse := func(raw string) releaseVersion {
-		s := strings.TrimPrefix(strings.TrimSpace(raw), "v")
+		s := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(raw), "v"), "V")
 		if i := strings.IndexByte(s, '+'); i >= 0 {
 			s = s[:i]
 		}
@@ -446,20 +486,24 @@ func compareVersions(a, b string) int {
 		}
 		v := releaseVersion{kind: 1, pre: pre}
 		for i, field := range fields {
-			if field == "" {
+			if field == "" || len(field) > 1 && field[0] == '0' {
 				return releaseVersion{}
 			}
-			for _, r := range field {
-				if r < '0' || r > '9' {
-					return releaseVersion{}
-				}
-				v.core[i] = v.core[i]*10 + int(r-'0')
+			value, err := strconv.ParseUint(field, 10, 64)
+			if err != nil {
+				return releaseVersion{}
 			}
+			v.core[i] = value
 		}
 		return v
 	}
 	left, right := parse(a), parse(b)
 	if strings.TrimSpace(a) == strings.TrimSpace(b) {
+		return 0
+	}
+	leftText := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(a), "v"), "V")
+	rightText := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(b), "v"), "V")
+	if (left.kind == 2 && right.kind == 1 && strings.HasSuffix(rightText, "-beta")) || (left.kind == 1 && right.kind == 2 && strings.HasSuffix(leftText, "-beta")) {
 		return 0
 	}
 	if left.kind != right.kind {
@@ -510,14 +554,19 @@ func compareVersions(a, b string) int {
 }
 
 func clientVersionChannel(value string) (string, bool) {
-	value = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), "v"))
-	if len(value) == 19 && strings.HasSuffix(value, "-beta") {
-		for _, r := range strings.TrimSuffix(value, "-beta") {
-			if r < '0' || r > '9' {
-				return "", false
+	value = strings.TrimSpace(value)
+	version := strings.TrimPrefix(strings.TrimPrefix(value, "v"), "V")
+	if strings.HasSuffix(version, "-beta") {
+		base := strings.TrimSuffix(version, "-beta")
+		if version == value && len(base) == 14 && allVersionDigits(base) {
+			if _, err := time.Parse("20060102150405", base); err == nil {
+				return "beta", true
 			}
 		}
-		return "beta", true
+		if validClientSemver(base) {
+			return "beta", true
+		}
+		return "", false
 	}
 	if len(value) == 7 {
 		isCommitID := true
@@ -531,7 +580,7 @@ func clientVersionChannel(value string) (string, bool) {
 			return "devel", true
 		}
 	}
-	parts := strings.Split(value, ".")
+	parts := strings.Split(version, ".")
 	if len(parts) != 3 {
 		return "", false
 	}
@@ -539,13 +588,85 @@ func clientVersionChannel(value string) (string, bool) {
 		if part == "" || len(part) > 1 && part[0] == '0' {
 			return "", false
 		}
-		for _, r := range part {
-			if r < '0' || r > '9' {
-				return "", false
-			}
+		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
+			return "", false
 		}
 	}
 	return "stable", true
+}
+
+func betaVersionFormat(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(value, "v") || strings.HasPrefix(value, "V") {
+		value = value[1:]
+	}
+	if strings.HasSuffix(value, "-beta") {
+		base := strings.TrimSuffix(value, "-beta")
+		if len(base) == 14 && allVersionDigits(base) {
+			return "timestamp"
+		}
+		return "semver"
+	}
+	return ""
+}
+
+func clientUpdateAvailable(current, published string) bool {
+	currentChannel, currentOK := clientVersionChannel(current)
+	publishedChannel, publishedOK := clientVersionChannel(published)
+	if !currentOK || !publishedOK || currentChannel != publishedChannel {
+		return true
+	}
+	if currentChannel == "beta" && betaVersionFormat(current) != betaVersionFormat(published) {
+		return true
+	}
+	return compareVersions(current, published) < 0
+}
+
+func clientMinimumApplies(current, minimum string) bool {
+	currentChannel, currentOK := clientVersionChannel(current)
+	minimumChannel, minimumOK := clientVersionChannel(minimum)
+	if !currentOK || !minimumOK || currentChannel != minimumChannel {
+		return false
+	}
+	return currentChannel != "beta" || betaVersionFormat(current) == betaVersionFormat(minimum)
+}
+
+func warnClientChannelMismatch(lang, current, server string) {
+	currentChannel, currentOK := clientVersionChannel(current)
+	serverChannel, serverOK := clientVersionChannel(server)
+	if currentOK && serverOK && (currentChannel != serverChannel || currentChannel == "beta" && betaVersionFormat(current) != betaVersionFormat(server)) {
+		clientVersionChannelWarning.Do(func() {
+			fmt.Fprintln(os.Stderr, updateText(lang, "channel_warning"))
+		})
+	}
+}
+
+func allVersionDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validClientSemver(value string) bool {
+	parts := strings.Split(value, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || len(part) > 1 && part[0] == '0' || !allVersionDigits(part) {
+			return false
+		}
+		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func validateClientUpdateVersions(current, published, minimum string) error {
@@ -560,12 +681,9 @@ func validateClientUpdateVersions(current, published, minimum string) error {
 	if !ok {
 		return errors.New(updateText(i18n.DefaultLanguage(), "invalid_update_version", "version", anchor))
 	}
-	currentChannel, ok := clientVersionChannel(current)
+	_, ok = clientVersionChannel(current)
 	if !ok {
 		return errors.New(updateText(i18n.DefaultLanguage(), "invalid_installed_version", "version", current))
-	}
-	if currentChannel != channel {
-		return errors.New(updateText(i18n.DefaultLanguage(), "channel_mismatch", "current", currentChannel, "server", channel))
 	}
 	if minimum == "" {
 		return nil
@@ -576,6 +694,9 @@ func validateClientUpdateVersions(current, published, minimum string) error {
 	}
 	if minimumChannel != channel {
 		return errors.New(updateText(i18n.DefaultLanguage(), "minimum_channel_mismatch", "minimum", minimumChannel, "server", channel))
+	}
+	if channel == "beta" && betaVersionFormat(minimum) != betaVersionFormat(anchor) {
+		return errors.New(updateText(i18n.DefaultLanguage(), "minimum_format_mismatch", "minimum", minimum, "server", anchor))
 	}
 	return nil
 }
@@ -600,4 +721,50 @@ func logUpdateEvent(cfg *clientcfg.CLIConfig, event string, fields map[string]st
 		_ = os.Chmod(path, 0600)
 	}
 	fmt.Fprintf(os.Stderr, "%s\n", data)
+}
+
+func stageClientBinary(currentPath, downloadedPath string) (string, error) {
+	info, err := os.Stat(currentPath)
+	if err != nil {
+		return "", fmt.Errorf("stat current binary: %w", err)
+	}
+	stagedPath := filepath.Join(filepath.Dir(currentPath), "."+filepath.Base(currentPath)+".new")
+	staged, err := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return "", fmt.Errorf("create replacement beside current binary: %w", err)
+	}
+	removeStaged := true
+	defer func() {
+		if removeStaged {
+			_ = os.Remove(stagedPath)
+		}
+	}()
+	if err := os.Chmod(stagedPath, info.Mode().Perm()); err != nil {
+		_ = staged.Close()
+		return "", fmt.Errorf("set replacement permissions: %w", err)
+	}
+	source, err := os.Open(downloadedPath)
+	if err != nil {
+		_ = staged.Close()
+		return "", fmt.Errorf("open downloaded binary: %w", err)
+	}
+	_, copyErr := io.Copy(staged, source)
+	closeSourceErr := source.Close()
+	if copyErr != nil {
+		_ = staged.Close()
+		return "", fmt.Errorf("copy downloaded binary: %w", copyErr)
+	}
+	if closeSourceErr != nil {
+		_ = staged.Close()
+		return "", fmt.Errorf("close downloaded binary: %w", closeSourceErr)
+	}
+	if err := staged.Sync(); err != nil {
+		_ = staged.Close()
+		return "", fmt.Errorf("flush replacement binary: %w", err)
+	}
+	if err := staged.Close(); err != nil {
+		return "", fmt.Errorf("close replacement binary: %w", err)
+	}
+	removeStaged = false
+	return stagedPath, nil
 }

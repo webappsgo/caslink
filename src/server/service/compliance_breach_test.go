@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +29,10 @@ func TestBreachLifecyclePersistsAuditTimelineAndRejectsBackwardStatus(t *testing
 	}
 	if len(breach.ID) < 32 || breach.Status != BreachDetected {
 		t.Fatalf("created breach = %#v", breach)
+	}
+	tooLongContainment := strings.Repeat("x", 4001)
+	if _, err := svc.Update(ctx, breach.ID, nil, &tooLongContainment, nil, nil, ptrInt64(12), "12", "192.0.2.1", "test"); !errors.Is(err, ErrBreachInvalid) {
+		t.Fatalf("containment note over 4000 characters error = %v, want ErrBreachInvalid", err)
 	}
 	if breach.NotifyDeadline.Sub(now) != 72*time.Hour || len(breach.Compliance) != 2 {
 		t.Fatalf("breach deadline/compliance snapshot = %v %v", breach.NotifyDeadline, breach.Compliance)

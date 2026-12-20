@@ -111,14 +111,130 @@ func (*PaddleProvider) Capture(context.Context, string, int64, string, string, m
 func (*PaddleProvider) CreateProviderSubscription(context.Context, BillingCheckoutRequest, map[string]string, bool) (string, error) {
 	return "", ErrBillingUnsupported
 }
-func (*PaddleProvider) CancelProviderSubscription(context.Context, string, map[string]string, bool) error {
-	return ErrBillingUnsupported
+func (p *PaddleProvider) CancelProviderSubscription(ctx context.Context, reference string, credentials map[string]string, testMode bool) error {
+	status, err := p.subscriptionStatus(ctx, reference, credentials, testMode)
+	if err != nil {
+		return err
+	}
+	if status == "canceled" || status == "completed" {
+		return nil
+	}
+	return p.postLifecycle(ctx, "/subscriptions/"+url.PathEscape(reference)+"/cancel", map[string]string{"effective_from": "immediately"}, credentials, testMode)
 }
 func (*PaddleProvider) LookupTransaction(context.Context, string, map[string]string, bool) (BillingTransaction, error) {
 	return BillingTransaction{}, ErrBillingUnsupported
 }
 func (*PaddleProvider) ListTransactions(context.Context, string, map[string]string, bool) ([]BillingTransaction, error) {
 	return nil, ErrBillingUnsupported
+}
+
+func (p *PaddleProvider) DeleteBillingCustomer(ctx context.Context, reference string, credentials map[string]string, testMode bool) error {
+	if !strings.HasPrefix(reference, "ctm_") {
+		return ErrBillingInvalid
+	}
+	body, _ := json.Marshal(map[string]string{"status": "archived"})
+	request, err := http.NewRequestWithContext(ctx, http.MethodPatch, p.base(testMode)+"/customers/"+url.PathEscape(reference), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
+	request.Header.Set("Content-Type", "application/json")
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
+}
+
+func (p *PaddleProvider) DeleteBillingPaymentMethod(ctx context.Context, reference string, credentials map[string]string, testMode bool) error {
+	customer, method, ok := strings.Cut(reference, ":")
+	if !ok || !strings.HasPrefix(customer, "ctm_") || method == "" || strings.Contains(method, ":") || strings.TrimSpace(credentials["api_key"]) == "" {
+		return ErrBillingInvalid
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, p.base(testMode)+"/customers/"+url.PathEscape(customer)+"/payment-methods/"+url.PathEscape(method), nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
+}
+
+func (p *PaddleProvider) postLifecycle(ctx context.Context, path string, payload map[string]string, credentials map[string]string, testMode bool) error {
+	if strings.TrimSpace(credentials["api_key"]) == "" {
+		return ErrBillingInvalid
+	}
+	body, _ := json.Marshal(payload)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, p.base(testMode)+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
+	request.Header.Set("Content-Type", "application/json")
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
+}
+
+func (p *PaddleProvider) subscriptionStatus(ctx context.Context, reference string, credentials map[string]string, testMode bool) (string, error) {
+	if strings.TrimSpace(credentials["api_key"]) == "" || strings.TrimSpace(reference) == "" {
+		return "", ErrBillingInvalid
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.base(testMode)+"/subscriptions/"+url.PathEscape(reference), nil)
+	if err != nil {
+		return "", err
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
+	response, err := p.client.Do(request)
+	if err != nil {
+		return "", ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusNotFound {
+		return "canceled", nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+		return "", ErrBillingProvider
+	}
+	var result struct {
+		Data struct {
+			Status string `json:"status"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) != nil || result.Data.Status == "" {
+		return "", ErrBillingProvider
+	}
+	return strings.ToLower(result.Data.Status), nil
 }
 
 func (p *PaddleProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {

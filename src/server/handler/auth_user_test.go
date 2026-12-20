@@ -434,7 +434,7 @@ func TestLoginJSONRequires2FA(t *testing.T) {
 	// Enable 2FA directly via a real TOTPService bound to the same store the
 	// handler's AuthService uses, so user.TOTPEnabled reflects reality on
 	// the next AuthenticateUser call.
-	totpService := service.NewTOTPService(st, nil, 0)
+	totpService := service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1)
 	secret, err := totpService.GenerateTOTPSecret()
 	if err != nil {
 		t.Fatalf("GenerateTOTPSecret failed: %v", err)
@@ -941,7 +941,7 @@ func TestForcedPasswordChangeRotatesRestrictedSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RegisterUser: %v", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET must_change_password=1 WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	oldID, err := auth.CreateUserSession(ctx, user.ID, false)
@@ -994,7 +994,7 @@ func TestForcedPasswordChangePageRequiresRestrictedSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET must_change_password=1 WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	sessionID, err := auth.CreateUserSession(ctx, user.ID, false)
@@ -1017,14 +1017,14 @@ func TestForcedPasswordChangePageRequiresRestrictedSession(t *testing.T) {
 	}
 }
 
-func TestTemporaryPasswordAPILoginRequiresChangeBeforeTokenIssuance(t *testing.T) {
+func TestTemporaryPasswordAPILoginReturnsRestrictedBearerToken(t *testing.T) {
 	h, auth, st := newAuthUserTestHandler(t)
 	ctx := context.Background()
 	user, err := auth.RegisterUser(ctx, "temporary-api", "temporary-api@caslink.test", "temporary-password")
 	if err != nil {
 		t.Fatalf("RegisterUser: %v", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET must_change_password=1 WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	login := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/login", strings.NewReader(`{"identifier":"temporary-api","password":"temporary-password"}`))
@@ -1032,27 +1032,55 @@ func TestTemporaryPasswordAPILoginRequiresChangeBeforeTokenIssuance(t *testing.T
 	loginResponse := httptest.NewRecorder()
 	h.Login(loginResponse, login)
 	compactLogin := compactJSONForTest(t, loginResponse.Body.String())
-	if loginResponse.Code != http.StatusOK || !strings.Contains(compactLogin, `"must_change_password":true`) || strings.Contains(compactLogin, `"token"`) {
+	if loginResponse.Code != http.StatusOK || !strings.Contains(compactLogin, `"must_change_password":true`) || !strings.Contains(compactLogin, `"token"`) {
 		t.Fatalf("login status=%d body=%s", loginResponse.Code, loginResponse.Body.String())
 	}
-	var sessionCookie *http.Cookie
-	for _, cookie := range loginResponse.Result().Cookies() {
-		if cookie.Name == "user_session" {
-			sessionCookie = cookie
-		}
+	var loginBody struct {
+		Data struct {
+			Token string `json:"token"`
+		} `json:"data"`
 	}
-	if sessionCookie == nil || sessionCookie.Value == "" {
-		t.Fatal("forced-change API login did not create a restricted session cookie")
+	if err := json.Unmarshal(loginResponse.Body.Bytes(), &loginBody); err != nil || loginBody.Data.Token == "" {
+		t.Fatalf("forced-change API login did not return a restricted token: %v", err)
+	}
+	if len(loginResponse.Result().Cookies()) != 0 {
+		t.Fatalf("forced-change API login returned browser cookies: %v", loginResponse.Result().Cookies())
 	}
 	change := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/change-required", strings.NewReader(`{"new_password":"replacement-password"}`))
 	change.Header.Set("Content-Type", "application/json")
-	change.AddCookie(sessionCookie)
 	changeResponse := httptest.NewRecorder()
+	record, err := h.tokenService.ValidateToken(ctx, loginBody.Data.Token)
+	if err != nil {
+		t.Fatalf("ValidateToken before change: %v", err)
+	}
+	invalidChange := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/change-required", strings.NewReader(`{"new_password":"short"}`))
+	invalidChange.Header.Set("Content-Type", "application/json")
+	invalidChange = withBearer(invalidChange, record)
+	invalidResponse := httptest.NewRecorder()
+	h.ChangeRequiredPassword(invalidResponse, invalidChange)
+	if invalidResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid password status=%d body=%s, want 422", invalidResponse.Code, invalidResponse.Body.String())
+	}
+	change = withBearer(change, record)
 	h.ChangeRequiredPassword(changeResponse, change)
 	if changeResponse.Code != http.StatusOK || !strings.Contains(compactJSONForTest(t, changeResponse.Body.String()), `"changed":true`) {
 		t.Fatalf("change status=%d body=%s", changeResponse.Code, changeResponse.Body.String())
 	}
 	if err := auth.VerifyPassword(user.ID, "replacement-password"); err != nil {
 		t.Fatalf("new password not active: %v", err)
+	}
+	if required, err := auth.PasswordChangeRequired(ctx, "user", user.ID); err != nil || required {
+		t.Fatalf("password restriction after API change=%v err=%v, want false", required, err)
+	}
+	if _, err := h.tokenService.ValidateToken(ctx, loginBody.Data.Token); err != nil {
+		t.Fatalf("same bearer token invalid after password change: %v", err)
+	}
+	unrestrictedChange := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/change-required", strings.NewReader(`{"new_password":"another-replacement"}`))
+	unrestrictedChange.Header.Set("Content-Type", "application/json")
+	unrestrictedChange = withBearer(unrestrictedChange, record)
+	unrestrictedResponse := httptest.NewRecorder()
+	h.ChangeRequiredPassword(unrestrictedResponse, unrestrictedChange)
+	if unrestrictedResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("unrestricted bearer change status=%d body=%s, want 401", unrestrictedResponse.Code, unrestrictedResponse.Body.String())
 	}
 }

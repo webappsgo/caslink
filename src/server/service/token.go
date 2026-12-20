@@ -96,6 +96,37 @@ type TokenService struct {
 	rotationReminder time.Duration
 }
 
+// PasswordChangeRequired reports the account-level password restriction for
+// an authenticated API token owner.
+func (s *TokenService) PasswordChangeRequired(ctx context.Context, ownerType string, ownerID int64) (bool, error) {
+	if ownerType != "admin" && ownerType != "user" {
+		return false, nil
+	}
+	table := "users"
+	if ownerType == "admin" {
+		table = "admins"
+	}
+	var required bool
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT must_change_password FROM `+table+` WHERE id=?`, ownerID).Scan(&required)
+	if err != nil {
+		return false, fmt.Errorf("load token owner's password restriction: %w", err)
+	}
+	return required, nil
+}
+
+// IsPrimaryAdmin reports whether an admin token belongs to the protected primary account.
+func (s *TokenService) IsPrimaryAdmin(ctx context.Context, ownerID int64) (bool, error) {
+	if s == nil || s.store == nil || s.store.UsersDB == nil || ownerID <= 0 {
+		return false, errors.New("token store is unavailable")
+	}
+	var primary bool
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT is_primary FROM admins WHERE id=?`, ownerID).Scan(&primary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return primary, err
+}
+
 // NewTokenService creates a new token service.
 func NewTokenService(st *store.Store) *TokenService {
 	return &TokenService{store: st}

@@ -1,10 +1,13 @@
 package scheduler
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1478,6 +1481,243 @@ func TestLogRotationDelegatesAuditLogToChainAwareRotator(t *testing.T) {
 	}
 }
 
+func TestLogRotationHonorsGlobalCompressionSetting(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compress_%t", compressed), func(t *testing.T) {
+			dir := t.TempDir()
+			active := filepath.Join(dir, "server.log")
+			if err := os.WriteFile(active, []byte("older log contents"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-48 * time.Hour)
+			if err := os.Chtimes(active, old, old); err != nil {
+				t.Fatal(err)
+			}
+			logs := config.DefaultConfig().Logs
+			logs.Rotate = "daily"
+			logs.Keep = "forever"
+			logs.Compress = compressed
+			s := &Scheduler{logDir: dir}
+			s.SetLogRotationConfig(logs)
+			if err := s.rotateLogs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			suffix := ""
+			if compressed {
+				suffix = ".gz"
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var archive string
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), "server.log.") && strings.HasSuffix(entry.Name(), suffix) {
+					archive = filepath.Join(dir, entry.Name())
+					break
+				}
+			}
+			if archive == "" {
+				t.Fatalf("no rotated archive with suffix %q found", suffix)
+			}
+			data, err := os.ReadFile(archive)
+			if err != nil {
+				t.Fatalf("read rotated archive: %v", err)
+			}
+			if compressed {
+				reader, err := gzip.NewReader(bytes.NewReader(data))
+				if err != nil {
+					t.Fatalf("open gzip archive: %v", err)
+				}
+				decoded, err := io.ReadAll(reader)
+				_ = reader.Close()
+				if err != nil || string(decoded) != "older log contents" {
+					t.Fatalf("decoded archive = %q, err = %v", decoded, err)
+				}
+			} else if string(data) != "older log contents" {
+				t.Fatalf("plain archive = %q", data)
+			}
+			activeContents, err := os.ReadFile(active)
+			if err != nil || len(activeContents) != 0 {
+				t.Fatalf("active log after rotation = %q, err = %v", activeContents, err)
+			}
+		})
+	}
+}
+
+func TestLogRotationUsesCustomAccessAndErrorFilesForGlobalAndPerKindPolicies(t *testing.T) {
+	tests := []struct {
+		name          string
+		globalRotate  string
+		accessRotate  string
+		accessModTime time.Time
+		accessSize    int
+		errorModTime  time.Time
+	}{
+		{
+			name:          "global time policy",
+			globalRotate:  "daily",
+			accessModTime: time.Now().Add(-48 * time.Hour),
+			errorModTime:  time.Now().Add(-48 * time.Hour),
+		},
+		{
+			name:          "per-kind access size and global error time",
+			globalRotate:  "daily",
+			accessRotate:  "1MB",
+			accessModTime: time.Now(),
+			accessSize:    1 << 20,
+			errorModTime:  time.Now().Add(-48 * time.Hour),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logs := config.DefaultConfig().Logs
+			logs.Rotate = test.globalRotate
+			logs.Keep = "1"
+			logs.Compress = true
+			logs.Access.File = "requests-custom.log"
+			logs.Access.Rotate = test.accessRotate
+			logs.Error.File = "failures-custom.log"
+			for _, active := range []struct {
+				name string
+				data string
+				mod  time.Time
+			}{
+				{name: logs.Access.File, data: strings.Repeat("a", max(test.accessSize, 12)), mod: test.accessModTime},
+				{name: logs.Error.File, data: "database error", mod: test.errorModTime},
+			} {
+				path := filepath.Join(dir, active.name)
+				if err := os.WriteFile(path, []byte(active.data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, active.mod, active.mod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldArchiveTime := time.Now().Add(-72 * time.Hour)
+			for _, name := range []string{logs.Access.File, logs.Error.File} {
+				oldArchive := filepath.Join(dir, name+".2025-01-01.gz")
+				if err := os.WriteFile(oldArchive, []byte("old archive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(oldArchive, oldArchiveTime, oldArchiveTime); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := &Scheduler{logDir: dir}
+			s.SetLogRotationConfig(logs)
+			if err := s.rotateLogs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{logs.Access.File, logs.Error.File} {
+				oldArchive := filepath.Join(dir, name+".2025-01-01.gz")
+				if _, err := os.Stat(oldArchive); !os.IsNotExist(err) {
+					t.Fatalf("old archive for custom log %q remains or could not be checked: %v", name, err)
+				}
+				activePath := filepath.Join(dir, name)
+				activeContents, err := os.ReadFile(activePath)
+				if err != nil || len(activeContents) != 0 {
+					t.Fatalf("active custom log %q after rotation = %q, err = %v", name, activeContents, err)
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				archives := 0
+				foundCompressed := false
+				for _, entry := range entries {
+					if strings.HasPrefix(entry.Name(), name+".") {
+						archives++
+						foundCompressed = foundCompressed || strings.HasSuffix(entry.Name(), ".gz")
+					}
+				}
+				if archives != 1 || !foundCompressed {
+					t.Fatalf("custom log %q archives = %d, compressed = %t; want one retained gzip archive", name, archives, foundCompressed)
+				}
+			}
+		})
+	}
+}
+
+func TestSetLogRotationConfigStoresPerKindPolicies(t *testing.T) {
+	s := &Scheduler{}
+	logs := config.DefaultConfig().Logs
+	logs.Rotate = "monthly,2GB"
+	logs.Keep = "4"
+	logs.Compress = true
+	logs.Access.Rotate = "daily"
+	logs.Access.File = "requests.log"
+	auditCompress := false
+	logs.Audit.Compress = &auditCompress
+	s.SetLogRotationConfig(logs)
+	policies := s.rotationPolicies()
+	var access, server, audit config.LogRotationPolicy
+	for _, policy := range policies {
+		switch policy.Kind {
+		case "access":
+			access = policy
+		case "server":
+			server = policy
+		case "audit":
+			audit = policy
+		}
+	}
+	if access.File != "requests.log" || access.Rotate != "daily" || access.Keep != "4" || !access.Compress {
+		t.Fatalf("access rotation policy = %+v", access)
+	}
+	if server.Rotate != "monthly,2GB" || server.Keep != "4" || !server.Compress {
+		t.Fatalf("server rotation policy = %+v", server)
+	}
+	if audit.Rotate != "daily" || audit.Keep != "none" || audit.Compress {
+		t.Fatalf("audit overrides were not preserved: %+v", audit)
+	}
+}
+
+func TestLogRotationDueSupportsTimeSizeCombinedAndNeverPolicies(t *testing.T) {
+	now := time.Date(2025, time.February, 3, 12, 0, 0, 0, time.UTC)
+	sameDay := rotationTestFileInfo{mod: now.Add(-time.Hour)}
+	previousDay := rotationTestFileInfo{mod: now.AddDate(0, 0, -1)}
+	previousWeek := rotationTestFileInfo{mod: now.AddDate(0, 0, -1)}
+	previousMonth := rotationTestFileInfo{mod: time.Date(2025, time.January, 31, 23, 0, 0, 0, time.UTC)}
+	previousYear := rotationTestFileInfo{mod: time.Date(2024, time.December, 31, 23, 0, 0, 0, time.UTC)}
+	large := rotationTestFileInfo{size: 50 * 1024 * 1024, mod: now}
+	tests := []struct {
+		name   string
+		policy string
+		info   rotationTestFileInfo
+		want   bool
+	}{
+		{name: "daily boundary", policy: "daily", info: previousDay, want: true},
+		{name: "daily same day", policy: "daily", info: sameDay, want: false},
+		{name: "weekly boundary", policy: "weekly", info: previousWeek, want: true},
+		{name: "monthly boundary", policy: "monthly", info: previousMonth, want: true},
+		{name: "yearly boundary", policy: "yearly", info: previousYear, want: true},
+		{name: "size", policy: "50MB", info: large, want: true},
+		{name: "combined size first", policy: "weekly,50MB", info: large, want: true},
+		{name: "never", policy: "never", info: large, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := logRotationDue(test.policy, test.info, now); got != test.want {
+				t.Errorf("logRotationDue(%q) = %t, want %t", test.policy, got, test.want)
+			}
+		})
+	}
+}
+
+type rotationTestFileInfo struct {
+	size int64
+	mod  time.Time
+}
+
+func (rotationTestFileInfo) Name() string            { return "log" }
+func (info rotationTestFileInfo) Size() int64        { return info.size }
+func (rotationTestFileInfo) Mode() os.FileMode       { return 0o600 }
+func (info rotationTestFileInfo) ModTime() time.Time { return info.mod }
+func (rotationTestFileInfo) IsDir() bool             { return false }
+func (rotationTestFileInfo) Sys() any                { return nil }
+
 func TestLogRotationUsesConfiguredRetentionAndKeepsAuditArchives(t *testing.T) {
 	dir := t.TempDir()
 	old := time.Now().Add(-8 * 24 * time.Hour)
@@ -1491,7 +1731,10 @@ func TestLogRotationUsesConfiguredRetentionAndKeepsAuditArchives(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s := &Scheduler{logDir: dir, logRetentionDays: 7}
+	logs := config.DefaultConfig().Logs
+	logs.Keep = "7d"
+	s := &Scheduler{logDir: dir}
+	s.SetLogRotationConfig(logs)
 	if err := s.rotateLogs(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -1500,5 +1743,47 @@ func TestLogRotationUsesConfiguredRetentionAndKeepsAuditArchives(t *testing.T) {
 	}
 	if _, err := os.Stat(auditPath); err != nil {
 		t.Fatalf("audit archive was affected by log retention: %v", err)
+	}
+}
+
+func TestLogRotationRetentionNoneAndFileCount(t *testing.T) {
+	for _, test := range []struct {
+		keep string
+		want int
+	}{{keep: "none", want: 0}, {keep: "2", want: 2}} {
+		t.Run(test.keep, func(t *testing.T) {
+			dir := t.TempDir()
+			now := time.Now().UTC()
+			for i := 0; i < 3; i++ {
+				path := filepath.Join(dir, fmt.Sprintf("server.log.2025-01-0%d", i+1))
+				if err := os.WriteFile(path, []byte("archive"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				modified := now.Add(time.Duration(i-3) * time.Hour)
+				if err := os.Chtimes(path, modified, modified); err != nil {
+					t.Fatal(err)
+				}
+			}
+			logs := config.DefaultConfig().Logs
+			logs.Keep = test.keep
+			s := &Scheduler{logDir: dir}
+			s.SetLogRotationConfig(logs)
+			if err := s.rotateLogs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			remaining := 0
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), "server.log.") {
+					remaining++
+				}
+			}
+			if remaining != test.want {
+				t.Fatalf("retained server archives = %d, want %d", remaining, test.want)
+			}
+		})
 	}
 }

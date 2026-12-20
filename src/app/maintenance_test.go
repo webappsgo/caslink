@@ -29,11 +29,15 @@ func TestOfflineEncryptedRestoreStoresScheduledPassword(t *testing.T) {
 	if err := runOfflineRestore(archive, configTarget, dataTarget, "archive-password", "scheduled-password", backup.RestoreLimits{}); err != nil {
 		t.Fatalf("run offline encrypted restore: %v", err)
 	}
+	marker, pending, err := config.ReadSetupRecoveryMarker(configTarget)
+	if err != nil || !pending || marker.Scope != "restore" {
+		t.Fatalf("restored setup recovery marker=%+v pending=%v err=%v", marker, pending, err)
+	}
 	cfg, err := config.LoadServerConfigFromDir(configTarget)
 	if err != nil {
 		t.Fatalf("load restored configuration: %v", err)
 	}
-	stored, found, err := config.GetSecretValue(configTarget, "backup.encryption_password")
+	stored, found, err := config.GetSecretValue(configTarget, "backup.encryption.password")
 	if err != nil || !found || stored == "scheduled-password" {
 		t.Fatalf("restored scheduled password found=%t stored-in-plaintext=%t err=%v", found, stored == "scheduled-password", err)
 	}
@@ -128,6 +132,13 @@ func TestExtractPasswordFlagEmpty(t *testing.T) {
 	}
 	if rest != nil {
 		t.Errorf("rest = %v, want nil", rest)
+	}
+}
+
+func TestExtractBackupModifiersPreservesDestinationAndOrder(t *testing.T) {
+	rest, includeSSL, includeData := extractBackupModifiers([]string{"archive.tar.gz", "--include-ssl", "--include-data"})
+	if !includeSSL || !includeData || !reflect.DeepEqual(rest, []string{"archive.tar.gz"}) {
+		t.Fatalf("backup modifiers = (%v, %t, %t)", rest, includeSSL, includeData)
 	}
 }
 

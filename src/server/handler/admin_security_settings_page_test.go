@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,20 +25,30 @@ func TestAdminSecuritySettingsPageRendersAndSavesWithoutJavaScript(t *testing.T)
 			t.Errorf("security settings page missing %q", fragment)
 		}
 	}
-	form := url.Values{
-		"security.account_lockout.soft_lock_attempts":      {"5"},
-		"security.account_lockout.soft_lock_window":        {"15m"},
-		"security.account_lockout.soft_lock_duration":      {"15m"},
-		"security.account_lockout.hard_lock_attempts":      {"10"},
-		"security.account_lockout.hard_lock_window":        {"1h"},
-		"security.account_lockout.hard_lock_duration":      {"1h"},
-		"security.account_lockout.permanent_lock_attempts": {"15"},
-		"security.account_lockout.permanent_lock_window":   {"24h"},
-		"security.ip_block.enabled":                        {"true"},
-		"security.ip_block.escalation":                     {"true"},
-		"security.ip_block.first_duration":                 {"1h"},
-		"security.ip_block.max_duration":                   {"168h"},
+	for _, field := range adminSecuritySettingFields {
+		if !strings.Contains(response.Body.String(), `name="`+field.key+`"`) {
+			t.Errorf("security settings page is missing complete-contract field %q", field.key)
+		}
 	}
+	form := url.Values{}
+	flatValues := make(map[string]json.RawMessage)
+	securityValues, err := h.securitySettingsValues()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := flattenSecuritySettings(securityValues, "", flatValues); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range adminSecuritySettingFields {
+		var value any
+		decoder := json.NewDecoder(strings.NewReader(string(flatValues[field.key])))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err != nil {
+			t.Fatalf("decode default %s: %v", field.key, err)
+		}
+		form.Set(field.key, fmt.Sprint(value))
+	}
+	form.Set("security.account_lockout.soft_lock_attempts", "6")
 	request = httptest.NewRequest(http.MethodPost, "/server/admin/security/settings", strings.NewReader(form.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.AddCookie(cookie)
@@ -45,7 +57,7 @@ func TestAdminSecuritySettingsPageRendersAndSavesWithoutJavaScript(t *testing.T)
 	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/admin/security/settings?saved=1" {
 		t.Fatalf("POST status/location = %d %q; body: %s", response.Code, response.Header().Get("Location"), response.Body.String())
 	}
-	if value, ok, err := store.GetConfigValue("security.account_lockout.soft_lock_attempts"); err != nil || !ok || value != "5" {
+	if value, ok, err := store.GetConfigValue("security.account_lockout.soft_lock_attempts"); err != nil || !ok || value != "6" {
 		t.Fatalf("persisted soft lock attempts = %q, %t, %v", value, ok, err)
 	}
 }

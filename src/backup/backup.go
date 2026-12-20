@@ -49,6 +49,8 @@ type Options struct {
 	// a backup is skipped. Zero (or out of range) falls back to the PART 22
 	// default of 90.
 	DiskThreshold int
+	IncludeSSL    bool
+	IncludeData   bool
 	// AppSecrets carries every app_secrets row, including previous-key grace rows.
 	AppSecrets map[string]AppSecret
 	backupType string
@@ -392,7 +394,7 @@ func validateManifest(manifest Manifest, maxPathLength int) error {
 		if err := safeArchivePath(file.Path, maxPathLength); err != nil {
 			return err
 		}
-		if file.Path != "app_secrets.json" && !strings.HasPrefix(file.Path, "config/") && !strings.HasPrefix(file.Path, "data/") {
+		if file.Path != "app_secrets.json" && !strings.HasPrefix(file.Path, "config/") && !strings.HasPrefix(file.Path, "data/") && !validExternalTLSArchivePath(file.Path) {
 			return fmt.Errorf("invalid manifest file path %q", file.Path)
 		}
 		if file.Size < 0 || len(file.SHA256) != sha256.Size*2 {
@@ -422,7 +424,7 @@ func validateManifest(manifest Manifest, maxPathLength int) error {
 		if err := safeArchivePath(path, maxPathLength); err != nil {
 			return err
 		}
-		if !strings.HasPrefix(path, "config/") && !strings.HasPrefix(path, "data/") {
+		if !strings.HasPrefix(path, "config/") && !strings.HasPrefix(path, "data/") && !validExternalTLSArchivePath(path) {
 			return fmt.Errorf("invalid deleted path %q", path)
 		}
 		if seen[path] {
@@ -431,6 +433,10 @@ func validateManifest(manifest Manifest, maxPathLength int) error {
 		seen[path] = true
 	}
 	return nil
+}
+
+func validExternalTLSArchivePath(path string) bool {
+	return path == "ssl-external/cert.pem" || path == "ssl-external/key.pem"
 }
 
 func verifyManifestContents(tr *tar.Reader, manifest Manifest) error {
@@ -696,6 +702,7 @@ func RunRestoreWithLimits(src, configDir, dataDir, password string, limits Resto
 		"config": configDir,
 		"data":   dataDir,
 	}
+	externalTLS := map[string]bool{}
 
 	for {
 		hdr, err := tr.Next()
@@ -708,6 +715,18 @@ func RunRestoreWithLimits(src, configDir, dataDir, password string, limits Resto
 		// Reject path traversal.
 		if err := safeArchivePath(hdr.Name, limits.MaxPathLength); err != nil {
 			return err
+		}
+		if hdr.Typeflag == tar.TypeReg && (hdr.Name == "ssl-external/cert.pem" || hdr.Name == "ssl-external/key.pem") {
+			name := filepath.Base(hdr.Name)
+			dst := filepath.Join(configDir, "ssl", name)
+			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+				return fmt.Errorf("mkdir external TLS path: %w", err)
+			}
+			if err := writeRestoredFile(dst, tr, hdr.Size, 0o600); err != nil {
+				return err
+			}
+			externalTLS[name] = true
+			continue
 		}
 		parts := strings.SplitN(hdr.Name, "/", 2)
 		if len(parts) < 2 {
@@ -734,25 +753,30 @@ func RunRestoreWithLimits(src, configDir, dataDir, password string, limits Resto
 			if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 				return fmt.Errorf("mkdir parent %q: %w", dst, err)
 			}
-			outf, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(hdr.Mode)&0o7777)
-			if err != nil {
-				return fmt.Errorf("create %q: %w", dst, err)
+			mode := os.FileMode(hdr.Mode) & 0o7777
+			if strings.HasPrefix(hdr.Name, "config/ssl/") {
+				mode = 0o600
 			}
-			if _, err := io.CopyN(outf, tr, hdr.Size); err != nil {
-				_ = outf.Close()
-				return fmt.Errorf("write %q: %w", dst, err)
-			}
-			if err := outf.Close(); err != nil {
+			if err := writeRestoredFile(dst, tr, hdr.Size, mode); err != nil {
 				return err
 			}
 		default:
 			return fmt.Errorf("refusing unsupported archive entry %q", hdr.Name)
 		}
 	}
+	if err := rewriteRestoredExternalTLS(configDir, originalConfigDir, externalTLS); err != nil {
+		return fmt.Errorf("rewrite restored external TLS paths: %w", err)
+	}
 	if archiveM.Type == "incremental" {
 		for _, p := range archiveM.Deleted {
 			if err := safeArchivePath(p, limits.MaxPathLength); err != nil {
 				return err
+			}
+			if validExternalTLSArchivePath(p) {
+				if err := os.Remove(filepath.Join(configDir, "ssl", filepath.Base(p))); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("delete restored external TLS file %q: %w", p, err)
+				}
+				continue
 			}
 			parts := strings.SplitN(p, "/", 2)
 			if len(parts) != 2 {
@@ -1002,6 +1026,10 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 		return "", fmt.Errorf("inspect backup destination %s: %w", dst, err)
 	}
 
+	referencedTLS, externalTLS, err := referencedTLSFiles(configDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve referenced TLS files: %w", err)
+	}
 	files := make(map[string][]byte)
 	var entries []FileEntry
 	for _, source := range []struct{ prefix, root string }{{"config", configDir}, {"data", dataDir}} {
@@ -1024,6 +1052,13 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 			if err != nil {
 				return err
 			}
+			if source.prefix == "config" {
+				if !opts.IncludeSSL && strings.HasPrefix(filepath.ToSlash(rel), "ssl/") {
+					return nil
+				}
+			} else if !includeBackupDataPath(filepath.ToSlash(rel), opts.IncludeData) {
+				return nil
+			}
 			name := filepath.ToSlash(filepath.Join(source.prefix, rel))
 			data, err := os.ReadFile(path)
 			if err != nil {
@@ -1036,6 +1071,16 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 		})
 		if err != nil {
 			return "", fmt.Errorf("archive %s: %w", source.prefix, err)
+		}
+	}
+	for sourcePath, archivePath := range referencedTLS {
+		if err := addBackupFile(files, &entries, sourcePath, archivePath); err != nil {
+			return "", fmt.Errorf("archive referenced TLS file: %w", err)
+		}
+	}
+	for sourcePath, archivePath := range externalTLS {
+		if err := addBackupFile(files, &entries, sourcePath, archivePath); err != nil {
+			return "", fmt.Errorf("archive external TLS file: %w", err)
 		}
 	}
 	appSecrets := opts.AppSecrets

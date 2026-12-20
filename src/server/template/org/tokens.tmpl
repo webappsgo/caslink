@@ -95,10 +95,8 @@
               </details>
               <details>
                 <summary class="btn btn-danger btn-sm">{{t $.Lang "pages.revoke"}}</summary>
-                <form method="POST" action="{{path "/orgs/" $.Org.Slug "/tokens"}}" class="mt-2">
+                <form method="POST" action="{{path "/orgs/" $.Org.Slug "/tokens/" .ID "/revoke"}}" class="mt-2">
                   <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                  <input type="hidden" name="action" value="revoke">
-                  <input type="hidden" name="token_id" value="{{.ID}}">
                   <p>{{t $.Lang "users.org_tokens.revoke_confirm"}}</p>
                   <button class="btn btn-danger btn-sm" type="submit">{{t $.Lang "users.org_tokens.confirm_revoke"}}</button>
                 </form>

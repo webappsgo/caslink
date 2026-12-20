@@ -99,7 +99,7 @@ func TestSetBackupEncryptionPasswordEncryptsAndEnables(t *testing.T) {
 	if err := SetBackupEncryptionPassword(dir, cfg, "scheduled-secret"); err != nil {
 		t.Fatalf("SetBackupEncryptionPassword: %v", err)
 	}
-	stored, found, err := GetSecretValue(dir, "backup.encryption_password")
+	stored, found, err := GetSecretValue(dir, "backup.encryption.password")
 	if err != nil || !found || !strings.HasPrefix(stored, "enc:v1:") {
 		t.Fatalf("stored password is not encrypted: found=%t err=%v", found, err)
 	}
@@ -141,6 +141,23 @@ func TestCVEAPIKeyUsesRootDataNamespaceInSecrets(t *testing.T) {
 	}
 }
 
+func TestSSLSecretUsesRootNamespaceInSecrets(t *testing.T) {
+	dir := t.TempDir()
+	if err := SetSecretConfigValues(dir, map[string]any{"ssl.letsencrypt.dns_credentials": map[string]string{"CF_DNS_API_TOKEN": "enc:v1:value"}}); err != nil {
+		t.Fatalf("save DNS credentials: %v", err)
+	}
+	value, found, err := GetSecretValue(dir, "ssl.letsencrypt.dns_credentials.CF_DNS_API_TOKEN")
+	if err != nil || !found || value != "enc:v1:value" {
+		t.Fatalf("read DNS credential = %q, found=%t, err=%v", value, found, err)
+	}
+	if err := DeleteSecretConfigValue(dir, "ssl.letsencrypt.dns_credentials"); err != nil {
+		t.Fatalf("delete DNS credentials: %v", err)
+	}
+	if _, found, err := GetSecretValue(dir, "ssl.letsencrypt.dns_credentials.CF_DNS_API_TOKEN"); err != nil || found {
+		t.Fatalf("DNS credential remains after delete: found=%t err=%v", found, err)
+	}
+}
+
 func TestRemoveSecretValueOnMissingFileIsNoop(t *testing.T) {
 	dir := t.TempDir()
 	if err := RemoveSecretValue(dir, "server.auth.oidc.providers"); err != nil {
@@ -153,16 +170,23 @@ func TestRemoveSecretValueOnMissingFileIsNoop(t *testing.T) {
 
 func TestGetSecretValueReadsIntegerVersion(t *testing.T) {
 	dir := t.TempDir()
-	data := []byte("server:\n  security:\n    encryption_key_version: 7\n")
-	if err := os.WriteFile(filepath.Join(dir, "secrets.yml"), data, 0600); err != nil {
+	path := filepath.Join(dir, "secrets.yml")
+	data := []byte("security:\n  encryption_key_version: 7\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	value, found, err := GetSecretValue(dir, "server.security.encryption_key_version")
+	if err := migrateLegacySecurityConfig([]string{path}); err != nil {
+		t.Fatal(err)
+	}
+	value, found, err := GetSecretValue(dir, "security.encryption_key_version")
 	if err != nil {
 		t.Fatalf("GetSecretValue() error = %v", err)
 	}
 	if !found || value != "7" {
 		t.Fatalf("GetSecretValue() = (%q, %v), want (7, true)", value, found)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {
+		t.Fatalf("security migration changed secrets.yml: err=%v", err)
 	}
 }
 
@@ -337,6 +361,39 @@ func TestRotateSetupTokenInvalidatesPreviousToken(t *testing.T) {
 	}
 }
 
+func TestSetupRecoveryScopesSurviveRotation(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := EnsureSetupToken(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	restoreToken, err := CreateSetupRecoveryTokenForScope(dir, "restore")
+	if err != nil || !ValidateSetupToken(dir, restoreToken) {
+		t.Fatalf("restore marker token valid=%v err=%v", ValidateSetupToken(dir, restoreToken), err)
+	}
+	credentialsToken, err := CreateSetupRecoveryTokenForScope(dir, "credentials")
+	if err != nil || !ValidateSetupToken(dir, credentialsToken) || ValidateSetupToken(dir, restoreToken) {
+		t.Fatalf("credentials marker token valid=%v err=%v", ValidateSetupToken(dir, credentialsToken), err)
+	}
+	marker, pending, err := ReadSetupRecoveryMarker(dir)
+	if err != nil || !pending || marker.Scope != "credentials" || !marker.ReplacesRestore {
+		t.Fatalf("credentials marker = %+v, pending=%v err=%v", marker, pending, err)
+	}
+	rotated, err := RotateSetupToken(dir)
+	if err != nil || !ValidateSetupToken(dir, rotated) || ValidateSetupToken(dir, credentialsToken) {
+		t.Fatalf("rotated recovery token valid=%v err=%v", ValidateSetupToken(dir, rotated), err)
+	}
+	marker, pending, err = ReadSetupRecoveryMarker(dir)
+	if err != nil || !pending || marker.Scope != "credentials" || !marker.ReplacesRestore {
+		t.Fatalf("rotated credentials marker = %+v, pending=%v err=%v", marker, pending, err)
+	}
+	if err := RemoveSetupRecoveryToken(dir); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := IsSetupRecoveryPending(dir); err != nil || pending {
+		t.Fatalf("recovery marker remains pending=%v err=%v", pending, err)
+	}
+}
+
 func sameSetupTokenOwner(left, right os.FileInfo) bool {
 	leftStat, rightStat := reflect.ValueOf(left.Sys()).Elem(), reflect.ValueOf(right.Sys()).Elem()
 	for _, name := range []string{"Uid", "Gid"} {
@@ -407,16 +464,16 @@ func TestSecretValueValidationAndConnectionTLSHelpers(t *testing.T) {
 
 func TestRemoveSecretValuePrunesEmptyParentsAndPreservesOtherSecrets(t *testing.T) {
 	dir := t.TempDir()
-	if err := SetSecretValue(dir, "backup.encryption_password", "encrypted-secret"); err != nil {
+	if err := SetSecretValue(dir, "backup.encryption.password", "encrypted-secret"); err != nil {
 		t.Fatal(err)
 	}
 	if err := SetSecretValue(dir, "db.password", "database-secret"); err != nil {
 		t.Fatal(err)
 	}
-	if err := RemoveSecretValue(dir, "backup.encryption_password"); err != nil {
+	if err := RemoveSecretValue(dir, "backup.encryption.password"); err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := GetSecretValue(dir, "backup.encryption_password"); err != nil || found {
+	if _, found, err := GetSecretValue(dir, "backup.encryption.password"); err != nil || found {
 		t.Fatalf("removed secret found=%v err=%v", found, err)
 	}
 	if value, found, err := GetSecretValue(dir, "db.password"); err != nil || !found || value != "database-secret" {

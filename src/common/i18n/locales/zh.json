@@ -6,7 +6,6 @@
     "direction": "ltr",
     "version": "1.0.0"
   },
-
   "format": {
     "date": "2006-01-02",
     "time": "15:04",
@@ -15,7 +14,6 @@
     "pm": "下午",
     "digits": "0123456789"
   },
-
   "common": {
     "select_language": "选择语言",
     "save": "保存",
@@ -82,13 +80,11 @@
     "contact": "联系",
     "expires_in_days": "有效期（天）"
   },
-
   "theme": {
     "light": "浅色",
     "dark": "深色",
     "auto": "自动"
   },
-
   "auth": {
     "login": "登录",
     "logout": "退出登录",
@@ -170,7 +166,6 @@
     "ldap_invalid_credentials": "凭据无效。",
     "ldap_invalid_request": "登录请求无效。"
   },
-
   "nav": {
     "home": "首页",
     "about": "关于",
@@ -192,7 +187,6 @@
     "open_menu": "打开菜单",
     "theme": "切换主题"
   },
-
   "preferences": {
     "title": "偏好设置",
     "description": "选择此网站的显示方式以及记住选项的方式。",
@@ -221,7 +215,6 @@
     "export_code": "导出代码",
     "copy": "复制"
   },
-
   "health": {
     "title": "健康状态",
     "enabled": "已启用",
@@ -273,10 +266,12 @@
     },
     "all_operational": "所有系统运行正常",
     "degraded": "性能下降",
-    "degraded_reasons": "降级原因",
-    "degraded_reason": {
+    "degraded_reasons_title": "降级原因",
+    "degraded_reasons": {
       "server_token_invalid": "操作员令牌无效",
-      "secrets_unreadable": "无法读取密钥文件"
+      "secrets_unreadable": "无法读取密钥文件",
+      "config_conflict": "旧配置别名存在冲突",
+      "config_migration_failed": "无法迁移旧配置值"
     },
     "unhealthy": "不健康",
     "healthy": "健康",
@@ -341,7 +336,6 @@
       "member": "成员"
     }
   },
-
   "status_values": {
     "online": "在线",
     "offline": "离线",
@@ -352,7 +346,6 @@
     "good": "良好",
     "warn": "警告"
   },
-
   "contact": {
     "title": "联系我们",
     "name": "姓名",
@@ -434,7 +427,6 @@
     "form_details": "报告详情",
     "security_success_email_sent": "安全报告副本已发送到你的电子邮件地址。"
   },
-
   "help": {
     "title": "帮助",
     "more_help": "更多帮助",
@@ -538,7 +530,6 @@
     "i2p_access": "I2P 访问",
     "i2p_reachable": "此 eepsite 可通过 I2P 网络访问。"
   },
-
   "privacy": {
     "title": "隐私政策",
     "intro": "本政策说明本服务如何处理个人信息及隐私选项。",
@@ -602,7 +593,6 @@
     "data_usage_if_sold_default": "**您的数据可能用于：**\n\n- **提供服务：**账户管理、身份验证和核心功能\n- **改善体验：**性能优化、错误修复和功能改进\n- **保障安全：**防止滥用、检测欺诈并保护您的账户\n- **沟通：**发送服务更新和安全提醒，并在征得您同意后发送产品资讯\n- **与第三方共享：**您的数据可能会与第三方共享或出售给第三方，用于分析、广告或下文所述的其他目的\n\n**您的权利：**\n- 您可以在账户隐私设置中拒绝数据销售\n- 您可以随时请求删除数据\n- 详情请参阅下文“您的权利”部分",
     "data_security_default": "**我们保护数据的方式：**\n\n- 除非另有说明，所有数据均存储在我们的服务器上，而非第三方云服务中\n- 密码使用 Argon2id（行业标准的高内存需求算法）进行哈希处理\n- 网站通过 TLS 提供服务时，连接使用 HTTPS/TLS；否则，本页会说明网站当前未通过 TLS 提供服务。此判断也会考虑可信反向代理的请求头\n- 定期进行安全审计和更新\n- 对管理员操作实施访问控制并记录审计日志"
   },
-
   "terms": {
     "title": "服务条款",
     "intro": "本条款说明使用本服务时适用的规则。",
@@ -623,7 +613,6 @@
     "changes_default": "这些条款可能会更改。以本页当前发布的文本为准。",
     "governing_law_default": "除非运营方的条款另行指定司法管辖区，否则适用美国法律，不考虑法律冲突规则。"
   },
-
   "cookie_consent": {
     "title": "Cookie 偏好设置",
     "message": "根据欧盟 GDPR 法律，本消息已显示。",
@@ -635,7 +624,6 @@
     "preference_description": "记录您的设置，如主题（浅色/深色）、语言和界面偏好。禁用后每次访问将恢复默认值。",
     "analytics_description": "帮助我们了解网站的使用情况。"
   },
-
   "about": {
     "title": "关于",
     "version": "版本",
@@ -657,7 +645,6 @@
       "9": "单个静态二进制文件，无外部依赖，可在任何地方运行"
     }
   },
-
   "federation": {
     "public_title": "导入的链接公告",
     "public_intro": "查看从受信任的联邦节点接收的链接公告。",
@@ -716,7 +703,6 @@
     "error_purge": "无法清除导入的公告。",
     "error_announcements_load": "无法加载导入的公告。"
   },
-
   "announcements": {
     "title": "站点公告",
     "description": "管理将在公共页面显示的定时服务通知。",
@@ -742,7 +728,6 @@
     "type_success": "成功",
     "dismiss": "关闭公告"
   },
-
   "pwa": {
     "install": "安装应用",
     "installed": "应用已安装",
@@ -761,7 +746,6 @@
     "install_firefox_android": "Android 上的 Firefox：打开菜单并选择安装。",
     "install_firefox_desktop": "桌面版 Firefox 不支持安装此应用。"
   },
-
   "offline": {
     "title": "离线",
     "heading": "您当前处于离线状态",
@@ -771,7 +755,6 @@
     "unavailable_message": "网站未响应。它可能正在重启；此页面将自动重试。",
     "reload": "重试"
   },
-
   "errors": {
     "required": "此字段为必填项",
     "invalid_email": "无效的邮箱地址",
@@ -811,7 +794,6 @@
     "maintenance_attempts": "失败次数",
     "maintenance_admin_email_missing": "未配置管理员电子邮件地址，因此无法发送自动恢复尝试耗尽通知。"
   },
-
   "plurals": {
     "items": {
       "other": "{count} 个项目"
@@ -863,7 +845,6 @@
       }
     }
   },
-
   "admin": {
     "org_creation_codes": {
       "title": "组织创建代码",
@@ -908,6 +889,7 @@
       "url": "分析 URL",
       "preview": "生成的跟踪标记预览",
       "test_connection": "测试连接",
+      "test_succeeded": "连接已成功验证。",
       "none": "不使用分析",
       "saved": "分析设置已保存。",
       "invalid": "分析设置无效。",
@@ -1215,7 +1197,7 @@
       "rate_limiting": "速率限制",
       "requests_per_window": "每窗口请求数",
       "window": "时间窗口",
-      "cors": "CORS",
+      "cors": "CORS 来源",
       "origins": "来源",
       "methods": "方法",
       "csp": "内容安全策略",
@@ -1233,7 +1215,34 @@
       "require_number": "要求数字",
       "require_special": "要求特殊字符",
       "require_mfa": "要求 MFA",
-      "allowed_mfa_methods": "允许的 MFA 方法"
+      "allowed_mfa_methods": "允许的 MFA 方法",
+      "duration_seconds": "秒",
+      "read_requests": "读取请求",
+      "read_window": "读取窗口（秒）",
+      "write_requests": "写入请求",
+      "write_window": "写入窗口（秒）",
+      "health_requests": "健康检查请求",
+      "health_window": "健康检查窗口（秒）",
+      "strict_requests": "敏感操作",
+      "strict_window": "敏感操作窗口（秒）",
+      "auth_failure_requests": "认证失败",
+      "auth_failure_window": "认证窗口（秒）",
+      "auth_prefix_requests": "令牌前缀失败",
+      "auth_global_requests": "全局认证失败",
+      "upload_requests": "文件上传",
+      "upload_window": "上传窗口（秒）",
+      "global_burst": "全局突发上限",
+      "csp_enabled": "内容安全策略",
+      "hsts_enabled": "HTTP 严格传输安全",
+      "hsts_max_age": "HSTS 最大期限",
+      "mfa_enrollment_required": "需要注册多重身份验证",
+      "mfa_enrollment_instructions": "请先设置经过验证的 TOTP 身份验证器或通行密钥，然后再继续。",
+      "password_max_age_days": "密码有效期（天）",
+      "password_history_count": "历史密码数量",
+      "mfa_method_totp": "TOTP 身份验证器",
+      "mfa_method_passkey": "通行密钥",
+      "mfa_last_factor_required": "启用强制多重身份验证时，不能移除最后一个 MFA 因素。",
+      "mfa_method_not_allowed": "当前安全策略不允许使用此 MFA 方式。"
     },
     "allowlist": {
       "title": "白名单（受信任 IP）",
@@ -1550,6 +1559,16 @@
       "showing_recent_lines": "最多显示最近 {count} 行。",
       "truncated_notice": "文件超过 8 MiB 显示范围；更早的内容可通过下载获取。",
       "download_complete": "下载完整日志",
+      "export_filtered": "导出筛选后的日志",
+      "export_format": "导出格式",
+      "export_since": "起始时间（UTC RFC 3339）",
+      "export_until": "结束时间（UTC RFC 3339）",
+      "export_query": "搜索文本",
+      "export_limit": "最大条目数",
+      "export_help": "时间戳为可选项，请使用 UTC RFC 3339 格式，例如 2026-12-16T14:30:00Z。",
+      "export_text": "纯文本",
+      "export_json": "JSON Lines",
+      "export_cef": "CEF",
       "pages_label": "日志分页",
       "summary_title": "审计日志摘要",
       "retention_policy": "保留策略：{retention}。",
@@ -1583,7 +1602,71 @@
       "unavailable": "日志文件不可用",
       "read_failed": "无法读取审计日志",
       "invalid_refresh": "自动刷新设置无效",
-      "search_too_long": "搜索文本过长"
+      "search_too_long": "搜索文本过长",
+      "settings_saved": "日志设置已保存。",
+      "settings": {
+        "title": "日志格式和 syslog 设置",
+        "description": "选择各类日志格式并配置可选的 syslog 目标。更改会立即生效。",
+        "compress": "压缩轮换后的日志",
+        "formats": "日志格式",
+        "format": "格式",
+        "custom_format": "访问日志自定义格式",
+        "access_format": "访问日志格式",
+        "access_custom_format": "访问日志专用自定义格式",
+        "custom_help": "访问日志条目的备用自定义格式。",
+        "access_custom_help": "设置后，此格式优先于备用访问格式。",
+        "syslog": "Syslog 目标",
+        "enabled": "启用 syslog",
+        "forward_debug": "转发调试条目",
+        "address": "Syslog 地址",
+        "transport": "传输方式",
+        "app_name": "应用名称",
+        "facility": "Facility",
+        "tls_verify_peer": "验证 TLS 对端",
+        "tls_ca_file": "TLS CA 文件名",
+        "tls_client_cert_file": "TLS 客户端证书文件名",
+        "tls_client_key_file": "TLS 客户端密钥文件名",
+        "format_test": "测试日志格式",
+        "format_test_help": "生成一条固定示例。不会写入日志，也不会连接任何目标。",
+        "test_type": "要测试的格式",
+        "test_kind": "要测试的日志类型",
+        "render_sample": "生成示例",
+        "sample_line": "生成的示例"
+      },
+      "fail2ban": {
+        "title": "Fail2ban 规则",
+        "description": "为此服务器生成的过滤器和 jail 文件。请复制或下载到主机；本页面不会安装或更改 Fail2ban 或防火墙。",
+        "unavailable": "安全日志必须使用 fail2ban 格式才能生成这些文件。",
+        "filter_file": "过滤器文件",
+        "jail_file": "Jail 文件",
+        "install_to": "安装到",
+        "install_guidance": "安装说明",
+        "install_instruction": "将两个文件复制到所列目录，然后使用 Fail2ban 管理工具配置并启用 jail。"
+      }
+    },
+    "database_settings": {
+      "title": "数据库设置",
+      "description": "连接设置将在下次启动服务器时生效。保存不会迁移数据，也不会切换正在运行的数据库。",
+      "current_driver": "当前驱动",
+      "connection_settings": "连接设置",
+      "driver": "数据库驱动",
+      "url": "连接 URL",
+      "url_help": "连接 URL 优先于主机、端口、数据库名称、用户名和密码字段。",
+      "url_secret_preserved": "已配置包含凭据的 URL。留空此字段即可保留；该值不会显示。",
+      "clear_url": "清除已保存的连接 URL",
+      "token": "libSQL 令牌",
+      "token_help": "留空以保留已保存的令牌。",
+      "token_saved": "已保存令牌。",
+      "host": "数据库主机",
+      "password_help": "留空以保留已保存的密码。",
+      "password_saved": "已保存密码。",
+      "ssl_mode": "SSL 模式",
+      "test_connection": "测试连接",
+      "test_succeeded": "数据库连接已成功验证。",
+      "restart_notice": "设置已保存。重启服务器后将使用新的数据库连接。",
+      "save_failed": "无法保存数据库设置。",
+      "test_failed": "无法验证连接。请检查提交的设置。",
+      "validation_failed": "一个或多个数据库设置无效。"
     },
     "setup": {
       "title": "需要初始化设置",
@@ -2434,7 +2517,6 @@
       "reauthentication_failed": "重新身份验证失败。"
     }
   },
-
   "notifications": {
     "title": "通知",
     "activity_title": "通知活动",
@@ -2517,7 +2599,6 @@
     "user_bearer_required": "需要用户所有的 API 令牌。",
     "websocket_origin_mismatch": "WebSocket 来源与此网站不匹配。"
   },
-
   "email": {
     "subjects": {
       "welcome": "欢迎使用 {app_name}",
@@ -2588,7 +2669,6 @@
       "pdpa_notice": "PDPA 通知"
     }
   },
-
   "user_security": {
     "all_fields_required": "所有字段均为必填项",
     "password_change_required": "继续之前必须更改密码。",
@@ -2633,14 +2713,12 @@
     "internal_error": "服务器内部错误",
     "passkey_operation_failed": "无法完成通行密钥操作。"
   },
-
   "qr": {
     "short_code_required": "短代码为必填项",
     "url_not_found": "未找到 URL",
     "public_url_unavailable": "公共 URL 不可用",
     "generation_failed": "无法生成二维码"
   },
-
   "admin_cluster": {
     "title": "集群节点",
     "detail_title": "节点详情",
@@ -2674,7 +2752,6 @@
     "settings_save_failed": "无法保存节点身份设置。",
     "settings_invalid": "节点身份设置无效。"
   },
-
   "admin_config": {
     "trusted_proxies_label": "受信任的代理",
     "security_read": "读取",
@@ -2696,7 +2773,7 @@
     "cluster_remove_confirm_question": "确定要将 %s 从集群中移除吗？",
     "cluster_remove_security_warning": "如果此节点可能已遭入侵，请将其密钥视为已泄露。移除节点不会撤销这些密钥。",
     "cluster_remove_rotate_steps": "移除后，请在正常运行的节点上执行以下步骤：",
-    "cluster_remove_rotate_installation": "使用 --maintenance secret rotate {name} 轮换 installation_secret 和 server.security.encryption_key。",
+    "cluster_remove_rotate_installation": "使用 --maintenance secret rotate {name} 轮换 installation_secret 和 security.encryption_key。",
     "cluster_remove_rotate_password": "更改服务器管理员密码；这会轮换 csrf_token_secret。cookie_signing_key 按 90 天计划轮换。",
     "cluster_remove_rotate_pgp": "轮换项目的 PGP 密钥对。",
     "cluster_remove_confirm_button": "是，移除",
@@ -3019,6 +3096,16 @@
       "metrics_prometheus_token": "Prometheus 令牌",
       "metrics_grafana_token": "Grafana 令牌",
       "metrics_loki_token": "Loki 令牌",
+      "metrics_loki_title": "远程发送到 Loki",
+      "metrics_loki_enabled": "启用 Loki 转发",
+      "metrics_loki_url": "Loki 推送 URL",
+      "metrics_loki_tenant": "租户 ID",
+      "metrics_loki_environment": "环境标签",
+      "metrics_loki_debug": "转发调试日志",
+      "metrics_loki_help": "请使用以 /loki/api/v1/push 结尾的完整推送 URL。HTTP 仅允许用于回环或专用网络目标。请配置 Bearer 令牌或完整的 Basic 身份验证用户名和密码。",
+      "metrics_loki_push_token": "推送 Bearer 令牌",
+      "metrics_loki_username": "Basic 用户名",
+      "metrics_loki_password": "Basic 密码",
       "metrics_allow_unauthenticated": "允许在防火墙保护的内部网络上免身份验证访问",
       "metrics_unauthenticated_warning": "默认禁用免身份验证访问。请勿在可公开访问的服务器上启用。",
       "metrics_save": "保存指标设置",
@@ -3065,7 +3152,8 @@
       "web_robots_intro": "选择爬虫可以访问的 URL 路径以及应避开的路径。",
       "web_security_intro": "设置向安全研究人员公开的安全联系信息和到期日期。",
       "web_well_known_intro": "查看公开的 Well-Known 资源并预览其当前响应。",
-      "web_save": "保存更改"
+      "web_save": "保存更改",
+      "proxy_ip_header": "客户端 IP 标头"
     },
     "cluster_nodes_load_failed": "无法列出集群节点。",
     "cluster_node_not_found": "未找到集群节点。",
@@ -3090,7 +3178,6 @@
     "rate_limit_global_burst": "全局突发上限",
     "cancel": "取消"
   },
-
   "debug": {
     "gallery": {
       "title": "组件库",
@@ -3211,7 +3298,6 @@
       }
     }
   },
-
   "admin_auth_providers": {
     "title": "%s 提供商",
     "provider_created": "已创建提供商。",
@@ -3293,7 +3379,6 @@
     "invalid_action": "操作未知。",
     "confirm_provider_name": "确认提供商名称"
   },
-
   "admin_org_audit": {
     "title": "组织审计日志",
     "page_title": "组织审计",
@@ -3325,7 +3410,6 @@
     "permission_required": "需要组织审计访问权限。",
     "owner_required": "只有组织所有者可以更改审计保留期限。"
   },
-
   "swagger": {
     "title": "API 文档 — {app_name}",
     "description": "交互式 REST API 浏览器",
@@ -3389,7 +3473,6 @@
     "parameter_description": "请求参数：{name}。",
     "schema_field_description": "{field} 的架构。"
   },
-
   "graphql": {
     "title": "GraphQL 浏览器 — {app_name}",
     "description": "交互式 GraphQL 浏览器",
@@ -3429,7 +3512,6 @@
     "noscript": "交互式浏览器需要 JavaScript。请直接使用 GraphQL 端点，或在下方输入查询。",
     "load_error": "无法加载 GraphiQL 浏览器。"
   },
-
   "users": {
     "email_settings": {
       "title": "电子邮件设置",
@@ -3669,7 +3751,6 @@
       "load_failed": "无法加载组织令牌。"
     }
   },
-
   "cli": {
     "description": "{project_name} {projectversion} - {project_description}",
     "usage": "用法：",
@@ -3786,6 +3867,8 @@
       "channel_mismatch": "已安装 CLI 通道 {current} 与服务器通道 {server} 不匹配。",
       "invalid_minimum_version": "cli_min_version {version} 对服务器通道无效。",
       "minimum_channel_mismatch": "cli_min_version 通道 {minimum} 与服务器通道 {server} 不匹配。",
+      "minimum_format_mismatch": "cli_min_version {minimum} 使用的 beta 格式与服务器版本 {server} 不同。",
+      "channel_warning": "此 CLI 与服务器使用不同通道，无法检查最低版本。",
       "request_prepare_failed": "无法准备更新请求。",
       "request_failed": "无法连接更新服务器。",
       "download_request_failed": "无法下载 CLI 更新。",
@@ -3798,7 +3881,6 @@
       "invalid_flags": "CLI 更新选项无效。"
     }
   },
-
   "agent": {
     "description": "{project_name}-agent {projectversion} - {project_name} 的代理",
     "usage": "用法：",
@@ -3840,27 +3922,23 @@
     "report_failed": "发送报告失败：{error}，将在 {delay} 后重试",
     "offline_buffering": "服务器不可用，正在缓冲（{count}/{max}）"
   },
-
   "version": {
     "name_version": "{project_name} {projectversion}",
     "built": "构建时间：{build_date}",
     "go": "Go：{go_version}",
     "os_arch": "操作系统/架构：{goos}/{goarch}"
   },
-
   "confirm": {
     "delete_title": "确认删除",
     "delete_message": "确定要删除此项目吗？",
     "action_irreversible": "此操作无法撤销。"
   },
-
   "form": {
     "required_field": "（必填）",
     "optional_field": "（可选）",
     "hint_email": "我们绝不会分享您的邮箱。",
     "errors_count": "表单有 {count} 个错误"
   },
-
   "a11y": {
     "skip_to_content": "跳转至主要内容",
     "skip_to_navigation": "跳转至导航",
@@ -3868,7 +3946,6 @@
     "item_saved": "项目已成功保存",
     "search_results": "找到 {count} 个搜索结果"
   },
-
   "security": {
     "title": "安全问题报告",
     "intro": "请通过以下渠道私下报告漏洞。",
@@ -3911,7 +3988,6 @@
       "wont_fix": "不会修复"
     }
   },
-
   "org_audit": {
     "title": "组织审计日志",
     "from": "开始时间",
@@ -3938,7 +4014,6 @@
     "page": "第 {page} 页，共 {pages} 页",
     "pdf": "PDF"
   },
-
   "pages": {
     "dashboard": "仪表板",
     "logged_in_as": "已登录为 {username}",
@@ -3984,6 +4059,8 @@
     "remove": "移除",
     "remove_member_confirm": "移除此成员？",
     "update_role": "更新角色",
+    "member_removed": "成员已移除。",
+    "role_updated": "成员角色已更新。",
     "no_members": "暂时没有成员。",
     "invite_member": "邀请成员",
     "add_existing_member": "添加现有成员",
@@ -4301,7 +4378,6 @@
     "recovery_confirmation_failed": "无法确认恢复密钥。",
     "passkey_sign_in_failed": "通行密钥登录失败。"
   },
-
   "billing": {
     "notice": {
       "general": "发生了账单事件。",
@@ -4564,7 +4640,6 @@
       "webhook_rejected": "Webhook 已被拒绝。"
     }
   },
-
   "setup": {
     "api": {
       "status_unavailable": "无法读取设置状态。",
@@ -4601,7 +4676,6 @@
       "session_required": "需要设置会话。"
     }
   },
-
   "update": {
     "available": "有可用更新。",
     "now": "立即更新",

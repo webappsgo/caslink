@@ -75,7 +75,7 @@ func (s *ClusterService) SyncSecrets(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("validate cluster encryption-key rotation: %w", err)
 		}
-		if err := config.ApplySecretsSnapshot(s.configDir, map[string]any{"server.security.encryption_key": encodedKey, "server.security.encryption_key_version": row.Version}, []string{"server.security.encryption_key", "server.security.encryption_key_version"}); err != nil {
+		if err := config.ApplySecretsSnapshot(s.configDir, map[string]any{"security.encryption_key": encodedKey, "security.encryption_key_version": row.Version}, []string{"security.encryption_key", "security.encryption_key_version"}); err != nil {
 			return fmt.Errorf("apply cluster encryption-key rotation: %w", err)
 		}
 		key = decodedKey
@@ -114,7 +114,7 @@ func (s *ClusterService) SyncSecrets(ctx context.Context) error {
 	if !initialized || previousVersion != version || previousHash != localHashText {
 		shared := make(map[string]any, len(rows))
 		for _, row := range rows {
-			if row.Key == "server.security.encryption_key" || row.Key == "security.encryption_key_rotation" {
+			if row.Key == "security.encryption_key" || row.Key == "security.encryption_key_rotation" {
 				continue
 			}
 			value, err := config.DecryptSecretValue(key, row.ValueEnc)
@@ -262,7 +262,7 @@ func (s *ClusterService) auditClusterSecretConflict(ctx context.Context, key str
 func (s *ClusterService) uploadLocalSecretChanges(ctx context.Context, key []byte, local map[string]any, rows []store.ClusterSecret) error {
 	shared := make(map[string]store.ClusterSecret, len(rows))
 	for _, row := range rows {
-		if row.Key == "server.security.encryption_key" || row.Key == "security.encryption_key_rotation" {
+		if row.Key == "security.encryption_key" || row.Key == "security.encryption_key_rotation" {
 			continue
 		}
 		shared[row.Key] = row
@@ -333,7 +333,7 @@ func decodeSecretLeaves(data []byte) (map[string]any, error) {
 			}
 			return
 		}
-		if prefix != "" && prefix != "app_secrets" && !strings.HasPrefix(prefix, "app_secrets.") && prefix != "server.security.encryption_key" {
+		if prefix != "" && prefix != "app_secrets" && !strings.HasPrefix(prefix, "app_secrets.") && prefix != "security.encryption_key" {
 			values[prefix] = value
 		}
 	}
@@ -351,7 +351,7 @@ func secretKeys(local map[string]any, rows []store.ClusterSecret) []string {
 		seen[name] = struct{}{}
 	}
 	for _, row := range rows {
-		if row.Key == "server.security.encryption_key" {
+		if row.Key == "security.encryption_key" {
 			continue
 		}
 		if _, ok := seen[row.Key]; !ok {

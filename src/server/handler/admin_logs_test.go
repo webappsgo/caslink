@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,32 @@ func TestAuditStatCardsUseLocaleGroupedCounts(t *testing.T) {
 	body := auditStatCards("en", map[string]int{"login": 12847}, map[string]int{"info": 12847})
 	if !strings.Contains(body, "12,847") {
 		t.Fatalf("audit statistics did not localize counts: %s", body)
+	}
+}
+
+func TestAdminLogSettingsFormUsesFlexibleBooleanValues(t *testing.T) {
+	page := AdminLogSettingsPageData{}
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/logs/settings", nil)
+	request.Form = url.Values{
+		"log.compress":               {"yes"},
+		"log.syslog.enabled":         {"on"},
+		"log.syslog.forward_debug":   {"enabled"},
+		"log.syslog.tls_verify_peer": {"affirmative"},
+	}
+	page.applySubmittedForm(request)
+	if !page.Compress || !page.Syslog.Enabled || !page.Syslog.ForwardDebug || !page.Syslog.TLSVerifyPeer {
+		t.Fatalf("flexible boolean form values were not applied: compress=%t syslog=%+v", page.Compress, page.Syslog)
+	}
+}
+
+func TestAdminLogSettingsJSONUsesFlexibleBooleanValues(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/logs/settings", strings.NewReader(`{"log":{"compress":"enabled"}}`))
+	updates, err := parseLogSettingsRequest(httptest.NewRecorder(), request)
+	if err != nil {
+		t.Fatalf("parse flexible JSON boolean: %v", err)
+	}
+	if enabled, ok := updates["log.compress"].(bool); !ok || !enabled {
+		t.Fatalf("parsed log.compress = %#v, want true", updates["log.compress"])
 	}
 }
 

@@ -43,16 +43,12 @@
             {{if $.IsAdminOrOwner}}
             <td>
               {{if ne .Role "owner"}}
-              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/members"}}" data-confirm="{{t $.Lang "pages.remove_member_confirm"}}">
+              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/members/" .MemberID "/remove"}}" data-confirm="{{t $.Lang "pages.remove_member_confirm"}}">
                 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <input type="hidden" name="action" value="remove">
-                <input type="hidden" name="user_id" value="{{.UserID}}">
                 <button type="submit" class="btn btn-danger btn-sm">{{t $.Lang "pages.remove"}}</button>
               </form>
-              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/members"}}">
+              <form method="POST" action="{{path "/orgs/" $.Org.Slug "/members/" .MemberID "/role"}}">
                 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <input type="hidden" name="action" value="change_role">
-                <input type="hidden" name="user_id" value="{{.UserID}}">
                 <select name="role" class="input">
                   <option value="member"{{if eq .Role "member"}} selected{{end}}>{{t $.Lang "pages.member"}}</option>
                   <option value="admin"{{if eq .Role "admin"}} selected{{end}}>{{t $.Lang "pages.admin"}}</option>

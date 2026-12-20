@@ -71,6 +71,9 @@ func TestAdminComplianceBreachPagesLocalizeFormsAndStates(t *testing.T) {
 			t.Errorf("French breach list is missing %q: %s", expected, listBody)
 		}
 	}
+	if !strings.Contains(listBody, `name="containment" maxlength="5000"`) {
+		t.Fatal("breach creation form does not preserve its 5000-character containment limit")
+	}
 	if strings.Contains(listBody, "Breach Management") || strings.Contains(listBody, "Detection method") || strings.Contains(listBody, "Report breach") {
 		t.Fatalf("French breach list contains English copy: %s", listBody)
 	}
@@ -89,6 +92,9 @@ func TestAdminComplianceBreachPagesLocalizeFormsAndStates(t *testing.T) {
 		if !strings.Contains(detailBody, expected) {
 			t.Errorf("French breach detail is missing %q: %s", expected, detailBody)
 		}
+	}
+	if !strings.Contains(detailBody, `name="containment" maxlength="4000"`) {
+		t.Fatal("breach update form does not enforce AI.md's 4000-character note limit")
 	}
 }
 

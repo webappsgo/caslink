@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/logger"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -399,6 +400,39 @@ func TestSetupNoJSCompletesOrderedWizard(t *testing.T) {
 	}
 }
 
+func TestSetupNoJSRestoreVerificationRedirectsToLogin(t *testing.T) {
+	api, auth, _, cfg, configDir := newSetupAPITestHandler(t)
+	if err := auth.CreatePrimaryAdmin(t.Context(), "steward", "Strong-password-123!", "steward@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	appLogger, err := logger.New(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appLogger.Close()
+	api.store.SetAuditLogger(appLogger)
+	setupToken, err := config.CreateSetupRecoveryToken(configDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := NewSetupHandler(auth, cfg, "1.2.3")
+	setup.SetConfigDir(configDir)
+	setup.SetSetupAPI(api)
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/setup?nojs=1", strings.NewReader(url.Values{
+		"step":        {"verify"},
+		"setup_token": {setupToken},
+	}.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	setup.Setup(response, request)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/auth/login" {
+		t.Fatalf("restore verification response = %d Location %q, want redirect to login: %s", response.Code, response.Header().Get("Location"), response.Body.String())
+	}
+	if _, pending, err := config.ReadSetupRecoveryMarker(configDir); err != nil || pending {
+		t.Fatalf("restore recovery marker pending=%t err=%v, want removed", pending, err)
+	}
+}
+
 func TestSetupNoJSTOTPRequiresVerifiedCodeAndRecoveryAcknowledgement(t *testing.T) {
 	adminHandler, auth, st := newAdminTestHandler(t)
 	cfg := config.DefaultConfig()
@@ -407,7 +441,7 @@ func TestSetupNoJSTOTPRequiresVerifiedCodeAndRecoveryAcknowledgement(t *testing.
 	tokens := service.NewTokenService(st)
 	api := NewSetupAPIHandler(auth, tokens, cfg, configDir)
 	api.SetAdminHandler(adminHandler)
-	totpService := service.NewTOTPService(st, nil, 0)
+	totpService := service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1)
 	adminHandler.SetAdminTOTPServices(totpService, nil)
 	setup := NewSetupHandler(auth, cfg, "1.2.3")
 	setup.SetConfigDir(configDir)

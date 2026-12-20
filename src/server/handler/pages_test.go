@@ -1417,6 +1417,24 @@ func TestSecurityReportSubmitRendersReviewBeforePersistence(t *testing.T) {
 	}
 }
 
+func TestSecurityReviewHiddenFieldsKeepSecurityModeServerOwned(t *testing.T) {
+	securityFields := securityReviewHiddenFields(map[string]string{"security_id": "valid-id", "type": "security", "summary": "report"})
+	if _, ok := securityFields["security_id"]; ok {
+		t.Fatal("security review form exposed the one-shot security ID")
+	}
+	if _, ok := securityFields["type"]; ok {
+		t.Fatal("security review form emitted a type field rejected by the security submission allowlist")
+	}
+	if securityFields["summary"] != "report" {
+		t.Fatal("security review form omitted the report summary")
+	}
+
+	contactFields := securityReviewHiddenFields(map[string]string{"type": "abuse", "subject": "report"})
+	if contactFields["type"] != "abuse" {
+		t.Fatal("ordinary contact review form omitted its selected contact type")
+	}
+}
+
 func TestSecurityReportStatusUsesLabelledSectionCard(t *testing.T) {
 	h := newPagesTestHandler(t)
 	st := newSchemaTestStore(t)

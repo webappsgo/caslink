@@ -75,7 +75,7 @@ func handleSecretMaintenance(ctx context.Context, args []string, configDir, data
 			return errors.New("secret rotation requires the caslink service account when run as root")
 		}
 	}
-	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir)
+	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, cfg.Paths.Backup)
 	if err != nil {
 		return fmt.Errorf("open application database for secret rotation: %w", err)
 	}

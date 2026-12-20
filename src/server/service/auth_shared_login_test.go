@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"strconv"
 	"testing"
 )
 
@@ -22,7 +21,7 @@ func TestAuthenticateSharedLoginResolvesUsersAndAdministrators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,'test-secret',1,'[]',1,0)`, userID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,'enc:v1:test','active',1)`, userID); err != nil {
 		t.Fatal(err)
 	}
 	if err := auth.CreatePrimaryAdmin(ctx, "shared-admin", "shared-admin-password", "admin@example.test"); err != nil {
@@ -32,7 +31,7 @@ func TestAuthenticateSharedLoginResolvesUsersAndAdministrators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('admin',?,'test-secret',1,'[]',1,0)`, adminID)
+	_, err = st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('admin',?,'enc:v1:test','active',1)`, adminID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,22 +116,19 @@ func TestHasPasskeyCredentialsIgnoresPendingCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		table string
-		key   string
 		type_ string
 		id    int64
 	}{
-		{table: "passkey_credentials", key: strconv.FormatInt(userID, 10), type_: "user", id: userID},
-		{table: "admin_passkey_credentials", key: "admin:" + strconv.FormatInt(adminID, 10), type_: "admin", id: adminID},
+		{type_: "user", id: userID},
+		{type_: "admin", id: adminID},
 	} {
-		query := `INSERT INTO ` + tc.table + `(id,user_id,credential_id,public_key,active) VALUES(?,?,?,?,0)`
-		if _, err := st.UsersDB.ExecContext(ctx, query, "pending-"+tc.type_, tc.key, "credential-"+tc.type_, []byte{1}); err != nil {
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkeys(id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES(?,?,?,?,?,?,?,'{}','pending_ack')`, "pending-"+tc.type_, "credential-"+tc.type_, tc.type_, tc.id, "Test key", "AQ==", "caslink.test"); err != nil {
 			t.Fatal(err)
 		}
 		if has, err := auth.HasPasskeyCredentials(ctx, tc.type_, tc.id); err != nil || has {
 			t.Fatalf("pending %s credential counted as an active login factor: has=%v err=%v", tc.type_, has, err)
 		}
-		if _, err := st.UsersDB.ExecContext(ctx, `UPDATE `+tc.table+` SET active=1 WHERE id=?`, "pending-"+tc.type_); err != nil {
+		if _, err := st.UsersDB.ExecContext(ctx, `UPDATE passkeys SET state='active' WHERE id=?`, "pending-"+tc.type_); err != nil {
 			t.Fatal(err)
 		}
 		if has, err := auth.HasPasskeyCredentials(ctx, tc.type_, tc.id); err != nil || !has {

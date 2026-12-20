@@ -23,6 +23,10 @@ func (h *UserSecurityHandler) APIStartPasskeyRegistration(w http.ResponseWriter,
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
 		return
 	}
+	if !h.userMFAEnrollmentMethodAllowed("passkey") {
+		h.refuseUserMFAEnrollment(w, r)
+		return
+	}
 	if h.webauthnService == nil {
 		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "user_security.webauthn_unavailable"))
 		return
@@ -55,7 +59,12 @@ func (h *UserSecurityHandler) APIStartPasskeyRegistration(w http.ResponseWriter,
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
-	challengeID, err := h.webauthnService.StoreSession(userID, session)
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	challengeID, err := h.webauthnService.StoreSessionWithBindingHash(userID, session, fingerprint)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
@@ -69,6 +78,10 @@ func (h *UserSecurityHandler) APICompletePasskeyRegistration(w http.ResponseWrit
 	user, ok := h.apiUser(r)
 	if !ok {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "notifications.unauthorized"))
+		return
+	}
+	if !h.userMFAEnrollmentMethodAllowed("passkey") {
+		h.refuseUserMFAEnrollment(w, r)
 		return
 	}
 	if h.webauthnService == nil {
@@ -85,7 +98,12 @@ func (h *UserSecurityHandler) APICompletePasskeyRegistration(w http.ResponseWrit
 		return
 	}
 	userID := strconv.FormatInt(user.ID, 10)
-	session, sessionUserID, err := h.webauthnService.LoadSession(strings.TrimSpace(body.ChallengeID))
+	fingerprint := credentialFingerprint(r)
+	if fingerprint == "" {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	session, sessionUserID, err := h.webauthnService.LoadSessionWithBindingHash(strings.TrimSpace(body.ChallengeID), fingerprint)
 	if err != nil || session == nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.registration_session_invalid"))
 		return

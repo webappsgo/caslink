@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +32,7 @@ var libSQLCAWarning sync.Once
 var legacyDropInWarnings sync.Map
 var symlinkDropInWarnings sync.Map
 var privateConfigWarnings sync.Map
+var hstsMaxAgeWarning sync.Once
 
 func unresolvedHostname() bool {
 	for _, candidate := range []string{systemHostname(), os.Getenv("HOSTNAME")} {
@@ -42,21 +45,29 @@ func unresolvedHostname() bool {
 
 // ServerConfig is the complete process configuration passed to the app package.
 type ServerConfig struct {
-	Data         DataConfig      `yaml:"data"`
-	Database     DatabaseConfig  `yaml:"db" json:"-"`
-	Scheduler    SchedulerConfig `yaml:"scheduler" json:"-"`
-	Logs         LogsConfig      `yaml:"log"`
-	Server       ServerSettings  `yaml:"server"`
-	Web          WebConfig       `yaml:"web"`
-	Caslink      CaslinkConfig   `yaml:"caslink"`
-	Output       OutputConfig    `yaml:"output"`
-	Client       ClientConfig    `yaml:"cli"`
-	CLI          ServerCLI       `yaml:"-" json:"-"`
-	Paths        ServerPaths     `yaml:"-" json:"-"`
-	Version      string          `yaml:"-" json:"-"`
-	CommitID     string          `yaml:"-" json:"-"`
-	BuildEpoch   string          `yaml:"-" json:"-"`
-	OfficialSite string          `yaml:"-" json:"-"`
+	Data                  DataConfig      `yaml:"data"`
+	Database              DatabaseConfig  `yaml:"db" json:"-"`
+	Cache                 CacheConfig     `yaml:"cache" json:"-"`
+	Scheduler             SchedulerConfig `yaml:"scheduler" json:"-"`
+	Logs                  LogsConfig      `yaml:"log"`
+	SSL                   SSLConfig       `yaml:"ssl,omitempty" json:"-"`
+	Server                ServerSettings  `yaml:"server"`
+	Web                   WebConfig       `yaml:"web"`
+	RateLimit             RateLimitConfig `yaml:"limit"`
+	Security              SecurityConfig  `yaml:"security" json:"-"`
+	Proxy                 ProxyConfig     `yaml:"proxy"`
+	User                  UserConfig      `yaml:"user"`
+	Caslink               CaslinkConfig   `yaml:"caslink"`
+	Output                OutputConfig    `yaml:"output"`
+	Client                ClientConfig    `yaml:"cli"`
+	CLI                   ServerCLI       `yaml:"-" json:"-"`
+	Paths                 ServerPaths     `yaml:"-" json:"-"`
+	Version               string          `yaml:"-" json:"-"`
+	CommitID              string          `yaml:"-" json:"-"`
+	BuildEpoch            string          `yaml:"-" json:"-"`
+	OfficialSite          string          `yaml:"-" json:"-"`
+	ConfigConflict        bool            `yaml:"-" json:"-"`
+	ConfigMigrationFailed bool            `yaml:"-" json:"-"`
 }
 
 func (cfg *ServerConfig) UnmarshalYAML(node *yaml.Node) error {
@@ -82,6 +93,36 @@ func (cfg *ServerConfig) UnmarshalYAML(node *yaml.Node) error {
 		}
 		decoded.Database = decoded.Server.Database
 	}
+	if findYAMLConfigPath(root, []string{"cache"}) != nil {
+		decoded.Server.Cache = decoded.Cache
+	} else {
+		decoded.Cache = decoded.Server.Cache
+	}
+	if findYAMLConfigPath(root, []string{"ssl"}) != nil {
+		decoded.Server.SSL = decoded.SSL
+	} else {
+		decoded.SSL = decoded.Server.SSL
+	}
+	if findYAMLConfigPath(root, []string{"security"}) != nil {
+		decoded.Server.Security = decoded.Security
+	} else {
+		decoded.Security = decoded.Server.Security
+	}
+	if findYAMLConfigPath(root, []string{"web", "csrf"}) != nil {
+		decoded.Server.CSRF = decoded.Web.CSRF
+	} else {
+		decoded.Web.CSRF = decoded.Server.CSRF
+	}
+	if findYAMLConfigPath(root, []string{"proxy"}) != nil {
+		decoded.Server.TrustedProxies = decoded.Proxy.trustedProxiesConfig()
+	} else if legacy := findYAMLConfigPath(root, []string{"server", "trusted_proxies"}); legacy != nil {
+		var trusted TrustedProxiesConfig
+		if err := legacy.Decode(&trusted); err != nil {
+			return err
+		}
+		decoded.Server.TrustedProxies = trusted
+		decoded.Proxy = ProxyConfigFromTrustedProxies(trusted)
+	}
 	*cfg = ServerConfig(decoded)
 	cfg.Server.Scheduler = cfg.Scheduler
 	return nil
@@ -91,7 +132,16 @@ func (cfg ServerConfig) MarshalYAML() (any, error) {
 	type plainServerConfig ServerConfig
 	encoded := plainServerConfig(cfg)
 	encoded.Database = cfg.Server.Database
+	encoded.Cache = cfg.Server.Cache
 	encoded.Scheduler = cfg.Server.Scheduler
+	encoded.SSL = cfg.Server.SSL
+	encoded.Server.SSL = SSLConfig{}
+	encoded.Server.Cache = CacheConfig{}
+	encoded.Security = cfg.Server.Security
+	encoded.Proxy = ProxyConfigFromTrustedProxies(cfg.Server.TrustedProxies)
+	encoded.Server.Security = SecurityConfig{}
+	encoded.Web.CSRF = cfg.Server.CSRF
+	encoded.Server.CSRF = CSRFConfig{}
 	return encoded, nil
 }
 
@@ -143,20 +193,19 @@ type ServerSettings struct {
 	SEO            SEOConfig            `yaml:"seo"`
 	Admin          AdminConfig          `yaml:"-"`
 	Contact        ContactConfig        `yaml:"contact"`
-	SSL            SSLConfig            `yaml:"ssl"`
+	SSL            SSLConfig            `yaml:"-"`
 	Database       DatabaseConfig       `yaml:"-"`
 	Cache          CacheConfig          `yaml:"cache"`
-	RateLimit      RateLimitConfig      `yaml:"rate_limit"`
 	Limits         LimitsConfig         `yaml:"limits"`
 	Compression    CompressionConfig    `yaml:"compression"`
-	TrustedProxies TrustedProxiesConfig `yaml:"trusted_proxies"`
+	TrustedProxies TrustedProxiesConfig `yaml:"-"`
 	Session        SessionConfig        `yaml:"session"`
-	CSRF           CSRFConfig           `yaml:"csrf"`
+	CSRF           CSRFConfig           `yaml:"-" json:"-"`
 	I18n           I18nConfig           `yaml:"i18n"`
 	Tracking       TrackingConfig       `yaml:"tracking"`
 	Scheduler      SchedulerConfig      `yaml:"-" json:"-"`
 	Update         UpdateConfig         `yaml:"update"`
-	Security       SecurityConfig       `yaml:"security"`
+	Security       SecurityConfig       `yaml:"-" json:"-"`
 	Auth           AuthConfig           `yaml:"auth"`
 	Features       FeaturesConfig       `yaml:"features"`
 	Orgs           OrganizationsConfig  `yaml:"orgs"`
@@ -227,9 +276,190 @@ func ParseClusterPruneAfter(value string) (time.Duration, bool) {
 
 // LogsConfig contains per-channel log settings.
 type LogsConfig struct {
-	Level string         `yaml:"level"`
-	Debug DebugLogConfig `yaml:"debug"`
-	Audit AuditLogConfig `yaml:"audit"`
+	Level    string          `yaml:"level"`
+	Custom   string          `yaml:"custom"`
+	Rotate   string          `yaml:"rotate"`
+	Keep     string          `yaml:"keep"`
+	Compress bool            `yaml:"compress"`
+	Access   AccessLogConfig `yaml:"access"`
+	Server   LogTypeConfig   `yaml:"server"`
+	Error    ErrorLogConfig  `yaml:"error"`
+	Security LogTypeConfig   `yaml:"security"`
+	Syslog   SyslogLogConfig `yaml:"syslog"`
+	Debug    DebugLogConfig  `yaml:"debug"`
+	Audit    AuditLogConfig  `yaml:"audit"`
+}
+
+// AccessLogConfig controls the request log output format.
+type AccessLogConfig struct {
+	Type   string `yaml:"type"`
+	Custom string `yaml:"custom"`
+	File   string `yaml:"file"`
+	Rotate string `yaml:"rotate"`
+}
+
+// LogTypeConfig selects a format for a non-access log stream.
+type LogTypeConfig struct {
+	Type string `yaml:"type"`
+}
+
+// ErrorLogConfig selects the error format and optional log file name.
+type ErrorLogConfig struct {
+	Type string `yaml:"type"`
+	File string `yaml:"file"`
+}
+
+// LogRotationPolicy describes one local log's effective rotation settings.
+type LogRotationPolicy struct {
+	Kind     string
+	File     string
+	Rotate   string
+	Keep     string
+	Compress bool
+}
+
+// LogRotationPolicies resolves each kind's overrides against global defaults.
+func (c LogsConfig) LogRotationPolicies() []LogRotationPolicy {
+	rotate := firstLogSetting(c.Rotate, "weekly,50MB")
+	keep := firstLogSetting(c.Keep, "none")
+	filename := func(value, fallback string) string {
+		value = strings.TrimSpace(value)
+		if value == "" || filepath.Base(value) != value || strings.ContainsAny(value, "/\\\x00\r\n") {
+			return fallback
+		}
+		return value
+	}
+	return []LogRotationPolicy{
+		{Kind: "access", File: filename(c.Access.File, "access.log"), Rotate: firstLogSetting(c.Access.Rotate, rotate), Keep: keep, Compress: c.Compress},
+		{Kind: "server", File: "server.log", Rotate: rotate, Keep: keep, Compress: c.Compress},
+		{Kind: "error", File: filename(c.Error.File, "error.log"), Rotate: rotate, Keep: keep, Compress: c.Compress},
+		{Kind: "audit", File: filename(c.Audit.Filename, "audit.log"), Rotate: firstLogSetting(c.Audit.Rotate, rotate), Keep: firstLogSetting(c.Audit.Keep, keep), Compress: c.Audit.AuditCompression(c.Compress)},
+		{Kind: "security", File: "security.log", Rotate: rotate, Keep: keep, Compress: c.Compress},
+		{Kind: "debug", File: "debug.log", Rotate: rotate, Keep: keep, Compress: c.Compress},
+	}
+}
+
+func firstLogSetting(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(value)
+}
+
+// SyslogLogConfig controls RFC 5424 formatting and the optional syslog
+// transport settings used by the logging subsystem.
+type SyslogLogConfig struct {
+	Enabled           bool   `yaml:"enabled"`
+	ForwardDebug      bool   `yaml:"forward_debug"`
+	Address           string `yaml:"address"`
+	Transport         string `yaml:"transport"`
+	AppName           string `yaml:"app_name"`
+	Facility          string `yaml:"facility"`
+	TLSVerifyPeer     bool   `yaml:"tls_verify_peer"`
+	TLSCAFile         string `yaml:"tls_ca_file"`
+	TLSClientCertFile string `yaml:"tls_client_cert_file"`
+	TLSClientKeyFile  string `yaml:"tls_client_key_file"`
+}
+
+// LogFormatTypes returns the formats allowed for one log kind.
+func LogFormatTypes(kind string) []string {
+	switch kind {
+	case "access":
+		return []string{"apache", "nginx", "json", "custom"}
+	case "server", "error", "debug":
+		return []string{"text", "json"}
+	case "audit":
+		return []string{"json"}
+	case "security":
+		return []string{"fail2ban", "syslog", "cef", "json", "text"}
+	default:
+		return nil
+	}
+}
+
+// ValidateLogFormat checks a format against the documented formats for kind.
+func ValidateLogFormat(kind, format string) error {
+	for _, allowed := range LogFormatTypes(kind) {
+		if format == allowed {
+			return nil
+		}
+	}
+	return fmt.Errorf("unsupported %s log format", kind)
+}
+
+var customLogVariables = map[string]struct{}{
+	"time": {}, "date": {}, "datetime": {}, "remote_ip": {}, "method": {}, "path": {}, "query": {},
+	"status": {}, "bytes": {}, "latency": {}, "latency_ms": {}, "user_agent": {}, "referer": {},
+	"request_id": {}, "fqdn": {}, "protocol": {}, "tls_version": {}, "country": {}, "asn": {},
+}
+
+var customLogVariablePattern = regexp.MustCompile(`\{([^{}]+)\}`)
+
+// ValidateCustomLogFormat rejects unknown or malformed format variables.
+func ValidateCustomLogFormat(format string) error {
+	if strings.ContainsAny(customLogVariablePattern.ReplaceAllString(format, ""), "{}") {
+		return errors.New("malformed custom log variable")
+	}
+	for _, match := range customLogVariablePattern.FindAllStringSubmatch(format, -1) {
+		if _, ok := customLogVariables[match[1]]; !ok {
+			return fmt.Errorf("unknown custom log variable %q", match[1])
+		}
+	}
+	return nil
+}
+
+// ValidateSyslogAddress checks a host or host:port without performing DNS.
+func ValidateSyslogAddress(address string) error {
+	address = strings.TrimSpace(address)
+	if strings.HasPrefix(address, "unix://") {
+		path := strings.TrimPrefix(address, "unix://")
+		if filepath.IsAbs(path) && !strings.ContainsRune(path, '\x00') {
+			return nil
+		}
+		return errors.New("syslog Unix socket must be an absolute path")
+	}
+	if filepath.IsAbs(address) && !strings.ContainsAny(address, "\x00\r\n") {
+		return nil
+	}
+	if strings.HasPrefix(address, "[") && strings.HasSuffix(address, "]") && net.ParseIP(strings.Trim(address, "[]")) != nil {
+		return nil
+	}
+	if address == "" || strings.ContainsAny(address, "/@?# \t\r\n") {
+		return errors.New("syslog address must be a host and optional port")
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err == nil {
+		if host == "" {
+			return errors.New("syslog address host is required")
+		}
+		value, parseErr := strconv.Atoi(port)
+		if parseErr != nil || value < 1 || value > 65535 {
+			return errors.New("syslog address port must be between 1 and 65535")
+		}
+		return nil
+	}
+	if net.ParseIP(address) != nil || validSyslogHostname(address) {
+		return nil
+	}
+	return errors.New("syslog address must be a valid host and optional port")
+}
+
+func validSyslogHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			valid := (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9') || char == '-'
+			if !valid {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 type DebugLogConfig struct {
@@ -244,11 +474,20 @@ type AuditLogConfig struct {
 	Format           string          `yaml:"type"`
 	Rotate           string          `yaml:"rotate"`
 	Keep             string          `yaml:"keep"`
-	Compress         bool            `yaml:"compress"`
+	Compress         *bool           `yaml:"compress"`
 	Group            string          `yaml:"group"`
 	Events           map[string]bool `yaml:"events"`
 	MaskUsernames    bool            `yaml:"mask_usernames"`
 	IncludeUserAgent bool            `yaml:"include_user_agent"`
+}
+
+// AuditCompression resolves the audit override, where nil means inherit the
+// global log compression setting.
+func (c AuditLogConfig) AuditCompression(global bool) bool {
+	if c.Compress != nil {
+		return *c.Compress
+	}
+	return global
 }
 
 type URLDetectionConfig struct {
@@ -779,11 +1018,12 @@ func fileExists(path string) bool {
 // SecurityConfig holds security policy configuration per AI.md PART 17.
 type SecurityConfig struct {
 	Password       PasswordPolicyConfig  `yaml:"password"`
+	MFA            MFAConfig             `yaml:"mfa"`
 	AccountLockout AccountLockoutConfig  `yaml:"account_lockout"`
 	Tokens         TokenPolicyConfig     `yaml:"tokens"`
 	Blocklists     BlocklistsConfig      `yaml:"blocklists"`
 	Blocklist      BlocklistConfig       `yaml:"blocklist,omitempty"`
-	IPBlocks       IPBlocksConfig        `yaml:"ip_blocks"`
+	IPBlocks       IPBlocksConfig        `yaml:"ip_block"`
 	Reports        SecurityReportsConfig `yaml:"reports"`
 
 	// EncryptionKey is the canonical at-rest AES-256-GCM key per AI.md
@@ -792,11 +1032,26 @@ type SecurityConfig struct {
 	// 2FA secrets and any other data the spec calls out as "encrypted at
 	// rest" (security report bodies fall back to this key when no PGP
 	// keypair exists).
-	EncryptionKey string `yaml:"encryption_key"`
+	EncryptionKey string `yaml:"encryption_key,omitempty"`
 	// EncryptionKeyVersion is incremented on every "Rotate Encryption Key"
 	// admin action; starts at 1.
-	EncryptionKeyVersion int `yaml:"encryption_key_version"`
+	EncryptionKeyVersion int `yaml:"encryption_key_version,omitempty"`
 	runtimeKey           *runtimeEncryptionKey
+}
+
+type UserConfig struct {
+	Auth UserAuthConfig `yaml:"auth"`
+}
+
+type UserAuthConfig struct {
+	Require2FA        bool   `yaml:"require_2fa"`
+	Allow2FA          bool   `yaml:"allow_2fa"`
+	PartialSessionTTL string `yaml:"partial_session_ttl"`
+}
+
+type MFAConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Methods []string `yaml:"methods"`
 }
 
 // TokenPolicyConfig sets API token lifetime and rotation reminder defaults.
@@ -872,8 +1127,8 @@ type BlocklistSource struct {
 }
 
 // PasswordPolicyConfig holds password complexity requirements per AI.md PART 17.
-// All complexity checks are off by default (spec line 16894); they auto-enable
-// when compliance mode (HIPAA/SOC2/PCI-DSS) is active.
+// Complexity checks are off by default; compliance mode enables uppercase,
+// number, and special-character checks as specified by AI.md PART 5.
 type PasswordPolicyConfig struct {
 	MinLength        int  `yaml:"min_length"`        // minimum password length (default 8)
 	RequireUppercase bool `yaml:"require_uppercase"` // at least one A-Z
@@ -924,9 +1179,23 @@ type CompressionConfig struct {
 
 // TrustedProxiesConfig holds X-Forwarded-* trust gate config per AI.md PART 12.
 type TrustedProxiesConfig struct {
-	// Additional public IPs, CIDRs, or hostnames.
+	// Additional public IP addresses or CIDRs.
 	Additional     []string `yaml:"additional"`
 	ClientIPHeader string   `yaml:"client_ip_header"`
+}
+
+// ProxyConfig contains the canonical proxy settings stored at the config root.
+type ProxyConfig struct {
+	Trusted  []string `yaml:"trusted"`
+	IPHeader string   `yaml:"ip_header"`
+}
+
+func ProxyConfigFromTrustedProxies(trusted TrustedProxiesConfig) ProxyConfig {
+	return ProxyConfig{Trusted: append([]string(nil), trusted.Additional...), IPHeader: trusted.ClientIPHeader}
+}
+
+func (p ProxyConfig) trustedProxiesConfig() TrustedProxiesConfig {
+	return TrustedProxiesConfig{Additional: append([]string(nil), p.Trusted...), ClientIPHeader: p.IPHeader}
 }
 
 // SessionConfig holds admin and user session cookie settings per AI.md PART 12.
@@ -1158,8 +1427,11 @@ type MetricsServiceTokens struct {
 }
 
 type MetricsLokiConfig struct {
-	MaxEntries int    `yaml:"max_entries"`
-	MaxAge     string `yaml:"max_age"`
+	Enabled     bool   `yaml:"enabled"`
+	URL         string `yaml:"url"`
+	Tenant      string `yaml:"tenant"`
+	Environment string `yaml:"environment"`
+	Debug       bool   `yaml:"debug"`
 }
 
 // NotificationsConfig holds notification channel configuration per AI.md
@@ -1298,6 +1570,10 @@ type SSLConfig struct {
 	LetsEncrypt LetsEncryptConfig `yaml:"letsencrypt"`
 }
 
+func (c SSLConfig) IsZero() bool {
+	return !c.Enabled && c.Cert == "" && c.Key == "" && c.MinVersion == "" && c.LetsEncrypt.IsZero()
+}
+
 // LetsEncryptConfig holds Let's Encrypt settings
 type LetsEncryptConfig struct {
 	Enabled     bool     `yaml:"enabled"`
@@ -1306,6 +1582,10 @@ type LetsEncryptConfig struct {
 	Staging     bool     `yaml:"staging"`
 	DNSProvider string   `yaml:"dns_provider"`
 	Domains     []string `yaml:"domains"`
+}
+
+func (c LetsEncryptConfig) IsZero() bool {
+	return !c.Enabled && c.Email == "" && c.Challenge == "" && !c.Staging && c.DNSProvider == "" && len(c.Domains) == 0
 }
 
 // DatabaseConfig holds database settings
@@ -1387,13 +1667,6 @@ type RateLimitAuthFailureConfig struct {
 	GlobalRequests int `yaml:"global_requests"`
 }
 
-// RateLimitAuthConfig defines stricter limits for authentication endpoints.
-type RateLimitAuthConfig struct {
-	Login         RateLimitClass `yaml:"login"`
-	PasswordReset RateLimitClass `yaml:"password_reset"`
-	Registration  RateLimitClass `yaml:"registration"`
-}
-
 // RateLimitConfig holds the always-on endpoint-class rate-limit policy.
 type RateLimitConfig struct {
 	Read         RateLimitClass             `yaml:"read"`
@@ -1403,7 +1676,6 @@ type RateLimitConfig struct {
 	AuthFailures RateLimitAuthFailureConfig `yaml:"auth_failures"`
 	FileUpload   RateLimitClass             `yaml:"file_upload"`
 	GlobalBurst  int                        `yaml:"global_burst"`
-	Auth         RateLimitAuthConfig        `yaml:"auth"`
 }
 
 const (
@@ -1420,11 +1692,6 @@ func defaultRateLimitConfig() RateLimitConfig {
 		AuthFailures: RateLimitAuthFailureConfig{Requests: 5, Window: 900, PrefixRequests: 20, GlobalRequests: 1000},
 		FileUpload:   RateLimitClass{Requests: 10, Window: 3600},
 		GlobalBurst:  240,
-		Auth: RateLimitAuthConfig{
-			Login:         RateLimitClass{Requests: 5, Window: 900},
-			PasswordReset: RateLimitClass{Requests: 3, Window: 3600},
-			Registration:  RateLimitClass{Requests: 5, Window: 3600},
-		},
 	}
 }
 
@@ -1572,6 +1839,8 @@ type WebConfig struct {
 	Security      WebSecurityConfig   `yaml:"security"`
 	Headers       WebHeadersConfig    `yaml:"headers"`
 	CSP           WebCSPConfig        `yaml:"csp"`
+	HSTS          WebHSTSConfig       `yaml:"hsts"`
+	CSRF          CSRFConfig          `yaml:"csrf"`
 	Reports       WebReportsConfig    `yaml:"reports"`
 	Announcements AnnouncementsConfig `yaml:"announcements"`
 	LLMS          LLMSConfig          `yaml:"llms"`
@@ -1596,7 +1865,17 @@ type AnnouncementConfig struct {
 
 // WebCSPConfig controls Content Security Policy report sampling.
 type WebCSPConfig struct {
+	Enabled           bool    `yaml:"enabled"`
+	Mode              string  `yaml:"mode"`
+	ReportsEnabled    bool    `yaml:"reports_enabled"`
 	ReportsSampleRate float64 `yaml:"reports_sample_rate"`
+}
+
+type WebHSTSConfig struct {
+	Enabled           bool `yaml:"enabled"`
+	MaxAgeSeconds     int  `yaml:"max_age_seconds"`
+	IncludeSubdomains bool `yaml:"include_subdomains"`
+	Preload           bool `yaml:"preload"`
 }
 
 // WebReportsConfig controls public browser-report intake limits.
@@ -2526,7 +2805,25 @@ func mergeConfigFileWithSchedulerDestinations(merged, defaults map[string]any, n
 		return merged
 	}
 	normalizeMetricsLayer(layer)
+	normalizeLegacyRateLimitLayer(layer)
+	normalizeLegacyWebCSRFLayer(layer)
+	normalizeLegacySecurityLayer(layer)
+	normalizeLegacySSLLayer(layer)
 	normalizeLegacyDatabaseLayer(layer, canonicalDatabasePaths)
+	normalizeLegacyProxyLayer(layer)
+	invalidProxyTrusted := false
+	if raw, exists := configPathValue(layer, "proxy.trusted"); exists {
+		var entries []string
+		encoded, encodeErr := yaml.Marshal(raw)
+		if encodeErr != nil || yaml.Unmarshal(encoded, &entries) != nil {
+			invalidProxyTrusted = true
+		} else if _, valid := NormalizeTrustedProxyEntries(entries); !valid {
+			invalidProxyTrusted = true
+		}
+		if invalidProxyTrusted {
+			removeConfigMapPath(layer, []string{"proxy", "trusted"})
+		}
+	}
 	normalizeLegacySchedulerLayer(layer, name, data, canonicalIDs)
 	ignoreUnknownSchedulerTaskKeys(layer, name, data)
 	candidate, ok := mergeConfigValue(merged, layer, "").(map[string]any)
@@ -2535,6 +2832,11 @@ func mergeConfigFileWithSchedulerDestinations(merged, defaults map[string]any, n
 		return merged
 	}
 	mergeInvalidDefaults(candidate, defaults, invalid, name)
+	if invalidProxyTrusted {
+		value, exists := configPathValue(merged, "proxy.trusted")
+		setConfigPath(candidate, "proxy.trusted", value, exists)
+		fmt.Fprintf(os.Stderr, "config: invalid %s line %d key proxy.trusted: expected IP addresses or CIDRs; using lower-layer value\n", name, configLineForPath(data, "proxy.trusted"))
+	}
 	if raw, exists := configPathValue(layer, "server.privacy"); exists {
 		encodedPrivacy, encodeErr := yaml.Marshal(raw)
 		var privacy PrivacyConfig
@@ -2592,6 +2894,34 @@ func mergeConfigFileWithSchedulerDestinations(merged, defaults map[string]any, n
 	loadedConfigFiles.Store(name, append([]byte(nil), data...))
 	fmt.Fprintf(os.Stderr, "config: loaded %s\n", name)
 	return candidate
+}
+
+func normalizeLegacyProxyLayer(layer map[string]any) {
+	server, ok := layer["server"].(map[string]any)
+	if !ok {
+		return
+	}
+	legacy, ok := server["trusted_proxies"].(map[string]any)
+	if !ok {
+		return
+	}
+	canonical, ok := layer["proxy"].(map[string]any)
+	if _, exists := layer["proxy"]; exists && !ok {
+		delete(server, "trusted_proxies")
+		return
+	}
+	if !ok {
+		canonical = make(map[string]any)
+		layer["proxy"] = canonical
+	}
+	for oldKey, newKey := range map[string]string{"additional": "trusted", "client_ip_header": "ip_header"} {
+		if value, exists := legacy[oldKey]; exists {
+			if _, alreadySet := canonical[newKey]; !alreadySet {
+				canonical[newKey] = value
+			}
+		}
+	}
+	delete(server, "trusted_proxies")
 }
 
 // ValidatePrivacy returns invalid server.privacy paths defined by AI.md PART 12.
@@ -2697,6 +3027,7 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	secretsStatusErr := SecretsFileStatus(configDir)
 	secretsReadable := secretsStatusErr == nil
 	configPath := filepath.Join(configDir, "server.yml")
+	secretsPath := filepath.Join(configDir, "secrets.yml")
 	_, statErr := os.Stat(configPath)
 	firstRun := errors.Is(statErr, os.ErrNotExist)
 	if firstRun {
@@ -2708,11 +3039,18 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 			if err := ensureEncryptionKey(cfg); err != nil {
 				return nil, err
 			}
+			cfg.Security = cfg.Server.Security
 		}
 		if err := Save(configDir, cfg); err != nil {
 			return nil, fmt.Errorf("failed to create default config: %w", err)
 		}
 		if secretsReadable {
+			if err := SetSecretConfigValues(configDir, map[string]any{
+				"security.encryption_key":         cfg.Server.Security.EncryptionKey,
+				"security.encryption_key_version": cfg.Server.Security.EncryptionKeyVersion,
+			}); err != nil {
+				return nil, fmt.Errorf("failed to persist generated encryption key: %w", err)
+			}
 			if err := seedFirstRunEnvironment(configDir, cfg); err != nil {
 				return nil, fmt.Errorf("failed to save first-run environment settings: %w", err)
 			}
@@ -2734,6 +3072,19 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	if err := migrateLegacyDatabaseConfig(migrationFiles); err != nil {
 		fmt.Fprintf(os.Stderr, "config: warning: legacy database settings could not be migrated: %v; reading legacy values for this start\n", err)
 	}
+	legacyConfigMigrationFailed := false
+	if err := migrateLegacyRateLimitConfig(migrationFiles); err != nil {
+		legacyConfigMigrationFailed = true
+		fmt.Fprintf(os.Stderr, "config: warning: legacy rate-limit settings could not be migrated: %v; reading legacy values for this start\n", err)
+	}
+	if err := migrateLegacyWebSecurityConfig(migrationFiles); err != nil {
+		legacyConfigMigrationFailed = true
+		fmt.Fprintf(os.Stderr, "config: warning: legacy web security settings could not be migrated: %v; reading legacy values for this start\n", err)
+	}
+	if err := migrateLegacySecurityConfig(migrationFiles); err != nil {
+		legacyConfigMigrationFailed = true
+		fmt.Fprintf(os.Stderr, "config: warning: legacy security settings could not be migrated: %v; reading legacy values for this start\n", err)
+	}
 	if secretsReadable {
 		if err := migrateLegacyMetricsConfig(migrationFiles, configDir); err != nil {
 			fmt.Fprintf(os.Stderr, "config: warning: legacy metrics settings could not be migrated: %v; reading legacy values for this start\n", err)
@@ -2741,6 +3092,13 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	}
 	if err := migrateLegacySchedulerConfig(migrationFiles); err != nil {
 		fmt.Fprintf(os.Stderr, "config: warning: legacy scheduler settings could not be migrated: %v; reading the legacy values for this start\n", err)
+	}
+	if err := migrateLegacySSLSection(migrationFiles); err != nil {
+		fmt.Fprintf(os.Stderr, "config: warning: legacy SSL settings could not be migrated: %v; reading the legacy values for this start\n", err)
+	}
+	if err := migrateLegacyProxyConfig(migrationFiles); err != nil {
+		legacyConfigMigrationFailed = true
+		fmt.Fprintf(os.Stderr, "config: warning: legacy proxy settings could not be migrated: %v; reading legacy values for this start\n", err)
 	}
 	canonicalDatabasePaths := databaseCanonicalDestinations(migrationFiles)
 	merged := mergeConfigFileWithSchedulerDestinations(defaults, defaults, configPath, true, canonicalSchedulerIDs, canonicalDatabasePaths)
@@ -2750,7 +3108,6 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 		configFiles = append(configFiles, path)
 		merged = mergeConfigFileWithSchedulerDestinations(merged, defaults, path, true, canonicalSchedulerIDs, canonicalDatabasePaths)
 	}
-	secretsPath := filepath.Join(configDir, "secrets.yml")
 	if secretsReadable {
 		if _, err := os.Stat(secretsPath); err == nil {
 			if err := os.Chmod(secretsPath, 0600); err != nil {
@@ -2773,6 +3130,10 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	if secretsReadable {
 		if err := migrateCVEAPIKey(configDir, configFiles, &cfg); err != nil {
 			return nil, fmt.Errorf("migrate NVD API key: %w", err)
+		}
+		if err := migrateLegacySecuritySecrets(configDir, migrationFiles, cfg.Server.Security.EncryptionKey, cfg.Server.Security.EncryptionKeyVersion); err != nil {
+			legacyConfigMigrationFailed = true
+			fmt.Fprintf(os.Stderr, "config: warning: legacy encryption-key settings could not be moved to secrets.yml: %v\n", err)
 		}
 	}
 	if cfg.Server.Scheduler.Tasks == nil {
@@ -2865,21 +3226,22 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	}
 	cfg.Server.Admin.Email = cfg.Server.Contact.Admin.Email
 	cfg.Server.Admin.Path = cfg.Server.AdminPath
-	if len(cfg.Server.Security.Blocklist.Sources) > 0 && !configPathWasSet(configFiles, "server.security.blocklists.extra_sources") {
+	if len(cfg.Server.Security.Blocklist.Sources) > 0 && !configPathWasSet(configFiles, "security.blocklists.extra_sources") {
 		cfg.Server.Security.Blocklists.ExtraSources = migrateLegacyBlocklists(cfg.Server.Security.Blocklist)
-		values := map[string]any{"server.security.blocklists.extra_sources": cfg.Server.Security.Blocklists.ExtraSources}
+		values := map[string]any{"security.blocklists.extra_sources": cfg.Server.Security.Blocklists.ExtraSources}
 		if err := SetDropInValues(configDir, "security.yml", values); err != nil {
 			return nil, fmt.Errorf("failed to migrate legacy blocklist sources: %w", err)
 		}
 	}
 
-	// First-run / upgrade path: generate server.security.encryption_key if
+	// First-run / upgrade path: generate security.encryption_key if
 	// this config predates it (AI.md PART 11 "Cryptographic Keys"), then
 	// persist it so it survives a restart.
 	if secretsReadable && cfg.Server.Security.EncryptionKey == "" {
 		if err := ensureEncryptionKey(&cfg); err != nil {
 			return nil, err
 		}
+		cfg.Security = cfg.Server.Security
 		if err := SetSecretConfigValues(configDir, map[string]any{
 			"security.encryption_key":         cfg.Server.Security.EncryptionKey,
 			"security.encryption_key_version": cfg.Server.Security.EncryptionKeyVersion,
@@ -2890,6 +3252,13 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	if secretsReadable {
 		if err := migrateDNSCredentialInputs(configDir, configFiles, &cfg); err != nil {
 			return nil, err
+		}
+		smtpPassword, found, err := GetSecretValue(configDir, "notify.email.smtp_password")
+		if err != nil {
+			return nil, fmt.Errorf("load SMTP password: %w", err)
+		}
+		if found {
+			cfg.Server.Notifications.Email.SMTP.Password = smtpPassword
 		}
 	}
 
@@ -2929,6 +3298,8 @@ func LoadServerConfigFromDir(configDir string) (*ServerConfig, error) {
 	if err := Validate(&cfg); err != nil {
 		return nil, fmt.Errorf("invalid config after env overrides: %w", err)
 	}
+	cfg.ConfigConflict = hasLegacyRateLimitConflict(migrationFiles)
+	cfg.ConfigMigrationFailed = legacyConfigMigrationFailed
 
 	return &cfg, nil
 }
@@ -2939,9 +3310,9 @@ func LoadServerConfigForReload(configDir string) (candidate *ServerConfig, resul
 	if err := ValidateReloadSources(configDir); err != nil {
 		return nil, err
 	}
-	tempRoot := paths.GetProjectTempRoot()
-	if tempRoot == "" {
-		return nil, errors.New("project temporary directory is unavailable")
+	tempRoot, err := paths.GetProjectTempRoot()
+	if err != nil {
+		return nil, fmt.Errorf("resolve project temporary directory: %w", err)
 	}
 	runsDir := filepath.Join(tempRoot, "runs")
 	if err := os.MkdirAll(runsDir, 0700); err != nil {
@@ -3286,10 +3657,10 @@ func seedCacheFields(configDir string, cfg *ServerConfig) error {
 	}
 	values := make(map[string]any)
 	if typeValue != "" {
-		values["server.cache.type"] = typeValue
+		values["cache.type"] = typeValue
 	}
 	if host != "" {
-		values["server.cache.host"] = host
+		values["cache.host"] = host
 	}
 	if raw := strings.TrimSpace(os.Getenv("CACHE_PORT")); raw != "" && !strings.HasPrefix(strings.ToLower(host), "unix://") {
 		port, err := strconv.Atoi(raw)
@@ -3297,7 +3668,7 @@ func seedCacheFields(configDir string, cfg *ServerConfig) error {
 			port = 6379
 			fmt.Fprintln(os.Stderr, "config: invalid CACHE_PORT; using 6379")
 		}
-		values["server.cache.port"] = port
+		values["cache.port"] = port
 	}
 	if raw := strings.TrimSpace(os.Getenv("CACHE_DB")); raw != "" {
 		database, err := strconv.Atoi(raw)
@@ -3305,10 +3676,10 @@ func seedCacheFields(configDir string, cfg *ServerConfig) error {
 			database = 0
 			fmt.Fprintln(os.Stderr, "config: invalid CACHE_DB; using 0")
 		}
-		values["server.cache.db"] = database
+		values["cache.db"] = database
 	}
 	if value := strings.TrimSpace(os.Getenv("CACHE_USER")); value != "" {
-		values["server.cache.username"] = value
+		values["cache.username"] = value
 	}
 	if len(values) > 0 {
 		if err := SetServerValues(configDir, values); err != nil {
@@ -3333,10 +3704,7 @@ func setInitialConnectionValue(configDir string, cfg *ServerConfig, connection, 
 		}
 		return SetSecretValue(configDir, connection+"."+key, encrypted)
 	}
-	path := "server." + connection + "." + key
-	if connection == "db" {
-		path = connection + "." + key
-	}
+	path := connection + "." + key
 	return SetServerValues(configDir, map[string]any{path: value})
 }
 
@@ -3486,7 +3854,7 @@ func connectionFieldValue(urlValue, fieldValue string) string {
 	return fieldValue
 }
 
-// ensureEncryptionKey generates server.security.encryption_key when absent,
+// ensureEncryptionKey generates security.encryption_key when absent,
 // per AI.md PART 11: "auto-generated on first run", starting
 // encryption_key_version at 1.
 func ensureEncryptionKey(cfg *ServerConfig) error {
@@ -3503,7 +3871,7 @@ func ensureEncryptionKey(cfg *ServerConfig) error {
 }
 
 func restoreExistingEncryptionKey(configDir string, cfg *ServerConfig) error {
-	key, exists, err := GetSecretValue(configDir, "server.security.encryption_key")
+	key, exists, err := GetSecretValue(configDir, "security.encryption_key")
 	if err != nil {
 		return err
 	}
@@ -3515,7 +3883,7 @@ func restoreExistingEncryptionKey(configDir string, cfg *ServerConfig) error {
 	}
 	cfg.Server.Security.EncryptionKey = key
 	cfg.Server.Security.EncryptionKeyVersion = 1
-	version, exists, err := GetSecretValue(configDir, "server.security.encryption_key_version")
+	version, exists, err := GetSecretValue(configDir, "security.encryption_key_version")
 	if err != nil {
 		return err
 	}
@@ -3634,8 +4002,8 @@ func Save(configDir string, cfg *ServerConfig) error {
 	if len(document.Content) > 0 {
 		removeYAMLConfigPath(document.Content[0], []string{"server", "scheduler", "geoip_update_cron"})
 		removeYAMLConfigPath(document.Content[0], []string{"server", "scheduler", "geoip_update_enabled"})
-		removeYAMLConfigPath(document.Content[0], []string{"server", "security", "encryption_key"})
-		removeYAMLConfigPath(document.Content[0], []string{"server", "security", "encryption_key_version"})
+		removeYAMLConfigPath(document.Content[0], []string{"security", "encryption_key"})
+		removeYAMLConfigPath(document.Content[0], []string{"security", "encryption_key_version"})
 	}
 	data, err = yaml.Marshal(&document)
 	if err != nil {
@@ -3716,12 +4084,25 @@ func DefaultConfig() *ServerConfig {
 			CVE:   CVEDataConfig{Source: "https://services.nvd.nist.gov/rest/json/cves/2.0", FilterByCPE: false},
 			Trivy: TrivyDataConfig{Enabled: false, Source: "ghcr.io/aquasecurity/trivy-db:2"},
 		},
-		Output: OutputConfig{Color: "auto"},
-		Logs: LogsConfig{Audit: AuditLogConfig{
-			Enabled: true, Filename: "audit.log", Format: "json", Rotate: "daily", Keep: "none",
-			Events:           map[string]bool{"authentication": true, "configuration": true, "security": true, "tokens": true, "users": true, "backup": true, "server": true, "cluster": true, "token_usage": false},
-			IncludeUserAgent: true,
-		}},
+		Output:    OutputConfig{Color: "auto"},
+		RateLimit: defaultRateLimitConfig(),
+		User:      UserConfig{Auth: UserAuthConfig{Require2FA: false, Allow2FA: true, PartialSessionTTL: "5m"}},
+		Logs: LogsConfig{
+			Rotate: "weekly,50MB", Keep: "none",
+			Access:   AccessLogConfig{Type: "apache", Rotate: "monthly"},
+			Server:   LogTypeConfig{Type: "text"},
+			Error:    ErrorLogConfig{Type: "text"},
+			Security: LogTypeConfig{Type: "fail2ban"},
+			Syslog: SyslogLogConfig{
+				Transport: "udp", AppName: "caslink", Facility: "user", TLSVerifyPeer: true,
+			},
+			Debug: DebugLogConfig{Format: "text"},
+			Audit: AuditLogConfig{
+				Enabled: true, Filename: "audit.log", Format: "json", Rotate: "daily", Keep: "none",
+				Events:           map[string]bool{"authentication": true, "configuration": true, "security": true, "tokens": true, "users": true, "backup": true, "server": true, "cluster": true, "token_usage": false},
+				IncludeUserAgent: true,
+			},
+		},
 		Server: ServerSettings{
 			Cluster:      ClusterConfig{PruneAfter: "1h"},
 			Port:         0, // 0 = auto-select from 64xxx range
@@ -3786,10 +4167,7 @@ func DefaultConfig() *ServerConfig {
 					"image/svg+xml",
 				},
 			},
-			TrustedProxies: TrustedProxiesConfig{
-				Additional:     []string{},
-				ClientIPHeader: "auto",
-			},
+			TrustedProxies: TrustedProxiesConfig{Additional: []string{}, ClientIPHeader: "auto"},
 			Session: SessionConfig{
 				Admin: SessionCookieConfig{
 					CookieName: "admin_session",
@@ -3896,7 +4274,6 @@ func DefaultConfig() *ServerConfig {
 				LDAP: LDAPAuthConfig{Enabled: false, Providers: nil},
 				SAML: SAMLAuthConfig{Enabled: false, Providers: nil},
 			},
-			RateLimit: defaultRateLimitConfig(),
 			Scheduler: SchedulerConfig{
 				Enabled:       true,
 				Timezone:      "America/New_York",
@@ -4003,6 +4380,7 @@ func DefaultConfig() *ServerConfig {
 				WebAuthnDisplay: "Caslink",
 			},
 			Security: SecurityConfig{
+				MFA: MFAConfig{Enabled: false, Methods: []string{"totp", "passkey"}},
 				Blocklists: BlocklistsConfig{
 					Enabled:      true,
 					AutoUpdate:   true,
@@ -4040,7 +4418,6 @@ func DefaultConfig() *ServerConfig {
 				Auth:            MetricsAuthConfig{AllowUnauthenticated: false},
 				IncludeSystem:   true,
 				IncludeRuntime:  true,
-				Loki:            MetricsLokiConfig{MaxEntries: 1000, MaxAge: "1h"},
 				DurationBuckets: []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10},
 				SizeBuckets:     []float64{100, 1000, 10000, 100000, 1000000, 10000000},
 			},
@@ -4118,7 +4495,9 @@ func DefaultConfig() *ServerConfig {
 				ClearSiteDataOnLogout: true, ClearSiteDataOnAccountDelete: true,
 				ClearSiteDataOnConsentWithdrawal: true,
 			},
-			CSP:     WebCSPConfig{ReportsSampleRate: 1},
+			CSP:     WebCSPConfig{Enabled: true, Mode: "enforce", ReportsEnabled: true, ReportsSampleRate: 1},
+			HSTS:    WebHSTSConfig{Enabled: true, MaxAgeSeconds: 63072000, IncludeSubdomains: true, Preload: true},
+			CSRF:    CSRFConfig{Enabled: true, Secure: "auto"},
 			Reports: WebReportsConfig{RateLimitPerMinute: 60, RateLimitPerIPBurst: 10},
 			UI: UIConfig{
 				Theme:  "dark",
@@ -4132,10 +4511,7 @@ func DefaultConfig() *ServerConfig {
 			Security: WebSecurityConfig{
 				Keyservers: []string{},
 			},
-			// Default to same-origin; using "*" alongside AllowCredentials:true
-			// is rejected by browsers and is also a security misconfiguration.
-			// Operators set this explicitly when exposing the API cross-origin.
-			CORS: "",
+			CORS: "*",
 		},
 		Caslink: CaslinkConfig{
 			URL: URLConfig{
@@ -4166,6 +4542,9 @@ func DefaultConfig() *ServerConfig {
 		},
 	}
 	cfg.Database = cfg.Server.Database
+	cfg.Security = cfg.Server.Security
+	cfg.Proxy = ProxyConfigFromTrustedProxies(cfg.Server.TrustedProxies)
+	cfg.Web.CSRF = cfg.Server.CSRF
 	cfg.Server.Scheduler.Tasks = defaultSchedulerTasks(cfg.Server.Scheduler)
 	return cfg
 }
@@ -4273,8 +4652,37 @@ func Validate(cfg *ServerConfig) error {
 		fmt.Fprintf(os.Stderr, "config: invalid log.level %q — following application mode\n", cfg.Logs.Level)
 		cfg.Logs.Level = ""
 	}
+	if cfg.Logs.Rotate == "" {
+		cfg.Logs.Rotate = "weekly,50MB"
+	}
+	if !validLogRotate(cfg.Logs.Rotate) {
+		fmt.Fprintln(os.Stderr, "config: log.rotate is invalid — defaulting to weekly,50MB")
+		cfg.Logs.Rotate = "weekly,50MB"
+	}
+	if cfg.Logs.Keep == "" {
+		cfg.Logs.Keep = "none"
+	}
+	if !validLogKeep(cfg.Logs.Keep) {
+		fmt.Fprintln(os.Stderr, "config: log.keep is invalid — defaulting to none")
+		cfg.Logs.Keep = "none"
+	}
+	if cfg.Logs.Access.Rotate == "" {
+		cfg.Logs.Access.Rotate = "monthly"
+	}
+	if !validLogRotate(cfg.Logs.Access.Rotate) {
+		fmt.Fprintln(os.Stderr, "config: log.access.rotate is invalid — defaulting to monthly")
+		cfg.Logs.Access.Rotate = "monthly"
+	}
+	if cfg.Logs.Access.File != "" && !validLogFileName(cfg.Logs.Access.File) {
+		fmt.Fprintf(os.Stderr, "config: log.access.file %q is invalid — defaulting to access.log\n", cfg.Logs.Access.File)
+		cfg.Logs.Access.File = ""
+	}
+	if cfg.Logs.Error.File != "" && !validLogFileName(cfg.Logs.Error.File) {
+		fmt.Fprintf(os.Stderr, "config: log.error.file %q is invalid — defaulting to error.log\n", cfg.Logs.Error.File)
+		cfg.Logs.Error.File = ""
+	}
 	if cfg.Server.Security.IPBlocks.HistoryRetentionDays < 1 || cfg.Server.Security.IPBlocks.HistoryRetentionDays > 3650 {
-		fmt.Fprintln(os.Stderr, "config: server.security.ip_blocks.history_retention_days is invalid — defaulting to 90")
+		fmt.Fprintln(os.Stderr, "config: security.ip_block.history_retention_days is invalid — defaulting to 90")
 		cfg.Server.Security.IPBlocks.HistoryRetentionDays = 90
 	}
 	audit := &cfg.Logs.Audit
@@ -4283,6 +4691,14 @@ func Validate(cfg *ServerConfig) error {
 			fmt.Fprintf(os.Stderr, "config: log.audit.file %q is invalid — defaulting to audit.log\n", audit.Filename)
 		}
 		audit.Filename = "audit.log"
+	}
+	accessFile := firstLogSetting(cfg.Logs.Access.File, "access.log")
+	errorFile := firstLogSetting(cfg.Logs.Error.File, "error.log")
+	reservedLogFiles := map[string]bool{"server.log": true, "security.log": true, "debug.log": true, audit.Filename: true}
+	if accessFile == errorFile || reservedLogFiles[accessFile] || reservedLogFiles[errorFile] {
+		fmt.Fprintln(os.Stderr, "config: log.access.file and log.error.file must be unique — defaulting to access.log and error.log")
+		cfg.Logs.Access.File = ""
+		cfg.Logs.Error.File = ""
 	}
 	if audit.Format != "json" {
 		fmt.Fprintln(os.Stderr, "config: log.audit.type is invalid — defaulting to json")
@@ -4353,6 +4769,17 @@ func Validate(cfg *ServerConfig) error {
 		fmt.Fprintln(os.Stderr, "config: web.csp.reports_sample_rate must be between 0 and 1 — defaulting to 1")
 		cfg.Web.CSP.ReportsSampleRate = 1
 	}
+	if cfg.Web.CSP.Mode != "enforce" && cfg.Web.CSP.Mode != "report-only" {
+		fmt.Fprintln(os.Stderr, "config: web.csp.mode is invalid — defaulting to enforce")
+		cfg.Web.CSP.Mode = "enforce"
+	}
+	if cfg.Web.HSTS.MaxAgeSeconds < 0 {
+		fmt.Fprintln(os.Stderr, "config: web.hsts.max_age_seconds cannot be negative — defaulting to 63072000")
+		cfg.Web.HSTS.MaxAgeSeconds = 63072000
+	}
+	if cfg.Web.HSTS.MaxAgeSeconds == 0 {
+		hstsMaxAgeWarning.Do(func() { fmt.Fprintln(os.Stderr, "config: web.hsts.max_age_seconds is zero; HSTS is disabled") })
+	}
 	if cfg.Web.Reports.RateLimitPerMinute <= 0 {
 		cfg.Web.Reports.RateLimitPerMinute = 60
 	}
@@ -4409,8 +4836,16 @@ func Validate(cfg *ServerConfig) error {
 		cfg.Server.URLDetection.SampleWindow = "5m"
 	}
 	cfg.Server.Domains = normalizeDomainEntries(cfg.Server.Domains, strings.EqualFold(cfg.Server.Mode, "development") || strings.EqualFold(cfg.Server.Mode, "debug"), true)
+	if trusted, valid := NormalizeTrustedProxyEntries(cfg.Server.TrustedProxies.Additional); !valid {
+		fmt.Fprintln(os.Stderr, "config: invalid proxy.trusted — defaulting to an empty list")
+		cfg.Server.TrustedProxies.Additional = []string{}
+		cfg.Proxy.Trusted = []string{}
+	} else {
+		cfg.Server.TrustedProxies.Additional = trusted
+		cfg.Proxy.Trusted = append([]string(nil), trusted...)
+	}
 	if header := NormalizeProxyHeader(cfg.Server.TrustedProxies.ClientIPHeader); header == "" {
-		fmt.Printf("config: invalid server.trusted_proxies.client_ip_header %q — defaulting to auto\n", cfg.Server.TrustedProxies.ClientIPHeader)
+		fmt.Printf("config: invalid proxy.ip_header %q — defaulting to auto\n", cfg.Server.TrustedProxies.ClientIPHeader)
 		cfg.Server.TrustedProxies.ClientIPHeader = "auto"
 	} else {
 		cfg.Server.TrustedProxies.ClientIPHeader = header
@@ -4510,7 +4945,7 @@ func Validate(cfg *ServerConfig) error {
 		cfg.Server.HTTPSPort = 0
 	}
 
-	validateRateLimitConfig(&cfg.Server.RateLimit)
+	validateRateLimitConfig(&cfg.RateLimit)
 
 	// Apply fixed absolute lifetimes and per-account idle-timeout defaults.
 	if cfg.Server.Session.Admin.CookieName == "" {
@@ -4720,7 +5155,7 @@ func validateRateLimitConfig(policy *RateLimitConfig) {
 	defaults := defaultRateLimitConfig()
 	validate := func(name string, value *RateLimitClass, fallback RateLimitClass) {
 		if value.Requests <= 0 || value.Requests > MaxRateLimitRequests || value.Window <= 0 || value.Window > MaxRateLimitWindow {
-			fmt.Fprintf(os.Stderr, "config: server.rate_limit.%s must have positive requests and window; using defaults\n", name)
+			fmt.Fprintf(os.Stderr, "config: limit.%s must have positive requests and window; using defaults\n", name)
 			*value = fallback
 		}
 	}
@@ -4729,16 +5164,13 @@ func validateRateLimitConfig(policy *RateLimitConfig) {
 	validate("health", &policy.Health, defaults.Health)
 	validate("strict", &policy.Strict, defaults.Strict)
 	validate("file_upload", &policy.FileUpload, defaults.FileUpload)
-	validate("auth.login", &policy.Auth.Login, defaults.Auth.Login)
-	validate("auth.password_reset", &policy.Auth.PasswordReset, defaults.Auth.PasswordReset)
-	validate("auth.registration", &policy.Auth.Registration, defaults.Auth.Registration)
 	if policy.AuthFailures.Requests <= 0 || policy.AuthFailures.Requests > MaxRateLimitRequests || policy.AuthFailures.Window <= 0 || policy.AuthFailures.Window > MaxRateLimitWindow ||
 		policy.AuthFailures.PrefixRequests <= 0 || policy.AuthFailures.PrefixRequests > MaxRateLimitRequests || policy.AuthFailures.GlobalRequests <= 0 || policy.AuthFailures.GlobalRequests > MaxRateLimitRequests {
-		fmt.Fprintln(os.Stderr, "config: server.rate_limit.auth_failures has a non-positive value; using defaults")
+		fmt.Fprintln(os.Stderr, "config: limit.auth_failures has a non-positive value; using defaults")
 		policy.AuthFailures = defaults.AuthFailures
 	}
 	if policy.GlobalBurst <= 0 || policy.GlobalBurst > MaxRateLimitRequests {
-		fmt.Fprintln(os.Stderr, "config: server.rate_limit.global_burst must be positive; using default")
+		fmt.Fprintln(os.Stderr, "config: limit.global_burst must be positive; using default")
 		policy.GlobalBurst = defaults.GlobalBurst
 	}
 }
@@ -4757,30 +5189,48 @@ func validateTokenPolicy(policy *TokenPolicyConfig) {
 	maxExpiry, maxErr := ParseTokenPolicyDuration(policy.MaxExpiry, false)
 	_, reminderErr := ParseTokenPolicyDuration(policy.RotationReminder, false)
 	if defaultErr != nil {
-		fmt.Fprintf(os.Stderr, "config: invalid server.security.tokens.default_expiry %q — defaulting to 0\n", policy.DefaultExpiry)
+		fmt.Fprintf(os.Stderr, "config: invalid security.tokens.default_expiry %q — defaulting to 0\n", policy.DefaultExpiry)
 		policy.DefaultExpiry = "0"
 		defaultExpiry = 0
 	}
 	if maxErr != nil {
-		fmt.Fprintf(os.Stderr, "config: invalid server.security.tokens.max_expiry %q — defaulting to 365d\n", policy.MaxExpiry)
+		fmt.Fprintf(os.Stderr, "config: invalid security.tokens.max_expiry %q — defaulting to 365d\n", policy.MaxExpiry)
 		policy.MaxExpiry = "365d"
 		maxExpiry = 365 * 24 * time.Hour
 	}
 	if reminderErr != nil {
-		fmt.Fprintf(os.Stderr, "config: invalid server.security.tokens.rotation_reminder %q — defaulting to 90d\n", policy.RotationReminder)
+		fmt.Fprintf(os.Stderr, "config: invalid security.tokens.rotation_reminder %q — defaulting to 90d\n", policy.RotationReminder)
 		policy.RotationReminder = "90d"
 	}
 	if defaultExpiry > maxExpiry {
-		fmt.Fprintln(os.Stderr, "config: server.security.tokens.default_expiry exceeds max_expiry — defaulting to 0")
+		fmt.Fprintln(os.Stderr, "config: security.tokens.default_expiry exceeds max_expiry — defaulting to 0")
 		policy.DefaultExpiry = "0"
 	}
 }
 
 func validAuditRotate(value string) bool {
-	for _, part := range strings.Split(strings.ToLower(strings.TrimSpace(value)), ",") {
+	return validLogRotate(value)
+}
+
+func validLogRotate(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "never" {
+		return true
+	}
+	if value == "" {
+		return false
+	}
+	parts := strings.Split(value, ",")
+	if len(parts) > 2 {
+		return false
+	}
+	periods := 0
+	sizes := 0
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		switch part {
 		case "daily", "weekly", "monthly", "yearly":
+			periods++
 			continue
 		}
 		unit := ""
@@ -4793,11 +5243,16 @@ func validAuditRotate(value string) bool {
 		if unit == "" || err != nil || amount < 1 {
 			return false
 		}
+		sizes++
 	}
-	return true
+	return len(parts) == 1 && periods+sizes == 1 || len(parts) == 2 && periods == 1 && sizes == 1
 }
 
 func validAuditKeep(value string) bool {
+	return validLogKeep(value)
+}
+
+func validLogKeep(value string) bool {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "none" || value == "forever" {
 		return true
@@ -4810,6 +5265,25 @@ func validAuditKeep(value string) bool {
 	}
 	amount, err := strconv.Atoi(value)
 	return err == nil && amount > 0
+}
+
+func validLogFileName(name string) bool {
+	if len(name) < 1 || len(name) > 64 || filepath.Base(name) != name {
+		return false
+	}
+	isAlphaNumeric := func(char byte) bool {
+		return char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9'
+	}
+	if !isAlphaNumeric(name[0]) {
+		return false
+	}
+	for index := 1; index < len(name); index++ {
+		char := name[index]
+		if !isAlphaNumeric(char) && char != '.' && char != '_' && char != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseRestoreSize(value string) (int64, error) {

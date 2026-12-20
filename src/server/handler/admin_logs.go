@@ -689,6 +689,16 @@ func (h *AdminHandler) AdminLogFiles(w http.ResponseWriter, r *http.Request) {
 		dataView = `<form method="get" action="` + template.HTMLEscapeString(h.basePath()) + `/logs"><label>` + tr("type_label") + `<select name="type">` + types.String() + `</select></label><label>` + tr("lines_label") + `<select name="limit"><option value="25">` + tr("last_25") + `</option><option value="50">` + tr("last_50") + `</option><option value="100" selected>` + tr("last_100") + `</option></select></label><label>` + template.HTMLEscapeString(i18n.Tr(r, "common.search")) + ` <input type="search" name="q" maxlength="200"></label><label>` + tr("auto_refresh") + `<select name="auto_refresh"><option value="on" selected>` + template.HTMLEscapeString(i18n.Tr(r, "common.on")) + `</option><option value="off">` + template.HTMLEscapeString(i18n.Tr(r, "common.off")) + `</select></label><button type="submit">` + tr("view") + `</button></form><div class="table-wrapper"><table class="data-table"><caption>` + tr("files_heading") + `</caption><thead><tr><th scope="col">` + tr("file") + `</th><th scope="col">` + tr("bytes") + `</th><th scope="col">` + tr("modified") + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "common.download")) + `</th></tr></thead><tbody>` + rows.String() + `</tbody></table></div>`
 	}
 	content := `<h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.title")) + `</h1><section class="section-card" aria-labelledby="log-files-title"><h2 id="log-files-title">` + tr("files_heading") + `</h2>` + dataView + `<p><a href="` + template.HTMLEscapeString(h.basePath()) + `/logs/audit">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.audit")) + `</a></p></section>`
+	if h.renderer == nil {
+		http.Error(w, i18n.Tr(r, "admin_config.renderer_unavailable"), http.StatusInternalServerError)
+		return
+	}
+	settings, err := h.renderer.RenderContent("template/admin/log_settings.tmpl", h.AdminLogSettingsData(r))
+	if err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	content += string(settings)
 	h.adminLayout(w, r, i18n.Tr(r, "admin.logs.title"), "/logs", template.HTML(content), "", "")
 }
 
@@ -784,6 +794,22 @@ func (h *AdminHandler) AdminLogEntries(w http.ResponseWriter, r *http.Request) {
 	}
 	content += fmt.Sprintf(`</p><p><a href="%s/logs/%s/download">%s</a></p><pre tabindex="0" class="admin-log-entries">%s</pre><nav aria-label="%s">%s</nav>`,
 		template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(kind), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.download_complete")), lines.String(), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.pages_label")), pager.String())
+	content += fmt.Sprintf(`<div class="log-export-controls" aria-labelledby="log-export-title"><h3 id="log-export-title">%s</h3><p id="log-export-help">%s</p><form method="get" action="%s/logs/%s/export"><fieldset><legend>%s</legend><label for="log-export-format">%s</label><select id="log-export-format" name="format"><option value="text">%s</option><option value="json">%s</option>`,
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_filtered")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_help")),
+		template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(kind),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_filtered")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_format")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_text")), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_json")))
+	if kind == "security" && h.cfg != nil && h.cfg.Logs.Security.Type == "cef" {
+		content += `<option value="cef">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_cef")) + `</option>`
+	}
+	content += fmt.Sprintf(`</select><label for="log-export-since">%s</label><input id="log-export-since" name="since" type="text" maxlength="35" inputmode="text" aria-describedby="log-export-help"><label for="log-export-until">%s</label><input id="log-export-until" name="until" type="text" maxlength="35" inputmode="text" aria-describedby="log-export-help"><label for="log-export-query">%s</label><input id="log-export-query" name="q" type="search" maxlength="200"><label for="log-export-limit">%s</label><input id="log-export-limit" name="limit" type="number" min="1" max="100000" value="100000"><button class="btn" type="submit">%s</button></fieldset></form></div>`,
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_since")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_until")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_query")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_limit")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_filtered")))
 	if kind != "audit" {
 		content += fmt.Sprintf(`<form method="post" action="%s/logs/%s/clear"><input type="hidden" name="csrf_token" value="%s"><label>%s <input name="confirm" autocomplete="off" required></label><button type="submit">%s</button></form>`,
 			template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(kind), template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.confirm_clear")), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.clear_logs")))

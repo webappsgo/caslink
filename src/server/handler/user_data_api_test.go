@@ -150,7 +150,7 @@ func TestAPIRequestDataDeletionRequiresOrganizationOwnershipTransfer(t *testing.
 		t.Fatalf("ownership guard consumed the reauthentication proof: %v", err)
 	}
 	var requests int
-	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM user_data_requests WHERE user_id=? AND kind='deletion'`, user.ID).Scan(&requests); err != nil {
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM privacy_requests WHERE user_id=? AND kind='delete'`, user.ID).Scan(&requests); err != nil {
 		t.Fatal(err)
 	}
 	if requests != 0 {

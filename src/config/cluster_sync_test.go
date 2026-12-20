@@ -36,7 +36,7 @@ func TestBuildClusterSharedFilesMapsConfigurationAndAssets(t *testing.T) {
 		t.Fatal("cluster configuration lacks its generated-file warning")
 	}
 	for _, key := range []string{
-		"server.branding.site_name", "server.rate_limit.read.requests",
+		"server.branding.site_name", "limit.read.requests",
 		"web.cors.allowed_origins", "caslink.feature.enabled",
 	} {
 		if got, ok := clusterTestNestedValue(root, strings.Split(key, ".")).(bool); key == "caslink.feature.enabled" && (!ok || !got) {

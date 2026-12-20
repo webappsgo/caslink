@@ -109,6 +109,7 @@
   <p>{{t .Lang "pages.passkeys_help"}}</p>
   {{end}}
 </section>
+{{if .PasskeyEnrollmentAllowed}}
 <section class="section-card" id="admin-passkey-section" aria-labelledby="admin-add-passkey-title" data-setup-url="{{path .BasePath "/" .Admin.Username "/profile/security/passkey/setup"}}" data-register-url="{{path .BasePath "/" .Admin.Username "/profile/security/passkey/register"}}" data-confirm-url="{{path .BasePath "/" .Admin.Username "/profile/security/recovery-keys/ack"}}" data-csrf-token="{{.CSRFToken}}" data-error-label="{{t .Lang "pages.passkey_register_failed"}}" data-success-label="{{t .Lang "pages.passkey_registered"}}" data-confirm-error-label="{{t .Lang "pages.recovery_confirmation_failed"}}" data-passkey-default-name="{{t .Lang "pages.passkey_default_name"}}" data-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}">
   <h2 id="admin-add-passkey-title">{{t .Lang "pages.add_passkey"}}</h2>
   <form id="admin-passkey-form" method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/passkey/setup"}}">
@@ -129,4 +130,9 @@
     <div class="form-group"><label class="check"><input id="admin-recovery-confirm" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label></div>
   </div>
 </section>
+{{else}}
+<section class="section-card" aria-labelledby="admin-passkey-policy-title">
+  <h2 id="admin-passkey-policy-title">{{t .Lang "admin.security.mfa_method_not_allowed"}}</h2>
+</section>
+{{end}}
 {{end}}

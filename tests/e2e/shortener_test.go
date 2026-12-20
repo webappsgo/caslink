@@ -23,18 +23,58 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/emulation"
+	cdpFetch "github.com/chromedp/cdproto/fetch"
 	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
+	cdpwebauthn "github.com/chromedp/cdproto/webauthn"
 	"github.com/chromedp/chromedp"
 	"github.com/chromedp/chromedp/remote"
 )
 
 const testPassword = "E2E-Only-Password-2026!"
+
+var testRegistrationIP atomic.Uint32
+
+type testClientIPTransport struct {
+	base http.RoundTripper
+	ip   string
+}
+
+func (transport testClientIPTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	clone := request.Clone(request.Context())
+	clone.Header = request.Header.Clone()
+	clone.Header.Set("X-Forwarded-For", transport.ip)
+	return transport.base.RoundTrip(clone)
+}
+
+func nextTestClientIP() string {
+	sequence := testRegistrationIP.Add(1) - 1
+	return testClientIPForSequence(sequence)
+}
+
+func testClientIPForSequence(sequence uint32) string {
+	sequence %= 2 * 65536
+	return fmt.Sprintf("198.%d.%d.%d", 18+sequence/65536, sequence/256%256, sequence%256)
+}
+
+func TestTestClientIPPoolExceedsPageMatrixSize(t *testing.T) {
+	seen := make(map[string]struct{}, 4096)
+	for sequence := uint32(0); sequence < 4096; sequence++ {
+		ip := testClientIPForSequence(sequence)
+		if _, exists := seen[ip]; exists {
+			t.Fatalf("test client IP pool repeats at sequence %d: %s", sequence, ip)
+		}
+		seen[ip] = struct{}{}
+	}
+}
 
 func capture[T any](action chromedp.Action[T], destination *T) chromedp.Action[chromedp.Void] {
 	return func(ctx context.Context, target *chromedp.Target) (chromedp.Void, error) {
@@ -105,8 +145,16 @@ func registerTestUser(t *testing.T) createdUser {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := &http.Client{Jar: jar, Timeout: 15 * time.Second}
-	response, err := client.Get(baseURL(t) + "/server/auth/register")
+	clientIP := nextTestClientIP()
+	client := &http.Client{
+		Jar: jar, Timeout: 15 * time.Second,
+		Transport: testClientIPTransport{base: http.DefaultTransport, ip: clientIP},
+	}
+	pageRequest, err := http.NewRequest(http.MethodGet, baseURL(t)+"/server/auth/register", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Do(pageRequest)
 	if err != nil {
 		t.Fatalf("load registration page: %v", err)
 	}
@@ -409,6 +457,14 @@ func remoteBrowser(t *testing.T, noJavaScript bool) (context.Context, context.Ca
 	}
 	ctx, cancelTarget := chromedp.NewContext(browserCtx, chromedp.WithNewBrowserContext())
 	ctx, cancelTimeout := context.WithTimeout(ctx, 2*time.Minute)
+	clientIPHeaders := network.Headers{"X-Forwarded-For": nextTestClientIP()}
+	if _, err := chromedp.Call(ctx, network.SetExtraHTTPHeaders, network.SetExtraHTTPHeadersParams{Headers: clientIPHeaders}); err != nil {
+		cancelTimeout()
+		cancelTarget()
+		cancelBrowser()
+		cancelAllocator()
+		t.Fatalf("set E2E client IP: %v", err)
+	}
 	if err := stubGravatarRequests(ctx); err != nil {
 		cancelTimeout()
 		cancelTarget()
@@ -529,8 +585,8 @@ func TestTier2AdminLoginRejectsBadCredentialsAndLogsOut(t *testing.T) {
 	}
 	if err := chromedp.Do(ctx,
 		chromedp.Clear(`#identifier`),
-		chromedp.SendKeys(`#identifier`, "e2e-admin"),
-		chromedp.SendKeys(`#password`, "E2E-Only-Admin-2026!"),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
 		chromedp.Submit(`form[action="/server/auth/login"]`),
 		chromedp.WaitVisible(`#quick-actions-title`),
 		capture(chromedp.Location(), &currentURL),
@@ -583,6 +639,349 @@ func TestTier2AdminLoginRejectsBadCredentialsAndLogsOut(t *testing.T) {
 	}
 }
 
+func TestTier1FederationBrowseRendersServerContent(t *testing.T) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	response, err := client.Get(baseURL(t) + "/server/federation")
+	if err != nil {
+		t.Fatalf("load public federation page: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read public federation page: %v", readErr)
+	}
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "Imported link announcements") || !strings.Contains(string(body), "No imported announcements.") {
+		t.Fatalf("public federation page status=%d omitted its server-rendered empty state: %s", response.StatusCode, body)
+	}
+}
+
+func TestTier2FederationDisableWithoutJavaScript(t *testing.T) {
+	ctx, cancel := remoteBrowser(t, true)
+	defer cancel()
+	adminURL := baseURL(t) + "/server/" + adminPath()
+	acceptBrowserConsent(t, ctx, "/server/auth/login")
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+	); err != nil {
+		t.Fatalf("log in to disable federation without JavaScript: %v", err)
+	}
+	pageURL := adminURL + "/federation"
+	settingsAction := "/server/" + adminPath() + "/federation/enabled"
+	if err := chromedp.Do(ctx, chromedp.Navigate(pageURL), chromedp.WaitVisible(`#federation-enabled`)); err != nil {
+		t.Fatalf("load federation settings without JavaScript: %v", err)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.SetValue(`#federation-enabled`, "false"),
+		chromedp.Submit(`form[action="`+settingsAction+`"]`),
+		chromedp.WaitVisible(`#federation-enabled`),
+	); err != nil {
+		t.Fatalf("disable federation without JavaScript: %v", err)
+	}
+	response, err := chromedp.Run(ctx, chromedp.NavigateResponse(baseURL(t)+"/.well-known/caslink"))
+	if err != nil {
+		t.Fatalf("check disabled federation discovery: %v", err)
+	}
+	if response.Status != http.StatusNotFound {
+		t.Fatalf("disabled federation discovery status = %d, want 404", response.Status)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(pageURL),
+		chromedp.WaitVisible(`#federation-enabled`),
+		chromedp.SetValue(`#federation-enabled`, "true"),
+		chromedp.Submit(`form[action="`+settingsAction+`"]`),
+		chromedp.WaitVisible(`#federation-enabled`),
+	); err != nil {
+		t.Fatalf("restore federation setting without JavaScript: %v", err)
+	}
+}
+
+func TestTier3FederationEnableFlowWithJavaScript(t *testing.T) {
+	ctx, cancel := remoteBrowser(t, false)
+	defer cancel()
+	adminURL := baseURL(t) + "/server/" + adminPath()
+	settingsAction := "/server/" + adminPath() + "/federation/enabled"
+	acceptBrowserConsent(t, ctx, "/server/auth/login")
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+		chromedp.Navigate(adminURL+"/federation"),
+		chromedp.WaitVisible(`#federation-enabled`),
+		chromedp.SetValue(`#federation-enabled`, "false"),
+		chromedp.Submit(`form[action="`+settingsAction+`"]`),
+		chromedp.WaitVisible(`#federation-enabled`),
+	); err != nil {
+		t.Fatalf("disable federation in the JavaScript-enabled browser: %v", err)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.SetValue(`#federation-enabled`, "true"),
+		chromedp.Submit(`form[action="`+settingsAction+`"]`),
+		chromedp.WaitVisible(`#federation-enabled`),
+	); err != nil {
+		t.Fatalf("enable federation in the JavaScript-enabled browser: %v", err)
+	}
+	var discovery string
+	response, err := chromedp.Run(ctx, chromedp.NavigateResponse(baseURL(t)+"/.well-known/caslink"))
+	if err != nil || response.Status != http.StatusOK {
+		t.Fatalf("enabled federation discovery status=%v error=%v", response, err)
+	}
+	if err := chromedp.Do(ctx, capture(chromedp.Text("body"), &discovery)); err != nil {
+		t.Fatalf("read enabled federation discovery: %v", err)
+	}
+	if !strings.Contains(discovery, "key_id") || !strings.Contains(discovery, "public_key") || !strings.Contains(discovery, "feed_url") {
+		t.Fatalf("enabled federation discovery omitted its identity fields: %s", discovery)
+	}
+}
+
+func TestTier1SecurityDisclosureFormRendersServerFields(t *testing.T) {
+	securityID := e2eSecurityID(t)
+	response, err := (&http.Client{Timeout: 15 * time.Second}).Get(baseURL(t) + "/server/contact?security_id=" + url.QueryEscape(securityID))
+	if err != nil {
+		t.Fatalf("load security disclosure form: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("security disclosure form status=%d error=%v", response.StatusCode, readErr)
+	}
+	for _, field := range []string{`name="security_id"`, `name="component"`, `name="severity"`, `name="summary"`, `name="steps"`, `name="impact"`, `name="coordinated_disclosure"`} {
+		if !strings.Contains(string(body), field) {
+			t.Errorf("server-rendered security disclosure form omitted %s", field)
+		}
+	}
+}
+
+func TestTier2SecurityDisclosureIntakeAndAdminReviewWithoutJavaScript(t *testing.T) {
+	runSecurityDisclosureBrowserFlow(t, true)
+}
+
+func TestTier3SecurityDisclosureIntakeAndAdminReviewWithJavaScript(t *testing.T) {
+	runSecurityDisclosureBrowserFlow(t, false)
+}
+
+func e2eSecurityID(t *testing.T) string {
+	t.Helper()
+	response, err := (&http.Client{Timeout: 15 * time.Second}).Get(baseURL(t) + "/.well-known/security.txt")
+	if err != nil {
+		t.Fatalf("load security.txt: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("security.txt status=%d error=%v", response.StatusCode, readErr)
+	}
+	match := regexp.MustCompile(`security_id=([a-f0-9]{16})`).FindSubmatch(body)
+	if len(match) != 2 {
+		t.Fatalf("security.txt did not publish a current security report contact: %s", body)
+	}
+	return string(match[1])
+}
+
+func runSecurityDisclosureBrowserFlow(t *testing.T, noJavaScript bool) {
+	t.Helper()
+	securityID := e2eSecurityID(t)
+	contactPath := "/server/contact?security_id=" + url.QueryEscape(securityID)
+	ctx, cancel := remoteBrowser(t, noJavaScript)
+	defer cancel()
+	acceptBrowserConsent(t, ctx, contactPath)
+	var captchaLabel string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+contactPath),
+		chromedp.WaitVisible(`#component`),
+		chromedp.SendKeys(`#name`, "E2E Security Researcher"),
+		chromedp.SendKeys(`#email`, "researcher@example.test"),
+		chromedp.SendKeys(`#component`, "authentication"),
+		chromedp.SendKeys(`#endpoint`, "/server/auth/login"),
+		chromedp.SetValue(`#severity`, "high"),
+		chromedp.SendKeys(`#summary`, "E2E coordinated disclosure report"),
+		chromedp.SendKeys(`#steps`, "Submit the documented request with an invalid authorization context."),
+		chromedp.SendKeys(`#impact`, "An unauthorized request could expose protected metadata."),
+		chromedp.SetValue(`#credit_preference`, "no"),
+		chromedp.Click(`input[name="coordinated_disclosure"]`),
+		capture(chromedp.Text(`label[for="captcha_answer"]`), &captchaLabel),
+	); err != nil {
+		t.Fatalf("fill security disclosure form: %v", err)
+	}
+	math := regexp.MustCompile(`([0-9]+)\s*([+-])\s*([0-9]+)`).FindStringSubmatch(captchaLabel)
+	if len(math) != 4 {
+		t.Fatalf("security disclosure captcha has an unknown question: %q", captchaLabel)
+	}
+	left, leftErr := strconv.Atoi(math[1])
+	right, rightErr := strconv.Atoi(math[3])
+	if leftErr != nil || rightErr != nil {
+		t.Fatalf("parse security disclosure captcha %q", captchaLabel)
+	}
+	answer := left + right
+	if math[2] == "-" {
+		answer = left - right
+	}
+	var reviewText string
+	if err := chromedp.Do(ctx,
+		chromedp.Sleep(3100*time.Millisecond),
+		chromedp.SendKeys(`#captcha_answer`, strconv.Itoa(answer)),
+		chromedp.Submit(`form[action="/server/contact"]`),
+		chromedp.Sleep(500*time.Millisecond),
+		capture(chromedp.Text("body"), &reviewText),
+	); err != nil {
+		t.Fatalf("submit security disclosure for review without JavaScript=%t: %v", noJavaScript, err)
+	}
+	if !strings.Contains(reviewText, "Review your report") || !strings.Contains(reviewText, "E2E coordinated disclosure report") {
+		t.Fatalf("security disclosure did not render its confirmation step: %s", reviewText)
+	}
+	var responseText string
+	if err := chromedp.Do(ctx,
+		chromedp.Sleep(2100*time.Millisecond),
+		chromedp.Focus(`form[action="/server/contact"] input[name="confirmed"]`),
+		chromedp.KeyEvent(" "),
+		chromedp.Click(`button[name="step"][value="confirm"]`),
+		chromedp.Sleep(500*time.Millisecond),
+		capture(chromedp.Text("body"), &responseText),
+	); err != nil {
+		t.Fatalf("confirm security disclosure without JavaScript=%t: %v", noJavaScript, err)
+	}
+	tracking := regexp.MustCompile(`sec_[a-f0-9]{16}`).FindString(responseText)
+	if tracking == "" || !strings.Contains(responseText, "Your security report has been received.") {
+		t.Fatalf("security disclosure did not return its tracking receipt: %s", responseText)
+	}
+	adminURL := baseURL(t) + "/server/" + adminPath()
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+		chromedp.Navigate(adminURL+"/security/reports"),
+		chromedp.WaitVisible(`a[href="/server/`+adminPath()+`/security/reports/`+tracking+`"]`),
+		chromedp.Navigate(adminURL+"/security/reports/"+tracking),
+		chromedp.WaitVisible(`form[action="/server/`+adminPath()+`/security/reports/`+tracking+`"]`),
+	); err != nil {
+		t.Fatalf("review submitted security report in the admin panel: %v", err)
+	}
+	var detail string
+	if err := chromedp.Do(ctx, capture(chromedp.Text("body"), &detail)); err != nil {
+		t.Fatalf("read admin security report: %v", err)
+	}
+	if !strings.Contains(detail, tracking) || !strings.Contains(detail, "E2E coordinated disclosure report") || !strings.Contains(detail, "An unauthorized request could expose protected metadata.") {
+		t.Fatalf("admin review omitted the submitted report content: %s", detail)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.SetValue(`#status`, "triaged"),
+		chromedp.SendKeys(`#researcher_comment`, "The report is under review."),
+		chromedp.Submit(`form[action="/server/`+adminPath()+`/security/reports/`+tracking+`"]`),
+	); err != nil {
+		t.Fatalf("advance security report to triaged: %v", err)
+	}
+	status, err := chromedp.Run(ctx, chromedp.Poll[string](`document.querySelector('#status')?.value`, chromedp.WithPollingTimeout(10*time.Second)))
+	if err != nil || status != "triaged" {
+		t.Fatalf("admin report review status=%q, error=%v", status, err)
+	}
+}
+
+func TestTier2AdminModerationDisableWithoutJavaScript(t *testing.T) {
+	user := registerTestUser(t)
+	var userID int64
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT id FROM users WHERE username=?`, user.username).Scan(&userID); err != nil {
+		t.Fatalf("load moderated E2E user ID: %v", err)
+	}
+	ctx, cancel := remoteBrowser(t, true)
+	defer cancel()
+	acceptBrowserConsent(t, ctx, "/server/auth/login")
+	loginURL := baseURL(t) + "/server/auth/login"
+	adminURL := baseURL(t) + "/server/" + adminPath()
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(loginURL),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+	); err != nil {
+		t.Fatalf("log in as a Server Admin without JavaScript: %v", err)
+	}
+	detailURL := adminURL + "/moderation/users/" + strconv.FormatInt(userID, 10)
+	detailPath := "/server/" + adminPath() + "/moderation/users/" + strconv.FormatInt(userID, 10)
+	var document, currentURL string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(detailURL),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.OuterHTML("html"), &document),
+	); err != nil {
+		t.Fatalf("load moderated user detail without JavaScript: %v", err)
+	}
+	disableAction := detailPath + "/disable"
+	if currentURL != detailURL || !strings.Contains(document, `method="post" action="`+disableAction+`"`) {
+		t.Fatalf("moderation detail omitted its POST disable action; URL=%q", currentURL)
+	}
+	if token := hiddenInputValue(t, document, "csrf_token"); token == "" {
+		t.Fatal("moderation disable form has an empty CSRF token")
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Submit(`form[action="`+disableAction+`"]`),
+		chromedp.WaitVisible(`form[action="`+detailPath+`/enable"] button[type="submit"]`),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.OuterHTML("html"), &document),
+	); err != nil {
+		t.Fatalf("submit moderation disable form without JavaScript: %v", err)
+	}
+	if currentURL != detailURL || !strings.Contains(document, `action="`+detailPath+`/enable"`) {
+		t.Fatalf("moderation disable did not redirect to the updated detail page: %s", currentURL)
+	}
+	var suspended bool
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT suspended FROM users WHERE id=?`, userID).Scan(&suspended); err != nil || !suspended {
+		t.Fatalf("moderated user suspended=%t, error=%v; want true", suspended, err)
+	}
+	var sessions int
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM user_sessions WHERE user_id=?`, userID).Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("moderated user has %d active sessions, error=%v; want zero", sessions, err)
+	}
+}
+
+func TestTier2AdminLogFormatSampleWithoutJavaScript(t *testing.T) {
+	ctx, cancel := remoteBrowser(t, true)
+	defer cancel()
+	loginURL := baseURL(t) + "/server/auth/login"
+	adminURL := baseURL(t) + "/server/" + adminPath()
+	acceptBrowserConsent(t, ctx, "/server/auth/login")
+	var page, sample string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(loginURL),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+	); err != nil {
+		t.Fatalf("log in as the test administrator: %v", err)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(adminURL+"/logs"),
+		chromedp.WaitVisible(`#log-test-kind`),
+		chromedp.SetValue(`#log-test-kind`, "error"),
+		chromedp.SetValue(`#log-test-type`, "json"),
+		chromedp.Click(`form[action$="/logs/test-format"] button[type="submit"]`),
+		chromedp.WaitVisible(`#log-sample-line-label`),
+		capture(chromedp.Text(`.section-card pre code`), &sample),
+		capture(chromedp.OuterHTML("html"), &page),
+	); err != nil {
+		t.Fatalf("render a log format sample without JavaScript: %v", err)
+	}
+	if !strings.Contains(sample, `"level":"ERROR"`) || !strings.Contains(sample, `"error":"timeout"`) {
+		t.Fatalf("error JSON sample does not match the documented schema: %s", sample)
+	}
+	if !strings.Contains(page, `action="/server/`+adminPath()+`/logs/test-format"`) {
+		t.Fatal("log format sample page lost its server-rendered form action")
+	}
+}
+
 func TestTier2OrganizationCreationWithoutJavaScript(t *testing.T) {
 	user := testUser(t)
 	ctx, cancel := remoteBrowser(t, true)
@@ -628,6 +1027,144 @@ func TestTier3OrganizationCreationWithJavaScript(t *testing.T) {
 	}
 	if !strings.Contains(currentURL, "/orgs/"+slug) {
 		t.Fatalf("browser organization form did not redirect to the created org: %s", currentURL)
+	}
+}
+
+func createE2EBillingPlan(t *testing.T) string {
+	t.Helper()
+	planID := fmt.Sprintf("e2e-plan-%d", time.Now().UnixNano())
+	planBody, err := json.Marshal(map[string]any{
+		"id": planID, "name": "E2E Monthly", "description": "Browser billing flow",
+		"currency": "USD", "monthly_minor": 1200, "yearly_minor": 12000,
+		"grace_days": 7, "visibility": "public", "active": true,
+	})
+	if err != nil {
+		t.Fatalf("encode E2E billing plan: %v", err)
+	}
+	request, err := http.NewRequest(http.MethodPost, baseURL(t)+"/api/v1/server/"+adminPath()+"/billing/plans", bytes.NewReader(planBody))
+	if err != nil {
+		t.Fatalf("build E2E billing plan request: %v", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+fixtureAdminToken)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatalf("create E2E billing plan: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("create E2E billing plan status=%d error=%v body=%s", response.StatusCode, readErr, body)
+	}
+	return planID
+}
+
+func TestTier1BillingPlansRenderFromServer(t *testing.T) {
+	user := testUser(t)
+	planID := createE2EBillingPlan(t)
+	response, err := user.client.Get(baseURL(t) + "/users/billing")
+	if err != nil {
+		t.Fatalf("load server-rendered billing page: %v", err)
+	}
+	document, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != http.StatusOK || !strings.Contains(string(document), planID) || !strings.Contains(string(document), `action="/users/billing/subscriptions"`) {
+		t.Fatalf("billing page SSR status=%d error=%v missing plan or native subscription form: %s", response.StatusCode, readErr, document)
+	}
+}
+
+func runE2EBillingSubscriptionBrowserFlow(t *testing.T, noJavaScript bool) {
+	t.Helper()
+	user := testUser(t)
+	planID := createE2EBillingPlan(t)
+	ctx, cancel := remoteBrowser(t, noJavaScript)
+	defer cancel()
+	setBrowserSession(t, ctx, user)
+	acceptBrowserConsent(t, ctx, "/users/billing")
+	var currentURL, page string
+	subscriptionForm := `form[action="/users/billing/subscriptions"]:has(input[name="plan_id"][value="` + planID + `"])`
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/users/billing"),
+		chromedp.WaitVisible(`form[action="/users/billing/account"]`),
+		chromedp.SetValue(`#billing-legal-name`, "E2E Customer"),
+		chromedp.SetValue(`#billing-email`, user.username+"@example.test"),
+		chromedp.SetValue(`#billing-currency`, "USD"),
+		chromedp.Submit(`form[action="/users/billing/account"]`),
+		chromedp.WaitVisible(subscriptionForm+` select[name="cycle"]`),
+	); err != nil {
+		t.Fatalf("create a billing profile without external payment setup: %v", err)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.SetValue(subscriptionForm+` select[name="cycle"]`, "monthly"),
+		chromedp.Submit(subscriptionForm),
+		chromedp.WaitVisible(`#billing-subscriptions-title`),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.OuterHTML("html"), &page),
+	); err != nil {
+		t.Fatalf("subscribe to an operator plan from the billing page: %v", err)
+	}
+	parsedURL, err := url.Parse(currentURL)
+	if err != nil || parsedURL.Query().Get("subscription_created") != "1" || !strings.Contains(page, planID) || !strings.Contains(page, "PENDING_ACTIVATION") {
+		t.Fatalf("billing subscription flow URL=%q missing pending subscription or plan %q", currentURL, planID)
+	}
+	var userID int64
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT id FROM users WHERE username=?`, user.username).Scan(&userID); err != nil {
+		t.Fatalf("load E2E billing owner ID: %v", err)
+	}
+	var accountID, subscriptionID, subscriptionState string
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT id FROM billing_accounts WHERE owner_type='user' AND owner_id=?`, userID).Scan(&accountID); err != nil {
+		t.Fatalf("billing account was not persisted: %v", err)
+	}
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT id,state FROM billing_subscriptions WHERE account_id=? AND plan_id=?`, accountID, planID).Scan(&subscriptionID, &subscriptionState); err != nil || subscriptionState != "PENDING_ACTIVATION" {
+		t.Fatalf("billing subscription state=%q error=%v, want PENDING_ACTIVATION", subscriptionState, err)
+	}
+	var invoices int
+	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM billing_invoices WHERE account_id=? AND subscription_id=?`, accountID, subscriptionID).Scan(&invoices); err != nil || invoices != 1 {
+		t.Fatalf("billing subscription invoice count=%d error=%v, want one", invoices, err)
+	}
+}
+
+func TestTier2UserBillingSubscriptionWithoutJavaScript(t *testing.T) {
+	runE2EBillingSubscriptionBrowserFlow(t, true)
+}
+
+func TestTier3UserBillingSubscriptionWithJavaScript(t *testing.T) {
+	runE2EBillingSubscriptionBrowserFlow(t, false)
+}
+
+func TestTier2CustomDomainCreationAndDNSProofFailureWithoutJavaScript(t *testing.T) {
+	user := testUser(t)
+	ctx, cancel := remoteBrowser(t, true)
+	defer cancel()
+	setBrowserSession(t, ctx, user)
+	acceptBrowserConsent(t, ctx, "/users/domains/add")
+	domain := fmt.Sprintf("e2e-nojs-%d.example.com", time.Now().UnixNano())
+	detailURL := baseURL(t) + "/users/domains/" + domain
+	var currentURL, page string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/users/domains/add"),
+		chromedp.WaitVisible(`form[action="/users/domains/add"]`),
+		chromedp.SetValue(`#domain`, domain),
+		chromedp.Submit(`form[action="/users/domains/add"]`),
+		chromedp.WaitVisible(`a[href$="/verify"]`),
+		capture(chromedp.Location(), &currentURL),
+	); err != nil {
+		t.Fatalf("no-JavaScript custom-domain add form: %v", err)
+	}
+	if currentURL != detailURL {
+		t.Fatalf("no-JavaScript custom-domain add redirected to %q, want %q", currentURL, detailURL)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Click(`a[href$="/verify"]`),
+		chromedp.WaitVisible(`form[action$="/verify"] button[type="submit"]`),
+		chromedp.Submit(`form[action$="/verify"]`),
+		chromedp.WaitVisible(`.alert.alert-error`),
+		capture(chromedp.OuterHTML("html"), &page),
+	); err != nil {
+		t.Fatalf("no-JavaScript custom-domain ownership verification: %v", err)
+	}
+	if !strings.Contains(page, "The domain operation could not be completed.") {
+		t.Fatalf("unconfigured DNS proof did not render the no-JavaScript failure page: %s", page)
 	}
 }
 
@@ -1784,17 +2321,19 @@ func TestTier2RecoveryKeyCopyAndDownloadUseVisibleValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compute TOTP enrollment code: %v", err)
 	}
-	var codeValid bool
+	var codeValid, verifyButtonReady bool
 	if err := chromedp.Do(ctx,
 		chromedp.WaitVisible(`#code`),
 		chromedp.SendKeys(`#code`, code),
 		capture(chromedp.Evaluate[bool](`document.querySelector('#code').validity.valid`), &codeValid),
+		chromedp.ScrollIntoView(`form[action="/users/security/2fa"] button[type="submit"]`),
+		capture(chromedp.Poll[bool](`(() => { const button = document.querySelector('form[action="/users/security/2fa"] button[type="submit"]'); if (!button || button.disabled) return false; const rect = button.getBoundingClientRect(); const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2); return target === button || button.contains(target); })()`), &verifyButtonReady),
 		chromedp.Click(`form[action="/users/security/2fa"] button[type="submit"]`),
 	); err != nil {
 		t.Fatalf("submit TOTP verification: %v", err)
 	}
-	if !codeValid {
-		t.Fatal("TOTP verification code did not satisfy the browser form constraints")
+	if !codeValid || !verifyButtonReady {
+		t.Fatalf("TOTP verification form was not ready: codeValid=%t verifyButtonReady=%t", codeValid, verifyButtonReady)
 	}
 	showKeysCtx, cancelShowKeys := context.WithTimeout(ctx, 15*time.Second)
 	_, err = chromedp.Run(showKeysCtx, chromedp.WaitVisible(`#recovery-keys-list .copy-value`))
@@ -2128,6 +2667,95 @@ func TestTier1PasskeyRegistrationCeremonyStarts(t *testing.T) {
 	}
 }
 
+func TestTier1PasskeyRegistrationAndAcknowledgement(t *testing.T) {
+	user := testUser(t)
+	ctx, cancel := remoteBrowser(t, false)
+	defer cancel()
+	setBrowserSession(t, ctx, user)
+	if _, err := chromedp.Call(ctx, cdpwebauthn.Enable, cdpwebauthn.EnableParams{}); err != nil {
+		t.Fatalf("enable virtual WebAuthn: %v", err)
+	}
+	authenticator, err := chromedp.Call(ctx, cdpwebauthn.AddVirtualAuthenticator, cdpwebauthn.AddVirtualAuthenticatorParams{
+		Options: &cdpwebauthn.VirtualAuthenticatorOptions{
+			Protocol: cdpwebauthn.AuthenticatorProtocolCtap2, Transport: cdpwebauthn.AuthenticatorTransportInternal,
+			HasResidentKey: true, HasUserVerification: true, IsUserVerified: true,
+			AutomaticPresenceSimulation: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("add virtual WebAuthn authenticator: %v", err)
+	}
+	defer func() {
+		_, _ = chromedp.Call(ctx, cdpwebauthn.RemoveVirtualAuthenticator, cdpwebauthn.RemoveVirtualAuthenticatorParams{AuthenticatorID: authenticator.AuthenticatorID})
+		_, _ = chromedp.Call(ctx, cdpwebauthn.Disable, cdp.Empty{})
+	}()
+	acceptBrowserConsent(t, ctx, "/users/security/passkeys")
+	var registrationState string
+	var registrationClick bool
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/users/security/passkeys"),
+		chromedp.WaitVisible(`#passkey-current-password`),
+		chromedp.SendKeys(`#passkey-current-password`, testPassword),
+		capture(chromedp.Evaluate[bool](`(function(){document.querySelector('#register-btn').click();return true})()`), &registrationClick),
+		chromedp.WaitVisible(`#passkey-recovery-keys h3`),
+		capture(chromedp.Evaluate[string](`JSON.stringify({status:document.querySelector('#register-status')?.textContent, recoveryHidden:document.querySelector('#passkey-recovery-keys')?.hidden, buttonDisabled:document.querySelector('#register-btn')?.disabled})`), &registrationState),
+	); err != nil {
+		t.Fatalf("complete passkey registration: %v", err)
+	}
+	if strings.Contains(registrationState, `"recoveryHidden":true`) {
+		t.Fatalf("passkey registration did not complete: %s", registrationState)
+	}
+	var recoveryKeys string
+	if _, err := chromedp.Run(ctx, capture(chromedp.TextContent(`#passkey-recovery-values`), &recoveryKeys)); err != nil {
+		t.Fatalf("read passkey recovery keys: %v", err)
+	}
+	if keyCount := len(regexp.MustCompile(`[a-f0-9]{8}-[a-f0-9]{4}`).FindAllString(recoveryKeys, -1)); keyCount != 10 {
+		t.Fatalf("passkey registration recovery keys = %d, want 10", keyCount)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Click(`#passkey-recovery-confirm`),
+		chromedp.WaitEnabled(`#passkey-activate`),
+		chromedp.Click(`#passkey-activate`),
+	); err != nil {
+		t.Fatalf("acknowledge passkey recovery keys: %v", err)
+	}
+	var activePasskeys int
+	activationDeadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM passkeys p JOIN users u ON u.id=p.user_id WHERE u.username=? AND p.user_type='user' AND p.state='active'`, user.username).Scan(&activePasskeys); err != nil {
+			t.Fatalf("check acknowledged passkey: %v", err)
+		}
+		if activePasskeys > 0 || time.Now().After(activationDeadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if activePasskeys != 1 {
+		t.Fatalf("active acknowledged passkeys = %d, want 1", activePasskeys)
+	}
+	logout, err := user.client.PostForm(baseURL(t)+"/server/auth/logout", url.Values{"csrf_token": {user.csrf.Value}})
+	if err != nil {
+		t.Fatalf("log out before passkey sign-in: %v", err)
+	}
+	logout.Body.Close()
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, user.username),
+		chromedp.Click(`[data-passkey-login]`),
+		chromedp.WaitVisible(`#create-form`),
+	); err != nil {
+		t.Fatalf("sign in with the registered passkey: %v", err)
+	}
+	var signedInURL string
+	if _, err := chromedp.Run(ctx, capture(chromedp.Location(), &signedInURL)); err != nil {
+		t.Fatalf("read passkey sign-in destination: %v", err)
+	}
+	if !strings.HasSuffix(signedInURL, "/users/dashboard") {
+		t.Fatalf("passkey sign-in destination = %q, want user dashboard", signedInURL)
+	}
+}
+
 func TestTier1AdminManualIPBlockDurationForm(t *testing.T) {
 	client := conformanceAdminClient(t)
 	route := "/server/" + adminPath() + "/security/blocked-ips"
@@ -2152,6 +2780,151 @@ func TestTier1AdminManualIPBlockDurationForm(t *testing.T) {
 	}
 }
 
+func TestTier1AdminDatabaseConnectionTestDoesNotSave(t *testing.T) {
+	client := conformanceAdminClient(t)
+	route := "/server/" + adminPath() + "/database"
+	initialPage := conformanceFetchPage(t, client, route)
+	if strings.Contains(initialPage, `name="password"`) {
+		t.Fatal("SQLite database page rendered an irrelevant password field")
+	}
+	configDir := os.Getenv("E2E_CONFIG_DIR")
+	if configDir == "" {
+		t.Fatal("E2E_CONFIG_DIR is required to verify database test persistence")
+	}
+	readOptional := func(name string) ([]byte, bool) {
+		t.Helper()
+		data, err := os.ReadFile(path.Join(configDir, name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, false
+			}
+			t.Fatalf("read %s before database test: %v", name, err)
+		}
+		return data, true
+	}
+	serverBefore, serverExists := readOptional("server.yml")
+	secretsBefore, secretsExist := readOptional("secrets.yml")
+	page := conformanceFetchPage(t, client, route+"?driver=postgres")
+	if !strings.Contains(page, `type="password"`) || !strings.Contains(page, `name="password"`) {
+		t.Fatal("selected PostgreSQL database page does not render the write-only password field")
+	}
+	token := csrfToken(t, page)
+	secret := "E2E-Database-Probe-Secret"
+	response, err := postSameOriginForm(t, client, route+"/test", url.Values{
+		"csrf_token": {token}, "driver": {"postgres"}, "url": {""}, "host": {"127.0.0.1"},
+		"port": {"1"}, "name": {"caslink"}, "username": {"caslink"}, "password": {secret}, "ssl_mode": {"require"},
+	})
+	if err != nil {
+		t.Fatalf("submit database connection test: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil {
+		t.Fatalf("read database connection test response: %v", readErr)
+	}
+	if response.StatusCode != http.StatusUnprocessableEntity || !strings.Contains(string(body), "connection could not be verified") {
+		t.Fatalf("failed database connection test status=%d generic_message=%t", response.StatusCode, strings.Contains(string(body), "connection could not be verified"))
+	}
+	if strings.Contains(string(body), secret) {
+		t.Fatal("database connection test response exposed the submitted password")
+	}
+	serverAfter, serverExistsAfter := readOptional("server.yml")
+	secretsAfter, secretsExistsAfter := readOptional("secrets.yml")
+	if serverExistsAfter != serverExists || !bytes.Equal(serverAfter, serverBefore) {
+		t.Fatal("database connection test changed server.yml")
+	}
+	if secretsExistsAfter != secretsExist || !bytes.Equal(secretsAfter, secretsBefore) {
+		t.Fatal("database connection test changed secrets.yml")
+	}
+}
+
+func TestTier2AdminDatabaseConnectionTestWithoutJavaScript(t *testing.T) {
+	testAdminDatabaseConnectionTestInBrowser(t, true)
+}
+
+func TestTier3AdminDatabaseConnectionTestWithJavaScript(t *testing.T) {
+	testAdminDatabaseConnectionTestInBrowser(t, false)
+}
+
+func testAdminDatabaseConnectionTestInBrowser(t *testing.T, noJavaScript bool) {
+	t.Helper()
+	ctx, cancel := remoteBrowser(t, noJavaScript)
+	defer cancel()
+	loginPath := "/server/auth/login"
+	adminPath := "/server/" + adminPath()
+	adminDatabasePath := adminPath + "/database"
+	acceptBrowserConsent(t, ctx, loginPath)
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+loginPath),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+	); err != nil {
+		t.Fatalf("log in as the test administrator: %v", err)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+adminDatabasePath),
+		chromedp.WaitVisible(`#database-driver-selection`),
+		chromedp.SetValue(`#database-driver-selection`, "postgres"),
+		chromedp.Click(`form[method="get"] button[type="submit"]`),
+		chromedp.WaitVisible(`#database-password`),
+	); err != nil {
+		t.Fatalf("select PostgreSQL database settings without JavaScript: %v", err)
+	}
+	configDir := os.Getenv("E2E_CONFIG_DIR")
+	if configDir == "" {
+		t.Fatal("E2E_CONFIG_DIR is required to verify database test persistence")
+	}
+	readOptional := func(name string) ([]byte, bool) {
+		t.Helper()
+		data, err := os.ReadFile(path.Join(configDir, name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, false
+			}
+			t.Fatalf("read %s before database test: %v", name, err)
+		}
+		return data, true
+	}
+	serverBefore, serverExists := readOptional("server.yml")
+	secretsBefore, secretsExist := readOptional("secrets.yml")
+	secret := "E2E-Database-Probe-Secret"
+	if err := chromedp.Do(ctx,
+		chromedp.Clear(`#database-host`),
+		chromedp.SendKeys(`#database-host`, "127.0.0.1"),
+		chromedp.Clear(`#database-port`),
+		chromedp.SendKeys(`#database-port`, "1"),
+		chromedp.Clear(`#database-name`),
+		chromedp.SendKeys(`#database-name`, "caslink"),
+		chromedp.Clear(`#database-username`),
+		chromedp.SendKeys(`#database-username`, "caslink"),
+		chromedp.SendKeys(`#database-password`, secret),
+		chromedp.SetValue(`#database-ssl-mode`, "require"),
+		chromedp.Click(`button[formaction="`+adminDatabasePath+`/test"]`),
+		chromedp.WaitVisible(`.alert-info`),
+	); err != nil {
+		t.Fatalf("submit the database connection test in the browser: %v", err)
+	}
+	var page string
+	if err := chromedp.Do(ctx, capture(chromedp.OuterHTML("html"), &page)); err != nil {
+		t.Fatalf("read database connection test result: %v", err)
+	}
+	messageVisible := strings.Contains(page, "connection could not be verified")
+	if !messageVisible || strings.Contains(page, secret) {
+		t.Fatalf("database connection test result was not generic and credential-free: generic_message=%t", messageVisible)
+	}
+	serverAfter, serverExistsAfter := readOptional("server.yml")
+	secretsAfter, secretsExistsAfter := readOptional("secrets.yml")
+	if serverExistsAfter != serverExists || !bytes.Equal(serverAfter, serverBefore) {
+		t.Fatal("database connection test changed server.yml")
+	}
+	if secretsExistsAfter != secretsExist || !bytes.Equal(secretsAfter, secretsBefore) {
+		t.Fatal("database connection test changed secrets.yml")
+	}
+}
+
 func TestTier1AdminClearSiteDataSettings(t *testing.T) {
 	client := conformanceAdminClient(t)
 	page := conformanceFetchPage(t, client, "/server/"+adminPath()+"/settings")
@@ -2168,6 +2941,62 @@ func TestTier1AdminClearSiteDataSettings(t *testing.T) {
 	}
 }
 
+func TestTier1E2ERequestLimitsAreLoaded(t *testing.T) {
+	client := conformanceAdminClient(t)
+	username := testAdminUsername(t)
+	profileRoute := "/server/" + adminPath() + "/" + username + "/profile"
+	profilePage := conformanceFetchPage(t, client, profileRoute)
+	tokenResponse, err := postSameOriginForm(t, client, profileRoute+"/token", url.Values{
+		"csrf_token": {csrfToken(t, profilePage)}, "current_password": {testAdminPassword},
+	})
+	if err != nil {
+		t.Fatalf("create an admin API token to read rate limits: %v", err)
+	}
+	tokenBody, err := io.ReadAll(tokenResponse.Body)
+	tokenResponse.Body.Close()
+	if err != nil || tokenResponse.StatusCode != http.StatusOK {
+		t.Fatalf("admin profile token creation status=%d read_error=%v", tokenResponse.StatusCode, err)
+	}
+	apiToken := string(regexp.MustCompile(`adm_[A-Za-z0-9]{32}`).Find(tokenBody))
+	if apiToken == "" {
+		t.Fatal("admin profile token form did not return its one-time API token")
+	}
+	endpoint := baseURL(t) + "/api/v1/server/" + adminPath() + "/security/ratelimit"
+	request, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		t.Fatalf("build rate-limit API request: %v", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+apiToken)
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatalf("read effective E2E rate limits: %v", err)
+	}
+	defer response.Body.Close()
+	var result struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Limit struct {
+				Read struct {
+					Requests int `json:"requests"`
+				} `json:"read"`
+				AuthFailures struct {
+					Requests       int `json:"requests"`
+					PrefixRequests int `json:"prefix_requests"`
+					GlobalRequests int `json:"global_requests"`
+				} `json:"auth_failures"`
+				GlobalBurst int `json:"global_burst"`
+			} `json:"limit"`
+		} `json:"data"`
+	}
+	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&result) != nil || !result.OK {
+		t.Fatalf("effective E2E rate-limit response status=%d", response.StatusCode)
+	}
+	limits := result.Data.Limit
+	if limits.Read.Requests != 1000000 || limits.AuthFailures.Requests != 1000000 || limits.AuthFailures.PrefixRequests != 1000000 || limits.AuthFailures.GlobalRequests != 1000000 || limits.GlobalBurst != 1000000 {
+		t.Fatalf("E2E rate limits were not loaded: read=%d auth=%+v global_burst=%d", limits.Read.Requests, limits.AuthFailures, limits.GlobalBurst)
+	}
+}
+
 func TestTier1TorBandwidthWarningPollingKeepsLabelledCard(t *testing.T) {
 	ctx, cancel := remoteBrowser(t, false)
 	defer cancel()
@@ -2175,8 +3004,8 @@ func TestTier1TorBandwidthWarningPollingKeepsLabelledCard(t *testing.T) {
 	if err := chromedp.Do(ctx,
 		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
 		chromedp.WaitVisible(`#identifier`),
-		chromedp.SendKeys(`#identifier`, "e2e-admin"),
-		chromedp.SendKeys(`#password`, "E2E-Only-Admin-2026!"),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
 		chromedp.Submit(`form[action="/server/auth/login"]`),
 		chromedp.WaitVisible(`#quick-actions-title`),
 	); err != nil {
@@ -2229,10 +3058,10 @@ func TestTier1TorBandwidthWarningPollingKeepsLabelledCard(t *testing.T) {
 
 func TestTier1AdminIPBlockAPILifecycle(t *testing.T) {
 	adminClient := conformanceAdminClient(t)
-	profileRoute := "/server/" + adminPath() + "/e2e-admin/profile"
+	profileRoute := "/server/" + adminPath() + "/" + testAdminUsername(t) + "/profile"
 	profilePage := conformanceFetchPage(t, adminClient, profileRoute)
 	profileTokenResponse, err := postSameOriginForm(t, adminClient, profileRoute+"/token", url.Values{
-		"csrf_token": {csrfToken(t, profilePage)}, "current_password": {"E2E-Only-Admin-2026!"},
+		"csrf_token": {csrfToken(t, profilePage)}, "current_password": {testAdminPassword},
 	})
 	if err != nil {
 		t.Fatalf("create an admin API token for the IP-block lifecycle: %v", err)
@@ -2280,7 +3109,7 @@ func TestTier1AdminIPBlockAPILifecycle(t *testing.T) {
 		}
 		return result.Data
 	}
-	ip := fmt.Sprintf("198.51.100.%d", time.Now().UnixNano()%254+1)
+	ip := fmt.Sprintf("203.0.113.%d", time.Now().UnixNano()%254+1)
 	status, body := apiRequest(http.MethodPost, "", fmt.Sprintf(`{"ip":%q,"reason":"E2E lifecycle","duration":"1m"}`, ip))
 	if status != http.StatusCreated {
 		t.Fatalf("create temporary block status=%d body=%s", status, body)
@@ -2335,9 +3164,352 @@ func TestTier1AdminIPBlockAPILifecycle(t *testing.T) {
 	}
 }
 
+func installPreviousBuildWorker(t *testing.T, ctx context.Context, base string) (string, string) {
+	t.Helper()
+	response, err := (&http.Client{Timeout: 10 * time.Second}).Get(base + "/sw.js")
+	if err != nil {
+		t.Fatalf("fetch current worker fixture: %v", err)
+	}
+	worker, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	if readErr != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("current worker fixture status=%d error=%v", response.StatusCode, readErr)
+	}
+	stampMatch := regexp.MustCompile(`const BUILD_STAMP = "([^"]+)";`).FindSubmatch(worker)
+	prefixMatch := regexp.MustCompile(`const CACHE_PREFIX = "([^"]+)";`).FindSubmatch(worker)
+	if len(stampMatch) != 2 || len(prefixMatch) != 2 {
+		t.Fatal("worker fixture omitted its generated build stamp or cache prefix")
+	}
+	oldStamp := "previous-e2e-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	previousWorker := bytes.ReplaceAll(worker, stampMatch[1], []byte(oldStamp))
+	if _, err := chromedp.CallBrowser(ctx, cdpFetch.Enable, cdpFetch.EnableParams{Patterns: []*cdpFetch.RequestPattern{{
+		URLPattern: base + "/sw.js*", RequestStage: cdpFetch.RequestStageRequest,
+	}}}); err != nil {
+		t.Fatalf("enable previous-worker response fixture: %v", err)
+	}
+	served := make(chan error, 1)
+	var signalOnce sync.Once
+	chromedp.ListenBrowser(ctx, func(event any) {
+		paused, ok := event.(*cdpFetch.EventRequestPaused)
+		if !ok || paused.Request == nil || !strings.HasPrefix(paused.Request.URL, base+"/sw.js") {
+			return
+		}
+		go func() {
+			_, fulfillErr := chromedp.CallBrowser(ctx, cdpFetch.FulfillRequest, cdpFetch.FulfillRequestParams{
+				RequestID: paused.RequestID, ResponseCode: http.StatusOK,
+				ResponseHeaders: []*cdpFetch.HeaderEntry{{Name: "Content-Type", Value: "application/javascript; charset=utf-8"}, {Name: "Cache-Control", Value: "no-cache"}, {Name: "Service-Worker-Allowed", Value: "/"}},
+				Body:            previousWorker,
+			})
+			signalOnce.Do(func() { served <- fulfillErr })
+		}()
+	})
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about")); err != nil {
+		t.Fatalf("load page while installing previous-build worker: %v", err)
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("serve previous-build worker: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		var browserState string
+		diagnosticErr := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`(async () => JSON.stringify({secure:window.isSecureContext,standalone:window.matchMedia('(display-mode: standalone)').matches,navigatorStandalone:navigator.standalone===true,serviceWorker:!!navigator.serviceWorker,registrations:(await navigator.serviceWorker.getRegistrations()).map(registration=>registration.scope),scripts:Array.from(document.scripts).map(script=>script.src)}))()`, chromedp.EvalAwaitPromise), &browserState))
+		t.Fatalf("browser did not request the previous-build worker fixture: state=%s diagnostic=%v", browserState, diagnosticErr)
+	}
+	if _, err := chromedp.CallBrowser(ctx, cdpFetch.Disable, struct{}{}); err != nil {
+		t.Fatalf("disable previous-worker response fixture: %v", err)
+	}
+	var ready bool
+	readyScript := `(async () => {
+		await navigator.serviceWorker.ready;
+		if (!navigator.serviceWorker.controller) {
+			await new Promise(resolve => {
+				const timer = setTimeout(resolve, 5000);
+				navigator.serviceWorker.addEventListener('controllerchange', () => { clearTimeout(timer); resolve(); }, {once: true});
+			});
+		}
+		return !!navigator.serviceWorker.controller;
+	})()`
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](readyScript, chromedp.EvalAwaitPromise), &ready)); err != nil || !ready {
+		t.Fatalf("previous-build worker did not take control: ready=%t error=%v", ready, err)
+	}
+	return oldStamp, string(prefixMatch[1])
+}
+
+func emulateInstalledApp(t *testing.T, ctx context.Context) {
+	t.Helper()
+	if _, err := chromedp.Call(ctx, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{
+		Media:    "screen",
+		Features: []*emulation.MediaFeature{{Name: "display-mode", Value: "standalone"}},
+	}); err != nil {
+		t.Fatalf("emulate installed-app display mode: %v", err)
+	}
+	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{
+		Source: `Object.defineProperty(navigator, 'standalone', {configurable: true, value: true})`,
+	}); err != nil {
+		t.Fatalf("emulate the installed-app navigator flag: %v", err)
+	}
+}
+
+func TestTier1StaleServiceWorkerRefreshAndOrdinaryTabCleanup(t *testing.T) {
+	base := baseURL(t)
+	manifestResponse, err := http.Get(base + "/manifest.json")
+	if err != nil {
+		t.Fatalf("fetch PWA manifest: %v", err)
+	}
+	var manifest struct {
+		Name string `json:"name"`
+	}
+	manifestErr := json.NewDecoder(manifestResponse.Body).Decode(&manifest)
+	manifestResponse.Body.Close()
+	if manifestErr != nil || manifest.Name == "" || manifestResponse.StatusCode != http.StatusOK {
+		t.Fatalf("PWA manifest status=%d name=%q error=%v", manifestResponse.StatusCode, manifest.Name, manifestErr)
+	}
+
+	t.Run("installed app refreshes old worker", func(t *testing.T) {
+		ctx, cancel := remoteBrowser(t, false)
+		defer cancel()
+		var errorMu sync.Mutex
+		var browserErrors []string
+		chromedp.Listen(ctx, func(event any) {
+			errorMu.Lock()
+			defer errorMu.Unlock()
+			switch value := event.(type) {
+			case *runtime.EventExceptionThrown:
+				browserErrors = append(browserErrors, value.ExceptionDetails.Text)
+			case *runtime.EventConsoleAPICalled:
+				if fmt.Sprint(value.Type) == "error" {
+					browserErrors = append(browserErrors, "console.error was called")
+				}
+			}
+		})
+		emulateInstalledApp(t, ctx)
+		oldStamp, cachePrefix := installPreviousBuildWorker(t, ctx, base)
+		var currentStamp string
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`document.querySelector('meta[name="build-stamp"]')?.content || ''`), &currentStamp)); err != nil || currentStamp == "" {
+			var pageState string
+			diagnosticErr := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText,html:document.documentElement?.outerHTML.slice(0,1000),controlled:!!navigator.serviceWorker.controller})`), &pageState))
+			t.Fatalf("read current HTML build stamp=%q error=%v state=%s diagnostic=%v", currentStamp, err, pageState, diagnosticErr)
+		}
+		oldCacheName := cachePrefix + oldStamp
+		deadline := time.Now().Add(5 * time.Second)
+		var oldCachePresent bool
+		for time.Now().Before(deadline) && !oldCachePresent {
+			if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`caches.keys().then(names => names.includes(`+strconv.Quote(oldCacheName)+`))`, chromedp.EvalAwaitPromise), &oldCachePresent)); err != nil {
+				t.Fatalf("inspect previous-build cache: %v", err)
+			}
+			if !oldCachePresent {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		if !oldCachePresent {
+			t.Fatalf("previous-build worker cache %q was not installed", oldCacheName)
+		}
+		var updated bool
+		updateScript := `(async () => {
+			const registration = await navigator.serviceWorker.getRegistration('/');
+			if (!registration) return false;
+			await registration.update();
+			for (let attempt = 0; attempt < 100; attempt++) {
+				if (registration.waiting) return true;
+				await new Promise(resolve => setTimeout(resolve, 50));
+			}
+			return false;
+		})()`
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](updateScript, chromedp.EvalAwaitPromise), &updated)); err != nil || !updated {
+			t.Fatalf("current worker did not finish updating over the previous worker: updated=%t error=%v", updated, err)
+		}
+		if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about?e2e-worker-refresh=1")); err != nil {
+			t.Fatalf("load current build over previous worker: %v", err)
+		}
+		oldCacheRemoved := false
+		cacheDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(cacheDeadline) && !oldCacheRemoved {
+			if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`caches.keys().then(names => !names.includes(`+strconv.Quote(oldCacheName)+`))`, chromedp.EvalAwaitPromise), &oldCacheRemoved)); err != nil {
+				t.Fatalf("wait for previous-build cache cleanup: %v", err)
+			}
+			if !oldCacheRemoved {
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		var state struct {
+			Stamp      string   `json:"stamp"`
+			AppScript  string   `json:"appScript"`
+			Title      string   `json:"title"`
+			Text       string   `json:"text"`
+			Caches     []string `json:"caches"`
+			Controlled bool     `json:"controlled"`
+		}
+		stateScript := `JSON.stringify({stamp: document.querySelector('meta[name="build-stamp"]')?.content || '', appScript: document.querySelector('script[src*="/static/js/app.js"]')?.src || '', title: document.title, text: document.body?.innerText || '', caches: await caches.keys(), controlled: !!navigator.serviceWorker.controller})`
+		var stateJSON string
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`(async () => `+stateScript+`)()`, chromedp.EvalAwaitPromise), &stateJSON)); err != nil {
+			t.Fatalf("read current-build page state: %v", err)
+		}
+		if err := json.Unmarshal([]byte(stateJSON), &state); err != nil {
+			t.Fatalf("decode current-build page state %q: %v", stateJSON, err)
+		}
+		if state.Stamp != currentStamp || !strings.Contains(state.AppScript, "?v="+currentStamp) || state.Title == "" || !strings.Contains(state.Text, "About") || !state.Controlled {
+			t.Fatalf("current build did not take over cleanly: %+v", state)
+		}
+		if !oldCacheRemoved || strings.Contains(strings.Join(state.Caches, "\n"), oldStamp) || !strings.Contains(strings.Join(state.Caches, "\n"), cachePrefix+currentStamp) {
+			t.Fatalf("cache storage does not contain only the current worker stamp: %+v", state.Caches)
+		}
+		errorMu.Lock()
+		defer errorMu.Unlock()
+		for _, browserError := range browserErrors {
+			if browserError != "" {
+				t.Errorf("browser error during worker refresh: %s", browserError)
+			}
+		}
+	})
+
+	t.Run("ordinary tab removes previous worker and caches", func(t *testing.T) {
+		ctx, cancel := remoteBrowser(t, false)
+		defer cancel()
+		emulateInstalledApp(t, ctx)
+		_, _ = installPreviousBuildWorker(t, ctx, base)
+		if _, err := chromedp.Call(ctx, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{Media: "screen"}); err != nil {
+			t.Fatalf("restore ordinary browser-tab display mode: %v", err)
+		}
+		if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{
+			Source: `Object.defineProperty(navigator, 'standalone', {configurable: true, value: false})`,
+		}); err != nil {
+			t.Fatalf("restore ordinary browser-tab navigator mode: %v", err)
+		}
+		if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about?e2e-ordinary-tab=1")); err != nil {
+			t.Fatalf("load ordinary tab with previous worker: %v", err)
+		}
+		var removed bool
+		cleanupScript := `(async () => {
+			for (let attempt = 0; attempt < 100; attempt++) {
+				const registrations = await navigator.serviceWorker.getRegistrations();
+				const names = await caches.keys();
+				if (!registrations.length && !names.some(name => name.startsWith(` + strconv.Quote(manifest.Name+"-") + `))) return true;
+				await new Promise(resolve => setTimeout(resolve, 50));
+			}
+			return false;
+		})()`
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](cleanupScript, chromedp.EvalAwaitPromise), &removed)); err != nil || !removed {
+			var state string
+			diagnostic := `(async () => JSON.stringify({standalone:window.matchMedia('(display-mode: standalone)').matches,navigatorStandalone:navigator.standalone===true,registrations:(await navigator.serviceWorker.getRegistrations()).map(registration=>registration.scope),caches:await caches.keys()}))()`
+			diagnosticErr := chromedp.Do(ctx, capture(chromedp.Evaluate[string](diagnostic, chromedp.EvalAwaitPromise), &state))
+			t.Fatalf("ordinary tab retained a service worker or app cache: removed=%t error=%v state=%s diagnostic=%v", removed, err, state, diagnosticErr)
+		}
+	})
+}
+
+func TestTier1ServiceWorkerNetworkRecoveryAfterTenSeconds(t *testing.T) {
+	ctx, cancel := remoteBrowser(t, false)
+	defer cancel()
+	base := baseURL(t)
+	emulateInstalledApp(t, ctx)
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about")); err != nil {
+		t.Fatalf("load public page before network loss: %v", err)
+	}
+	var ready bool
+	readyScript := `(async () => {
+		await navigator.serviceWorker.ready;
+		if (!navigator.serviceWorker.controller) {
+			await new Promise(resolve => {
+				const timer = setTimeout(resolve, 5000);
+				navigator.serviceWorker.addEventListener('controllerchange', () => { clearTimeout(timer); resolve(); }, {once: true});
+			});
+		}
+		return !!navigator.serviceWorker.controller;
+	})()`
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](readyScript, chromedp.EvalAwaitPromise), &ready)); err != nil || !ready {
+		t.Fatalf("service worker did not control recovery page: ready=%t error=%v", ready, err)
+	}
+	if _, err := chromedp.Call(ctx, network.Enable, network.EnableParams{}); err != nil {
+		t.Fatalf("enable browser network emulation: %v", err)
+	}
+	if _, err := chromedp.Call(ctx, network.OverrideNetworkState, network.OverrideNetworkStateParams{Offline: true, DownloadThroughput: -1, UploadThroughput: -1}); err != nil {
+		t.Fatalf("disable browser network: %v", err)
+	}
+	emulateOfflineWorker := true
+	if _, err := chromedp.Call(ctx, network.EmulateNetworkConditionsByRule, network.EmulateNetworkConditionsByRuleParams{
+		EmulateOfflineServiceWorker: &emulateOfflineWorker,
+		MatchedNetworkConditions:    []*network.Conditions{{Offline: true, DownloadThroughput: -1, UploadThroughput: -1}},
+	}); err != nil {
+		t.Fatalf("disable service-worker network: %v", err)
+	}
+	targets, err := chromedp.CallBrowser(ctx, target.GetTargets, target.GetTargetsParams{})
+	if err != nil {
+		t.Fatalf("list browser targets: %v", err)
+	}
+	var workerTarget target.ID
+	for _, targetInfo := range targets.TargetInfos {
+		if targetInfo.Type == "service_worker" && strings.HasSuffix(targetInfo.URL, "/sw.js") {
+			workerTarget = targetInfo.TargetID
+			break
+		}
+	}
+	if workerTarget == "" {
+		t.Fatal("registered worker has no browser target")
+	}
+	workerCtx, cancelWorker := chromedp.NewContext(ctx, chromedp.WithTargetID(workerTarget))
+	defer cancelWorker()
+	if err := chromedp.Do(workerCtx, chromedp.Func(func(workerActionCtx context.Context, _ *chromedp.Target) error {
+		if _, err := chromedp.Call(workerActionCtx, network.Enable, network.EnableParams{}); err != nil {
+			return err
+		}
+		_, err := chromedp.Call(workerActionCtx, network.EmulateNetworkConditionsByRule, network.EmulateNetworkConditionsByRuleParams{
+			EmulateOfflineServiceWorker: &emulateOfflineWorker,
+			MatchedNetworkConditions:    []*network.Conditions{{Offline: true, DownloadThroughput: -1, UploadThroughput: -1}},
+		})
+		return err
+	})); err != nil {
+		t.Fatalf("disable worker network: %v", err)
+	}
+	uniqueURL := base + "/server/about?e2e-network-recovery=" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(uniqueURL)); err != nil {
+		t.Fatalf("load uncached public page with network unavailable: %v", err)
+	}
+	var fallback bool
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`document.querySelector('meta[http-equiv="refresh"]')?.content === '10'`), &fallback)); err != nil || !fallback {
+		t.Fatalf("offline navigation did not reach its retry page: fallback=%t error=%v", fallback, err)
+	}
+	time.Sleep(10 * time.Second)
+	if _, err := chromedp.Call(ctx, network.OverrideNetworkState, network.OverrideNetworkStateParams{Offline: false, DownloadThroughput: -1, UploadThroughput: -1}); err != nil {
+		t.Fatalf("restore browser network: %v", err)
+	}
+	onlineWorker := false
+	if _, err := chromedp.Call(ctx, network.EmulateNetworkConditionsByRule, network.EmulateNetworkConditionsByRuleParams{
+		EmulateOfflineServiceWorker: &onlineWorker,
+		MatchedNetworkConditions:    []*network.Conditions{{Offline: false, DownloadThroughput: -1, UploadThroughput: -1}},
+	}); err != nil {
+		t.Fatalf("restore service-worker network: %v", err)
+	}
+	if err := chromedp.Do(workerCtx, chromedp.Func(func(workerActionCtx context.Context, _ *chromedp.Target) error {
+		_, err := chromedp.Call(workerActionCtx, network.EmulateNetworkConditionsByRule, network.EmulateNetworkConditionsByRuleParams{
+			EmulateOfflineServiceWorker: &onlineWorker,
+			MatchedNetworkConditions:    []*network.Conditions{{Offline: false, DownloadThroughput: -1, UploadThroughput: -1}},
+		})
+		return err
+	})); err != nil {
+		t.Fatalf("restore worker network: %v", err)
+	}
+	var recovered bool
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) && !recovered {
+		var text string
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`document.body?.innerText || ''`), &text)); err != nil {
+			t.Fatalf("read recovery page: %v", err)
+		}
+		recovered = strings.Contains(text, "About") && !strings.Contains(text, "This page could not be loaded")
+		if !recovered {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if !recovered {
+		t.Fatal("page did not recover automatically after the network returned")
+	}
+}
+
 func TestTier1ServiceWorkerSecureOriginSupport(t *testing.T) {
 	ctx, cancel := remoteBrowser(t, false)
 	defer cancel()
+	emulateInstalledApp(t, ctx)
 	if _, err := chromedp.Call(ctx, network.ClearBrowserCookies, struct{}{}); err != nil {
 		t.Fatalf("clear cookies from preceding browser flows: %v", err)
 	}
@@ -2658,7 +3830,7 @@ func TestTier2ExpiredSessionModalAndNoJavaScriptRecovery(t *testing.T) {
 		t.Fatalf("Server Admin login page status = %d, error = %v", adminLoginPage.StatusCode, err)
 	}
 	adminLogin, err := postSameOriginForm(t, adminClient, "/server/auth/login", url.Values{
-		"csrf_token": {csrfToken(t, string(adminLoginHTML))}, "identifier": {"e2e-admin"}, "password": {"E2E-Only-Admin-2026!"},
+		"csrf_token": {csrfToken(t, string(adminLoginHTML))}, "identifier": {testAdminUsername(t)}, "password": {testAdminPassword},
 	})
 	if err != nil {
 		t.Fatalf("log in Server Admin for expiry test: %v", err)
@@ -2684,7 +3856,7 @@ func TestTier2ExpiredSessionModalAndNoJavaScriptRecovery(t *testing.T) {
 	adminURL := "/server/" + adminPath()
 	acceptBrowserConsent(t, adminCtx, adminURL)
 	var adminID int64
-	if err := fixtureStore.UsersDB.QueryRowContext(context.Background(), `SELECT id FROM admins WHERE username=?`, "e2e-admin").Scan(&adminID); err != nil {
+	if err := fixtureStore.UsersDB.QueryRowContext(context.Background(), `SELECT id FROM admins WHERE username=?`, testAdminUsername(t)).Scan(&adminID); err != nil {
 		t.Fatalf("find E2E Server Admin: %v", err)
 	}
 	result, err = fixtureStore.ServerDB.ExecContext(context.Background(), `UPDATE admin_sessions SET expires_at=? WHERE admin_id=?`, time.Now().Unix()-1, adminID)
@@ -2708,28 +3880,34 @@ func TestTier2ExpiredSessionModalAndNoJavaScriptRecovery(t *testing.T) {
 		Expired      string `json:"expired"`
 		Open         bool   `json:"open"`
 		FocusedLogin bool   `json:"focusedLogin"`
+		Body         string `json:"body"`
+		Location     string `json:"location"`
 	}
 	adminRoute, _ := json.Marshal(adminURL)
-	adminFetch := fmt.Sprintf(`(async () => { const response = await fetch(%s); const dialog = document.getElementById("session-expired-dialog"); return { status: response.status, expired: response.headers.get("X-Caslink-Session-Expired") || "", open: !!dialog?.open, focusedLogin: document.activeElement === dialog?.querySelector("[data-session-expired-login]") }; })()`, adminRoute)
+	adminFetch := fmt.Sprintf(`(async () => { const response = await fetch(%s); const body = await response.clone().text(); const dialog = document.getElementById("session-expired-dialog"); return { status: response.status, expired: response.headers.get("X-Caslink-Session-Expired") || "", open: !!dialog?.open, focusedLogin: document.activeElement === dialog?.querySelector("[data-session-expired-login]"), body, location: response.headers.get("Location") || "" }; })()`, adminRoute)
 	if err := chromedp.Do(adminCtx,
 		capture(chromedp.Evaluate[struct {
 			Status       int    `json:"status"`
 			Expired      string `json:"expired"`
 			Open         bool   `json:"open"`
 			FocusedLogin bool   `json:"focusedLogin"`
+			Body         string `json:"body"`
+			Location     string `json:"location"`
 		}](adminFetch, chromedp.EvalAwaitPromise), &adminModal),
-		chromedp.WaitVisible(`#session-expired-dialog[open]`),
 	); err != nil {
-		t.Fatalf("show expired Server Admin dialog: %v", err)
+		t.Fatalf("fetch with expired Server Admin session: %v", err)
 	}
 	if adminModal.Status != http.StatusUnauthorized || adminModal.Expired != "true" || !adminModal.Open || !adminModal.FocusedLogin {
 		t.Fatalf("expired Server Admin dialog state is incomplete: %+v", adminModal)
 	}
+	if _, err := chromedp.Run(adminCtx, chromedp.WaitVisible(`#session-expired-dialog[open]`)); err != nil {
+		t.Fatalf("show expired Server Admin dialog: %v", err)
+	}
 	if err := chromedp.Do(adminCtx,
 		chromedp.Click(`[data-session-expired-login]`),
 		chromedp.WaitVisible(`#identifier`),
-		chromedp.SendKeys(`#identifier`, "e2e-admin"),
-		chromedp.SendKeys(`#password`, "E2E-Only-Admin-2026!"),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
 		chromedp.Submit(`form[action="/server/auth/login"]`),
 		chromedp.WaitVisible(`#quick-actions-title`),
 		capture(chromedp.Location(), &currentURL),

@@ -279,7 +279,7 @@ func (h *TwoFactorHandler) PasskeyChallenge(w http.ResponseWriter, r *http.Reque
 		h.failFactor(w, r, accountType, accountID, true, "invalid_passkey_assertion")
 		return
 	}
-	challengeID, err := h.webauthnService.StoreSession(accountKey, sessionData)
+	challengeID, err := h.webauthnService.StoreSession(accountKey, sessionData, partialToken)
 	if err != nil {
 		if issuedPartial {
 			_, _, _ = h.authService.ConsumePartialSession(r.Context(), partialToken)
@@ -348,7 +348,7 @@ func (h *TwoFactorHandler) PasskeyVerify(w http.ResponseWriter, r *http.Request)
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-	sessionData, storedAccount, err := h.webauthnService.LoadSession(challengeID)
+	sessionData, storedAccount, err := h.webauthnService.LoadSession(challengeID, partialToken)
 	if err != nil || sessionData == nil || storedAccount != accountKey {
 		h.failFactor(w, r, accountType, accountID, true, "invalid_passkey_assertion")
 		return
@@ -458,42 +458,24 @@ func (h *TwoFactorHandler) completeLogin(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if required {
-			if accountType == "admin" {
-				sessionID, err := h.authService.CreateSessionWithAuthMethod(r.Context(), accountID, realClientIP(r), r.UserAgent(), sessionAuthMethod)
-				if err != nil {
-					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
-					return
-				}
-				if err := h.recordOIDCSessionIdentity(r, "admin", sessionID, oidcProvider, oidcSID, oidcSub, oidcIDToken); err != nil {
-					_ = h.authService.DeleteSession(r.Context(), sessionID)
-					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
-					return
-				}
-				if h.adminHandler != nil {
-					recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, sessionAuthMethod, mfaMethod)
-				}
-				if !writeSignedSessionCookie(w, r, h.authService, "admin", &http.Cookie{Name: h.authService.SessionCookieName("admin"), Value: sessionID, Path: "/", MaxAge: int(h.authService.SessionMaxAge("admin").Seconds()), HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteLaxMode}) {
-					return
-				}
-			} else {
-				sessionID, _, err := h.authService.CreateUserSessionWithMetadata(r.Context(), accountID, false, realClientIP(r), r.UserAgent())
-				if err != nil {
-					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
-					return
-				}
-				if err := h.recordOIDCSessionIdentity(r, "user", sessionID, oidcProvider, oidcSID, oidcSub, oidcIDToken); err != nil {
-					_ = h.authService.RevokeSession(r.Context(), sessionID)
-					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
-					return
-				}
-				if h.adminHandler != nil {
-					recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, "mfa", mfaMethod)
-				}
-				if !writeSignedSessionCookie(w, r, h.authService, "user", &http.Cookie{Name: h.authService.SessionCookieName("user"), Value: sessionID, Path: "/", MaxAge: int(h.authService.SessionMaxAge("user").Seconds()), HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteLaxMode}) {
-					return
-				}
+			if h.tokenService == nil {
+				respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+				return
 			}
-			respondJSON(w, http.StatusOK, map[string]bool{"must_change_password": true})
+			expires := time.Now().UTC().Add(24 * time.Hour)
+			token, err := h.tokenService.CreateToken(r.Context(), accountID, accountType, "login", []string{"global"}, &expires)
+			if err != nil {
+				respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+				return
+			}
+			if h.adminHandler != nil {
+				recordLoginAudit(r, h.authService, h.adminHandler.auditService, accountType, accountID, sessionAuthMethod, mfaMethod)
+			}
+			data := map[string]any{"token": token, "must_change_password": true}
+			if remainingKeys >= 0 {
+				data["remaining_keys"] = remainingKeys
+			}
+			respondJSON(w, http.StatusOK, data)
 			return
 		}
 		if h.tokenService == nil {

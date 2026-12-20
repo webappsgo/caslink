@@ -9,7 +9,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var dnsCredentialConfigPath = []string{"server", "ssl", "letsencrypt", "dns_credentials"}
+var dnsCredentialConfigPath = []string{"ssl", "letsencrypt", "dns_credentials"}
 
 func migrateDNSCredentialInputs(configDir string, configFiles []string, cfg *ServerConfig) error {
 	key, err := appcrypto.DecodeKey(cfg.Server.Security.EncryptionKey)

@@ -149,6 +149,51 @@ func TestCreatePrimaryAdmin_AlreadyExists(t *testing.T) {
 	}
 }
 
+func TestRecoverPrimaryAdminCredentialsRotatesPasswordAndProfileToken(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	auth := NewAuthService(st)
+	if err := auth.CreatePrimaryAdmin(ctx, "steward", "original-password", "root@caslink.test"); err != nil {
+		t.Fatal(err)
+	}
+	adminID, err := auth.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := NewTokenService(st)
+	oldToken, err := tokens.CreateToken(ctx, adminID, "admin", "profile", []string{"global"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,admin_id,expires_at) VALUES('old-session',?,?)`, adminID, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	recoveredID, newToken, err := auth.RecoverPrimaryAdminCredentials(ctx, "replacement-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recoveredID != adminID {
+		t.Fatalf("recovered admin ID = %d, want %d", recoveredID, adminID)
+	}
+	if _, err := auth.AuthenticateAdmin(ctx, "steward", "replacement-password"); err != nil {
+		t.Fatalf("replacement password did not authenticate: %v", err)
+	}
+	if _, err := tokens.ValidateToken(ctx, oldToken); !errors.Is(err, ErrTokenRevoked) {
+		t.Fatalf("old profile token validation error = %v, want revoked", err)
+	}
+	newRecord, err := tokens.ValidateToken(ctx, newToken)
+	if err != nil || newRecord.OwnerID != adminID || newRecord.Name != "profile" {
+		t.Fatalf("new profile token record = %+v, %v", newRecord, err)
+	}
+	if err := auth.DeleteAdminSessions(ctx, adminID); err != nil {
+		t.Fatal(err)
+	}
+	var sessions int
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE admin_id=?`, adminID).Scan(&sessions); err != nil || sessions != 0 {
+		t.Fatalf("remaining admin sessions = %d, err=%v", sessions, err)
+	}
+}
+
 // Wrong password and a nonexistent username must produce indistinguishable
 // errors — auth.go runs Argon2id against a dummy hash on the no-such-user
 // path specifically so the two cases cannot be told apart.
@@ -593,7 +638,7 @@ func TestAuthenticate_TOTPEnabledFlagRoundTrips(t *testing.T) {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx,
-		`INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) SELECT 'admin',id,'test-secret',1,'[]',1,0 FROM admins WHERE username=?`, "steward"); err != nil {
+		`INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) SELECT 'admin',id,'enc:v1:test','active',1 FROM admins WHERE username=?`, "steward"); err != nil {
 		t.Fatalf("failed to enable TOTP for admin: %v", err)
 	}
 
@@ -763,13 +808,13 @@ func TestPasswordHistoryRejectsRecentPasswordsAndPrunesPerAccount(t *testing.T) 
 	if historyCount != 2 {
 		t.Fatalf("history rows = %d, want 2 after pruning", historyCount)
 	}
-	var changedAt time.Time
-	var temporary bool
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,password_temporary FROM users WHERE id=?`, user.ID).Scan(&changedAt, &temporary); err != nil {
+	var changedAt int64
+	var restricted bool
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,must_change_password FROM users WHERE id=?`, user.ID).Scan(&changedAt, &restricted); err != nil {
 		t.Fatalf("read password state: %v", err)
 	}
-	if changedAt.IsZero() || temporary {
-		t.Fatalf("password state changed_at=%v temporary=%v, want timestamp and non-temporary", changedAt, temporary)
+	if changedAt == 0 || restricted {
+		t.Fatalf("password state changed_at=%v restricted=%v, want timestamp and unrestricted", changedAt, restricted)
 	}
 	if err := svc.CreatePrimaryAdmin(ctx, "history-admin", "admin-history-original", "history-admin@caslink.test"); err != nil {
 		t.Fatalf("CreatePrimaryAdmin failed: %v", err)
@@ -793,7 +838,7 @@ func TestPasswordHistoryRejectsRecentPasswordsAndPrunesPerAccount(t *testing.T) 
 	}
 }
 
-func TestPasswordChangeRequiredHonorsTemporaryExpiryAndUnsetTimestamps(t *testing.T) {
+func TestPasswordChangeRequiredHonorsAccountRestrictionExpiryAndUnsetTimestamps(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
 	ctx := context.Background()
@@ -801,37 +846,77 @@ func TestPasswordChangeRequiredHonorsTemporaryExpiryAndUnsetTimestamps(t *testin
 	if err != nil {
 		t.Fatalf("RegisterUser: %v", err)
 	}
+	var changedAt int64
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at FROM users WHERE id=?`, user.ID).Scan(&changedAt); err != nil {
+		t.Fatalf("read new account password timestamp: %v", err)
+	}
+	if delta := time.Now().Unix() - changedAt; delta < 0 || delta > 5 {
+		t.Fatalf("new account password_changed_at=%d, Unix timestamp delta=%d seconds", changedAt, delta)
+	}
 	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || required {
 		t.Fatalf("fresh password required=%v err=%v, want false", required, err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET must_change_password=1 WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
 		t.Fatalf("temporary password required=%v err=%v, want true", required, err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=0,password_changed_at=NULL WHERE id=?`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET must_change_password=0,password_changed_at=NULL WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	svc.SetPasswordPolicy(config.PasswordPolicyConfig{MaxAgeDays: 30})
 	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
 		t.Fatalf("unset timestamp required=%v err=%v, want true", required, err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now().Add(-31*24*time.Hour), user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now().Add(-31*24*time.Hour).Unix(), user.ID); err != nil {
 		t.Fatal(err)
 	}
 	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
 		t.Fatalf("expired password required=%v err=%v, want true", required, err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now(), user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now().Unix(), user.ID); err != nil {
 		t.Fatal(err)
 	}
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
+		t.Fatalf("current password with an existing restriction required=%v err=%v, want true", required, err)
+	}
+	if err := svc.ChangePassword(user.ID, "lifecycle-replacement"); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
 	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || required {
-		t.Fatalf("current password required=%v err=%v, want false", required, err)
+		t.Fatalf("restriction after password replacement required=%v err=%v, want false", required, err)
 	}
 }
 
-func TestRestrictedPasswordChangeMarkerSurvivesRefreshUntilCompletion(t *testing.T) {
+func TestSessionPasswordRestrictionBeginsAtNextLoginAfterExpiry(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	user, err := svc.RegisterUser(ctx, "expiry-boundary", "expiry-boundary@caslink.test", "expiry-boundary-password")
+	if err != nil {
+		t.Fatalf("RegisterUser: %v", err)
+	}
+	sessionID, err := svc.CreateUserSession(ctx, user.ID, false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	svc.SetPasswordPolicy(config.PasswordPolicyConfig{MaxAgeDays: 30})
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_changed_at=? WHERE id=?`, time.Now().Add(-31*24*time.Hour).Unix(), user.ID); err != nil {
+		t.Fatalf("age password timestamp: %v", err)
+	}
+	if required, err := svc.SessionMustChangePassword(ctx, "user", sessionID); err != nil || required {
+		t.Fatalf("existing session restriction before next login=%v err=%v, want false", required, err)
+	}
+	if required, err := svc.PasswordChangeRequired(ctx, "user", user.ID); err != nil || !required {
+		t.Fatalf("login password restriction=%v err=%v, want true", required, err)
+	}
+	if required, err := svc.SessionMustChangePassword(ctx, "user", sessionID); err != nil || !required {
+		t.Fatalf("existing session restriction after login=%v err=%v, want true", required, err)
+	}
+}
+
+func TestAccountPasswordChangeRestrictionSurvivesSessionRefreshUntilCompletion(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
 	ctx := context.Background()
@@ -839,7 +924,7 @@ func TestRestrictedPasswordChangeMarkerSurvivesRefreshUntilCompletion(t *testing
 	if err != nil {
 		t.Fatalf("RegisterUser: %v", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET password_temporary=1 WHERE id=?`, user.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET must_change_password=1 WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	sessionID, err := svc.CreateUserSession(ctx, user.ID, false)
@@ -856,12 +941,54 @@ func TestRestrictedPasswordChangeMarkerSurvivesRefreshUntilCompletion(t *testing
 	if restricted, err := svc.SessionMustChangePassword(ctx, "user", refreshed.ID); err != nil || !restricted {
 		t.Fatalf("refreshed session restricted=%v err=%v, want true", restricted, err)
 	}
+	if err := svc.ChangePassword(user.ID, "restricted-replacement"); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
 	completed, err := svc.CompletePasswordChangeSession(ctx, "user", refreshed.ID)
 	if err != nil {
 		t.Fatalf("CompletePasswordChangeSession: %v", err)
 	}
 	if restricted, err := svc.SessionMustChangePassword(ctx, "user", completed.ID); err != nil || restricted {
 		t.Fatalf("completed session restricted=%v err=%v, want false", restricted, err)
+	}
+}
+
+func TestSessionMustChangePasswordTreatsDeletedSessionsAsInvalid(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+
+	if err := svc.CreatePrimaryAdmin(ctx, "expired-admin", "expired-admin-password", "expired-admin@caslink.test"); err != nil {
+		t.Fatalf("CreatePrimaryAdmin: %v", err)
+	}
+	adminID, err := svc.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatalf("PrimaryAdminID: %v", err)
+	}
+	adminSession, err := svc.CreateSession(ctx, adminID, false)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE id=?`, adminSession); err != nil {
+		t.Fatalf("delete admin session: %v", err)
+	}
+	if _, err := svc.SessionMustChangePassword(ctx, "admin", adminSession); !errors.Is(err, ErrInvalidWebSession) {
+		t.Fatalf("deleted admin session error=%v, want ErrInvalidWebSession", err)
+	}
+
+	user, err := svc.RegisterUser(ctx, "expired-user", "expired-user@caslink.test", "expired-user-password")
+	if err != nil {
+		t.Fatalf("RegisterUser: %v", err)
+	}
+	userSession, err := svc.CreateUserSession(ctx, user.ID, false)
+	if err != nil {
+		t.Fatalf("CreateUserSession: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `DELETE FROM user_sessions WHERE id=?`, userSession); err != nil {
+		t.Fatalf("delete user session: %v", err)
+	}
+	if _, err := svc.SessionMustChangePassword(ctx, "user", userSession); !errors.Is(err, ErrInvalidWebSession) {
+		t.Fatalf("deleted user session error=%v, want ErrInvalidWebSession", err)
 	}
 }
 

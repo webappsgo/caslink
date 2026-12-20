@@ -28,7 +28,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/webappsgo/caslink/src/config"
+	appmetrics "github.com/webappsgo/caslink/src/metrics"
 )
 
 const zeroAuditHash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -66,6 +70,10 @@ type levelWriter struct {
 	output          io.Writer
 	threshold       logLevel
 	defaultSeverity logLevel
+	format          string
+	syslog          *remoteSyslogSink
+	loki            *appmetrics.LokiSink
+	source          string
 }
 
 func (w *levelWriter) Write(value []byte) (int, error) {
@@ -82,7 +90,71 @@ func (w *levelWriter) Write(value []byte) (int, error) {
 	if severity < w.threshold {
 		return len(value), nil
 	}
-	return w.output.Write(value)
+	if w.format == "json" {
+		level := "INFO"
+		switch severity {
+		case debugLevel:
+			level = "DEBUG"
+		case warnLevel:
+			level = "WARN"
+		case errorLevel:
+			level = "ERROR"
+		}
+		message := applicationLogMessage(string(value))
+		record := map[string]string{"time": time.Now().UTC().Format(time.RFC3339), "level": level, "msg": message}
+		if severity == errorLevel {
+			errorText := message
+			if summary, detail, found := strings.Cut(message, ": "); found {
+				record["msg"] = summary
+				errorText = detail
+			}
+			record["error"] = errorText
+		}
+		line, err := json.Marshal(record)
+		if err != nil {
+			return 0, err
+		}
+		line = append(line, '\n')
+		written, writeErr := w.output.Write(line)
+		if writeErr == nil && w.syslog != nil {
+			w.syslog.enqueue(syslogEvent{severity: syslogSeverityName(severity), message: strings.TrimSpace(string(value)), msgID: "APP", category: w.source})
+		}
+		if writeErr == nil && w.loki != nil {
+			w.loki.Enqueue(appmetrics.LokiLogEvent{Time: time.Now().UTC(), Level: syslogSeverityName(severity), Line: string(value), Debug: severity == debugLevel})
+		}
+		return written, writeErr
+	}
+	written, writeErr := w.output.Write(value)
+	if writeErr == nil && w.syslog != nil {
+		w.syslog.enqueue(syslogEvent{severity: syslogSeverityName(severity), message: strings.TrimSpace(string(value)), msgID: "APP", category: w.source})
+	}
+	if writeErr == nil && w.loki != nil {
+		w.loki.Enqueue(appmetrics.LokiLogEvent{Time: time.Now().UTC(), Level: syslogSeverityName(severity), Line: string(value), Debug: severity == debugLevel})
+	}
+	return written, writeErr
+}
+
+func applicationLogMessage(value string) string {
+	fields := strings.Fields(strings.TrimSpace(value))
+	if len(fields) >= 4 && (fields[0] == "server" || fields[0] == "error" || fields[0] == "debug" || fields[0] == "scheduler") {
+		if _, err := time.Parse("2006/01/02 15:04:05", fields[1]+" "+fields[2]); err == nil {
+			return strings.Join(fields[3:], " ")
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
+func syslogSeverityName(level logLevel) string {
+	switch level {
+	case debugLevel:
+		return "debug"
+	case warnLevel:
+		return "warning"
+	case errorLevel:
+		return "error"
+	default:
+		return "info"
+	}
 }
 
 func (w *levelWriter) setLevel(level logLevel) {
@@ -94,6 +166,24 @@ func (w *levelWriter) setLevel(level logLevel) {
 func (w *levelWriter) setOutput(output io.Writer) {
 	w.mu.Lock()
 	w.output = output
+	w.mu.Unlock()
+}
+
+func (w *levelWriter) setFormat(format string) {
+	w.mu.Lock()
+	w.format = format
+	w.mu.Unlock()
+}
+
+func (w *levelWriter) setSyslog(sink *remoteSyslogSink) {
+	w.mu.Lock()
+	w.syslog = sink
+	w.mu.Unlock()
+}
+
+func (w *levelWriter) setLoki(sink *appmetrics.LokiSink) {
+	w.mu.Lock()
+	w.loki = sink
 	w.mu.Unlock()
 }
 
@@ -118,13 +208,23 @@ func init() {
 
 // Logger holds handles for each log channel.
 type Logger struct {
-	mu            sync.Mutex
-	logDir        string
-	auditFilename string
-	devMode       bool
-	level         logLevel
-	auditConfig   AuditConfig
-	auditFileMode os.FileMode
+	mu                 sync.Mutex
+	logDir             string
+	auditFilename      string
+	accessFilename     string
+	errorFilename      string
+	devMode            bool
+	level              logLevel
+	auditConfig        AuditConfig
+	auditFileMode      os.FileMode
+	accessFormat       string
+	accessCustom       string
+	securityFormat     string
+	syslogSink         *remoteSyslogSink
+	lokiSink           *appmetrics.LokiSink
+	syslogForwardDebug bool
+	syslogRedactions   []string
+	syslogDroppedBase  atomic.Uint64
 
 	accessFile          *os.File
 	serverFile          *os.File
@@ -148,6 +248,34 @@ type Logger struct {
 	Scheduler *log.Logger
 }
 
+type securityLogWriter struct {
+	logger *Logger
+}
+
+func (w securityLogWriter) Write(line []byte) (int, error) {
+	if w.logger == nil {
+		return 0, errors.New("security logger is unavailable")
+	}
+	w.logger.mu.Lock()
+	defer w.logger.mu.Unlock()
+	if w.logger.securityFile == nil {
+		return 0, errors.New("security log file is unavailable")
+	}
+	written, err := w.logger.securityFile.Write(line)
+	if err == nil && written == len(line) && w.logger.syslogSink != nil {
+		w.logger.syslogSink.enqueue(syslogEvent{
+			severity: "warning", message: strings.TrimSpace(string(line)), msgID: "SECURITY", category: "security",
+		})
+	}
+	if err == nil && written == len(line) && w.logger.lokiSink != nil {
+		w.logger.lokiSink.Enqueue(appmetrics.LokiLogEvent{Time: time.Now().UTC(), Level: "warning", Line: string(line)})
+	}
+	if err == nil && written != len(line) {
+		err = io.ErrShortWrite
+	}
+	return written, err
+}
+
 // AuditConfig controls event selection and field masking for audit.log.
 type AuditConfig struct {
 	Enabled          bool
@@ -168,6 +296,112 @@ func (l *Logger) ConfigureAudit(config AuditConfig) {
 	defer l.mu.Unlock()
 	config.Events = cloneAuditEvents(config.Events)
 	l.auditConfig = config
+}
+
+// ConfigureSyslogRedactions adds configured secret values that must be masked
+// before remote syslog delivery.
+func (l *Logger) ConfigureSyslogRedactions(values []string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.syslogRedactions = append([]string(nil), values...)
+	if l.syslogSink != nil {
+		l.syslogSink.setRedactions(l.syslogRedactions)
+	}
+	if l.lokiSink != nil {
+		l.lokiSink.SetRedactions(l.syslogRedactions)
+	}
+	l.mu.Unlock()
+}
+
+// ConfigureLoki replaces the asynchronous remote Loki sink.
+func (l *Logger) ConfigureLoki(settings appmetrics.LokiSinkConfig) error {
+	if l == nil {
+		return fmt.Errorf("logger is required")
+	}
+	next, err := appmetrics.NewLokiSink(settings)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	old := l.lokiSink
+	l.lokiSink = next
+	if next != nil {
+		next.SetRedactions(l.syslogRedactions)
+	}
+	for _, writer := range []*levelWriter{l.serverWriter, l.errorWriter, l.schedulerWriter, l.debugWriter} {
+		if writer != nil {
+			writer.setLoki(next)
+		}
+	}
+	l.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	return nil
+}
+
+// ConfigureLokiFromConfig loads remote Loki credentials from secrets.yml.
+func (l *Logger) ConfigureLokiFromConfig(cfg *config.ServerConfig, configDir string) error {
+	if cfg == nil {
+		return fmt.Errorf("configuration is required")
+	}
+	settings := appmetrics.LokiSinkConfig{
+		Enabled: cfg.Server.Metrics.Loki.Enabled, URL: cfg.Server.Metrics.Loki.URL,
+		Service: "caslink", Environment: cfg.Server.Metrics.Loki.Environment,
+		Tenant: cfg.Server.Metrics.Loki.Tenant, ForwardDebug: cfg.Server.Metrics.Loki.Debug,
+	}
+	for key, target := range map[string]*string{
+		"metrics.loki.token.push": &settings.BearerToken,
+		"metrics.loki.username":   &settings.Username,
+		"metrics.loki.password":   &settings.Password,
+	} {
+		value, found, err := config.GetSecretValue(configDir, key)
+		if err != nil {
+			return fmt.Errorf("read Loki credentials: %w", err)
+		}
+		if found {
+			*target = value
+		}
+	}
+	redactions := ConfiguredSecretValues(cfg)
+	for _, value := range []string{settings.BearerToken, settings.Username, settings.Password} {
+		if value != "" {
+			redactions = append(redactions, value)
+		}
+	}
+	l.ConfigureSyslogRedactions(redactions)
+	return l.ConfigureLoki(settings)
+}
+
+// LokiStatus returns the local sink status or its disabled state.
+func (l *Logger) LokiStatus() map[string]any {
+	var sink *appmetrics.LokiSink
+	if l == nil {
+		return sink.Status()
+	}
+	l.mu.Lock()
+	sink = l.lokiSink
+	l.mu.Unlock()
+	return sink.Status()
+}
+
+// RemoteLogDroppedEvents returns the combined remote sink queue-drop count.
+func (l *Logger) RemoteLogDroppedEvents() uint64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	count := l.syslogDroppedBase.Load()
+	if l.syslogSink != nil {
+		count += l.syslogSink.droppedEvents()
+	}
+	if l.lokiSink != nil {
+		count += l.lokiSink.DroppedEvents()
+	}
+	return count
 }
 
 // ConfigureLevel applies the global log-level threshold to the application
@@ -204,7 +438,10 @@ func (l *Logger) ConfigureDebug(enabled bool) error {
 			return fmt.Errorf("open debug.log: %w", err)
 		}
 		l.debugFile = file
-		l.debugWriter = &levelWriter{output: io.MultiWriter(os.Stderr, file), threshold: l.level, defaultSeverity: debugLevel}
+		l.debugWriter = &levelWriter{output: io.MultiWriter(os.Stderr, file), threshold: l.level, defaultSeverity: debugLevel, source: "debug"}
+		if l.syslogForwardDebug {
+			l.debugWriter.syslog = l.syslogSink
+		}
 		l.Debug.SetOutput(l.debugWriter)
 	}
 	if !enabled && l.debugFile != nil {
@@ -267,7 +504,7 @@ func NewWithAuditFileModeAndName(logDir string, devMode bool, auditFileMode os.F
 	if devMode {
 		defaultLevel = debugLevel
 	}
-	l := &Logger{logDir: logDir, auditFilename: auditFilename, devMode: devMode, level: defaultLevel, auditFileMode: auditFileMode, auditConfig: AuditConfig{Enabled: true, IncludeUserAgent: true, Rotate: "daily", Keep: "none"}}
+	l := &Logger{logDir: logDir, auditFilename: auditFilename, accessFilename: "access.log", errorFilename: "error.log", devMode: devMode, level: defaultLevel, auditFileMode: auditFileMode, auditConfig: AuditConfig{Enabled: true, IncludeUserAgent: true, Rotate: "daily", Keep: "none"}, accessFormat: "apache", securityFormat: "fail2ban"}
 
 	open := func(name string) (*os.File, error) {
 		return os.OpenFile(filepath.Join(logDir, name),
@@ -311,16 +548,16 @@ func NewWithAuditFileModeAndName(logDir string, devMode bool, auditFileMode os.F
 
 	flags := log.Ldate | log.Ltime | log.LUTC
 
-	l.serverWriter = &levelWriter{output: io.MultiWriter(os.Stderr, l.serverFile), threshold: defaultLevel, defaultSeverity: infoLevel}
-	l.errorWriter = &levelWriter{output: io.MultiWriter(os.Stderr, l.errorFile), threshold: defaultLevel, defaultSeverity: errorLevel}
-	l.schedulerWriter = &levelWriter{output: l.serverFile, threshold: defaultLevel, defaultSeverity: infoLevel}
+	l.serverWriter = &levelWriter{output: io.MultiWriter(os.Stderr, l.serverFile), threshold: defaultLevel, defaultSeverity: infoLevel, format: "text", source: "server"}
+	l.errorWriter = &levelWriter{output: io.MultiWriter(os.Stderr, l.errorFile), threshold: defaultLevel, defaultSeverity: errorLevel, format: "text", source: "error"}
+	l.schedulerWriter = &levelWriter{output: l.serverFile, threshold: defaultLevel, defaultSeverity: infoLevel, source: "server"}
 	l.Server = log.New(l.serverWriter, "server ", flags)
 	l.Error = log.New(l.errorWriter, "error  ", flags)
-	l.Security = log.New(l.securityFile, "security ", flags)
+	l.Security = log.New(securityLogWriter{logger: l}, "security ", flags)
 	l.Scheduler = log.New(l.schedulerWriter, "scheduler ", flags)
 
 	if devMode && l.debugFile != nil {
-		l.debugWriter = &levelWriter{output: io.MultiWriter(os.Stderr, l.debugFile), threshold: debugLevel, defaultSeverity: debugLevel}
+		l.debugWriter = &levelWriter{output: io.MultiWriter(os.Stderr, l.debugFile), threshold: debugLevel, defaultSeverity: debugLevel, format: "text", source: "debug"}
 		l.Debug = log.New(l.debugWriter, "debug  ", flags)
 	} else {
 		// Discard debug output in production.
@@ -357,15 +594,35 @@ func NewWithAuditFileModeAndName(logDir string, devMode bool, auditFileMode os.F
 // Access writes a single access log line in Apache common log format.
 // Fields: ip - - [time] "METHOD path HTTP/1.1" status bytes
 func (l *Logger) Access(ip, method, path, proto string, status, bytes int, duration time.Duration) {
+	l.AccessRequest(AccessRequest{RemoteIP: ip, Method: method, Path: path, Protocol: proto, Status: status, Bytes: bytes, Latency: duration, RequestID: "-", UserAgent: "-", Referer: "-"})
+}
+
+// AccessRequest writes a request using the currently configured access format.
+func (l *Logger) AccessRequest(request AccessRequest) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.accessFile == nil {
 		return
 	}
-	ts := time.Now().UTC().Format("02/Jan/2006:15:04:05 -0700")
-	line := fmt.Sprintf("%s - - [%s] \"%s %s %s\" %d %d %.3f\n",
-		ip, ts, method, path, proto, status, bytes, duration.Seconds())
-	l.mu.Lock()
+	line := formatAccessLine(l.accessFormat, l.accessCustom, request, time.Now())
 	_, _ = l.accessFile.WriteString(line)
-	l.mu.Unlock()
+	if l.syslogSink != nil {
+		l.syslogSink.enqueue(syslogEvent{severity: "info", message: strings.TrimSpace(line), msgID: "ACCESS", category: "access"})
+	}
+	if l.lokiSink != nil {
+		l.lokiSink.Enqueue(appmetrics.LokiLogEvent{Time: time.Now().UTC(), Level: "info", Line: line})
+	}
+}
+
+// HealthCheckFailure records an unsuccessful health endpoint response as an error.
+func (l *Logger) HealthCheckFailure(status int, path string) {
+	if l == nil || l.Error == nil {
+		return
+	}
+	l.Error.Printf("health check failed status=%d path=%s", status, SanitizeAuditText(path))
 }
 
 // AuditActor identifies the principal responsible for an audit event.
@@ -495,6 +752,12 @@ func (l *Logger) appendAuditLocked(ev AuditEvent) (string, error) {
 	}
 	if written != len(line) {
 		return "", io.ErrShortWrite
+	}
+	if l.syslogSink != nil {
+		l.syslogSink.enqueue(syslogEvent{severity: strings.ToLower(ev.Severity), message: strings.TrimSpace(string(data)), msgID: "AUDIT", category: "audit"})
+	}
+	if l.lokiSink != nil {
+		l.lokiSink.Enqueue(appmetrics.LokiLogEvent{Time: time.Now().UTC(), Level: ev.Severity, Line: string(data)})
 	}
 	l.auditPrev = hashAuditLine(data)
 	l.auditNeedsSeparator = false
@@ -902,14 +1165,26 @@ func (l *Logger) Audit(ev AuditEvent) {
 // SecurityEvent writes a fail2ban-compatible line to security.log.
 // Format: TIMESTAMP [LEVEL] Message  (e.g., "Failed login for user foo from 1.2.3.4")
 func (l *Logger) SecurityEvent(level, msg string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.securityFile == nil {
 		return
 	}
-	ts := time.Now().UTC().Format(time.RFC3339)
-	line := fmt.Sprintf("%s [%s] %s\n", ts, level, msg)
-	l.mu.Lock()
+	line := formatSecurityLine(l.securityFormat, level, msg, time.Now())
 	_, _ = l.securityFile.WriteString(line)
-	l.mu.Unlock()
+	severity := strings.ToLower(level)
+	if severity == "info" {
+		severity = "warning"
+	}
+	if l.syslogSink != nil {
+		l.syslogSink.enqueue(syslogEvent{severity: severity, message: strings.TrimSpace(line), msgID: "SECURITY", category: "security"})
+	}
+	if l.lokiSink != nil {
+		l.lokiSink.Enqueue(appmetrics.LokiLogEvent{Time: time.Now().UTC(), Level: severity, Line: line})
+	}
 }
 
 // Reopen replaces every active log file with a new handle under the same
@@ -935,7 +1210,7 @@ func (l *Logger) Reopen() error {
 			_ = file.Close()
 		}
 	}
-	for _, name := range []string{"access.log", "server.log", "error.log", l.auditFilename, "security.log"} {
+	for _, name := range []string{l.accessFilename, "server.log", l.errorFilename, l.auditFilename, "security.log"} {
 		flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
 		mode := os.FileMode(0644)
 		if name == l.auditFilename {
@@ -973,12 +1248,11 @@ func (l *Logger) Reopen() error {
 		}
 	}
 	oldFiles := []*os.File{l.accessFile, l.serverFile, l.errorFile, l.auditFile, l.securityFile, l.debugFile}
-	l.accessFile, l.serverFile = files["access.log"], files["server.log"]
-	l.errorFile, l.auditFile = files["error.log"], files[l.auditFilename]
+	l.accessFile, l.serverFile = files[l.accessFilename], files["server.log"]
+	l.errorFile, l.auditFile = files[l.errorFilename], files[l.auditFilename]
 	l.securityFile, l.debugFile = files["security.log"], files["debug.log"]
 	l.serverWriter.setOutput(io.MultiWriter(os.Stderr, l.serverFile))
 	l.errorWriter.setOutput(io.MultiWriter(os.Stderr, l.errorFile))
-	l.Security.SetOutput(l.securityFile)
 	l.schedulerWriter.setOutput(l.serverFile)
 	if l.devMode {
 		l.debugWriter.setOutput(io.MultiWriter(os.Stderr, l.debugFile))
@@ -1027,6 +1301,15 @@ func (l *Logger) Reopen() error {
 		}
 	}
 	log.SetOutput(io.MultiWriter(os.Stderr, l.serverFile))
+	if l.syslogSink != nil {
+		for _, writer := range []*levelWriter{l.serverWriter, l.errorWriter, l.schedulerWriter, l.debugWriter} {
+			if writer != nil {
+				writer.mu.Lock()
+				writer.syslog = l.syslogSink
+				writer.mu.Unlock()
+			}
+		}
+	}
 	for _, file := range oldFiles {
 		if file != nil {
 			_ = file.Close()
@@ -1046,5 +1329,13 @@ func (l *Logger) Close() {
 		if f != nil {
 			_ = f.Close()
 		}
+	}
+	if l.syslogSink != nil {
+		l.syslogSink.close()
+		l.syslogSink = nil
+	}
+	if l.lokiSink != nil {
+		l.lokiSink.Close()
+		l.lokiSink = nil
 	}
 }

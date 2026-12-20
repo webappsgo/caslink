@@ -1,5 +1,5 @@
 // Package crypto provides AES-256-GCM at-rest encryption helpers built on
-// server.security.encryption_key per AI.md PART 11 ("Cryptographic Keys").
+// security.encryption_key per AI.md PART 11 ("Cryptographic Keys").
 // This is the single canonical at-rest AES key: every place the spec talks
 // about "encrypt this sensitive data at rest" (2FA secrets, security report
 // bodies as the PGP fallback, etc.) resolves to this key.
@@ -14,7 +14,7 @@ import (
 	"fmt"
 )
 
-// KeySize is the required length in bytes of server.security.encryption_key
+// KeySize is the required length in bytes of security.encryption_key
 // (32 bytes = AES-256).
 const KeySize = 32
 

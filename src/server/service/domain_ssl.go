@@ -23,7 +23,7 @@ const sslLastErrorMax = 500
 
 // EnableDNS01SSL wires the DNS-01 issuance capability onto the service. issuer
 // performs the ACME order (a mock in tests, ACMEIssuer in production);
-// encryptionKey is the decoded 32-byte server.security.encryption_key used to
+// encryptionKey is the decoded 32-byte security.encryption_key used to
 // encrypt stored DNS credentials and the issued private key; email/staging
 // configure the ACME account; onCertChange (optional) purges any cached TLS
 // certificate for a domain after a (re)issue. Calling it with a nil issuer or a

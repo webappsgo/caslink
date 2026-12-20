@@ -1,16 +1,10 @@
 package metrics
 
 import (
-	"bufio"
 	"crypto/subtle"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
-	"sort"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -25,13 +19,11 @@ type Options struct {
 	GrafanaToken         string
 	LokiToken            string
 	AllowUnauthenticated bool
-	LogDir               string
-	AuditLogFile         string
-	LokiMaxEntries       int
-	LokiMaxAge           time.Duration
 	DurationBuckets      []float64
 	SizeBuckets          []float64
 	DatabaseStats        func() DatabaseStats
+	SyslogDroppedEvents  func() float64
+	LokiStatus           func() map[string]any
 	TokenLookup          func(service string) string
 }
 
@@ -46,7 +38,6 @@ var (
 	credentialAssignment = regexp.MustCompile(`(?i)([[:alnum:]_.-]*(?:token|password|secret|api[_-]?key|session|cookie)[[:alnum:]_.-]*[[:space:]]*[=:][[:space:]]*["']?)[^\s,"'&;]+`)
 	authorizationHeader  = regexp.MustCompile(`(?i)((?:authorization[[:space:]]*:[[:space:]]*)?(?:bearer|basic)[[:space:]]+)[^\s,"';]+`)
 	connectionPassword   = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^:/[:space:]]+:)[^@/[:space:]]+(@)`)
-	leadingTimestamp     = regexp.MustCompile(`^(?:time=)?([0-9]{4}-[0-9]{2}-[0-9]{2}T[^[:space:]]+|[0-9]{4}/[0-9]{2}/[0-9]{2}[[:space:]][0-9]{2}:[0-9]{2}:[0-9]{2})`)
 )
 
 // ServiceHandler dispatches metrics aliases and enforces independent bearer tokens.
@@ -127,107 +118,13 @@ func (m *Metrics) serveGrafana(w http.ResponseWriter, r *http.Request) {
 	_ = jsonutil.Write(w, dashboard)
 }
 
-type lokiValue [2]string
-
-type logEntry struct {
-	source string
-	time   time.Time
-	line   string
-}
-
-type lokiStream struct {
-	Stream map[string]string `json:"stream"`
-	Values []lokiValue       `json:"values"`
-}
-
 func (m *Metrics) serveLoki(w http.ResponseWriter, _ *http.Request, options Options) {
-	maxEntries := options.LokiMaxEntries
-	if maxEntries <= 0 {
-		maxEntries = 1000
-	}
-	maxAge := options.LokiMaxAge
-	if maxAge <= 0 {
-		maxAge = time.Hour
-	}
-	cutoff := time.Now().Add(-maxAge)
-	entries := make([]logEntry, 0)
-	if options.LogDir != "" {
-		auditLogFile := options.AuditLogFile
-		if auditLogFile == "" {
-			auditLogFile = "audit.log"
-		}
-		for _, name := range []string{"server.log", "error.log", "access.log", auditLogFile, "security.log"} {
-			entries = append(entries, readRecentLogEntries(filepath.Join(options.LogDir, name), name, cutoff, maxEntries)...)
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].time.Before(entries[j].time) })
-	if len(entries) > maxEntries {
-		entries = entries[len(entries)-maxEntries:]
-	}
-	bySource := make(map[string][]lokiValue)
-	for _, entry := range entries {
-		bySource[entry.source] = append(bySource[entry.source], lokiValue{strconv.FormatInt(entry.time.UnixNano(), 10), entry.line})
-	}
-	sources := make([]string, 0, len(bySource))
-	for source := range bySource {
-		sources = append(sources, source)
-	}
-	sort.Strings(sources)
-	streams := make([]lokiStream, 0, len(sources))
-	for _, source := range sources {
-		streams = append(streams, lokiStream{Stream: map[string]string{"app": "caslink", "source": source}, Values: bySource[source]})
+	status := map[string]any{"enabled": false, "state": "disabled", "queue_depth": 0, "last_success_at": nil, "last_failure_code": nil}
+	if options.LokiStatus != nil {
+		status = options.LokiStatus()
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = jsonutil.Write(w, map[string]any{"streams": streams})
-}
-
-func readRecentLogEntries(path, source string, cutoff time.Time, maxEntries int) []logEntry {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = file.Close() }()
-	info, err := file.Stat()
-	if err != nil {
-		return nil
-	}
-	modified := info.ModTime()
-	entries := make([]logEntry, 0, maxEntries)
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
-	for scanner.Scan() {
-		line := scrubLogCredentials(scanner.Text())
-		if line == "" {
-			continue
-		}
-		timestamp := parseLogTimestamp(line)
-		if timestamp.IsZero() {
-			timestamp = modified
-		}
-		if timestamp.Before(cutoff) {
-			continue
-		}
-		entries = append(entries, logEntry{source: source, time: timestamp, line: line})
-		if len(entries) > maxEntries {
-			copy(entries, entries[len(entries)-maxEntries:])
-			entries = entries[:maxEntries]
-		}
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].time.Before(entries[j].time) })
-	return entries
-}
-
-func parseLogTimestamp(line string) time.Time {
-	match := leadingTimestamp.FindStringSubmatch(line)
-	if len(match) != 2 {
-		return time.Time{}
-	}
-	for _, layout := range []string{time.RFC3339Nano, "2006/01/02 15:04:05"} {
-		if parsed, err := time.Parse(layout, match[1]); err == nil {
-			return parsed
-		}
-	}
-	return time.Time{}
+	_ = jsonutil.Write(w, status)
 }
 
 func scrubLogCredentials(line string) string {

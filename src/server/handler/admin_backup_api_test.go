@@ -351,7 +351,7 @@ func TestConfigBackupPasswordRequiresCurrentPasswordAndStoresEncryptedValue(t *t
 	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/admin/backup?result=password" {
 		t.Fatalf("password save status=%d location=%q body=%s", response.Code, response.Header().Get("Location"), response.Body.String())
 	}
-	stored, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password")
+	stored, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 	if err != nil || !found || !strings.HasPrefix(stored, "enc:v1:") || strings.Contains(stored, "archive-password") {
 		t.Fatalf("backup secret found=%t value-encrypted=%t err=%v", found, strings.HasPrefix(stored, "enc:v1:"), err)
 	}
@@ -362,7 +362,7 @@ func TestConfigBackupPasswordRemoveReauthenticatesAndRemovesSecret(t *testing.T)
 	currentPassword := uuid.NewString() + "A1!"
 	cookie := seedAdminSessionWithPassword(t, h, auth, currentPassword)
 	h.cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-	if err := config.SetSecretValue(h.configDir, "backup.encryption_password", "enc:v1:stored-value"); err != nil {
+	if err := config.SetSecretValue(h.configDir, "backup.encryption.password", "enc:v1:stored-value"); err != nil {
 		t.Fatal(err)
 	}
 	h.cfg.Server.Backup.Encryption.Enabled = true
@@ -375,11 +375,11 @@ func TestConfigBackupPasswordRemoveReauthenticatesAndRemovesSecret(t *testing.T)
 	if response.Code != http.StatusSeeOther || h.cfg.Server.Backup.Encryption.Enabled {
 		t.Fatalf("remove status=%d enabled=%v body=%s", response.Code, h.cfg.Server.Backup.Encryption.Enabled, response.Body.String())
 	}
-	if _, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password"); err != nil || found {
+	if _, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password"); err != nil || found {
 		t.Fatalf("backup password remains found=%v err=%v", found, err)
 	}
 
-	if err := config.SetSecretValue(h.configDir, "backup.encryption_password", "enc:v1:stored-value"); err != nil {
+	if err := config.SetSecretValue(h.configDir, "backup.encryption.password", "enc:v1:stored-value"); err != nil {
 		t.Fatal(err)
 	}
 	h.cfg.Server.Backup.Encryption.Enabled = true

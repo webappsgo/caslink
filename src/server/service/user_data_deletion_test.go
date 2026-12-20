@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 )
 
 func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testing.T) {
@@ -78,7 +81,7 @@ func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET cooling_until='2000-01-01T00:00:00Z' WHERE id=?`, request.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE id=?`, request.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := data.ProcessNextDeletion(ctx); err != nil {
@@ -121,7 +124,7 @@ func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testin
 	}
 	var retainedUserID *int64
 	var status, subjectID string
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT user_id,status,subject_id FROM user_data_requests WHERE id=?`, request.ID).Scan(&retainedUserID, &status, &subjectID); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT user_id,status,subject_ref FROM privacy_requests WHERE id=?`, request.ID).Scan(&retainedUserID, &status, &subjectID); err != nil {
 		t.Fatal(err)
 	}
 	if retainedUserID != nil || status != "completed" || subjectID != request.SubjectID {
@@ -130,6 +133,64 @@ func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testin
 	events, _, err := data.audit.ListComplianceEvents(ctx, 1, 20)
 	if err != nil || len(events) < 2 {
 		t.Fatalf("deletion audit events = %d, err %v", len(events), err)
+	}
+}
+
+func TestProcessNextDeletionRemovesRowsFromLegacyMFATables(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES('legacy-mfa-delete','legacy-mfa-delete@example.test','hash')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE passkey_credentials (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,credential_id TEXT NOT NULL,public_key BLOB NOT NULL)`,
+		`CREATE TABLE webauthn_sessions (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,session_data BLOB NOT NULL,expires_at INTEGER NOT NULL)`,
+		`CREATE TABLE passkey_pending_acknowledgements (id_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,credential_id TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
+		`CREATE TABLE totp_pending_acknowledgements (id_hash TEXT PRIMARY KEY,user_type TEXT NOT NULL,user_id TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
+		`CREATE TABLE legacy_mfa_recovery_keys (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,key_hash TEXT NOT NULL)`,
+	} {
+		if _, err := st.UsersDB.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("create legacy MFA table: %v", err)
+		}
+	}
+	for _, item := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO passkey_credentials(id,user_id,credential_id,public_key) VALUES('credential',?,'credential-id',X'01')`, []any{userID}},
+		{`INSERT INTO webauthn_sessions(id,user_id,session_data,expires_at) VALUES('session',?,X'01',1)`, []any{userID}},
+		{`INSERT INTO passkey_pending_acknowledgements(id_hash,user_id,credential_id,expires_at) VALUES('passkey-ack',?,'credential-id',1)`, []any{userID}},
+		{`INSERT INTO totp_pending_acknowledgements(id_hash,user_type,user_id,expires_at) VALUES('totp-ack','user',?,1)`, []any{userID}},
+		{`INSERT INTO legacy_mfa_recovery_keys(id,user_id,key_hash) VALUES('recovery',?,?)`, []any{userID, strings.Repeat("a", 64)}},
+	} {
+		if _, err := st.UsersDB.ExecContext(ctx, item.query, item.args...); err != nil {
+			t.Fatalf("insert legacy MFA material: %v", err)
+		}
+	}
+	data := NewUserDataService(st)
+	request, _, err := data.CreateRequest(ctx, userID, "deletion")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=0 WHERE id=?`, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.ProcessNextDeletion(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"passkey_credentials", "webauthn_sessions", "passkey_pending_acknowledgements", "totp_pending_acknowledgements", "legacy_mfa_recovery_keys"} {
+		var count int
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil {
+			t.Fatalf("count rows in %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Errorf("legacy MFA table %s retains %d rows after account deletion", table, count)
+		}
 	}
 }
 
@@ -155,7 +216,7 @@ func TestProcessNextDeletionRollsBackWhenAccountDeleteFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET cooling_until='2000-01-01T00:00:00Z' WHERE id=?`, request.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE id=?`, request.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx, `CREATE TRIGGER reject_user_delete BEFORE DELETE ON users BEGIN SELECT RAISE(ABORT,'test rollback'); END`); err != nil {
@@ -191,6 +252,56 @@ func TestProcessNextDeletionRollsBackWhenAccountDeleteFails(t *testing.T) {
 	}
 }
 
+func TestPrivacyCleanupOutboxRetainsFailedTaskAndRequest(t *testing.T) {
+	st := newFullSchemaStore(t)
+	ctx := context.Background()
+	data := NewUserDataService(st)
+	root := t.TempDir()
+	data.ConfigureProfileAssetDirectory(filepath.Join(root, "assets"))
+	key := make([]byte, appcrypto.KeySize)
+	data.ConfigureExportStorage(filepath.Join(root, "exports"), key)
+	request, _, err := data.CreateRequest(ctx, 83, "deletion")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET status='processing',user_id=NULL WHERE id=?`, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	outsidePath := filepath.Join(root, "outside", "asset.png")
+	sealedReference, err := encryptPrivacyCleanupReference(key, privacyCleanupReference{OwnerColumn: "filename user_<user_id>_*", OwnerValue: "83", Resource: outsidePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO privacy_cleanup_outbox(id,request_id,subject_ref,target_kind,target,action,reference_enc,attempts,next_attempt_at,last_error_code,created_at,updated_at) VALUES('cleanup-task',?,?,'file','files.profile_assets','file',?,0,0,NULL,1,1)`, request.ID, request.SubjectID, sealedReference); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err := data.ProcessPrivacyCleanupOutbox(ctx, request.ID); err != nil {
+			t.Fatalf("ProcessPrivacyCleanupOutbox() attempt %d: %v", attempt, err)
+		}
+		if attempt < 3 {
+			if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_cleanup_outbox SET next_attempt_at=0 WHERE id='cleanup-task'`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var attempts int
+	var retryAt int64
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT attempts,next_attempt_at FROM privacy_cleanup_outbox WHERE id='cleanup-task'`).Scan(&attempts, &retryAt); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 3 || retryAt < time.Now().UTC().Unix()+23*60*60 {
+		t.Fatalf("cleanup retry state attempts=%d run_after=%d, want three attempts and a daily retry", attempts, retryAt)
+	}
+	var status, errorCode string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT status,error_code FROM privacy_requests WHERE id=?`, request.ID).Scan(&status, &errorCode); err != nil {
+		t.Fatal(err)
+	}
+	if status != "processing" || errorCode != "cleanup_failed" {
+		t.Fatalf("request status=%q error_code=%q, want processing/cleanup_failed", status, errorCode)
+	}
+}
+
 func TestModeratorDeletionIsPurgedByDailyCleanupAfterRetention(t *testing.T) {
 	st := newFullSchemaStore(t)
 	ctx := context.Background()
@@ -206,14 +317,14 @@ func TestModeratorDeletionIsPurgedByDailyCleanupAfterRetention(t *testing.T) {
 	if _, err := adminUsers.DeleteUser(ctx, userID, "moderator-delete", "moderation reason for deletion"); err != nil {
 		t.Fatal(err)
 	}
-	var requestID, source string
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT id,deletion_source FROM user_data_requests WHERE user_id=? AND kind='deletion'`, userID).Scan(&requestID, &source); err != nil {
+	var requestID string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT id FROM privacy_requests WHERE user_id=? AND kind='delete'`, userID).Scan(&requestID); err != nil {
 		t.Fatal(err)
 	}
-	if source != "moderation" {
-		t.Fatalf("deletion source=%q, want moderation", source)
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE id=?`, requestID); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET cooling_until='2000-01-01T00:00:00Z' WHERE id=?`, requestID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET purge_after=946684800 WHERE id=?`, userID); err != nil {
 		t.Fatal(err)
 	}
 	data := NewUserDataService(st)
@@ -225,7 +336,7 @@ func TestModeratorDeletionIsPurgedByDailyCleanupAfterRetention(t *testing.T) {
 	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=?`, userID).Scan(&users); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_data_requests WHERE id=? AND status='completed' AND user_id IS NULL`, requestID).Scan(&queued); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM privacy_requests WHERE id=? AND status='completed' AND user_id IS NULL`, requestID).Scan(&queued); err != nil {
 		t.Fatal(err)
 	}
 	if users != 0 || queued != 1 {
@@ -265,7 +376,7 @@ func TestModeratorDeletionWaitsForOrganizationOwnershipTransfer(t *testing.T) {
 	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(suspended),0),COALESCE(MAX(deleted_at),''),COALESCE(MAX(purge_after),'') FROM users WHERE id=?`, userID).Scan(&users, &suspended, &deletedAt, &purgeAfter); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_data_requests WHERE user_id=? AND kind='deletion'`, userID).Scan(&pendingRequests); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM privacy_requests WHERE user_id=? AND kind='delete'`, userID).Scan(&pendingRequests); err != nil {
 		t.Fatal(err)
 	}
 	if users != 1 || suspended != 0 || deletedAt != "" || purgeAfter != "" || pendingRequests != 0 {
@@ -293,7 +404,10 @@ func TestModeratorDeletionWaitsForOrganizationOwnershipTransfer(t *testing.T) {
 	if _, err := NewUserAdminService(st).DeleteUser(ctx, userID, "moderator-owner", "moderation reason for deletion"); err != nil {
 		t.Fatalf("delete after ownership transfer: %v", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET cooling_until='2000-01-01T00:00:00Z' WHERE user_id=? AND kind='deletion'`, userID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE user_id=? AND kind='delete'`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET purge_after=946684800 WHERE id=?`, userID); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewUserDataService(st).ProcessMaturedModeratorDeletions(ctx); err != nil {
@@ -330,7 +444,7 @@ func TestDeletionStatusCapabilityIsHashedAndConsumedOnce(t *testing.T) {
 	}
 	digest := sha256.Sum256([]byte(capability))
 	var storedHash string
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT status_capability_hash FROM user_data_requests WHERE id=?`, request.ID).Scan(&storedHash); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT status_hash FROM privacy_requests WHERE id=?`, request.ID).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if storedHash != hex.EncodeToString(digest[:]) || strings.Contains(storedHash, capability) {
@@ -339,7 +453,7 @@ func TestDeletionStatusCapabilityIsHashedAndConsumedOnce(t *testing.T) {
 	if _, _, duplicateCapability, err := data.CreateDeletionRequest(ctx, userID); err != nil || duplicateCapability != "" {
 		t.Fatalf("duplicate deletion capability = %q, err %v", duplicateCapability, err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET cooling_until='2000-01-01T00:00:00Z' WHERE id=?`, request.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE id=?`, request.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := data.ProcessNextDeletion(ctx); err != nil {

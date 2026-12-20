@@ -34,10 +34,14 @@ func TestCompareVersions(t *testing.T) {
 	}{
 		{current: "1.2.3", other: "1.2.4", want: -1},
 		{current: "v1.2.3", other: "1.2.3", want: 0},
+		{current: "V1.2.3", other: "1.2.3", want: 0},
+		{current: "1.2.3-beta", other: "1.2.4-beta", want: -1},
+		{current: "1.2.3-beta", other: "1.2.3", want: -1},
 		{current: "2.0.0", other: "1.99.99", want: 1},
 		{current: "a1b2c3d", other: "1.0.0", want: 1},
 		{current: "20251205143022-beta", other: "1.0.0", want: 1},
 		{current: "20251205143022-beta", other: "20251206143022-beta", want: -1},
+		{current: "20251205143022-beta", other: "1.2.3-beta", want: 0},
 		{current: "1.2.3-rc1", other: "1.2.3", want: -1},
 		{current: "1.2.0", other: "1.2.3", want: -1},
 	}
@@ -47,6 +51,27 @@ func TestCompareVersions(t *testing.T) {
 				t.Fatalf("compareVersions(%q, %q) = %d, want %d", tt.current, tt.other, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestClientBetaFormatComparison(t *testing.T) {
+	if !clientUpdateAvailable("20251205143022-beta", "1.2.3-beta") {
+		t.Fatal("different beta formats must offer the server artifact")
+	}
+	if clientMinimumApplies("20251205143022-beta", "1.2.3-beta") {
+		t.Fatal("minimum must not be enforced across beta formats")
+	}
+	if !clientMinimumApplies("1.2.3-beta", "1.2.4-beta") {
+		t.Fatal("minimum must apply within the same beta format")
+	}
+	if err := validateClientUpdateVersions("20251205143022-beta", "1.2.3-beta", "1.2.2-beta"); err != nil {
+		t.Fatalf("same channel with different beta formats should be valid: %v", err)
+	}
+	if err := validateClientUpdateVersions("1.2.3", "1.2.4", "1.2.2"); err != nil {
+		t.Fatalf("same stable channel should be valid: %v", err)
+	}
+	if err := validateClientUpdateVersions("20251205143022-beta", "1.2.3-beta", "20251204143022-beta"); err == nil || !strings.Contains(err.Error(), "another beta format") {
+		t.Fatalf("minimum with a different beta format should be rejected as configuration: %v", err)
 	}
 }
 
@@ -159,26 +184,42 @@ func TestClientUpdateDownloadsVerifiedBinaryFromMountedServerRoute(t *testing.T)
 		t.Fatalf("autodiscover release = %#v, present=%t", release, ok)
 	}
 
-	updateTemp := filepath.Join(root, "update-tmp")
-	t.Setenv("PROJECT_TMP_DIR", updateTemp)
-	path, err := downloadClientUpdate(clientConfig, discovery, release, httpClient)
-	if err != nil {
-		t.Fatalf("download verified release from mounted server: %v", err)
+	t.Setenv("PROJECT_TMP_DIR", filepath.Join(root, "update-tmp"))
+	installedPath := filepath.Join(root, "install", "caslink-cli")
+	if err := os.MkdirAll(filepath.Dir(installedPath), 0700); err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Dir(path)) })
-	got, err := os.ReadFile(path)
+	if err := os.WriteFile(installedPath, []byte("old release"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	clientConfig.LogFile = filepath.Join(root, "logs", "cli.log")
+	restarted := false
+	err = installClientUpdateWith(clientConfig, discovery, release, httpClient, installedPath, func([]string) error {
+		restarted = true
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("read staged CLI binary: %v", err)
+		t.Fatalf("complete client update flow: %v", err)
+	}
+	if !restarted {
+		t.Fatal("client update did not request re-execution")
+	}
+	got, err := os.ReadFile(installedPath)
+	if err != nil {
+		t.Fatalf("read replaced CLI binary: %v", err)
 	}
 	if !bytes.Equal(got, binary) {
-		t.Fatalf("staged CLI binary = %q, want %q", got, binary)
+		t.Fatalf("replaced CLI binary = %q, want %q", got, binary)
 	}
-	info, err := os.Stat(path)
+	info, err := os.Stat(installedPath)
 	if err != nil {
-		t.Fatalf("stat staged CLI binary: %v", err)
+		t.Fatalf("stat replaced CLI binary: %v", err)
 	}
-	if info.Mode().Perm() != 0700 {
-		t.Fatalf("staged CLI binary mode = %04o, want 0700", info.Mode().Perm())
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0750 {
+		t.Fatalf("replaced CLI binary mode = %04o, want 0750", info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(root, "logs", "cli.log")); err != nil {
+		t.Fatalf("update audit log missing: %v", err)
 	}
 }
 
@@ -213,6 +254,9 @@ func TestReplaceClientBinaryReplacesAndRestoresOnFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(current + ".old"); !os.IsNotExist(err) {
 		t.Fatalf("old client backup status = %v, want absent", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".caslink-cli.new")); !os.IsNotExist(err) {
+		t.Fatalf("replacement staging file status = %v, want absent", err)
 	}
 
 	if err := os.WriteFile(current, []byte("stable release"), 0700); err != nil {
@@ -441,6 +485,51 @@ func TestUpdateCommandReportsUnavailableAndAvailableReleases(t *testing.T) {
 	}
 }
 
+func TestRunUpdateCommandLogsForcedWhenBinaryUnavailable(t *testing.T) {
+	oldVersion := Version
+	Version = "1.2.3"
+	defer func() { Version = oldVersion }()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true,"data":{"api":{"current_version":"1.2.3"},"cli_versions":{},"cli_min_version":"2.0.0"}}`)
+	}))
+	defer server.Close()
+	logPath := filepath.Join(t.TempDir(), "cli.log")
+	cfg := &clientcfg.CLIConfig{Server: server.URL, LogFile: logPath}
+	err := runUpdateCommand(cfg, []string{"--update", "yes"})
+	if err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Fatalf("runUpdateCommand() error = %v, want minimum-version refusal", err)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read update audit log: %v", err)
+	}
+	if !bytes.Contains(data, []byte(`"event":"cli.update_forced"`)) || !bytes.Contains(data, []byte(`"minimum":"2.0.0"`)) {
+		t.Fatalf("forced-update event missing from audit log: %s", data)
+	}
+}
+
+func TestLogPendingClientUpdateRecordsOnNewVersion(t *testing.T) {
+	oldVersion := Version
+	Version = "2.0.0"
+	defer func() { Version = oldVersion }()
+	t.Setenv("CASLINK_CLI_UPDATE_OLD_VERSION", "1.2.3")
+	t.Setenv("CASLINK_CLI_UPDATE_NEW_VERSION", Version)
+	logPath := filepath.Join(t.TempDir(), "cli.log")
+	logPendingClientUpdate(&clientcfg.CLIConfig{LogFile: logPath})
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read update audit log: %v", err)
+	}
+	for _, want := range []string{`"event":"cli.update_completed"`, `"old_version":"1.2.3"`, `"new_version":"2.0.0"`} {
+		if !bytes.Contains(data, []byte(want)) {
+			t.Errorf("completion event missing %q: %s", want, data)
+		}
+	}
+	if _, oldSet := os.LookupEnv("CASLINK_CLI_UPDATE_OLD_VERSION"); oldSet {
+		t.Error("pending old version marker was not consumed")
+	}
+}
+
 func TestClientVersionChannelValidation(t *testing.T) {
 	for _, test := range []struct {
 		value   string
@@ -449,7 +538,11 @@ func TestClientVersionChannelValidation(t *testing.T) {
 	}{
 		{value: "1.2.3", channel: "stable", valid: true},
 		{value: "v1.2.3", channel: "stable", valid: true},
+		{value: "V1.2.3", channel: "stable", valid: true},
 		{value: "20251205143022-beta", channel: "beta", valid: true},
+		{value: "0.0.9-beta", channel: "beta", valid: true},
+		{value: "V1.2.3-beta", channel: "beta", valid: true},
+		{value: "V20251205143022-beta", valid: false},
 		{value: "abc1234", channel: "devel", valid: true},
 		{value: "devel", valid: false},
 		{value: "1.2-beta", valid: false},
@@ -462,8 +555,8 @@ func TestClientVersionChannelValidation(t *testing.T) {
 	if err := validateClientUpdateVersions("1.2.3", "1.2.4", "20251205143022-beta"); err == nil || !strings.Contains(err.Error(), "does not match server channel") {
 		t.Fatalf("cross-channel minimum error = %v", err)
 	}
-	if err := validateClientUpdateVersions("1.2.3", "20251205143022-beta", ""); err == nil || !strings.Contains(err.Error(), "does not match server channel") {
-		t.Fatalf("cross-channel installed version error = %v", err)
+	if err := validateClientUpdateVersions("1.2.3", "20251205143022-beta", ""); err != nil {
+		t.Fatalf("installed version on another server channel should be offered an update: %v", err)
 	}
 	if compareVersions("abc1234", "abc1234") != 0 || compareVersions("abc1234", "def5678") >= 0 {
 		t.Fatal("devel versions must compare by exact ID match only")

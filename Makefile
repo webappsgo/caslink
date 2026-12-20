@@ -112,7 +112,7 @@ build: clean
 	# Tidy, download, local build and every platform in ONE container (one sh -c loop, never a container per platform)
 	@set -e; umask 077; mkdir -p "$(PROJECT_TMP_DIR)/runs"; \
 	RUN_DIR=$$(mktemp -d "$(PROJECT_TMP_DIR)/runs/$(INTERNAL_NAME)-XXXXXX"); \
-	trap 'rm -rf -- "$$RUN_DIR"' EXIT INT TERM; \
+	trap 'if [ -d "$$RUN_DIR" ]; then rm -r -- "$$RUN_DIR" || exit 1; fi' EXIT INT TERM; \
 	SOURCE_DIR="$$RUN_DIR/source"; mkdir -p "$$SOURCE_DIR"; \
 	git -C "$(CURDIR)" ls-files -co --exclude-standard -z >"$$RUN_DIR/source-files.list"; \
 	tar -C "$(CURDIR)" --ignore-failed-read --warning=no-failed-read -cf - --null -T "$$RUN_DIR/source-files.list" | tar -C "$$SOURCE_DIR" -xf -; \
@@ -156,7 +156,7 @@ release:
 	@echo "Building production binaries, version $(VERSION)..."
 	@set -e; umask 077; mkdir -p "$(PROJECT_TMP_DIR)/runs"; \
 	RUN_DIR=$$(mktemp -d "$(PROJECT_TMP_DIR)/runs/$(INTERNAL_NAME)-XXXXXX"); \
-	trap 'rm -rf -- "$$RUN_DIR"' EXIT INT TERM; \
+	trap 'if [ -d "$$RUN_DIR" ]; then rm -r -- "$$RUN_DIR" || exit 1; fi' EXIT INT TERM; \
 	SOURCE_DIR="$$RUN_DIR/source"; mkdir -p "$$SOURCE_DIR"; \
 	git -C "$(CURDIR)" ls-files -co --exclude-standard -z >"$$RUN_DIR/source-files.list"; \
 	tar -C "$(CURDIR)" --ignore-failed-read --warning=no-failed-read -cf - --null -T "$$RUN_DIR/source-files.list" | tar -C "$$SOURCE_DIR" -xf -; \
@@ -173,7 +173,7 @@ release:
 	@echo "$(VERSION)" > $(RELDIR)/version.txt
 	@umask 077; mkdir -p "$(PROJECT_TMP_DIR)/runs"; \
 	RUN_DIR=$$(mktemp -d "$(PROJECT_TMP_DIR)/runs/$(INTERNAL_NAME)-XXXXXX"); \
-	trap 'rm -rf -- "$$RUN_DIR"' EXIT INT TERM; \
+	trap 'if [ -d "$$RUN_DIR" ]; then rm -r -- "$$RUN_DIR" || exit 1; fi' EXIT INT TERM; \
 	git -C "$(CURDIR)" ls-files -co --exclude-standard -z >"$$RUN_DIR/source-files.list"; \
 	tar -C "$(CURDIR)" --ignore-failed-read --warning=no-failed-read --exclude='.git' --exclude='.github' --exclude='.gitea' --exclude='binaries' --exclude='releases' --exclude='*.tar.gz' -czf "$(RELDIR)/$(PROJECT_NAME)-$(VERSION)-source.tar.gz" --null -T "$$RUN_DIR/source-files.list"
 	@cd $(RELDIR) && rm -f sha256.txt sha512.txt && sha256sum $(PROJECT_NAME)-* version.txt > sha256.txt && sha512sum $(PROJECT_NAME)-* version.txt > sha512.txt
@@ -218,7 +218,7 @@ test:
 	@echo "Running lint, security, unit, and coverage checks..."
 	@umask 077 && mkdir -p "$(PROJECT_TMP_DIR)/runs" && \
 	RUN_DIR=$$(mktemp -d "$(PROJECT_TMP_DIR)/runs/$(INTERNAL_NAME)-XXXXXX") && \
-	trap 'rm -rf -- "$$RUN_DIR"' EXIT INT TERM && \
+	trap 'if [ -d "$$RUN_DIR" ]; then rm -r -- "$$RUN_DIR" || exit 1; fi' EXIT INT TERM && \
 	SOURCE_DIR="$$RUN_DIR/source" && mkdir -p "$$SOURCE_DIR" && \
 	mkdir -p "$$RUN_DIR/test-tmp" && \
 	git -C "$(CURDIR)" ls-files -co --exclude-standard -z >"$$RUN_DIR/source-files.list" && \

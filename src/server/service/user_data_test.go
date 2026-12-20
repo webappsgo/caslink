@@ -102,7 +102,7 @@ func TestUserDataSubjectMappingRollsBackWithFailedRequest(t *testing.T) {
 	st := newFullSchemaStore(t)
 	service := NewUserDataService(st)
 	ctx := context.Background()
-	if _, err := st.UsersDB.ExecContext(ctx, `CREATE TRIGGER reject_user_data_request BEFORE INSERT ON user_data_requests BEGIN SELECT RAISE(ABORT,'test request rollback'); END`); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `CREATE TRIGGER reject_user_data_request BEFORE INSERT ON privacy_requests BEGIN SELECT RAISE(ABORT,'test request rollback'); END`); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := service.CreateRequest(ctx, 4343, "export"); err == nil {
@@ -173,14 +173,21 @@ func TestUserDataWorkersClaimQueuedRequestsOnce(t *testing.T) {
 	if _, err := service.ClaimNextExport(ctx); !errors.Is(err, ErrNoPendingUserDataRequest) {
 		t.Fatalf("second ClaimNextExport err = %v, want no pending request", err)
 	}
-	deletion, _, err := service.CreateRequest(ctx, 72, "deletion")
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES(?,?,?)`, "deletion-worker", "deletion-worker@example.test", "test-password-hash"); err != nil {
+		t.Fatal(err)
+	}
+	var deletionUserID int64
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT id FROM users WHERE username=?`, "deletion-worker").Scan(&deletionUserID); err != nil {
+		t.Fatal(err)
+	}
+	deletion, _, err := service.CreateRequest(ctx, deletionUserID, "deletion")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := service.ClaimNextDeletion(ctx); !errors.Is(err, ErrNoPendingUserDataRequest) {
 		t.Fatalf("early ClaimNextDeletion err = %v, want no pending request", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET cooling_until=? WHERE id=?`, "2000-01-01T00:00:00Z", deletion.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=? WHERE id=?`, int64(946684800), deletion.ID); err != nil {
 		t.Fatal(err)
 	}
 	claimed, err = service.ClaimNextDeletion(ctx)
@@ -207,13 +214,13 @@ func TestPrivacyRequestTransientRetryUsesPersistedBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		var count int
-		var retryAfter string
-		if err := st.UsersDB.QueryRowContext(ctx, `SELECT retry_count,retry_after FROM user_data_requests WHERE id=?`, request.ID).Scan(&count, &retryAfter); err != nil {
+		var retryAfter int64
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT attempts,run_after FROM privacy_requests WHERE id=?`, request.ID).Scan(&count, &retryAfter); err != nil {
 			t.Fatal(err)
 		}
-		retryTime, err := time.Parse(time.RFC3339Nano, retryAfter)
-		if err != nil || count != attempt {
-			t.Fatalf("retry metadata = count %d, after %q, err %v", count, retryAfter, err)
+		retryTime := time.Unix(retryAfter, 0).UTC()
+		if count != attempt {
+			t.Fatalf("retry metadata = count %d, want %d", count, attempt)
 		}
 		if retryTime.After(before.Add(24*time.Hour+time.Second)) || !retryTime.After(before) {
 			t.Fatalf("retry %d scheduled at %s outside (now, now+24h]", attempt, retryTime)
@@ -221,7 +228,7 @@ func TestPrivacyRequestTransientRetryUsesPersistedBackoff(t *testing.T) {
 		if _, err := service.ClaimNextExport(ctx); !errors.Is(err, ErrNoPendingUserDataRequest) {
 			t.Fatalf("request claimed before retry_after: %v", err)
 		}
-		if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET retry_after='2000-01-01T00:00:00Z' WHERE id=?`, request.ID); err != nil {
+		if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE id=?`, request.ID); err != nil {
 			t.Fatal(err)
 		}
 		service = NewUserDataService(st)
@@ -242,13 +249,13 @@ func TestBuildUserDataExportPayloadIncludesAccountDataAndAvatarAssets(t *testing
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES(?,?,?)`, "other-export-owner", "other-export@example.test", "other-password-hash"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES('user',?,? ,1,'[]',1,0)`, userID, "totp-secret"); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,created_at) VALUES('user',?,?,'active',1)`, userID, "totp-secret"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkey_credentials(id,user_id,credential_id,public_key,name,created_at,last_used) VALUES(?,?,?,?,?,?,?)`, "passkey-export", strconv.FormatInt(userID, 10), "credential-id-secret", []byte("passkey-public-key-secret"), "Laptop key", "2026-02-01T00:00:00Z", "2026-02-02T00:00:00Z"); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkeys(id,user_type,user_id,credential_id,public_key,name,rp_id,credential_json,state,created_at,last_used) VALUES(?,?,?,?,?,?,?,?,'active',?,?)`, "passkey-export", "user", userID, "credential-id-secret", "passkey-public-key-secret", "Laptop key", "caslink.test", "{}", time.Date(2026, time.February, 1, 0, 0, 0, 0, time.UTC).Unix(), time.Date(2026, time.February, 2, 0, 0, 0, 0, time.UTC).Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkey_credentials(id,user_id,credential_id,public_key,name) VALUES(?,?,?,?,?)`, "passkey-other", strconv.FormatInt(userID+1, 10), "other-credential-id", []byte("other-public-key"), "Other key"); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO passkeys(id,user_type,user_id,credential_id,public_key,name,rp_id,credential_json,state) VALUES(?,?,?,?,?,?,?, ?,'active')`, "passkey-other", "user", userID+1, "other-credential-id", "other-public-key", "Other key", "caslink.test", "{}"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_preferences(user_id,preferences) VALUES(?,?)`, userID, `{"locale":"fr"}`); err != nil {
@@ -291,7 +298,7 @@ func TestBuildUserDataExportPayloadIncludesAccountDataAndAvatarAssets(t *testing
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_notifications(id,user_id,type,title,message,link,is_read,created_at) VALUES(?,?,?,?,?,?,?,?)`, "notice-export", userID, "info", "Profile saved", "Profile update completed", "/users/profile", false, "2026-02-06T07:08:09Z"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_data_requests(id,subject_id,user_id,kind,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, "request-export", "opaque-subject", userID, "deletion", "cancelled", "2026-02-07T08:09:10Z", "2026-02-07T08:09:11Z"); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO privacy_requests(id,kind,user_id,subject_ref,status,active_key,created_at,updated_at,run_after) VALUES(?,?,?,?,?,?,?,?,?)`, "request-export", "delete", userID, "opaque-subject", "cancelled", "opaque-subject:delete:request-export", 1770451750, 1770451751, 1770451751); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_sessions(id,user_id,ip_address,user_agent,created_at,expires_at,last_active) VALUES(?,?,?,?,?,?,?)`, "session-export", userID, "192.0.2.1", "Example Browser", 1770450000, 1770453600, 1770450300); err != nil {
@@ -521,11 +528,14 @@ func TestUserDataExportIsEncryptedPrivateAndExpires(t *testing.T) {
 	if _, err := service.DownloadExport(ctx, 82, request.ID); !errors.Is(err, ErrUserDataExportUnavailable) {
 		t.Fatalf("foreign download err = %v, want unavailable", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET expires_at=? WHERE id=?`, "2000-01-01T00:00:00Z", request.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=? WHERE id=?`, int64(946684800), request.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.CleanupRetention(ctx); err != nil {
 		t.Fatalf("CleanupRetention() error = %v", err)
+	}
+	if err := service.ProcessPrivacyCleanupOutbox(ctx, request.ID); err != nil {
+		t.Fatalf("ProcessPrivacyCleanupOutbox() error = %v", err)
 	}
 	if _, err := os.Stat(filePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expired export file remains: stat err %v", err)
@@ -534,7 +544,7 @@ func TestUserDataExportIsEncryptedPrivateAndExpires(t *testing.T) {
 	if err != nil || expiredRequest.Status != "expired" {
 		t.Fatalf("expired request = %+v, err %v", expiredRequest, err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_data_requests SET terminal_at=? WHERE id=?`, "2000-01-01T00:00:00Z", request.ID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET finished_at=? WHERE id=?`, int64(946684800), request.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := service.CleanupRetention(ctx); err != nil {

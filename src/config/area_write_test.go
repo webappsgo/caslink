@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestSetDropInValuePreservesSiblingSettingsAndLoads(t *testing.T) {
@@ -111,6 +113,27 @@ func TestSetServerValuePreservesNodeSettingsAndSecuresFile(t *testing.T) {
 	}
 }
 
+func TestSetConfigValuesWritesTLSSettingsAtRoot(t *testing.T) {
+	dir := t.TempDir()
+	if err := SetConfigValues(dir, map[string]any{"ssl.enabled": true, "ssl.letsencrypt.email": "admin@example.test"}); err != nil {
+		t.Fatalf("SetConfigValues: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "server.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := configPathValue(root, "ssl.enabled"); !ok {
+		t.Fatalf("root ssl.enabled missing from saved config: %s", data)
+	}
+	if _, ok := configPathValue(root, "server.ssl.enabled"); ok {
+		t.Fatalf("TLS settings were saved under server.ssl: %s", data)
+	}
+}
+
 func TestSetServerValueRejectsUnsafeFileAndKey(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Symlink(filepath.Join(dir, "target.yml"), filepath.Join(dir, "server.yml")); err != nil {
@@ -179,7 +202,7 @@ func TestDeleteDropInValueRemovesEmptyAreaFile(t *testing.T) {
 func TestApplySecretsSnapshotPreservesLocalKeyAndComments(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "secrets.yml")
-	contents := "# preserve this comment\nserver:\n  security:\n    encryption_key: local-key\n  token: old-token\n  stale: remove-me\n  local_only: keep-me\n"
+	contents := "# preserve this comment\nsecurity:\n  encryption_key: local-key\nserver:\n  token: old-token\n  stale: remove-me\n  local_only: keep-me\n"
 	if err := os.WriteFile(path, []byte(contents), 0640); err != nil {
 		t.Fatal(err)
 	}

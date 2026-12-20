@@ -2,9 +2,11 @@ package service
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -35,17 +37,17 @@ func TestReauthenticationChallengeBindsCredentialAndIsSingleUse(t *testing.T) {
 	fingerprintHash := sha256.Sum256([]byte("credential-fingerprint-a"))
 	var purpose, bindingHash, origin, rpID string
 	var storedID string
-	if err := st.UsersDB.QueryRow(`SELECT id,purpose,binding_hash,origin,rp_id FROM webauthn_sessions WHERE user_id=?`, "81").Scan(&storedID, &purpose, &bindingHash, &origin, &rpID); err != nil {
+	if err := st.UsersDB.QueryRow(`SELECT id,purpose,binding,origin,rp_id FROM webauthn_challenges WHERE user_type='user' AND user_id=? AND purpose='reauth'`, int64(81)).Scan(&storedID, &purpose, &bindingHash, &origin, &rpID); err != nil {
 		t.Fatal(err)
 	}
 	if storedID != challengeID {
 		t.Fatalf("stored challenge ID = %q, want returned handle %q", storedID, challengeID)
 	}
-	if purpose != "reauthentication" || bindingHash != hex.EncodeToString(fingerprintHash[:]) || origin != "https://caslink.test" || rpID != "caslink.test" {
+	if purpose != "reauth" || bindingHash != hex.EncodeToString(fingerprintHash[:]) || origin != "https://caslink.test" || rpID != "caslink.test" {
 		t.Fatalf("stored challenge binding = %q/%q/%q/%q", purpose, bindingHash, origin, rpID)
 	}
 	var sessionPayload []byte
-	if err := st.UsersDB.QueryRow(`SELECT session_data FROM webauthn_sessions WHERE user_id=?`, "81").Scan(&sessionPayload); err != nil {
+	if err := st.UsersDB.QueryRow(`SELECT session_data FROM webauthn_challenges WHERE user_type='user' AND user_id=? AND purpose='reauth'`, int64(81)).Scan(&sessionPayload); err != nil {
 		t.Fatal(err)
 	}
 	var sessionData webauthn.SessionData
@@ -67,7 +69,7 @@ func TestReauthenticationChallengeBindsCredentialAndIsSingleUse(t *testing.T) {
 		t.Fatal("assertion verified against a different challenge handle")
 	}
 	var remaining int
-	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM webauthn_sessions WHERE user_id=? AND purpose='reauthentication'`, "81").Scan(&remaining); err != nil {
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM webauthn_challenges WHERE user_type='user' AND user_id=? AND purpose='reauth'`, int64(81)).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}
 	if remaining != 1 {
@@ -81,11 +83,12 @@ func TestReauthenticationChallengeBindsCredentialAndIsSingleUse(t *testing.T) {
 	if err := svc.VerifyReauthentication("81", challengeID, "credential-fingerprint-a", assertion, request); err == nil {
 		t.Fatal("invalid assertion unexpectedly verified")
 	}
-	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM webauthn_sessions WHERE user_id=? AND purpose='reauthentication'`, "81").Scan(&remaining); err != nil {
+	var consumedAt sql.NullInt64
+	if err := st.UsersDB.QueryRow(`SELECT used_at FROM webauthn_challenges WHERE id=?`, challengeID).Scan(&consumedAt); err != nil {
 		t.Fatal(err)
 	}
-	if remaining != 0 {
-		t.Fatalf("consumed challenge rows = %d, want 0", remaining)
+	if !consumedAt.Valid {
+		t.Fatal("invalid assertion did not consume its single-use challenge")
 	}
 	request = httptest.NewRequest("POST", "/", strings.NewReader(string(assertion)))
 	if err := svc.VerifyReauthentication("81", challengeID, "credential-fingerprint-a", assertion, request); err == nil {
@@ -108,8 +111,8 @@ func newWebAuthnTestService(t *testing.T) (*WebAuthnService, *store.Store) {
 	return svc, st
 }
 
-// insertUser inserts a minimal row into the users table so foreign-key
-// constrained inserts into passkey_credentials/recovery_keys succeed.
+// insertUser inserts a minimal row into the users table so typed-account
+// constrained inserts into passkeys/recovery_keys succeed.
 func insertUser(t *testing.T, st *store.Store, id, username string) {
 	t.Helper()
 	_, err := st.UsersDB.Exec(
@@ -175,7 +178,7 @@ func TestSaveAndLoadCredentialRoundTrip(t *testing.T) {
 	if list[0].UserID != "1" {
 		t.Errorf("UserID = %q, want %q", list[0].UserID, "1")
 	}
-	wantCredID := base64.URLEncoding.EncodeToString(cred.ID)
+	wantCredID := base64.RawURLEncoding.EncodeToString(cred.ID)
 	if list[0].CredentialID != wantCredID {
 		t.Errorf("CredentialID = %q, want %q", list[0].CredentialID, wantCredID)
 	}
@@ -213,6 +216,9 @@ func TestPendingPasskeyCannotAuthenticateUntilRecoveryConfirmation(t *testing.T)
 	credentialID, err := svc.saveCredentialWithID(userID, "New key", newFakeCredential([]byte("pending-key"), 0), false)
 	if err != nil {
 		t.Fatalf("save pending passkey: %v", err)
+	}
+	if _, err := svc.GenerateRecoveryKeys(userID); err != nil {
+		t.Fatalf("generate pending recovery keys: %v", err)
 	}
 	acknowledgementID, err := svc.CreatePendingAcknowledgement(userID, credentialID)
 	if err != nil {
@@ -418,6 +424,35 @@ func TestDeleteCredential(t *testing.T) {
 	})
 }
 
+func TestDeleteCredentialWithMFAEnforcesLastFactorAtomically(t *testing.T) {
+	svc, st := newWebAuthnTestService(t)
+	insertUser(t, st, "91", "mfa-owner")
+	if err := svc.saveCredential("91", "Only key", newFakeCredential([]byte("only-key"), 0), true); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := svc.GetCredentials("91")
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("GetCredentials() = %d, %v", len(credentials), err)
+	}
+	if err := svc.DeleteCredentialWithMFA("91", credentials[0].ID, true); !errors.Is(err, ErrLastMFAFactor) {
+		t.Fatalf("delete last required factor error = %v, want ErrLastMFAFactor", err)
+	}
+	if err := svc.saveCredential("91", "Second key", newFakeCredential([]byte("second-key"), 0), true); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err = svc.GetCredentials("91")
+	if err != nil || len(credentials) != 2 {
+		t.Fatalf("GetCredentials() = %d, %v", len(credentials), err)
+	}
+	if err := svc.DeleteCredentialWithMFA("91", credentials[0].ID, true); err != nil {
+		t.Fatalf("delete while another factor remains: %v", err)
+	}
+	credentials, err = svc.GetCredentials("91")
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("GetCredentials() after delete = %d, %v", len(credentials), err)
+	}
+}
+
 // TestGenerateRecoveryKeysCountAndFormat verifies exactly 10 unique keys are
 // generated in the documented "{8-hex}-{4-hex}" format.
 func TestGenerateRecoveryKeysCountAndFormat(t *testing.T) {
@@ -428,6 +463,7 @@ func TestGenerateRecoveryKeysCountAndFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateRecoveryKeys failed: %v", err)
 	}
+	acknowledgeGeneratedPasskeyRecoverySet(t, svc, "1")
 	if len(keys) != recoveryKeyCount {
 		t.Fatalf("got %d keys, want %d", len(keys), recoveryKeyCount)
 	}
@@ -467,6 +503,7 @@ func TestGenerateRecoveryKeysReplacesUnusedKeys(t *testing.T) {
 	if _, err := svc.GenerateRecoveryKeys("1"); err != nil {
 		t.Fatalf("second GenerateRecoveryKeys failed: %v", err)
 	}
+	acknowledgeGeneratedPasskeyRecoverySet(t, svc, "1")
 
 	ok, err := svc.ValidateRecoveryKey("1", firstBatch[0])
 	if err != nil {
@@ -496,6 +533,7 @@ func TestValidateRecoveryKeySingleUse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateRecoveryKeys failed: %v", err)
 	}
+	acknowledgeGeneratedPasskeyRecoverySet(t, svc, "1")
 	target := keys[3]
 
 	ok, err := svc.ValidateRecoveryKey("1", target)
@@ -534,6 +572,7 @@ func TestValidateRecoveryKeyCaseInsensitiveAndInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateRecoveryKeys failed: %v", err)
 	}
+	acknowledgeGeneratedPasskeyRecoverySet(t, svc, "1")
 
 	t.Run("uppercase and padded whitespace still validate", func(t *testing.T) {
 		mangled := "  " + strings.ToUpper(keys[0]) + "  "
@@ -634,6 +673,16 @@ func TestStoreSessionReplacesPriorCeremonyForAccount(t *testing.T) {
 func TestDiscardPendingEnrollmentPreservesRecoveryKeysWithoutPendingPasskey(t *testing.T) {
 	svc, st := newWebAuthnTestService(t)
 	insertUser(t, st, "28", "passkey-recovery-owner")
+	if _, err := svc.saveCredentialWithID("28", "Existing key", newFakeCredential([]byte("existing-recovery-key"), 0), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GenerateRecoveryKeys("28"); err != nil {
+		t.Fatal(err)
+	}
+	acknowledgeGeneratedPasskeyRecoverySet(t, svc, "28")
+	if _, err := svc.saveCredentialWithID("28", "Pending key", newFakeCredential([]byte("new-pending-key"), 0), false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.GenerateRecoveryKeys("28"); err != nil {
 		t.Fatal(err)
 	}
@@ -643,6 +692,21 @@ func TestDiscardPendingEnrollmentPreservesRecoveryKeysWithoutPendingPasskey(t *t
 	count, err := svc.GetRecoveryKeyCount("28")
 	if err != nil || count != recoveryKeyCount {
 		t.Fatalf("active recovery key count=%d err=%v, want %d", count, err, recoveryKeyCount)
+	}
+}
+
+func acknowledgeGeneratedPasskeyRecoverySet(t *testing.T, svc *WebAuthnService, userID string) {
+	t.Helper()
+	credentialID, err := svc.saveCredentialWithID(userID, "Recovery test key", newFakeCredential([]byte(uuid.NewString()), 0), false)
+	if err != nil {
+		t.Fatalf("save acknowledgement passkey: %v", err)
+	}
+	acknowledgementID, err := svc.CreatePendingAcknowledgement(userID, credentialID)
+	if err != nil {
+		t.Fatalf("create recovery-key acknowledgement: %v", err)
+	}
+	if err := svc.ActivatePendingCredential(userID, acknowledgementID); err != nil {
+		t.Fatalf("activate recovery-key set: %v", err)
 	}
 }
 
@@ -669,7 +733,7 @@ func TestPruneExpiredSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.store.UsersDB.Exec(`INSERT INTO webauthn_sessions(id,user_id,session_data,expires_at) VALUES(?,?,?,?)`, "expired-session", "1", payload, time.Now().Add(-time.Minute).Unix()); err != nil {
+	if _, err := svc.store.UsersDB.Exec(`INSERT INTO webauthn_challenges(id,purpose,user_type,user_id,challenge,rp_id,origin,session_data,expires_at) VALUES(?,'register','user',1,'expired-challenge','caslink.test','https://caslink.test',?,?)`, "expired-session", payload, time.Now().Add(-time.Minute).Unix()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -702,11 +766,10 @@ func TestLoadCredentialsDeserialisesJSON(t *testing.T) {
 	}
 
 	_, err = st.UsersDB.Exec(
-		`INSERT INTO passkey_credentials
-		 (id, user_id, credential_id, public_key, attestation_type, aaguid, sign_count, name, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		"row-1", "1", base64.URLEncoding.EncodeToString(cred.ID), blob,
-		"none", "", 7, "Manually Inserted",
+		`INSERT INTO passkeys
+		 (id, credential_id, user_type, user_id, name, public_key, rp_id, credential_json, sign_count, state)
+		 VALUES (?, ?, 'user', 1, ?, ?, 'caslink.test', ?, ?, 'active')`,
+		"row-1", base64.RawURLEncoding.EncodeToString(cred.ID), "Manually Inserted", base64.StdEncoding.EncodeToString(cred.PublicKey), string(blob), 7,
 	)
 	if err != nil {
 		t.Fatalf("manual insert failed: %v", err)

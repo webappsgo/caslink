@@ -235,14 +235,70 @@ func (*StripeProvider) Capture(context.Context, string, int64, string, string, m
 func (*StripeProvider) CreateProviderSubscription(context.Context, BillingCheckoutRequest, map[string]string, bool) (string, error) {
 	return "", ErrBillingUnsupported
 }
-func (*StripeProvider) CancelProviderSubscription(context.Context, string, map[string]string, bool) error {
-	return ErrBillingUnsupported
+func (p *StripeProvider) CancelProviderSubscription(ctx context.Context, reference string, credentials map[string]string, _ bool) error {
+	return p.deleteResource(ctx, "/v1/subscriptions/"+url.PathEscape(reference), strings.TrimSpace(credentials["api_key"]))
 }
 func (*StripeProvider) LookupTransaction(context.Context, string, map[string]string, bool) (BillingTransaction, error) {
 	return BillingTransaction{}, ErrBillingUnsupported
 }
 func (*StripeProvider) ListTransactions(context.Context, string, map[string]string, bool) ([]BillingTransaction, error) {
 	return nil, ErrBillingUnsupported
+}
+
+func (p *StripeProvider) DeleteBillingCustomer(ctx context.Context, reference string, credentials map[string]string, _ bool) error {
+	if !strings.HasPrefix(reference, "cus_") {
+		return ErrBillingInvalid
+	}
+	return p.deleteResource(ctx, "/v1/customers/"+url.PathEscape(reference), strings.TrimSpace(credentials["api_key"]))
+}
+
+func (p *StripeProvider) DeleteBillingPaymentMethod(ctx context.Context, reference string, credentials map[string]string, _ bool) error {
+	customer, method, ok := strings.Cut(reference, ":")
+	if !ok || !strings.HasPrefix(customer, "cus_") || !strings.HasPrefix(method, "pm_") {
+		return ErrBillingInvalid
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, stripeAPIBase+"/v1/payment_methods/"+url.PathEscape(method)+"/detach", strings.NewReader(""))
+	if err != nil {
+		return err
+	}
+	request.SetBasicAuth(strings.TrimSpace(credentials["api_key"]), "")
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
+}
+
+func (p *StripeProvider) deleteResource(ctx context.Context, path, key string) error {
+	if key == "" {
+		return ErrBillingInvalid
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, stripeAPIBase+path, nil)
+	if err != nil {
+		return err
+	}
+	request.SetBasicAuth(key, "")
+	response, err := p.client.Do(request)
+	if err != nil {
+		return ErrBillingProvider
+	}
+	defer func() { _ = response.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return ErrBillingProvider
+	}
+	return nil
 }
 
 func (p *StripeProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {

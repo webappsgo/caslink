@@ -436,7 +436,7 @@ func TestAdminTOTPRequiresOneTimeRecoveryAcknowledgement(t *testing.T) {
 		t.Fatalf("verify response missing acknowledgement ID: %+v err=%v", response, err)
 	}
 	var enabled bool
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND enabled=1)`, id).Scan(&enabled); err != nil || enabled {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND state='active')`, id).Scan(&enabled); err != nil || enabled {
 		t.Fatalf("TOTP activated before acknowledgment: enabled=%t err=%v", enabled, err)
 	}
 	ack := adminSelfRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/security/recovery-keys/ack", "steward", token)
@@ -447,7 +447,7 @@ func TestAdminTOTPRequiresOneTimeRecoveryAcknowledgement(t *testing.T) {
 	if acknowledged.Code != http.StatusOK {
 		t.Fatalf("acknowledgment status=%d body=%s", acknowledged.Code, acknowledged.Body.String())
 	}
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND enabled=1)`, id).Scan(&enabled); err != nil || !enabled {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND state='active')`, id).Scan(&enabled); err != nil || !enabled {
 		t.Fatalf("TOTP not activated after acknowledgment: enabled=%t err=%v", enabled, err)
 	}
 	invalidDisable := adminSelfRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/security/totp/disable", "steward", token)
@@ -466,7 +466,7 @@ func TestAdminTOTPRequiresOneTimeRecoveryAcknowledgement(t *testing.T) {
 	if disabled.Code != http.StatusOK {
 		t.Fatalf("TOTP disable status=%d body=%s", disabled.Code, disabled.Body.String())
 	}
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND enabled=1)`, id).Scan(&enabled); err != nil || enabled {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM totp_secrets WHERE user_type='admin' AND user_id=? AND state='active')`, id).Scan(&enabled); err != nil || enabled {
 		t.Fatalf("TOTP remained enabled after verified disable: enabled=%t err=%v", enabled, err)
 	}
 	actorType, actorID, _, details := readAuditEventForTest(t, st, "admin.mfa_enabled")

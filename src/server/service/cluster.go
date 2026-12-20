@@ -248,7 +248,7 @@ func (s *ClusterService) heartbeatVersions(ctx context.Context) (int64, int64, i
 	}
 	var encryptionVersion int64
 	if s.configDir != "" {
-		value, _, err := config.GetSecretValue(s.configDir, "server.security.encryption_key_version")
+		value, _, err := config.GetSecretValue(s.configDir, "security.encryption_key_version")
 		if err != nil {
 			return 0, 0, 0, 0, "", fmt.Errorf("read local encryption key version: %w", err)
 		}

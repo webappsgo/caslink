@@ -58,7 +58,7 @@ type DomainService struct {
 	// DNS-01 SSL issuance capability (PART 36). Populated by EnableDNS01SSL;
 	// when issuer is nil the SetDNSProvider/IssueDNS01Cert paths return
 	// ErrSSLNotConfigured. encryptionKey is the decoded 32-byte
-	// server.security.encryption_key used to AES-256-GCM the stored DNS
+	// security.encryption_key used to AES-256-GCM the stored DNS
 	// credentials and issued private key. onCertChange, when set, purges any
 	// cached TLS certificate for a domain after a (re)issue so the new cert is
 	// served immediately (the autocert-cache purge hook).

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,10 +27,16 @@ func TestMatchesBranch(t *testing.T) {
 		want   bool
 	}{
 		{"stable release matches stable", Release{TagName: "v1.2.3", Prerelease: false}, "stable", true},
+		{"unprefixed SemVer stable release matches stable", Release{TagName: "1.2.3", Prerelease: false}, "stable", true},
+		{"uppercase V stable release matches stable", Release{TagName: "V1.2.3", Prerelease: false}, "stable", true},
+		{"non-SemVer tag does not match stable", Release{TagName: "v1.2", Prerelease: false}, "stable", false},
 		{"prerelease does not match stable", Release{TagName: "v1.2.3-rc1", Prerelease: true}, "stable", false},
 		{"unrecognized branch is rejected", Release{TagName: "v1.2.3", Prerelease: false}, "unknown", false},
 
 		{"beta tag matches beta branch", Release{TagName: "20260730060000-beta"}, "beta", true},
+		{"SemVer beta tag matches beta branch", Release{TagName: "0.0.9-beta", Prerelease: true}, "beta", true},
+		{"uppercase V SemVer beta tag matches beta branch", Release{TagName: "V1.2.3-beta", Prerelease: true}, "beta", true},
+		{"invalid SemVer beta does not match beta branch", Release{TagName: "1.2-beta", Prerelease: true}, "beta", false},
 		{"stable tag matches cumulative beta branch", Release{TagName: "v1.2.3"}, "beta", true},
 		{"devel tag does not match beta branch", Release{TagName: "devel", Prerelease: true}, "beta", false},
 
@@ -43,21 +50,6 @@ func TestMatchesBranch(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := matchesBranch(tt.rel, tt.branch); got != tt.want {
 				t.Errorf("matchesBranch(%+v, %q) = %v, want %v", tt.rel, tt.branch, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestPublishedAfterBuild(t *testing.T) {
-	published := time.Unix(1_800_000_001, 0)
-	for _, tc := range []struct {
-		name  string
-		epoch string
-		want  bool
-	}{{"newer", "1800000000", true}, {"same", "1800000001", false}, {"older", "1800000002", false}, {"unknown build epoch", "0", true}, {"invalid build epoch", "invalid", true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := publishedAfterBuild(published, tc.epoch); got != tc.want {
-				t.Fatalf("publishedAfterBuild(%v, %q) = %t, want %t", published, tc.epoch, got, tc.want)
 			}
 		})
 	}
@@ -87,10 +79,11 @@ func TestCheckForScheduledUpdateSelectsNewestEligibleRelease(t *testing.T) {
 }
 
 func TestCheckForScheduledUpdateIgnoresDeferForDevel(t *testing.T) {
+	published := time.Date(2026, 11, 24, 6, 0, 0, 0, time.UTC)
 	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: time.Now().UTC()}})
+		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: published}})
 	})
-	release, err := CheckForScheduledUpdate(t.Context(), "20261123060000", "devel", 365, time.Now())
+	release, err := CheckForScheduledUpdateWithBuildEpoch(t.Context(), "20261123060000-beta", "1795413600", "devel", 365, published)
 	if err != nil {
 		t.Fatalf("CheckForScheduledUpdate() error = %v", err)
 	}
@@ -99,12 +92,43 @@ func TestCheckForScheduledUpdateIgnoresDeferForDevel(t *testing.T) {
 	}
 }
 
+func TestReleaseIsNewerRequiresCurrentMetadataAcrossFormats(t *testing.T) {
+	currentPublished := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	candidate := Release{TagName: "2.0.0", PublishedAt: currentPublished.Add(24 * time.Hour)}
+	if releaseIsNewer(candidate, "1.0.0-beta", "invalid", []Release{candidate}) {
+		t.Fatal("cross-format release without current metadata or build epoch must not be offered")
+	}
+	if !releaseIsNewer(candidate, "1.0.0-beta", "invalid", []Release{
+		candidate,
+		{TagName: "1.0.0-beta", Prerelease: true, PublishedAt: currentPublished},
+	}) {
+		t.Fatal("cross-format release newer than the current release metadata should be offered")
+	}
+}
+
+func TestDevelUpdateRequiresMoreThanOneHourAfterBuild(t *testing.T) {
+	buildTime := time.Date(2026, 11, 23, 6, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name      string
+		published time.Time
+		want      bool
+	}{{"exactly one hour", buildTime.Add(time.Hour), false}, {"more than one hour", buildTime.Add(time.Hour + time.Second), true}} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := Release{TagName: "devel", PublishedAt: test.published}
+			got := releaseIsNewer(candidate, "1.2.3", strconv.FormatInt(buildTime.Unix(), 10), []Release{candidate})
+			if got != test.want {
+				t.Fatalf("releaseIsNewer() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
 func TestCheckForUpdateWithBuildEpochRequiresNewerDevelPublication(t *testing.T) {
 	published := time.Date(2026, 11, 28, 6, 0, 0, 0, time.UTC)
 	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: published}})
 	})
-	got, err := CheckForUpdateWithBuildEpoch(t.Context(), "20261127060000", "1795845000", "devel")
+	got, err := CheckForUpdateWithBuildEpoch(t.Context(), "20261127060000", "1795838400", "devel")
 	if err != nil {
 		t.Fatalf("newer devel update check: %v", err)
 	}
@@ -115,7 +139,7 @@ func TestCheckForUpdateWithBuildEpochRequiresNewerDevelPublication(t *testing.T)
 	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]Release{{TagName: "devel", Prerelease: true, PublishedAt: published}})
 	})
-	got, err = CheckForUpdateWithBuildEpoch(t.Context(), "20261127060000", "1795845600", "devel")
+	got, err = CheckForUpdateWithBuildEpoch(t.Context(), "20261127060000", "1795842000", "devel")
 	if err != nil {
 		t.Fatalf("same-time devel update check: %v", err)
 	}
@@ -331,14 +355,12 @@ func TestCheckForUpdate_NonOKNonNotFoundStatusErrors(t *testing.T) {
 	}
 }
 
-// TestCheckForUpdate_StableAlreadyUpToDate verifies the tag-comparison
-// short-circuit: when the latest release's tag matches the current version
-// (with or without a "v" prefix), CheckForUpdate reports no update.
+// TestCheckForUpdate_StableAlreadyUpToDate verifies normalized stable tags.
 func TestCheckForUpdate_StableAlreadyUpToDate(t *testing.T) {
-	for _, tag := range []string{"1.0.0", "v1.0.0"} {
+	for _, tag := range []string{"1.0.0", "v1.0.0", "V1.0.0"} {
 		t.Run(tag, func(t *testing.T) {
 			withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
-				_ = json.NewEncoder(w).Encode(Release{TagName: tag})
+				_ = json.NewEncoder(w).Encode([]Release{{TagName: tag}})
 			})
 			rel, err := CheckForUpdate(t.Context(), "1.0.0", "stable")
 			if err != nil {
@@ -351,18 +373,17 @@ func TestCheckForUpdate_StableAlreadyUpToDate(t *testing.T) {
 	}
 }
 
-// TestCheckForUpdate_StableNewerReleaseReturned verifies the success path:
-// a differently-tagged latest release is decoded and returned.
+// TestCheckForUpdate_StableNewerReleaseReturned verifies SemVer selection.
 func TestCheckForUpdate_StableNewerReleaseReturned(t *testing.T) {
 	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(Release{TagName: "v2.0.0"})
+		_ = json.NewEncoder(w).Encode([]Release{{TagName: "V2.0.0"}, {TagName: "1.10.0"}})
 	})
 	rel, err := CheckForUpdate(t.Context(), "1.0.0", "stable")
 	if err != nil {
 		t.Fatalf("CheckForUpdate() error = %v, want nil", err)
 	}
-	if rel == nil || rel.TagName != "v2.0.0" {
-		t.Errorf("CheckForUpdate() release = %+v, want TagName v2.0.0", rel)
+	if rel == nil || rel.TagName != "V2.0.0" {
+		t.Errorf("CheckForUpdate() release = %+v, want TagName V2.0.0", rel)
 	}
 }
 
@@ -388,16 +409,14 @@ func TestCheckForUpdate_NonStableMalformedJSONErrors(t *testing.T) {
 	}
 }
 
-// TestCheckForUpdate_NonStableMatchesFirstQualifyingRelease exercises the
-// per-branch release-matching loop over the /releases list: it must skip
-// releases that don't match the requested branch or that equal the current
-// version, and return the first one that does qualify.
-func TestCheckForUpdate_NonStableMatchesFirstQualifyingRelease(t *testing.T) {
+// TestCheckForUpdate_BetaSelectsByPublishedAt exercises cumulative channel selection.
+func TestCheckForUpdate_BetaSelectsByPublishedAt(t *testing.T) {
+	current := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	withMockGitHubAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]Release{
-			{TagName: "v1.0.0"},              // matches branch but equals current version
-			{TagName: "20260730060000-beta"}, // qualifies
-			{TagName: "20260601060000-beta"}, // would also qualify, but not first
+			{TagName: "v1.0.0", PublishedAt: current},
+			{TagName: "20260730060000-beta", Prerelease: true, PublishedAt: current.Add(2 * time.Hour)},
+			{TagName: "0.0.9-beta", Prerelease: true, PublishedAt: current.Add(time.Hour)},
 		})
 	})
 	rel, err := CheckForUpdate(t.Context(), "1.0.0", "beta")

@@ -36,6 +36,10 @@
     </form>
   </section>
 
+  {{else if not .MFAEnrollmentAllowed}}
+  <section class="section-card" aria-labelledby="mfa-policy-title">
+    <h2 id="mfa-policy-title">{{t .Lang "admin.security.mfa_method_not_allowed"}}</h2>
+  </section>
   {{else if .QRDataURL}}
   <section class="section-card mb-4" aria-labelledby="scan-totp-title">
     <h2 id="scan-totp-title">{{t .Lang "pages.step_scan"}}</h2>

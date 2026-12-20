@@ -20,11 +20,12 @@ func (h *AdminHandler) AdminNetworkOverview(w http.ResponseWriter, r *http.Reque
 		http.Error(w, i18n.Tr(r, "errors.unauthorized"), http.StatusUnauthorized)
 		return
 	}
-	address, port, httpsPort, trusted, trustedForm, tls := "[::]", 0, 0, "", "", false
+	address, port, httpsPort, trusted, trustedForm, header, tls := "[::]", 0, 0, "", "", "auto", false
 	if h.cfg != nil {
 		address, port, httpsPort = h.cfg.Server.Address, h.cfg.Server.Port, h.cfg.Server.HTTPSPort
 		trusted = strings.Join(h.cfg.Server.TrustedProxies.Additional, ", ")
 		trustedForm = strings.Join(h.cfg.Server.TrustedProxies.Additional, "\n")
+		header = h.cfg.Server.TrustedProxies.ClientIPHeader
 		tls = h.cfg.Server.SSL.Enabled
 	}
 	rows := [][2]string{
@@ -32,6 +33,7 @@ func (h *AdminHandler) AdminNetworkOverview(w http.ResponseWriter, r *http.Reque
 		{i18n.Tr(r, "admin_config.ui.port"), adminPortValue(port, httpsPort)},
 		{i18n.Tr(r, "admin.nav.ssl_tls"), i18n.Tr(r, enabledTranslationKey(tls))},
 		{i18n.Tr(r, "admin_config.trusted_proxies_label"), trusted},
+		{i18n.Tr(r, "admin_config.ui.proxy_ip_header"), header},
 		{i18n.Tr(r, "admin.nav.tor"), h.torStatus().Status},
 		{i18n.Tr(r, "admin.nav.i2p"), string(h.i2pStatus().State)},
 	}
@@ -55,7 +57,7 @@ func (h *AdminHandler) AdminNetworkOverview(w http.ResponseWriter, r *http.Reque
 	if r.URL.Query().Get("error") == "1" {
 		content.WriteString(`<section class="section-card" aria-labelledby="network-error"><h2 id="network-error">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><p role="alert">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.request_failed")) + `</p></section>`)
 	}
-	content.WriteString(`<section class="section-card"><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/network") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="network-address">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.address")) + `</label><input id="network-address" name="server.address" value="` + template.HTMLEscapeString(address) + `" required class="input"><label for="network-port">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.port")) + `</label><input id="network-port" name="server.port" value="` + template.HTMLEscapeString(adminPortValue(port, httpsPort)) + `" required class="input"><label for="trusted-proxies">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.trusted_proxies_label")) + `</label><textarea id="trusted-proxies" name="server.trusted_proxies" rows="5" class="input">` + template.HTMLEscapeString(trustedForm) + `</textarea><button class="btn btn-primary" type="submit">` + template.HTMLEscapeString(i18n.Tr(r, "common.save")) + `</button></form></section>`)
+	content.WriteString(`<section class="section-card"><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.settings")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/network") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="network-address">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.address")) + `</label><input id="network-address" name="address" value="` + template.HTMLEscapeString(address) + `" required class="input"><label for="network-port">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.port")) + `</label><input id="network-port" name="port" value="` + template.HTMLEscapeString(adminPortValue(port, httpsPort)) + `" required class="input"><label for="trusted-proxies">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.trusted_proxies_label")) + `</label><textarea id="trusted-proxies" name="proxy.trusted" rows="5" class="input">` + template.HTMLEscapeString(trustedForm) + `</textarea><label for="proxy-ip-header">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.proxy_ip_header")) + `</label><input id="proxy-ip-header" name="proxy.ip_header" value="` + template.HTMLEscapeString(header) + `" required class="input"><button class="btn btn-primary" type="submit">` + template.HTMLEscapeString(i18n.Tr(r, "common.save")) + `</button></form></section>`)
 	title := i18n.Tr(r, "admin.nav.network")
 	h.adminLayout(w, r, title, "/network", template.HTML(content.String()), "", "")
 }
@@ -72,8 +74,8 @@ func (h *AdminHandler) AdminSecurityOverview(w http.ResponseWriter, r *http.Requ
 	}
 	read, write, strict := 0, 0, 0
 	if h.cfg != nil {
-		read, write = h.cfg.Server.RateLimit.Read.Requests, h.cfg.Server.RateLimit.Write.Requests
-		strict = h.cfg.Server.RateLimit.Strict.Requests
+		read, write = h.cfg.RateLimit.Read.Requests, h.cfg.RateLimit.Write.Requests
+		strict = h.cfg.RateLimit.Strict.Requests
 	}
 	var content strings.Builder
 	content.WriteString(`<header class="page-header"><h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.security")) + `</h1></header><section class="section-card" aria-labelledby="security-rate-limits"><h2 id="security-rate-limits">` + template.HTMLEscapeString(i18n.Tr(r, "admin.nav.rate_limiting")) + `</h2><dl>`)

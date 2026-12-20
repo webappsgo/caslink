@@ -20,9 +20,9 @@ func (s *UserDataService) ReencryptExports(ctx context.Context, previous, next [
 	type export struct{ id, path string }
 	return rotateRowsInBatches(ctx, func(ctx context.Context, cursor any) (*sql.Rows, error) {
 		if cursor == nil {
-			return s.store.UsersDB.QueryContext(ctx, `SELECT id,file_path FROM user_data_requests WHERE kind='export' AND status='ready' AND file_path<>'' ORDER BY id`)
+			return s.store.UsersDB.QueryContext(ctx, `SELECT id,file_path FROM privacy_requests WHERE kind='export' AND status='ready' AND file_path IS NOT NULL AND file_path<>'' ORDER BY id`)
 		}
-		return s.store.UsersDB.QueryContext(ctx, `SELECT id,file_path FROM user_data_requests WHERE id>? AND kind='export' AND status='ready' AND file_path<>'' ORDER BY id`, cursor)
+		return s.store.UsersDB.QueryContext(ctx, `SELECT id,file_path FROM privacy_requests WHERE id>? AND kind='export' AND status='ready' AND file_path IS NOT NULL AND file_path<>'' ORDER BY id`, cursor)
 	}, func(item export) any { return item.id }, func(rows *sql.Rows) (export, error) {
 		var item export
 		err := rows.Scan(&item.id, &item.path)

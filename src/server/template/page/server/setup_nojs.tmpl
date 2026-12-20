@@ -47,6 +47,23 @@
     </form>
     {{end}}
   </section>
+  {{else if eq .Step "recovery"}}
+  <section class="section-card" aria-labelledby="setup-recovery-title">
+    <h2 id="setup-recovery-title">{{t .Lang "admin.setup.step_admin"}}</h2>
+    <form method="post" action="{{path .AdminPath "/setup/recovery"}}">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}"><input type="hidden" name="setup_token" value="{{.SetupToken}}">
+      <div class="form-group"><label for="setup-recovery-password">{{t .Lang "auth.password"}}</label><input class="input break-anywhere" id="setup-recovery-password" name="password" type="password" autocomplete="new-password" required><p class="form-group-help">{{.PasswordHint}}</p></div>
+      <div class="form-group"><label for="setup-recovery-confirm">{{t .Lang "auth.confirm_password"}}</label><input class="input break-anywhere" id="setup-recovery-confirm" name="confirm_password" type="password" autocomplete="new-password" required></div>
+      <button class="btn btn-primary" type="submit">{{t .Lang "common.confirm"}}</button>
+    </form>
+  </section>
+  {{else if eq .Step "recovery_complete"}}
+  <section class="section-card" aria-labelledby="setup-recovery-complete-title">
+    <h2 id="setup-recovery-complete-title">{{t .Lang "admin.setup.step_complete"}}</h2>
+    <p>{{t .Lang "admin.setup.token_once"}}</p>
+    <div class="api-token" tabindex="0" role="region" aria-label="{{t .Lang "admin.setup.step_api_token"}}"><code class="break-anywhere">{{.APIToken}}</code></div>
+    <p><a class="btn btn-primary" href="/server/auth/login">{{t .Lang "auth.login"}}</a></p>
+  </section>
   {{else if eq .Step "config"}}
   <section class="section-card" aria-labelledby="setup-nojs-config-title">
     <h2 id="setup-nojs-config-title">{{t .Lang "admin.setup.step_server"}}</h2>

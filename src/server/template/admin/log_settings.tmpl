@@ -1,0 +1,75 @@
+{{define "content"}}
+<section class="section-card" aria-labelledby="log-settings-title">
+  <h2 id="log-settings-title">{{t .Lang "admin.logs.settings.title"}}</h2>
+  <p>{{t .Lang "admin.logs.settings.description"}}</p>
+  {{if .Flash}}<div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div>{{end}}
+  {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
+  <form method="post" action="{{path .BasePath "/logs/settings"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <fieldset>
+      <legend>{{t .Lang "admin.logs.settings.formats"}}</legend>
+      <label for="log-access-type">{{t .Lang "admin.logs.settings.access_format"}}</label>
+      <select id="log-access-type" name="log.access.type" class="input"><option value="apache"{{if eq .AccessType "apache"}} selected{{end}}>apache</option><option value="nginx"{{if eq .AccessType "nginx"}} selected{{end}}>nginx</option><option value="json"{{if eq .AccessType "json"}} selected{{end}}>json</option><option value="custom"{{if eq .AccessType "custom"}} selected{{end}}>custom</option></select>
+      <label for="log-custom">{{t .Lang "admin.logs.settings.custom_format"}}</label>
+      <textarea id="log-custom" name="log.custom" rows="4" class="input" aria-describedby="log-custom-help">{{.Custom}}</textarea>
+      <label for="log-access-custom">{{t .Lang "admin.logs.settings.access_custom_format"}}</label>
+      <textarea id="log-access-custom" name="log.access.custom" rows="4" class="input" aria-describedby="log-access-custom-help">{{.AccessCustom}}</textarea>
+      <p id="log-custom-help" class="form-group-help text-muted">{{t .Lang "admin.logs.settings.custom_help"}}</p>
+      <p id="log-access-custom-help" class="form-group-help text-muted">{{t .Lang "admin.logs.settings.access_custom_help"}}</p>
+      <label for="log-server-type">{{t .Lang "admin.logs.server"}} — {{t .Lang "admin.logs.settings.format"}}</label>
+      <select id="log-server-type" name="log.server.type" class="input"><option value="text"{{if eq .ServerType "text"}} selected{{end}}>text</option><option value="json"{{if eq .ServerType "json"}} selected{{end}}>json</option></select>
+      <label for="log-error-type">{{t .Lang "admin.logs.error"}} — {{t .Lang "admin.logs.settings.format"}}</label>
+      <select id="log-error-type" name="log.error.type" class="input"><option value="text"{{if eq .ErrorType "text"}} selected{{end}}>text</option><option value="json"{{if eq .ErrorType "json"}} selected{{end}}>json</option></select>
+      <label for="log-audit-type">{{t .Lang "admin.logs.audit"}} — {{t .Lang "admin.logs.settings.format"}}</label>
+      <select id="log-audit-type" name="log.audit.type" class="input"><option value="json"{{if eq .AuditType "json"}} selected{{end}}>json</option></select>
+      <label for="log-security-type">{{t .Lang "admin.logs.security"}} — {{t .Lang "admin.logs.settings.format"}}</label>
+      <select id="log-security-type" name="log.security.type" class="input"><option value="fail2ban"{{if eq .SecurityType "fail2ban"}} selected{{end}}>fail2ban</option><option value="syslog"{{if eq .SecurityType "syslog"}} selected{{end}}>syslog</option><option value="cef"{{if eq .SecurityType "cef"}} selected{{end}}>cef</option><option value="json"{{if eq .SecurityType "json"}} selected{{end}}>json</option><option value="text"{{if eq .SecurityType "text"}} selected{{end}}>text</option></select>
+      <label for="log-debug-type">{{t .Lang "admin.logs.debug"}} — {{t .Lang "admin.logs.settings.format"}}</label>
+      <select id="log-debug-type" name="log.debug.type" class="input"><option value="text"{{if eq .DebugType "text"}} selected{{end}}>text</option><option value="json"{{if eq .DebugType "json"}} selected{{end}}>json</option></select>
+      <label for="log-compress">{{t .Lang "admin.logs.settings.compress"}}</label>
+      <select id="log-compress" name="log.compress" class="input"><option value="false"{{if not .Compress}} selected{{end}}>{{t .Lang "common.disabled"}}</option><option value="true"{{if .Compress}} selected{{end}}>{{t .Lang "common.enabled"}}</option></select>
+    </fieldset>
+    <fieldset>
+      <legend>{{t .Lang "admin.logs.settings.syslog"}}</legend>
+      <label for="log-syslog-enabled">{{t .Lang "admin.logs.settings.enabled"}}</label>
+      <select id="log-syslog-enabled" name="log.syslog.enabled" class="input"><option value="false"{{if not .Syslog.Enabled}} selected{{end}}>{{t .Lang "common.disabled"}}</option><option value="true"{{if .Syslog.Enabled}} selected{{end}}>{{t .Lang "common.enabled"}}</option></select>
+      <label for="log-syslog-forward-debug">{{t .Lang "admin.logs.settings.forward_debug"}}</label>
+      <select id="log-syslog-forward-debug" name="log.syslog.forward_debug" class="input"><option value="false"{{if not .Syslog.ForwardDebug}} selected{{end}}>{{t .Lang "common.disabled"}}</option><option value="true"{{if .Syslog.ForwardDebug}} selected{{end}}>{{t .Lang "common.enabled"}}</option></select>
+      <label for="log-syslog-address">{{t .Lang "admin.logs.settings.address"}}</label>
+      <input id="log-syslog-address" name="log.syslog.address" type="text" value="{{.Syslog.Address}}" autocomplete="off" class="input">
+      <label for="log-syslog-transport">{{t .Lang "admin.logs.settings.transport"}}</label>
+      <select id="log-syslog-transport" name="log.syslog.transport" class="input"><option value="udp"{{if eq .Syslog.Transport "udp"}} selected{{end}}>udp</option><option value="tcp"{{if eq .Syslog.Transport "tcp"}} selected{{end}}>tcp</option><option value="tls"{{if eq .Syslog.Transport "tls"}} selected{{end}}>tls</option></select>
+      <label for="log-syslog-app-name">{{t .Lang "admin.logs.settings.app_name"}}</label>
+      <input id="log-syslog-app-name" name="log.syslog.app_name" type="text" value="{{.Syslog.AppName}}" autocomplete="off" class="input">
+      <label for="log-syslog-facility">{{t .Lang "admin.logs.settings.facility"}}</label>
+      <input id="log-syslog-facility" name="log.syslog.facility" type="text" value="{{.Syslog.Facility}}" autocomplete="off" class="input">
+      <label for="log-syslog-verify">{{t .Lang "admin.logs.settings.tls_verify_peer"}}</label>
+      <select id="log-syslog-verify" name="log.syslog.tls_verify_peer" class="input"><option value="true"{{if .Syslog.TLSVerifyPeer}} selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false"{{if not .Syslog.TLSVerifyPeer}} selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
+      <label for="log-syslog-ca">{{t .Lang "admin.logs.settings.tls_ca_file"}}</label>
+      <input id="log-syslog-ca" name="log.syslog.tls_ca_file" type="text" value="{{.Syslog.TLSCAFile}}" autocomplete="off" class="input">
+      <label for="log-syslog-client-cert">{{t .Lang "admin.logs.settings.tls_client_cert_file"}}</label>
+      <input id="log-syslog-client-cert" name="log.syslog.tls_client_cert_file" type="text" value="{{.Syslog.TLSClientCertFile}}" autocomplete="off" class="input">
+      <label for="log-syslog-client-key">{{t .Lang "admin.logs.settings.tls_client_key_file"}}</label>
+      <input id="log-syslog-client-key" name="log.syslog.tls_client_key_file" type="text" value="{{.Syslog.TLSClientKeyFile}}" autocomplete="off" class="input">
+    </fieldset>
+    {{range $field, $message := .FieldErrors}}<p class="form-group-error" role="alert"><strong>{{$field}}:</strong> {{$message}}</p>{{end}}
+    <div class="form-actions"><button class="btn btn-primary" type="submit">{{t .Lang "common.save"}}</button></div>
+  </form>
+</section>
+<section class="section-card" aria-labelledby="log-format-test-title">
+  <h2 id="log-format-test-title">{{t .Lang "admin.logs.settings.format_test"}}</h2>
+  <p>{{t .Lang "admin.logs.settings.format_test_help"}}</p>
+  <form method="post" action="{{path .BasePath "/logs/test-format"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <label for="log-test-kind">{{t .Lang "admin.logs.settings.test_kind"}}</label>
+    <select id="log-test-kind" name="kind" class="input"><option value="access"{{if eq .TestKind "access"}} selected{{end}}>access</option><option value="server"{{if eq .TestKind "server"}} selected{{end}}>server</option><option value="error"{{if eq .TestKind "error"}} selected{{end}}>error</option><option value="audit"{{if eq .TestKind "audit"}} selected{{end}}>audit</option><option value="security"{{if eq .TestKind "security"}} selected{{end}}>security</option><option value="debug"{{if eq .TestKind "debug"}} selected{{end}}>debug</option></select>
+    <label for="log-test-type">{{t .Lang "admin.logs.settings.test_type"}}</label>
+    <select id="log-test-type" name="sample_type" class="input"><option value="fail2ban"{{if eq .TestType "fail2ban"}} selected{{end}}>fail2ban</option><option value="syslog"{{if eq .TestType "syslog"}} selected{{end}}>syslog</option><option value="cef"{{if eq .TestType "cef"}} selected{{end}}>cef</option><option value="json"{{if eq .TestType "json"}} selected{{end}}>json</option><option value="text"{{if eq .TestType "text"}} selected{{end}}>text</option><option value="apache"{{if eq .TestType "apache"}} selected{{end}}>apache</option><option value="nginx"{{if eq .TestType "nginx"}} selected{{end}}>nginx</option><option value="custom"{{if eq .TestType "custom"}} selected{{end}}>custom</option></select>
+    <label for="log-test-custom">{{t .Lang "admin.logs.settings.custom_format"}}</label>
+    <textarea id="log-test-custom" name="custom" rows="4" class="input">{{.TestCustom}}</textarea>
+    <button class="btn" type="submit">{{t .Lang "admin.logs.settings.render_sample"}}</button>
+  </form>
+  {{if .SampleLine}}<div aria-labelledby="log-sample-line-label"><h3 id="log-sample-line-label">{{t .Lang "admin.logs.settings.sample_line"}}</h3><pre class="break-anywhere" tabindex="0"><code>{{.SampleLine}}</code></pre></div>{{end}}
+</section>
+{{if eq .SecurityType "fail2ban"}}<section class="section-card" aria-labelledby="log-fail2ban-link-title"><h2 id="log-fail2ban-link-title">{{t .Lang "admin.logs.fail2ban.title"}}</h2><p>{{t .Lang "admin.logs.fail2ban.description"}}</p><a class="btn" href="{{path .BasePath "/logs/security/fail2ban"}}">{{t .Lang "admin.logs.fail2ban.title"}}</a></section>{{end}}
+{{end}}

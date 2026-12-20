@@ -100,7 +100,10 @@ func WriteClusterSharedConfig(configDir string, records map[string]string) error
 func canonicalClusterConfigKey(key string) string {
 	for _, alias := range []struct{ from, to string }{
 		{"branding.", "server.branding."},
-		{"rate_limit.", "server.rate_limit."},
+		{"server.rate_limit.", "limit."},
+		{"server.limits.", "limit."},
+		{"rate_limit.", "limit."},
+		{"limits.", "limit."},
 		{"cors.", "web.cors."},
 	} {
 		if strings.HasPrefix(key, alias.from) {
@@ -118,8 +121,8 @@ func isNodeLocalClusterConfigKey(key string) bool {
 		return true
 	}
 	for _, prefix := range []string{
-		"db", "server.cache", "server.ssl",
-		"server.trusted_proxies", "server.port", "server.address", "server.fqdn",
+		"db", "server.cache", "ssl", "server.ssl",
+		"proxy", "server.port", "server.address", "server.fqdn",
 		"server.mode", "server.api_version", "server.baseurl", "server.pidfile",
 		"server.daemonize", "server.debug",
 	} {

@@ -430,7 +430,7 @@ func TestRegisterDevelopmentErrorRoute(t *testing.T) {
 	}
 }
 
-func TestUserAuthRoutesAreNotRegisteredWhenMultiUserIsDisabled(t *testing.T) {
+func TestMultiUserPagesAndAuthRoutesAreNotRegisteredWhenDisabled(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"config", "data", "logs", "backups"} {
 		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
@@ -442,6 +442,8 @@ func TestUserAuthRoutesAreNotRegisteredWhenMultiUserIsDisabled(t *testing.T) {
 	cfg.Server.Domains = []string{"caslink.test"}
 	cfg.Server.Mode = "development"
 	cfg.Server.Users.Enabled = false
+	cfg.Server.Orgs.Enabled = false
+	cfg.Server.Features.Billing.Enabled = false
 	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", filepath.Join(root, "config"), filepath.Join(root, "backups"))
 	if err != nil {
@@ -449,6 +451,7 @@ func TestUserAuthRoutesAreNotRegisteredWhenMultiUserIsDisabled(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Stop() })
 	apiBase := strings.TrimRight(cfg.Server.APIBasePath(), "/")
+	adminAPIBase := apiBase + "/server/" + cfg.Server.AdminPath
 	for _, route := range []struct{ method, path string }{
 		{http.MethodGet, "/server/auth/register"},
 		{http.MethodPost, "/server/auth/register"},
@@ -464,10 +467,70 @@ func TestUserAuthRoutesAreNotRegisteredWhenMultiUserIsDisabled(t *testing.T) {
 		{http.MethodPost, apiBase + "/server/auth/invite/user/test-token"},
 		{http.MethodGet, apiBase + "/server/auth/activate/test-token"},
 		{http.MethodPost, apiBase + "/server/auth/activate/test-token"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/billing"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/moderation/orgs"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/moderation/orgs/new"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/moderation/orgs/invites"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/users"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/users/invites"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/invites/1/revoke"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/users/roles"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/moderation/users"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/moderation/users/1"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/invites"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/roles"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/roles/1"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/roles/1/delete"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/disable"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/enable"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/delete"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/sessions/revoke"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/role"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/password-reset"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/2fa/disable"},
+		{http.MethodGet, adminAPIBase + "/users"},
+		{http.MethodPost, adminAPIBase + "/users"},
+		{http.MethodGet, adminAPIBase + "/roles"},
+		{http.MethodPost, adminAPIBase + "/roles"},
+		{http.MethodGet, adminAPIBase + "/roles/1"},
+		{http.MethodPatch, adminAPIBase + "/roles/1"},
+		{http.MethodDelete, adminAPIBase + "/roles/1"},
+		{http.MethodGet, adminAPIBase + "/moderation/users"},
+		{http.MethodGet, adminAPIBase + "/moderation/users/1"},
+		{http.MethodGet, adminAPIBase + "/users/invites"},
+		{http.MethodPost, adminAPIBase + "/users/invites"},
+		{http.MethodGet, adminAPIBase + "/users/invites/1"},
+		{http.MethodDelete, adminAPIBase + "/users/invites/1"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/disable"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/enable"},
+		{http.MethodDelete, adminAPIBase + "/moderation/users/1"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/sessions/revoke"},
+		{http.MethodPut, adminAPIBase + "/moderation/users/1/role"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/password-reset"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/2fa/disable"},
 	} {
 		routeContext := chi.NewRouteContext()
 		if srv.router.Match(routeContext, route.method, route.path) {
 			t.Errorf("multi-user route is registered while the feature is disabled: %s %s", route.method, route.path)
+		}
+	}
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/domains"},
+		{http.MethodGet, "/server/" + cfg.Server.AdminPath + "/domains/example.test"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/domains/example.test/suspend"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/domains/example.test/unsuspend"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/domains/example.test/delete"},
+		{http.MethodGet, adminAPIBase + "/domains"},
+		{http.MethodGet, adminAPIBase + "/domains/example.test"},
+		{http.MethodDelete, adminAPIBase + "/domains/example.test"},
+		{http.MethodPost, adminAPIBase + "/domains/example.test/suspend"},
+		{http.MethodPost, adminAPIBase + "/domains/example.test/unsuspend"},
+		{http.MethodPost, adminAPIBase + "/domains/example.test/ssl/renew"},
+	} {
+		routeContext := chi.NewRouteContext()
+		if !srv.router.Match(routeContext, route.method, route.path) {
+			t.Errorf("PART 36 server-admin route was not registered with optional account features disabled: %s %s", route.method, route.path)
 		}
 	}
 }
@@ -486,14 +549,88 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 	cfg.Server.Mode = "development"
 	cfg.Server.Healthz.Root.Enabled = true
 	cfg.Server.Orgs.Creation.Mode = "invite"
+	cfg.Server.Users.Enabled = true
 	cfg.Server.Features.Billing.Enabled = true
 	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	configDir := filepath.Join(root, "config")
+	if err := config.SetSecretConfigValues(configDir, map[string]any{
+		"security.encryption_key":         cfg.Server.Security.EncryptionKey,
+		"security.encryption_key_version": 1,
+	}); err != nil {
+		t.Fatalf("write server secrets: %v", err)
+	}
+	if savedKey, found, err := config.GetSecretValue(configDir, "security.encryption_key"); err != nil || !found || savedKey != cfg.Server.Security.EncryptionKey {
+		t.Fatalf("persist encryption key fixture: found=%t err=%v", found, err)
+	}
 	cfg.CLI.Debug = true
-	srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", filepath.Join(root, "config"), filepath.Join(root, "backups"))
+	srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", configDir, filepath.Join(root, "backups"))
 	if err != nil {
-		t.Fatalf("construct server: %v", err)
+		_, keyRemains, secretErr := config.GetSecretValue(configDir, "security.encryption_key")
+		entries, _ := os.ReadDir(configDir)
+		entryNames := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			entryNames = append(entryNames, entry.Name())
+		}
+		t.Fatalf("construct server: %v (key remains=%t, secrets read error=%v, config entries=%v)", err, keyRemains, secretErr, entryNames)
 	}
 	t.Cleanup(func() { _ = srv.Stop() })
+	for _, path := range []string{
+		"/server/" + cfg.Server.AdminPath + "/billing",
+		"/server/" + cfg.Server.AdminPath + "/moderation/orgs",
+		"/server/" + cfg.Server.AdminPath + "/moderation/orgs/new",
+		"/server/" + cfg.Server.AdminPath + "/moderation/orgs/invites",
+		"/server/" + cfg.Server.AdminPath + "/users",
+		"/server/" + cfg.Server.AdminPath + "/users/invites",
+		"/server/" + cfg.Server.AdminPath + "/users/roles",
+		"/server/" + cfg.Server.AdminPath + "/moderation/users",
+		"/server/" + cfg.Server.AdminPath + "/moderation/users/1",
+	} {
+		routeContext := chi.NewRouteContext()
+		if !srv.router.Match(routeContext, http.MethodGet, path) {
+			t.Errorf("enabled configuration page is not registered: GET %s", path)
+		}
+	}
+	adminAPIBase := strings.TrimRight(cfg.Server.APIBasePath(), "/") + "/server/" + cfg.Server.AdminPath
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/invites"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/invites/1/revoke"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/roles"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/roles/1"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/users/roles/1/delete"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/disable"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/enable"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/delete"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/sessions/revoke"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/role"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/password-reset"},
+		{http.MethodPost, "/server/" + cfg.Server.AdminPath + "/moderation/users/1/2fa/disable"},
+		{http.MethodGet, adminAPIBase + "/users"},
+		{http.MethodPost, adminAPIBase + "/users"},
+		{http.MethodGet, adminAPIBase + "/roles"},
+		{http.MethodPost, adminAPIBase + "/roles"},
+		{http.MethodGet, adminAPIBase + "/roles/1"},
+		{http.MethodPatch, adminAPIBase + "/roles/1"},
+		{http.MethodDelete, adminAPIBase + "/roles/1"},
+		{http.MethodGet, adminAPIBase + "/moderation/users"},
+		{http.MethodGet, adminAPIBase + "/moderation/users/1"},
+		{http.MethodGet, adminAPIBase + "/users/invites"},
+		{http.MethodPost, adminAPIBase + "/users/invites"},
+		{http.MethodGet, adminAPIBase + "/users/invites/1"},
+		{http.MethodDelete, adminAPIBase + "/users/invites/1"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/disable"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/enable"},
+		{http.MethodDelete, adminAPIBase + "/moderation/users/1"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/sessions/revoke"},
+		{http.MethodPut, adminAPIBase + "/moderation/users/1/role"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/password-reset"},
+		{http.MethodPost, adminAPIBase + "/moderation/users/1/2fa/disable"},
+	} {
+		routeContext := chi.NewRouteContext()
+		if !srv.router.Match(routeContext, route.method, route.path) {
+			t.Errorf("enabled user-management route is not registered: %s %s", route.method, route.path)
+		}
+	}
 	t.Run("root health alias follows live settings", func(t *testing.T) {
 		srv.rootHealthAlias.Store(false)
 		disabled := httptest.NewRecorder()
@@ -560,6 +697,9 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 			if !mounted[page.Method+" "+page.Path] {
 				t.Errorf("page registry contains an unmounted route: %s %s", page.Method, page.Path)
 			}
+		}
+		if !mounted[http.MethodPost+" /users/security/passkeys/{passkey_id}/revoke"] {
+			t.Error("password-confirmed passkey revoke action is not registered")
 		}
 		for _, path := range []string{
 			"/",

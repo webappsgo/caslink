@@ -16,7 +16,7 @@ func TestAdminOverviewPagesRequireSessionAndRenderSections(t *testing.T) {
 		hit  http.HandlerFunc
 		want []string
 	}{
-		{path: "/server/admin/network", hit: h.AdminNetworkOverview, want: []string{"Network", "Settings", "/server/admin/network/tor"}},
+		{path: "/server/admin/network", hit: h.AdminNetworkOverview, want: []string{"Network", "Settings", "/server/admin/network/tor", `name="proxy.trusted"`, `name="proxy.ip_header"`, `name="address"`, `name="port"`}},
 		{path: "/server/admin/security", hit: h.AdminSecurityOverview, want: []string{"Security", "Rate Limiting", "/server/admin/security/auth"}},
 	} {
 		request := httptest.NewRequest(http.MethodGet, test.path, nil)

@@ -1,0 +1,36 @@
+{{define "content"}}
+<header class="page-header">
+  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a> / <a href="{{path .BasePath "/logs"}}">{{t .Lang "admin.logs.title"}}</a></nav>
+  <h1 class="page-title">{{t .Lang "admin.logs.fail2ban.title"}}</h1>
+  <p class="page-lead">{{t .Lang "admin.logs.fail2ban.description"}}</p>
+</header>
+{{if .Unavailable}}
+<section class="section-card" aria-labelledby="fail2ban-unavailable-title">
+  <h2 id="fail2ban-unavailable-title">{{t .Lang "common.status"}}</h2>
+  <div class="alert alert-warning" role="alert">{{t .Lang "admin.logs.fail2ban.unavailable"}}</div>
+</section>
+{{else}}
+<section class="section-card" aria-labelledby="fail2ban-install-title">
+  <h2 id="fail2ban-install-title">{{t .Lang "admin.logs.fail2ban.install_guidance"}}</h2>
+  <p>{{.InstallLine}}</p>
+</section>
+<section class="section-card" aria-labelledby="fail2ban-filter-title">
+  <h2 id="fail2ban-filter-title">{{t .Lang "admin.logs.fail2ban.filter_file"}}</h2>
+  <dl class="info-list"><div><dt class="info-label">{{t .Lang "admin.logs.fail2ban.install_to"}}</dt><dd class="info-value break-anywhere"><code>{{.Filter.InstallTo}}</code></dd></div></dl>
+  <div class="form-actions">
+    <a class="btn" href="{{path .BasePath "/logs/security/fail2ban/download"}}?part=filter">{{t .Lang "common.download"}} <code>{{.Filter.File}}</code></a>
+    <button class="btn" type="button" data-js-copy aria-controls="fail2ban-filter-content" data-copy="{{.Filter.Content}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+  </div>
+  <pre id="fail2ban-filter-content" class="break-anywhere" tabindex="0"><code>{{.Filter.Content}}</code></pre>
+</section>
+<section class="section-card" aria-labelledby="fail2ban-jail-title">
+  <h2 id="fail2ban-jail-title">{{t .Lang "admin.logs.fail2ban.jail_file"}}</h2>
+  <dl class="info-list"><div><dt class="info-label">{{t .Lang "admin.logs.fail2ban.install_to"}}</dt><dd class="info-value break-anywhere"><code>{{.Jail.InstallTo}}</code></dd></div></dl>
+  <div class="form-actions">
+    <a class="btn" href="{{path .BasePath "/logs/security/fail2ban/download"}}?part=jail">{{t .Lang "common.download"}} <code>{{.Jail.File}}</code></a>
+    <button class="btn" type="button" data-js-copy aria-controls="fail2ban-jail-content" data-copy="{{.Jail.Content}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+  </div>
+  <pre id="fail2ban-jail-content" class="break-anywhere" tabindex="0"><code>{{.Jail.Content}}</code></pre>
+</section>
+{{end}}
+{{end}}

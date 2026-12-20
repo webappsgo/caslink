@@ -9,19 +9,20 @@ import (
 )
 
 type userDataExportBilling struct {
-	Account            map[string]any   `json:"account,omitempty"`
-	Subscriptions      []map[string]any `json:"subscriptions"`
-	Events             []map[string]any `json:"events"`
-	PaymentMethods     []map[string]any `json:"payment_methods"`
-	Refunds            []map[string]any `json:"refunds"`
-	PaymentAttempts    []map[string]any `json:"payment_attempts"`
-	Invoices           []map[string]any `json:"invoices"`
-	InvoiceItems       []map[string]any `json:"invoice_items"`
-	CreditNotes        []map[string]any `json:"credit_notes"`
-	UsageRecords       []map[string]any `json:"usage_records"`
-	TaxRecords         []map[string]any `json:"tax_records"`
-	NotificationEvents []map[string]any `json:"notification_events"`
-	UsageSnapshots     []map[string]any `json:"usage_snapshots"`
+	Account             map[string]any   `json:"account,omitempty"`
+	Subscriptions       []map[string]any `json:"subscriptions"`
+	Events              []map[string]any `json:"events"`
+	PaymentMethods      []map[string]any `json:"payment_methods"`
+	PaymentMethodSetups []map[string]any `json:"payment_method_setups"`
+	Refunds             []map[string]any `json:"refunds"`
+	PaymentAttempts     []map[string]any `json:"payment_attempts"`
+	Invoices            []map[string]any `json:"invoices"`
+	InvoiceItems        []map[string]any `json:"invoice_items"`
+	CreditNotes         []map[string]any `json:"credit_notes"`
+	UsageRecords        []map[string]any `json:"usage_records"`
+	TaxRecords          []map[string]any `json:"tax_records"`
+	NotificationEvents  []map[string]any `json:"notification_events"`
+	UsageSnapshots      []map[string]any `json:"usage_snapshots"`
 }
 
 const billingAccountForUser = `(SELECT id FROM billing_accounts WHERE owner_type='user' AND owner_id=?)`
@@ -43,6 +44,7 @@ func (s *BillingService) exportUserData(ctx context.Context, userID int64) (*use
 		{&result.Subscriptions, `SELECT id,plan_id,state,cycle,currency,period_start,period_end,trial_end,cancel_at_period_end,cancelled_at,pending_plan_id,pending_change_at,created_at,updated_at FROM billing_subscriptions WHERE account_id=` + billingAccountForUser + ` ORDER BY created_at,id`},
 		{&result.Events, `SELECT id,subscription_id,event_type,old_state,new_state,payload_json,created_at FROM billing_events WHERE account_id=` + billingAccountForUser + ` ORDER BY created_at,id`},
 		{&result.PaymentMethods, `SELECT id,provider_id,method_type,display_label,is_default,created_at FROM billing_payment_methods WHERE account_id=` + billingAccountForUser + ` ORDER BY created_at,id`},
+		{&result.PaymentMethodSetups, `SELECT id,provider_id,state,created_at,updated_at FROM billing_payment_method_setups WHERE account_id=` + billingAccountForUser + ` ORDER BY created_at,id`},
 		{&result.Refunds, `SELECT r.id,r.invoice_id,r.payment_attempt_id,i.invoice_number,r.provider_id,r.amount_minor,r.currency,r.reason,r.state,r.created_at,r.updated_at FROM billing_refunds r JOIN billing_invoices i ON i.id=r.invoice_id WHERE i.account_id=` + billingAccountForUser + ` ORDER BY r.created_at,r.id`},
 		{&result.PaymentAttempts, `SELECT id,subscription_id,invoice_id,provider_id,amount_minor,currency,state,error_code,created_at,updated_at FROM billing_payment_attempts WHERE account_id=` + billingAccountForUser + ` ORDER BY created_at,id`},
 		{&result.Invoices, `SELECT id,subscription_id,invoice_number,state,currency,subtotal_minor,tax_minor,total_minor,paid_minor,credited_minor,due_at,issued_at,snapshot_json,needs_tax_review,created_at FROM billing_invoices WHERE account_id=` + billingAccountForUser + ` ORDER BY issued_at,id`},

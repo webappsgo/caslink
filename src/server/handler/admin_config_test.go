@@ -112,6 +112,44 @@ func TestConfigSSLSaveValidationErrorIsLocalized(t *testing.T) {
 	}
 }
 
+func TestConfigMetricsLokiSettingsMaskSecretsAndSaveWithoutJavaScript(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	if err := config.SetSecretValue(h.configDir, "metrics.loki.token.push", "existing-private-token"); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Server.Metrics.Loki.URL = "https://logs.example.test/loki/api/v1/push"
+	get := httptest.NewRequest(http.MethodGet, "/server/admin/metrics", nil)
+	get.AddCookie(cookie)
+	getResponse := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigMetrics)).ServeHTTP(getResponse, get)
+	if getResponse.Code != http.StatusOK || strings.Contains(getResponse.Body.String(), "existing-private-token") || !strings.Contains(getResponse.Body.String(), `name="loki_push_token" value="xxxxx"`) {
+		t.Fatalf("metrics page did not mask Loki credentials: status=%d body=%s", getResponse.Code, getResponse.Body.String())
+	}
+	form := url.Values{
+		"enabled": {"1"}, "root_enabled": {"1"}, "include_system": {"1"}, "include_runtime": {"1"},
+		"loki_enabled": {"1"}, "loki_url": {"https://logs.example.test/loki/api/v1/push"}, "loki_tenant": {"tenant-a"},
+		"loki_environment": {"production"}, "loki_push_token": {"replacement-token"},
+		"loki_username": {""}, "loki_password": {""},
+		"prometheus_token": {"xxxxx"}, "grafana_token": {"xxxxx"}, "loki_token": {"xxxxx"},
+	}
+	post := httptest.NewRequest(http.MethodPost, "/server/admin/metrics", strings.NewReader(form.Encode()))
+	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	post.AddCookie(cookie)
+	postResponse := httptest.NewRecorder()
+	h.ConfigMetricsSave(postResponse, post)
+	if postResponse.Code != http.StatusSeeOther {
+		t.Fatalf("metrics settings save status=%d body=%s", postResponse.Code, postResponse.Body.String())
+	}
+	if !h.cfg.Server.Metrics.Loki.Enabled || h.cfg.Server.Metrics.Loki.Tenant != "tenant-a" || h.cfg.Server.Metrics.Loki.Environment != "production" {
+		t.Fatalf("saved Loki settings = %+v", h.cfg.Server.Metrics.Loki)
+	}
+	secret, found, err := config.GetSecretValue(h.configDir, "metrics.loki.token.push")
+	if err != nil || !found || secret != "replacement-token" {
+		t.Fatalf("saved Loki push token = %q, found=%t, err=%v", secret, found, err)
+	}
+}
+
 func TestAdminWebPagesRenderNoJavaScriptFormsAndPreviews(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
@@ -617,11 +655,11 @@ func TestConfigSecurityRateLimitSavePersists(t *testing.T) {
 	h, authService, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	form := url.Values{"global_burst": {"400"}}
-	for _, field := range rateLimitFormFields(config.DefaultConfig().Server.RateLimit) {
-		form.Set(field.path, strconv.Itoa(field.value))
+	form := url.Values{"limit.global_burst": {"400"}}
+	for _, field := range rateLimitFormFields(config.DefaultConfig().RateLimit) {
+		form.Set("limit."+field.path, strconv.Itoa(field.value))
 	}
-	form.Set("read.requests", "200")
+	form.Set("limit.read.requests", "200")
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/security/rate-limit", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(cookie)
@@ -632,8 +670,8 @@ func TestConfigSecurityRateLimitSavePersists(t *testing.T) {
 		t.Fatalf("expected 303, got %d", w.Code)
 	}
 	data, err := os.ReadFile(filepath.Join(h.configDir, "server.yml"))
-	if err != nil || !strings.Contains(string(data), "requests: 200") || h.cfg.Server.RateLimit.Read.Requests != 200 {
-		t.Fatalf("expected nested server.rate_limit config persisted and applied, err=%v, config=%s", err, data)
+	if err != nil || !strings.Contains(string(data), "requests: 200") || h.cfg.RateLimit.Read.Requests != 200 {
+		t.Fatalf("expected canonical limit config persisted and applied, err=%v, config=%s", err, data)
 	}
 	_ = st
 }
@@ -935,7 +973,7 @@ func TestConfigBackupActionStoresEncryptionPasswordInSecrets(t *testing.T) {
 	if w.Code != http.StatusSeeOther || !h.cfg.Server.Backup.Encryption.Enabled {
 		t.Fatalf("password save response = %d, enabled=%t, body=%s", w.Code, h.cfg.Server.Backup.Encryption.Enabled, w.Body.String())
 	}
-	secret, found, err := config.GetSecretValue(h.configDir, "backup.encryption_password")
+	secret, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 	if err != nil || !found || !strings.HasPrefix(secret, "enc:v1:") {
 		t.Fatalf("stored backup password = %q, found=%t, error=%v", secret, found, err)
 	}

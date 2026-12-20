@@ -121,6 +121,16 @@ func TestSecurityReportAdminViewsDecryptAndEscapeReportContent(t *testing.T) {
 				t.Fatalf("authenticated status = %d: %s", response.Code, response.Body.String())
 			}
 			body := response.Body.String()
+			if name == "detail" {
+				for _, expected := range []string{
+					`<nav class="breadcrumb" aria-label="Breadcrumb"><a href="/server/admin/security/reports">Security reports</a></nav>`,
+					`<h1 class="page-title">Security report: sec_0123456789abcdef</h1>`,
+				} {
+					if !strings.Contains(body, expected) {
+						t.Errorf("security report detail page is missing conformance markup %q", expected)
+					}
+				}
+			}
 			if !strings.Contains(body, "private reproduction steps") && name == "detail" {
 				t.Fatal("authenticated detail did not render decrypted report data")
 			}

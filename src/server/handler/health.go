@@ -819,7 +819,7 @@ func healthDegradedReasons(getReasons func() []string) []string {
 	if getReasons == nil {
 		return nil
 	}
-	allowed := map[string]struct{}{"server_token_invalid": {}, "secrets_unreadable": {}}
+	allowed := map[string]struct{}{"server_token_invalid": {}, "secrets_unreadable": {}, "config_conflict": {}, "config_migration_failed": {}}
 	seen := make(map[string]struct{})
 	reasons := make([]string, 0, len(allowed))
 	for _, reason := range getReasons() {

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,23 +20,18 @@ func TestAPIServerRateLimitsGetAndPatch(t *testing.T) {
 
 	get := httptest.NewRecorder()
 	h.APIServerRateLimits(get, httptest.NewRequest(http.MethodGet, "/", nil))
-	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), `"global_burst": 240`) {
+	if get.Code != http.StatusOK || !strings.Contains(get.Body.String(), `"limit"`) || !strings.Contains(get.Body.String(), `"global_burst": 240`) {
 		t.Fatalf("GET status=%d body=%s", get.Code, get.Body.String())
 	}
 
-	input := rateLimitAPIFromConfig(cfg.Server.RateLimit)
-	input.Read.Requests = 201
-	body, err := json.Marshal(input)
-	if err != nil {
-		t.Fatal(err)
-	}
+	body := `{"limit":{"read":{"requests":201}}}`
 	patch := httptest.NewRecorder()
-	h.APIServerRateLimits(patch, httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(string(body))))
-	if patch.Code != http.StatusOK || cfg.Server.RateLimit.Read.Requests != 201 || updated.Read.Requests != 201 {
-		t.Fatalf("PATCH status=%d body=%s applied=%d callback=%d", patch.Code, patch.Body.String(), cfg.Server.RateLimit.Read.Requests, updated.Read.Requests)
+	h.APIServerRateLimits(patch, httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(body)))
+	if patch.Code != http.StatusOK || cfg.RateLimit.Read.Requests != 201 || updated.Read.Requests != 201 {
+		t.Fatalf("PATCH status=%d body=%s applied=%d callback=%d", patch.Code, patch.Body.String(), cfg.RateLimit.Read.Requests, updated.Read.Requests)
 	}
 	persisted, err := os.ReadFile(filepath.Join(dir, "server.yml"))
-	if err != nil || !strings.Contains(string(persisted), "requests: 201") {
+	if err != nil || !strings.Contains(string(persisted), "requests: 201") || !strings.Contains(string(persisted), "limit:") {
 		t.Fatalf("settings were not persisted atomically: err=%v body=%s", err, persisted)
 	}
 }
@@ -47,10 +41,10 @@ func TestAPIServerRateLimitsRejectInvalidAndUnknownFields(t *testing.T) {
 		name string
 		body string
 	}{
-		{name: "invalid json", body: `{"read":`},
-		{name: "unknown field", body: `{"unexpected":1}`},
-		{name: "null field", body: `{"read":null}`},
-		{name: "out of range", body: `{"read":{"requests":1000001,"window":60}}`},
+		{name: "invalid json", body: `{"limit":{"read":`},
+		{name: "unknown field", body: `{"limit":{"unexpected":{"requests":1}}}`},
+		{name: "null field", body: `{"limit":{"read":null}}`},
+		{name: "out of range", body: `{"limit":{"read":{"requests":1000001,"window":60}}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := config.DefaultConfig()
@@ -60,7 +54,7 @@ func TestAPIServerRateLimitsRejectInvalidAndUnknownFields(t *testing.T) {
 			if w.Code != http.StatusBadRequest && w.Code != http.StatusUnprocessableEntity {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 			}
-			if cfg.Server.RateLimit.Read.Requests != config.DefaultConfig().Server.RateLimit.Read.Requests {
+			if cfg.RateLimit.Read.Requests != config.DefaultConfig().RateLimit.Read.Requests {
 				t.Fatal("invalid update mutated in-memory configuration")
 			}
 		})

@@ -34,7 +34,7 @@ func TestAPIAdminSSLGetReturnsSettingsWithoutCredentials(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(configDir, "ssl"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("server:\n  ssl:\n    letsencrypt:\n      dns_credentials:\n        CF_DNS_API_TOKEN: super-secret-value\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("ssl:\n  letsencrypt:\n    dns_credentials:\n      CF_DNS_API_TOKEN: super-secret-value\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	h, _, _ := newAdminTestHandler(t)

@@ -104,7 +104,7 @@ func TestQueueEncryptedRestorePersistsNewScheduledPassword(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load restored configuration: %v", err)
 	}
-	stored, found, err := config.GetSecretValue(configTarget, "backup.encryption_password")
+	stored, found, err := config.GetSecretValue(configTarget, "backup.encryption.password")
 	if err != nil || !found || !strings.HasPrefix(stored, "enc:v1:") {
 		t.Fatalf("restored scheduled password stored=%t encrypted=%t err=%v", found, strings.HasPrefix(stored, "enc:v1:"), err)
 	}

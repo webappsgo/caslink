@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,7 +33,10 @@ func setupDirs(t *testing.T) (configDir, dataDir, backupDir string) {
 	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("server: {}\n"), 0o640); err != nil {
 		t.Fatalf("write server.yml: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "server.db"), []byte("fake-sqlite-data"), 0o640); err != nil {
+	if err := os.MkdirAll(filepath.Join(dataDir, "db"), 0o750); err != nil {
+		t.Fatalf("mkdir database dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "db", "server.db"), []byte("fake-sqlite-data"), 0o640); err != nil {
 		t.Fatalf("write server.db: %v", err)
 	}
 	return configDir, dataDir, backupDir
@@ -160,6 +165,223 @@ func TestRunBackupUnencrypted(t *testing.T) {
 	}
 	if err := Verify(archive, ""); err != nil {
 		t.Fatalf("Verify embedded manifest: %v", err)
+	}
+}
+
+func TestBackupIncludesOnlyReferencedTLSAndRequiredDataByDefault(t *testing.T) {
+	configDir, dataDir, backupDir := setupDirs(t)
+	sslDir := filepath.Join(configDir, "ssl")
+	if err := os.MkdirAll(sslDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"db-ca.pem": "db-ca", "cache-key.pem": "cache-key", "syslog-key.pem": "syslog-key", "unused.pem": "unused",
+	} {
+		if err := os.WriteFile(filepath.Join(sslDir, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assetsDir := filepath.Join(dataDir, "assets")
+	if err := os.MkdirAll(assetsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assetsDir, "logo.svg"), []byte("<svg/>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "private.dat"), []byte("optional data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	externalCert := filepath.Join(t.TempDir(), "server.pem")
+	if err := os.WriteFile(externalCert, []byte("external cert"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	configYAML := fmt.Sprintf(`db:
+  ssl_ca: db-ca.pem
+cache:
+  tls_key: cache-key.pem
+log:
+  syslog:
+    tls_client_key_file: syslog-key.pem
+ssl:
+  cert: %q
+`, externalCert)
+	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte(configYAML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(backupDir, "selected.tar.gz")
+	if err := RunBackup(configDir, dataDir, backupDir, archive, Options{DiskThreshold: 100}); err != nil {
+		t.Fatalf("RunBackup: %v", err)
+	}
+	manifest, err := readManifest(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := make(map[string]bool)
+	for _, entry := range manifest.Files {
+		paths[entry.Path] = true
+	}
+	for _, path := range []string{
+		"config/server.yml", "config/ssl/db-ca.pem", "config/ssl/cache-key.pem", "config/ssl/syslog-key.pem",
+		"ssl-external/cert.pem", "data/db/server.db", "data/assets/logo.svg", "app_secrets.json",
+	} {
+		if !paths[path] {
+			t.Errorf("required backup file %q is missing; files=%v", path, paths)
+		}
+	}
+	for _, path := range []string{"config/ssl/unused.pem", "data/private.dat"} {
+		if paths[path] {
+			t.Errorf("optional backup file %q was included without its flag", path)
+		}
+	}
+	restoreConfig := filepath.Join(t.TempDir(), "config")
+	if err := RunRestore(archive, restoreConfig, filepath.Join(t.TempDir(), "data"), ""); err != nil {
+		t.Fatalf("restore referenced TLS files: %v", err)
+	}
+	for name, want := range map[string]string{"db-ca.pem": "db-ca", "cache-key.pem": "cache-key", "syslog-key.pem": "syslog-key"} {
+		path := filepath.Join(restoreConfig, "ssl", name)
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != want {
+			t.Errorf("restored referenced TLS file %s = %q, err=%v", name, data, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Errorf("restored referenced TLS file %s mode = %v, err=%v; want 0600", name, info, err)
+		}
+	}
+	allArchive := filepath.Join(backupDir, "all.tar.gz")
+	if err := RunBackup(configDir, dataDir, backupDir, allArchive, Options{DiskThreshold: 100, IncludeSSL: true, IncludeData: true}); err != nil {
+		t.Fatalf("RunBackup with include flags: %v", err)
+	}
+	allManifest, err := readManifest(allArchive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range allManifest.Files {
+		if entry.Path == "config/ssl/unused.pem" || entry.Path == "data/private.dat" {
+			paths[entry.Path] = true
+		}
+	}
+	if !paths["config/ssl/unused.pem"] || !paths["data/private.dat"] {
+		t.Fatalf("include flags did not include optional files: %v", paths)
+	}
+}
+
+func TestRestoreExternalTLSRewritesConfigAndKeepsPrivateKeyMode(t *testing.T) {
+	configDir, dataDir, backupDir := setupDirs(t)
+	externalCert, externalKey := filepath.Join(t.TempDir(), "server.pem"), filepath.Join(t.TempDir(), "server.key")
+	if err := os.WriteFile(externalCert, []byte("certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(externalKey, []byte("private key"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf("ssl:\n  cert: %q\n  key: %q\n", externalCert, externalKey)
+	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(backupDir, "external.tar.gz")
+	if err := RunBackup(configDir, dataDir, backupDir, archive, Options{DiskThreshold: 100}); err != nil {
+		t.Fatalf("RunBackup: %v", err)
+	}
+	restoreConfig := filepath.Join(t.TempDir(), "restored-config")
+	if err := RunRestore(archive, restoreConfig, filepath.Join(t.TempDir(), "restored-data"), ""); err != nil {
+		t.Fatalf("RunRestore: %v", err)
+	}
+	for name, content := range map[string]string{"cert.pem": "certificate", "key.pem": "private key"} {
+		path := filepath.Join(restoreConfig, "ssl", name)
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != content {
+			t.Fatalf("restored %s = %q, err=%v", name, data, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("restored %s mode = %v, err=%v; want 0600", name, info, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(restoreConfig, "server.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), filepath.Join(restoreConfig, "ssl", "cert.pem")) || !strings.Contains(string(data), filepath.Join(restoreConfig, "ssl", "key.pem")) {
+		t.Fatalf("restored config references missing external files: %s", data)
+	}
+}
+
+func TestRestoreExternalTLSRewritesOnlyEffectiveConfigLayer(t *testing.T) {
+	configDir, dataDir, backupDir := setupDirs(t)
+	dropInDir := filepath.Join(configDir, "server.d")
+	if err := os.MkdirAll(dropInDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rootCert := filepath.Join(t.TempDir(), "root-cert.pem")
+	overrideCert := filepath.Join(t.TempDir(), "override-cert.pem")
+	for path, content := range map[string]string{rootCert: "inactive certificate", overrideCert: "effective certificate"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte(fmt.Sprintf("ssl:\n  cert: %q\n", rootCert)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	overridePath := filepath.Join(dropInDir, "20-ssl.yml")
+	if err := os.WriteFile(overridePath, []byte(fmt.Sprintf("ssl:\n  cert: %q\n", overrideCert)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(backupDir, "layered-external-tls.tar.gz")
+	if err := RunBackup(configDir, dataDir, backupDir, archive, Options{DiskThreshold: 100}); err != nil {
+		t.Fatalf("RunBackup: %v", err)
+	}
+	restoreConfig := filepath.Join(t.TempDir(), "restored-config")
+	if err := RunRestore(archive, restoreConfig, filepath.Join(t.TempDir(), "restored-data"), ""); err != nil {
+		t.Fatalf("RunRestore: %v", err)
+	}
+	rootData, err := os.ReadFile(filepath.Join(restoreConfig, "server.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rootData), rootCert) {
+		t.Fatalf("inactive root-layer certificate was rewritten: %s", rootData)
+	}
+	dropInData, err := os.ReadFile(filepath.Join(restoreConfig, "server.d", "20-ssl.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoredCert := filepath.Join(restoreConfig, "ssl", "cert.pem")
+	if !strings.Contains(string(dropInData), restoredCert) {
+		t.Fatalf("effective drop-in certificate was not rewritten: %s", dropInData)
+	}
+	certData, err := os.ReadFile(restoredCert)
+	if err != nil || string(certData) != "effective certificate" {
+		t.Fatalf("restored effective certificate = %q, err=%v", certData, err)
+	}
+}
+
+func TestIncrementalRestoreRemovesRetiredExternalTLSFile(t *testing.T) {
+	configDir, dataDir, backupDir := t.TempDir(), t.TempDir(), t.TempDir()
+	externalCert := filepath.Join(t.TempDir(), "server.pem")
+	if err := os.WriteFile(externalCert, []byte("certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "server.yml")
+	if err := os.WriteFile(configPath, []byte(fmt.Sprintf("ssl:\n  cert: %q\n", externalCert)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{DiskThreshold: 100}
+	if err := RunDailyBackup(configDir, dataDir, backupDir, opts); err != nil {
+		t.Fatalf("create external-TLS baseline: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte("server: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunDailyBackup(configDir, dataDir, backupDir, opts); err != nil {
+		t.Fatalf("create external-TLS incremental: %v", err)
+	}
+	restoreConfig, restoreData := filepath.Join(t.TempDir(), "config"), filepath.Join(t.TempDir(), "data")
+	if err := RunRestore(filepath.Join(backupDir, "caslink-daily.tar.gz"), restoreConfig, restoreData, ""); err != nil {
+		t.Fatalf("restore external-TLS incremental: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(restoreConfig, "ssl", "cert.pem")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired external certificate remains after incremental restore: %v", err)
 	}
 }
 
@@ -299,7 +521,7 @@ func TestRunDailyBackupEncrypted(t *testing.T) {
 	if _, err := os.Stat(dailyPath); !os.IsNotExist(err) {
 		t.Fatalf("first run should skip the incremental, stat error=%v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "server.db"), []byte("updated-sqlite-data"), 0o640); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "db", "server.db"), []byte("updated-sqlite-data"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if err := RunDailyBackup(configDir, dataDir, backupDir, opts); err != nil {
@@ -315,17 +537,20 @@ func TestIncrementalRestoreReplacesBothTargetsFromStagedSnapshot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("version: one\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "state.db"), []byte("one"), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(dataDir, "db"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	opts := Options{DiskThreshold: 100}
+	if err := os.WriteFile(filepath.Join(dataDir, "db", "state.db"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{DiskThreshold: 100, IncludeData: true}
 	if err := RunDailyBackup(configDir, dataDir, backupDir, opts); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("version: two\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "state.db"), []byte("two"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "db", "state.db"), []byte("two"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := RunDailyBackup(configDir, dataDir, backupDir, opts); err != nil {
@@ -347,8 +572,8 @@ func TestIncrementalRestoreReplacesBothTargetsFromStagedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for path, want := range map[string]string{
-		filepath.Join(restoreConfig, "server.yml"): "version: two\n",
-		filepath.Join(restoreData, "state.db"):     "two",
+		filepath.Join(restoreConfig, "server.yml"):   "version: two\n",
+		filepath.Join(restoreData, "db", "state.db"): "two",
 	} {
 		got, err := os.ReadFile(path)
 		if err != nil || string(got) != want {
@@ -385,7 +610,7 @@ func TestRestoreChecksCombinedIncrementalExpansionBeforeWriting(t *testing.T) {
 	if err := RunDailyBackup(configDir, dataDir, backupDir, Options{DiskThreshold: 100}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "server.db"), []byte("updated database snapshot"), 0o640); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "db", "server.db"), []byte("updated database snapshot"), 0o640); err != nil {
 		t.Fatal(err)
 	}
 	if err := RunDailyBackup(configDir, dataDir, backupDir, Options{DiskThreshold: 100}); err != nil {

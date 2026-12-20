@@ -7,6 +7,27 @@ import (
 	"testing"
 )
 
+func TestSetProcessHomeUpdatesHOME(t *testing.T) {
+	want := t.TempDir()
+	if err := setProcessHome(want); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("HOME"); got != want {
+		t.Fatalf("HOME = %q, want %q", got, want)
+	}
+}
+
+func TestSetProcessHomeIgnoresEmptyHome(t *testing.T) {
+	want := t.TempDir()
+	t.Setenv("HOME", want)
+	if err := setProcessHome(""); err != nil {
+		t.Fatal(err)
+	}
+	if got := os.Getenv("HOME"); got != want {
+		t.Fatalf("HOME = %q, want unchanged value %q", got, want)
+	}
+}
+
 // TestDropPrivilegesIfRoot_NonexistentUserIsNoop calls DropPrivilegesIfRoot
 // with a target username that is guaranteed not to exist on any test host.
 // This is deliberate: it forces the function down the safe "service user

@@ -6,7 +6,6 @@
     "direction": "rtl",
     "version": "1.0.0"
   },
-
   "format": {
     "date": "02/01/2006",
     "time": "3:04 PM",
@@ -15,7 +14,6 @@
     "pm": "م",
     "digits": "٠١٢٣٤٥٦٧٨٩"
   },
-
   "common": {
     "select_language": "اختر اللغة",
     "save": "حفظ",
@@ -82,13 +80,11 @@
     "contact": "اتصال",
     "expires_in_days": "تنتهي صلاحيته خلال (أيام)"
   },
-
   "theme": {
     "light": "فاتح",
     "dark": "داكن",
     "auto": "تلقائي"
   },
-
   "auth": {
     "login": "تسجيل الدخول",
     "logout": "تسجيل الخروج",
@@ -170,7 +166,6 @@
     "ldap_invalid_credentials": "بيانات الاعتماد غير صالحة.",
     "ldap_invalid_request": "طلب تسجيل الدخول غير صالح."
   },
-
   "nav": {
     "home": "الرئيسية",
     "about": "حول",
@@ -192,7 +187,6 @@
     "open_menu": "فتح القائمة",
     "theme": "تغيير المظهر"
   },
-
   "preferences": {
     "title": "التفضيلات",
     "description": "اختر مظهر الموقع وكيفية حفظ اختياراتك.",
@@ -221,7 +215,6 @@
     "export_code": "رمز التصدير",
     "copy": "نسخ"
   },
-
   "health": {
     "title": "الحالة الصحية",
     "enabled": "مفعّل",
@@ -273,10 +266,12 @@
     },
     "all_operational": "جميع الأنظمة تعمل بشكل طبيعي",
     "degraded": "أداء منخفض",
-    "degraded_reasons": "أسباب تراجع الحالة",
-    "degraded_reason": {
+    "degraded_reasons_title": "أسباب تراجع الحالة",
+    "degraded_reasons": {
       "server_token_invalid": "رمز المشغل غير صالح",
-      "secrets_unreadable": "ملف الأسرار غير قابل للقراءة"
+      "secrets_unreadable": "ملف الأسرار غير قابل للقراءة",
+      "config_conflict": "تتعارض أسماء إعدادات قديمة",
+      "config_migration_failed": "تعذّر ترحيل قيمة إعداد قديمة"
     },
     "unhealthy": "غير صحي",
     "healthy": "صحي",
@@ -341,7 +336,6 @@
       "member": "عضو"
     }
   },
-
   "status_values": {
     "online": "متصل",
     "offline": "غير متصل",
@@ -352,7 +346,6 @@
     "good": "جيد",
     "warn": "تحذير"
   },
-
   "contact": {
     "title": "اتصل بنا",
     "name": "الاسم",
@@ -434,7 +427,6 @@
     "form_details": "تفاصيل البلاغ",
     "security_success_email_sent": "تم إرسال نسخة من بلاغ الأمان إلى بريدك الإلكتروني."
   },
-
   "help": {
     "title": "المساعدة",
     "more_help": "مساعدة إضافية",
@@ -538,7 +530,6 @@
     "i2p_access": "الوصول إلى I2P",
     "i2p_reachable": "يمكن الوصول إلى هذا الموقع عبر شبكة I2P."
   },
-
   "privacy": {
     "title": "سياسة الخصوصية",
     "intro": "توضح هذه السياسة كيفية تعامل الخدمة مع المعلومات الشخصية وخيارات الخصوصية.",
@@ -602,7 +593,6 @@
     "data_usage_if_sold_default": "**قد نستخدم بياناتك من أجل:**\n\n- **تقديم الخدمة:** إدارة الحسابات والمصادقة والوظائف الأساسية\n- **تحسين التجربة:** تحسين الأداء وإصلاح الأخطاء وتطوير الميزات\n- **ضمان الأمان:** منع إساءة الاستخدام واكتشاف الاحتيال وحماية حسابك\n- **التواصل:** تحديثات الخدمة وتنبيهات الأمان وأخبار المنتج بموافقتك\n- **المشاركة مع أطراف ثالثة:** قد نشارك بياناتك مع أطراف ثالثة أو نبيعها لها لأغراض التحليلات أو الإعلانات أو لأغراض أخرى موضحة أدناه\n\n**حقوقك:**\n- يمكنك رفض بيع البيانات من إعدادات الخصوصية في حسابك\n- يمكنك طلب حذف بياناتك في أي وقت\n- راجع قسم «حقوقك» أدناه",
     "data_security_default": "**كيف نحمي بياناتك:**\n\n- تُخزّن جميع البيانات على خوادمنا (وليس على خدمات سحابية تابعة لجهات خارجية ما لم يُذكر ذلك)\n- تُجزّأ كلمات المرور باستخدام Argon2id (خوارزمية قياسية تتطلب قدرًا كبيرًا من الذاكرة)\n- تستخدم الاتصالات HTTPS/TLS عندما يُقدَّم الموقع عبر TLS؛ وإلا توضح هذه الصفحة أن الموقع يُقدَّم دون TLS. ونأخذ ترويسات الوكلاء العكسيين الموثوقين في الحسبان\n- عمليات تدقيق أمني وتحديثات منتظمة\n- ضوابط وصول وسجلات تدقيق لإجراءات الإدارة"
   },
-
   "terms": {
     "title": "شروط الخدمة",
     "intro": "توضح هذه الشروط القواعد التي تنطبق على استخدام الخدمة.",
@@ -623,7 +613,6 @@
     "changes_default": "قد تتغير هذه الشروط. ويسري النص المنشور حاليًا على هذه الصفحة.",
     "governing_law_default": "تسري قوانين الولايات المتحدة دون اعتبار لقواعد تنازع القوانين، ما لم تحدد شروط المشغّل ولاية قضائية أخرى."
   },
-
   "cookie_consent": {
     "title": "تفضيلات ملفات تعريف الارتباط",
     "message": "وفقاً للائحة الأوروبية لحماية البيانات (GDPR)، يتم عرض هذه الرسالة.",
@@ -635,7 +624,6 @@
     "preference_description": "تتذكر إعداداتك مثل المظهر (فاتح/داكن) واللغة وتفضيلات الواجهة. تعطيلها يعيد ضبط القيم الافتراضية في كل زيارة.",
     "analytics_description": "تساعدنا على فهم كيفية استخدام الموقع."
   },
-
   "about": {
     "title": "حول",
     "version": "الإصدار",
@@ -657,7 +645,6 @@
       "9": "ملف ثنائي ثابت واحد، بلا تبعيات خارجية، يعمل في كل مكان"
     }
   },
-
   "federation": {
     "public_title": "إعلانات الروابط المستوردة",
     "public_intro": "تعرّف على إعلانات الروابط الواردة من نظراء الاتحاد الموثوق بهم.",
@@ -716,7 +703,6 @@
     "error_purge": "تعذر حذف الإعلانات المستوردة.",
     "error_announcements_load": "تعذر تحميل الإعلانات المستوردة."
   },
-
   "announcements": {
     "title": "إعلانات الموقع",
     "description": "إدارة إشعارات الخدمة المجدولة المعروضة في الصفحات العامة.",
@@ -742,7 +728,6 @@
     "type_success": "نجاح",
     "dismiss": "إغلاق الإعلان"
   },
-
   "pwa": {
     "install": "تثبيت التطبيق",
     "installed": "تم تثبيت التطبيق",
@@ -761,7 +746,6 @@
     "install_firefox_android": "Firefox على Android: افتح القائمة واختر تثبيت.",
     "install_firefox_desktop": "لا يدعم Firefox على الكمبيوتر تثبيت هذا التطبيق."
   },
-
   "offline": {
     "title": "دون اتصال",
     "heading": "أنت غير متصل",
@@ -771,7 +755,6 @@
     "unavailable_message": "لم يستجب الموقع. قد يكون قيد إعادة التشغيل؛ ستحاول هذه الصفحة مجدداً تلقائياً.",
     "reload": "حاول مرة أخرى"
   },
-
   "errors": {
     "required": "هذا الحقل مطلوب",
     "invalid_email": "عنوان البريد الإلكتروني غير صالح",
@@ -811,7 +794,6 @@
     "maintenance_attempts": "محاولات الاستعادة الفاشلة",
     "maintenance_admin_email_missing": "لم يتم إعداد عنوان البريد الإلكتروني للمسؤول، لذلك تعذر إرسال إشعار انتهاء محاولات الاستعادة."
   },
-
   "plurals": {
     "items": {
       "zero": "لا توجد عناصر",
@@ -938,7 +920,6 @@
       }
     }
   },
-
   "admin": {
     "org_creation_codes": {
       "title": "رموز إنشاء المؤسسات",
@@ -983,6 +964,7 @@
       "url": "عنوان URL للتحليلات",
       "preview": "معاينة ترميز التتبع المُنشأ",
       "test_connection": "اختبار الاتصال",
+      "test_succeeded": "تم التحقق من الاتصال بنجاح.",
       "none": "بدون تحليلات",
       "saved": "تم حفظ إعدادات التحليلات.",
       "invalid": "إعدادات تحليلات غير صالحة.",
@@ -1290,7 +1272,7 @@
       "rate_limiting": "تحديد معدل الطلبات",
       "requests_per_window": "الطلبات لكل نافذة زمنية",
       "window": "النافذة الزمنية",
-      "cors": "CORS",
+      "cors": "مصادر CORS",
       "origins": "المصادر",
       "methods": "الطرق",
       "csp": "سياسة أمان المحتوى",
@@ -1308,7 +1290,34 @@
       "require_number": "يتطلب رقماً",
       "require_special": "يتطلب رمزاً خاصاً",
       "require_mfa": "يتطلب MFA",
-      "allowed_mfa_methods": "طرق MFA المسموح بها"
+      "allowed_mfa_methods": "طرق MFA المسموح بها",
+      "duration_seconds": "ثانية",
+      "read_requests": "طلبات القراءة",
+      "read_window": "نافذة القراءة (ثوانٍ)",
+      "write_requests": "طلبات الكتابة",
+      "write_window": "نافذة الكتابة (ثوانٍ)",
+      "health_requests": "طلبات الحالة",
+      "health_window": "نافذة الحالة (ثوانٍ)",
+      "strict_requests": "الإجراءات الحساسة",
+      "strict_window": "نافذة الإجراءات الحساسة (ثوانٍ)",
+      "auth_failure_requests": "إخفاقات المصادقة",
+      "auth_failure_window": "نافذة المصادقة (ثوانٍ)",
+      "auth_prefix_requests": "إخفاقات بادئة الرمز",
+      "auth_global_requests": "إخفاقات المصادقة العامة",
+      "upload_requests": "تحميل الملفات",
+      "upload_window": "نافذة التحميل (ثوانٍ)",
+      "global_burst": "حد الاندفاع العام",
+      "csp_enabled": "سياسة أمان المحتوى",
+      "hsts_enabled": "أمان نقل HTTP الصارم",
+      "hsts_max_age": "المدة القصوى لـ HSTS",
+      "mfa_enrollment_required": "مطلوب إعداد المصادقة متعددة العوامل",
+      "mfa_enrollment_instructions": "أعدّ تطبيق مصادقة TOTP موثّقًا أو مفتاح مرور قبل المتابعة.",
+      "password_max_age_days": "انتهاء صلاحية كلمة المرور بالأيام",
+      "password_history_count": "عدد كلمات المرور السابقة",
+      "mfa_method_totp": "تطبيق مصادقة TOTP",
+      "mfa_method_passkey": "مفتاح مرور",
+      "mfa_last_factor_required": "لا يمكنك إزالة عامل المصادقة الأخير أثناء اشتراط المصادقة متعددة العوامل.",
+      "mfa_method_not_allowed": "طريقة المصادقة هذه غير مسموح بها وفق سياسة الأمان الحالية."
     },
     "allowlist": {
       "title": "القائمة البيضاء (عناوين IP الموثوقة)",
@@ -1625,6 +1634,16 @@
       "showing_recent_lines": "عرض حتى {count} من أحدث الأسطر.",
       "truncated_notice": "يتجاوز الملف نافذة العرض البالغة 8 MiB؛ المحتوى الأقدم متاح في التنزيل.",
       "download_complete": "تنزيل السجل الكامل",
+      "export_filtered": "تصدير السجل بعد التصفية",
+      "export_format": "تنسيق التصدير",
+      "export_since": "منذ (UTC RFC 3339)",
+      "export_until": "حتى (UTC RFC 3339)",
+      "export_query": "نص البحث",
+      "export_limit": "الحد الأقصى للمدخلات",
+      "export_help": "أدخل الطوابع الزمنية الاختيارية بتوقيت UTC وبتنسيق RFC 3339، مثل 2026-12-16T14:30:00Z.",
+      "export_text": "نص عادي",
+      "export_json": "JSON Lines",
+      "export_cef": "CEF",
       "pages_label": "صفحات السجل",
       "summary_title": "ملخص سجل التدقيق",
       "retention_policy": "سياسة الاحتفاظ: {retention}.",
@@ -1658,7 +1677,71 @@
       "unavailable": "ملفات السجل غير متاحة",
       "read_failed": "تعذرت قراءة سجل التدقيق",
       "invalid_refresh": "إعداد التحديث التلقائي غير صالح",
-      "search_too_long": "نص البحث طويل جدًا"
+      "search_too_long": "نص البحث طويل جدًا",
+      "settings_saved": "تم حفظ إعدادات السجلات.",
+      "settings": {
+        "title": "تنسيقات السجلات وإعدادات syslog",
+        "description": "اختر تنسيق كل سجل واضبط وجهة syslog الاختيارية. تُطبّق التغييرات فورًا.",
+        "compress": "ضغط السجلات المُدوّرة",
+        "formats": "تنسيقات السجلات",
+        "format": "التنسيق",
+        "custom_format": "تنسيق وصول مخصص",
+        "access_format": "تنسيق سجل الوصول",
+        "access_custom_format": "تنسيق مخصص لسجل الوصول",
+        "custom_help": "تنسيق مخصص احتياطي لمدخلات سجل الوصول.",
+        "access_custom_help": "عند ضبطه، يتقدّم هذا التنسيق على تنسيق الوصول الاحتياطي.",
+        "syslog": "وجهة syslog",
+        "enabled": "تفعيل syslog",
+        "forward_debug": "تمرير مدخلات التصحيح",
+        "address": "عنوان syslog",
+        "transport": "النقل",
+        "app_name": "اسم التطبيق",
+        "facility": "المنشأة",
+        "tls_verify_peer": "التحقق من نظير TLS",
+        "tls_ca_file": "اسم ملف TLS CA",
+        "tls_client_cert_file": "اسم ملف شهادة عميل TLS",
+        "tls_client_key_file": "اسم ملف مفتاح عميل TLS",
+        "format_test": "اختبار تنسيق سجل",
+        "format_test_help": "يعرض مدخلًا تجريبيًا ثابتًا واحدًا. لا يُكتب في أي سجل ولا يتم الاتصال بأي وجهة.",
+        "test_type": "التنسيق المراد اختباره",
+        "test_kind": "نوع السجل المطلوب اختباره",
+        "render_sample": "عرض العينة",
+        "sample_line": "العينة المعروضة"
+      },
+      "fail2ban": {
+        "title": "قواعد Fail2ban",
+        "description": "ملفات التصفية و jail المُنشأة لهذا الخادم. انسخها أو نزّلها إلى مضيفك؛ لا تثبّت هذه الصفحة Fail2ban أو تعدّله ولا تغيّر جدار الحماية.",
+        "unavailable": "يجب أن يستخدم سجل الأمان تنسيق fail2ban لإنشاء هذه الملفات.",
+        "filter_file": "ملف التصفية",
+        "jail_file": "ملف jail",
+        "install_to": "التثبيت في",
+        "install_guidance": "إرشادات التثبيت",
+        "install_instruction": "انسخ الملفين إلى المجلدات المعروضة، ثم اضبط jail وفعّله باستخدام أدوات إدارة Fail2ban."
+      }
+    },
+    "database_settings": {
+      "title": "إعدادات قاعدة البيانات",
+      "description": "تُطبّق إعدادات الاتصال عند بدء الخادم التالي. لا يؤدي الحفظ إلى ترحيل البيانات أو تبديل قاعدة البيانات أثناء التشغيل.",
+      "current_driver": "المشغّل الحالي",
+      "connection_settings": "إعدادات الاتصال",
+      "driver": "مشغّل قاعدة البيانات",
+      "url": "عنوان الاتصال",
+      "url_help": "يتقدّم عنوان الاتصال على حقول المضيف والمنفذ واسم قاعدة البيانات واسم المستخدم وكلمة المرور.",
+      "url_secret_preserved": "تم إعداد عنوان اتصال يحتوي على بيانات اعتماد. اترك هذا الحقل فارغًا للاحتفاظ به؛ لن تُعرض قيمته أبدًا.",
+      "clear_url": "مسح عنوان الاتصال المحفوظ",
+      "token": "رمز libSQL",
+      "token_help": "اترك الحقل فارغًا للاحتفاظ بالرمز المحفوظ.",
+      "token_saved": "يوجد رمز محفوظ بالفعل.",
+      "host": "مضيف قاعدة البيانات",
+      "password_help": "اترك الحقل فارغًا للاحتفاظ بكلمة المرور المحفوظة.",
+      "password_saved": "توجد كلمة مرور محفوظة بالفعل.",
+      "ssl_mode": "وضع SSL",
+      "test_connection": "اختبار الاتصال",
+      "test_succeeded": "تم التحقق من اتصال قاعدة البيانات بنجاح.",
+      "restart_notice": "حُفظت الإعدادات. أعد تشغيل الخادم لاستخدام اتصال قاعدة البيانات الجديد.",
+      "save_failed": "تعذّر حفظ إعدادات قاعدة البيانات.",
+      "test_failed": "تعذّر التحقق من الاتصال. راجع الإعدادات المُرسلة.",
+      "validation_failed": "إعداد واحد أو أكثر من إعدادات قاعدة البيانات غير صالح."
     },
     "setup": {
       "title": "الإعداد مطلوب",
@@ -2509,7 +2592,6 @@
       "reauthentication_failed": "فشلت إعادة المصادقة."
     }
   },
-
   "notifications": {
     "title": "الإشعارات",
     "activity_title": "نشاط الإشعارات",
@@ -2592,7 +2674,6 @@
     "user_bearer_required": "يلزم رمز API مملوك للمستخدم.",
     "websocket_origin_mismatch": "مصدر WebSocket لا يطابق هذا الموقع."
   },
-
   "email": {
     "subjects": {
       "welcome": "مرحباً بك في {app_name}",
@@ -2663,7 +2744,6 @@
       "pdpa_notice": "إشعار PDPA"
     }
   },
-
   "user_security": {
     "all_fields_required": "جميع الحقول مطلوبة",
     "password_change_required": "يجب تغيير كلمة المرور قبل المتابعة.",
@@ -2708,14 +2788,12 @@
     "internal_error": "خطأ داخلي في الخادم",
     "passkey_operation_failed": "تعذر إكمال عملية مفتاح المرور."
   },
-
   "qr": {
     "short_code_required": "الرمز المختصر مطلوب",
     "url_not_found": "عنوان URL غير موجود",
     "public_url_unavailable": "عنوان URL العام غير متاح",
     "generation_failed": "تعذر إنشاء رمز QR"
   },
-
   "admin_cluster": {
     "title": "عقدة المجموعة",
     "detail_title": "تفاصيل العقدة",
@@ -2749,7 +2827,6 @@
     "settings_save_failed": "تعذر حفظ إعدادات هوية العقدة.",
     "settings_invalid": "إعدادات هوية العقدة غير صالحة."
   },
-
   "admin_config": {
     "trusted_proxies_label": "الوكلاء الموثوقون",
     "security_read": "قراءة",
@@ -2771,7 +2848,7 @@
     "cluster_remove_confirm_question": "هل أنت متأكد من إزالة %s من المجموعة؟",
     "cluster_remove_security_warning": "إذا كان من المحتمل اختراق هذه العقدة، فاعتبر أسرارها مكشوفة. إزالتها لا تلغي تلك الأسرار.",
     "cluster_remove_rotate_steps": "بعد الإزالة، نفّذ الخطوات التالية من عقدة عاملة:",
-    "cluster_remove_rotate_installation": "دوّر installation_secret وserver.security.encryption_key باستخدام --maintenance secret rotate {name}.",
+    "cluster_remove_rotate_installation": "دوّر installation_secret وsecurity.encryption_key باستخدام --maintenance secret rotate {name}.",
     "cluster_remove_rotate_password": "غيّر كلمة مرور مسؤول الخادم؛ فهذا يدوّر csrf_token_secret. يتبع cookie_signing_key جدول التدوير كل 90 يومًا.",
     "cluster_remove_rotate_pgp": "دوّر زوج مفاتيح PGP للمشروع.",
     "cluster_remove_confirm_button": "نعم، أزلها",
@@ -3094,6 +3171,16 @@
       "metrics_prometheus_token": "رمز Prometheus",
       "metrics_grafana_token": "رمز Grafana",
       "metrics_loki_token": "رمز Loki",
+      "metrics_loki_title": "إرسال السجلات إلى Loki عن بُعد",
+      "metrics_loki_enabled": "تفعيل إرسال السجلات إلى Loki",
+      "metrics_loki_url": "عنوان دفع Loki",
+      "metrics_loki_tenant": "معرّف المستأجر",
+      "metrics_loki_environment": "وسم البيئة",
+      "metrics_loki_debug": "إرسال سجلات التصحيح",
+      "metrics_loki_help": "استخدم عنوان دفع كاملاً ينتهي بـ /loki/api/v1/push. يُسمح بـ HTTP لعناوين الاسترجاع أو الشبكات الخاصة فقط. استخدم رمز Bearer أو زوجاً كاملاً لمصادقة Basic.",
+      "metrics_loki_push_token": "رمز Bearer للدفع",
+      "metrics_loki_username": "اسم مستخدم Basic",
+      "metrics_loki_password": "كلمة مرور Basic",
       "metrics_allow_unauthenticated": "السماح بالوصول دون مصادقة على شبكة داخلية محمية بجدار ناري",
       "metrics_unauthenticated_warning": "الوصول دون مصادقة معطل افتراضيًا. لا تفعّله أبدًا على خادم متاح للعامة.",
       "metrics_save": "حفظ إعدادات المقاييس",
@@ -3140,7 +3227,8 @@
       "web_robots_intro": "اختر مسارات URL التي يمكن لبرامج الزحف الوصول إليها والمسارات التي ينبغي تجنبها.",
       "web_security_intro": "انشر جهة الاتصال الأمنية وتاريخ انتهاء الصلاحية للباحثين الأمنيين.",
       "web_well_known_intro": "راجع الموارد العامة المعروفة وعاين استجاباتها الحالية.",
-      "web_save": "حفظ التغييرات"
+      "web_save": "حفظ التغييرات",
+      "proxy_ip_header": "ترويسة عنوان IP للعميل"
     },
     "cluster_nodes_load_failed": "تعذر سرد عُقد المجموعة.",
     "cluster_node_not_found": "لم يتم العثور على عقدة المجموعة.",
@@ -3165,7 +3253,6 @@
     "rate_limit_global_burst": "حد الاندفاع العام",
     "cancel": "إلغاء"
   },
-
   "debug": {
     "gallery": {
       "title": "معرض المكونات",
@@ -3286,7 +3373,6 @@
       }
     }
   },
-
   "admin_auth_providers": {
     "title": "موفرو %s",
     "provider_created": "تم إنشاء المزوّد.",
@@ -3368,7 +3454,6 @@
     "invalid_action": "إجراء غير معروف.",
     "confirm_provider_name": "تأكيد اسم موفر الخدمة"
   },
-
   "admin_org_audit": {
     "title": "سجل تدقيق المؤسسة",
     "page_title": "تدقيق المؤسسة",
@@ -3400,7 +3485,6 @@
     "permission_required": "يلزم الإذن للوصول إلى تدقيق المؤسسة.",
     "owner_required": "يمكن لمالك المؤسسة فقط تغيير مدة الاحتفاظ بسجل التدقيق."
   },
-
   "swagger": {
     "title": "توثيق API — {app_name}",
     "description": "مستكشف REST API التفاعلي",
@@ -3464,7 +3548,6 @@
     "parameter_description": "معامل الطلب: {name}.",
     "schema_field_description": "مخطط {field}."
   },
-
   "graphql": {
     "title": "مستكشف GraphQL — {app_name}",
     "description": "مستكشف GraphQL التفاعلي",
@@ -3504,7 +3587,6 @@
     "noscript": "يتطلب المستكشف التفاعلي JavaScript. استخدم نقطة نهاية GraphQL مباشرة أو أدخل استعلامًا أدناه.",
     "load_error": "تعذر تحميل مستكشف GraphiQL."
   },
-
   "users": {
     "email_settings": {
       "title": "إعدادات البريد الإلكتروني",
@@ -3744,7 +3826,6 @@
       "load_failed": "تعذر تحميل رموز المؤسسة."
     }
   },
-
   "cli": {
     "description": "{project_name} {projectversion} - {project_description}",
     "usage": "الاستخدام:",
@@ -3861,6 +3942,8 @@
       "channel_mismatch": "قناة CLI المثبتة {current} لا تطابق قناة الخادم {server}.",
       "invalid_minimum_version": "قيمة cli_min_version {version} غير صالحة لقناة الخادم.",
       "minimum_channel_mismatch": "قناة cli_min_version {minimum} لا تطابق قناة الخادم {server}.",
+      "minimum_format_mismatch": "يستخدم cli_min_version {minimum} تنسيق بيتا مختلفًا عن إصدار الخادم {server}.",
+      "channel_warning": "تستخدم واجهة CLI هذه قناة مختلفة عن الخادم؛ لذلك يتعذر التحقق من الحد الأدنى للإصدار.",
       "request_prepare_failed": "تعذر إعداد طلب التحديث.",
       "request_failed": "تعذر الاتصال بخادم التحديثات.",
       "download_request_failed": "تعذر تنزيل تحديث واجهة الأوامر.",
@@ -3873,7 +3956,6 @@
       "invalid_flags": "خيارات تحديث واجهة الأوامر غير صالحة."
     }
   },
-
   "agent": {
     "description": "{project_name}-agent {projectversion} - العامل الخاص بـ {project_name}",
     "usage": "الاستخدام:",
@@ -3915,27 +3997,23 @@
     "report_failed": "فشل إرسال التقرير: {error}، إعادة المحاولة في {delay}",
     "offline_buffering": "الخادم غير متاح، جاري التخزين المؤقت ({count}/{max})"
   },
-
   "version": {
     "name_version": "{project_name} {projectversion}",
     "built": "تاريخ البناء: {build_date}",
     "go": "Go: {go_version}",
     "os_arch": "نظام التشغيل/المعمارية: {goos}/{goarch}"
   },
-
   "confirm": {
     "delete_title": "تأكيد الحذف",
     "delete_message": "هل تريد حذف هذا العنصر؟",
     "action_irreversible": "لا يمكن التراجع عن هذا الإجراء."
   },
-
   "form": {
     "required_field": "(مطلوب)",
     "optional_field": "(اختياري)",
     "hint_email": "لن نشارك بريدك الإلكتروني أبداً.",
     "errors_count": "النموذج يحتوي على {count} أخطاء"
   },
-
   "a11y": {
     "skip_to_content": "تخطي إلى المحتوى الرئيسي",
     "skip_to_navigation": "تخطي إلى التنقل",
@@ -3943,7 +4021,6 @@
     "item_saved": "تم حفظ العنصر بنجاح",
     "search_results": "تم العثور على {count} نتيجة بحث"
   },
-
   "security": {
     "title": "الإبلاغ عن مشكلات الأمان",
     "intro": "أبلغ عن الثغرات بسرية عبر القنوات التالية.",
@@ -3986,7 +4063,6 @@
       "wont_fix": "لن يتم الإصلاح"
     }
   },
-
   "org_audit": {
     "title": "سجل تدقيق المؤسسة",
     "from": "من",
@@ -4013,7 +4089,6 @@
     "page": "الصفحة {page} من {pages}",
     "pdf": "PDF"
   },
-
   "pages": {
     "dashboard": "لوحة التحكم",
     "logged_in_as": "تم تسجيل الدخول باسم {username}",
@@ -4059,6 +4134,8 @@
     "remove": "إزالة",
     "remove_member_confirm": "هل تريد إزالة هذا العضو؟",
     "update_role": "تحديث الدور",
+    "member_removed": "تمت إزالة العضو.",
+    "role_updated": "تم تحديث دور العضو.",
     "no_members": "لا يوجد أعضاء بعد.",
     "invite_member": "دعوة عضو",
     "add_existing_member": "إضافة عضو حالي",
@@ -4376,7 +4453,6 @@
     "recovery_confirmation_failed": "تعذر تأكيد مفاتيح الاسترداد.",
     "passkey_sign_in_failed": "تعذر تسجيل الدخول بمفتاح المرور."
   },
-
   "billing": {
     "notice": {
       "general": "حدثت عملية فوترة.",
@@ -4639,7 +4715,6 @@
       "webhook_rejected": "تم رفض webhook."
     }
   },
-
   "setup": {
     "api": {
       "status_unavailable": "تعذر قراءة حالة الإعداد.",
@@ -4676,7 +4751,6 @@
       "session_required": "تلزم جلسة إعداد."
     }
   },
-
   "update": {
     "available": "يتوفر تحديث.",
     "now": "حدّث الآن",

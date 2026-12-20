@@ -2,7 +2,6 @@ package service
 
 import (
 	"testing"
-	"time"
 )
 
 func TestActivateUserAfterVerificationDeliveryFailure(t *testing.T) {
@@ -23,12 +22,12 @@ func TestActivateUserAfterVerificationDeliveryFailure(t *testing.T) {
 	if err != nil || !updated.EmailVerified {
 		t.Fatalf("updated user = %+v, err %v", updated, err)
 	}
-	var changedAt time.Time
-	var temporary bool
-	if err := invites.store.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,password_temporary FROM users WHERE id=?`, user.ID).Scan(&changedAt, &temporary); err != nil {
+	var changedAt int64
+	var restricted bool
+	if err := invites.store.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,must_change_password FROM users WHERE id=?`, user.ID).Scan(&changedAt, &restricted); err != nil {
 		t.Fatalf("read invited password state: %v", err)
 	}
-	if changedAt.IsZero() || !temporary {
-		t.Fatalf("invited password state changed_at=%v temporary=%v, want timestamp and temporary", changedAt, temporary)
+	if changedAt == 0 || restricted {
+		t.Fatalf("invited password state changed_at=%v restricted=%v, want timestamp and unrestricted", changedAt, restricted)
 	}
 }

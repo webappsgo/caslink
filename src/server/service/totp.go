@@ -12,13 +12,15 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -29,19 +31,16 @@ type TOTPService struct {
 	store *store.Store
 	keyMu sync.RWMutex
 
-	// encryptionKey is server.security.encryption_key (32 bytes, decoded),
-	// used to encrypt/decrypt TOTP secrets at rest per AI.md PART 11.
-	// May be nil if no key is configured, in which case new secrets are
-	// stored in plaintext (should not happen after config.Load's first-run
-	// key generation, but is handled defensively).
+	// encryptionKey is security.encryption_key (32 bytes, decoded), used for
+	// encrypted TOTP secrets at rest per AI.md PART 11.
 	encryptionKey        []byte
 	encryptionKeyVersion int
 }
 
 // NewTOTPService creates a new TOTP service. encryptionKey must be the
-// decoded 32-byte server.security.encryption_key (via crypto.DecodeKey);
+// decoded 32-byte security.encryption_key (via crypto.DecodeKey);
 // pass nil if no key is configured. keyVersion is the current
-// server.security.encryption_key_version.
+// security.encryption_key.
 func NewTOTPService(st *store.Store, encryptionKey []byte, keyVersion int) *TOTPService {
 	return &TOTPService{
 		store:                st,
@@ -70,34 +69,28 @@ func (s *TOTPService) encryptionKeySnapshot() ([]byte, int) {
 
 // encryptSecret encrypts a TOTP secret with AES-256-GCM per AI.md PART 11
 // ("2FA secrets | Always encrypted | AES-256-GCM (server key)"). Returns the
-// stored value and the key_version to persist alongside it. When no
-// encryption key is configured, falls back to plaintext storage with
-// key_version 0 rather than failing 2FA enrollment.
+// stored value uses the enc:v1: envelope required by AI.md.
 func (s *TOTPService) encryptSecret(plaintext string) (stored string, keyVersion int, err error) {
 	key, version := s.encryptionKeySnapshot()
 	if len(key) == 0 {
-		return plaintext, 0, nil
+		return "", 0, errors.New("TOTP encryption key is unavailable")
 	}
 	ciphertext, err := appcrypto.EncryptGCM(key, []byte(plaintext))
 	if err != nil {
 		return "", 0, fmt.Errorf("failed to encrypt TOTP secret: %w", err)
 	}
-	return ciphertext, version, nil
+	return "enc:v1:" + ciphertext, version, nil
 }
 
-// decryptSecret reverses encryptSecret. key_version 0 means the row predates
-// at-rest encryption (or no key was configured when it was written) and is
-// returned as-is.
-func (s *TOTPService) decryptSecret(stored string, keyVersion int) (string, error) {
-	if keyVersion == 0 {
-		return stored, nil
+func (s *TOTPService) decryptSecret(stored string, _ int) (string, error) {
+	if !strings.HasPrefix(stored, "enc:v1:") {
+		return "", errors.New("TOTP secret is not encrypted")
 	}
 	key, _ := s.encryptionKeySnapshot()
-	if len(key) == 0 {
-		return "", fmt.Errorf("TOTP secret is encrypted but no encryption key is configured")
+	if len(key) != 32 {
+		return "", errors.New("TOTP secret is encrypted but no encryption key is configured")
 	}
-	stored = strings.TrimPrefix(stored, "enc:v1:")
-	plaintext, err := appcrypto.DecryptGCM(key, stored)
+	plaintext, err := appcrypto.DecryptGCM(key, strings.TrimPrefix(stored, "enc:v1:"))
 	if err != nil {
 		return "", fmt.Errorf("failed to decrypt TOTP secret: %w", err)
 	}
@@ -128,15 +121,28 @@ func (s *TOTPService) StorePendingTOTPFor(userType string, userID int64, secret 
 	if (userType != "user" && userType != "admin") || userID <= 0 {
 		return fmt.Errorf("invalid TOTP account")
 	}
-	stored, version, err := s.encryptSecret(secret)
+	stored, _, err := s.encryptSecret(secret)
 	if err != nil {
 		return err
 	}
-	_, err = s.store.UsersDB.Exec(`INSERT INTO totp_secrets(user_type,user_id,secret,enabled,backup_codes,created_at,key_version) VALUES(?,?,?,0,'[]',strftime('%s','now'),?) ON CONFLICT(user_type,user_id) DO UPDATE SET secret=excluded.secret,enabled=0,backup_codes='[]',created_at=excluded.created_at,key_version=excluded.key_version`, userType, userID, stored, version)
-	if err != nil {
-		return fmt.Errorf("store pending TOTP secret: %w", err)
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=? AND state='pending_ack' AND set_id IN (SELECT set_id FROM recovery_acknowledgements WHERE user_type=? AND user_id=? AND credential_kind='totp')`, userType, userID, userType, userID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_acknowledgements WHERE user_type=? AND user_id=? AND credential_kind='totp' AND used_at IS NULL`, userType, userID); err != nil {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,pending_expires_at,created_at) VALUES(?,?,?,'pending_setup',strftime('%s','now')+900,strftime('%s','now')) ON CONFLICT(user_type,user_id) DO UPDATE SET secret=excluded.secret,state='pending_setup',pending_expires_at=excluded.pending_expires_at,created_at=excluded.created_at,last_used=NULL WHERE totp_secrets.state!='active'`, userType, userID, stored)
+		if err != nil {
+			return fmt.Errorf("store pending TOTP secret: %w", err)
+		}
+		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+			return fmt.Errorf("TOTP is already active")
+		}
+		return nil
+	})
 }
 
 // GetPendingTOTPFor returns an encrypted setup secret only while it is disabled.
@@ -144,16 +150,15 @@ func (s *TOTPService) GetPendingTOTPFor(userType string, userID int64) (string, 
 	if s == nil || s.store == nil || s.store.UsersDB == nil || (userType != "user" && userType != "admin") || userID <= 0 {
 		return "", fmt.Errorf("invalid TOTP account")
 	}
-	if _, err := s.store.UsersDB.Exec(`DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0 AND created_at<strftime('%s','now')-900`, userType, userID); err != nil {
+	if _, err := s.store.UsersDB.Exec(`DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at<=strftime('%s','now')`, userType, userID); err != nil {
 		return "", fmt.Errorf("discard expired pending TOTP setup: %w", err)
 	}
 	var stored string
-	var version int
-	err := s.store.UsersDB.QueryRow(`SELECT secret,key_version FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0 AND created_at>=strftime('%s','now')-900`, userType, userID).Scan(&stored, &version)
+	err := s.store.UsersDB.QueryRow(`SELECT secret FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at>strftime('%s','now')`, userType, userID).Scan(&stored)
 	if err != nil {
 		return "", err
 	}
-	return s.decryptSecret(stored, version)
+	return s.decryptSecret(stored, 1)
 }
 
 // PrepareTOTPActivationFor verifies the administrator's intent and stores
@@ -166,31 +171,34 @@ func (s *TOTPService) PrepareTOTPActivationFor(userType string, userID int64, se
 	if err != nil {
 		return nil, err
 	}
-	hashes := make([]string, len(keys))
-	for i, key := range keys {
-		hashes[i], err = s.HashRecoveryKey(key)
+	stored, _, err := s.encryptSecret(secret)
+	if err != nil {
+		return nil, err
+	}
+	setID := uuid.NewString()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET secret=?,state='pending_ack',pending_expires_at=?,created_at=strftime('%s','now') WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at>?`, stored, time.Now().UTC().Add(totpActivationAcknowledgementTTL).Unix(), userType, userID, time.Now().UTC().Unix())
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
-	stored, version, err := s.encryptSecret(secret)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := json.Marshal(hashes)
-	if err != nil {
-		return nil, err
-	}
-	_, err = s.store.UsersDB.Exec(`UPDATE totp_secrets SET secret=?,enabled=0,backup_codes=?,created_at=strftime('%s','now'),key_version=? WHERE user_type=? AND user_id=? AND enabled=0`, stored, string(encoded), version, userType, userID)
-	if err != nil {
-		return nil, err
-	}
-	var exists int
-	if err = s.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0 AND backup_codes=?`, userType, userID, string(encoded)).Scan(&exists); err != nil || exists != 1 {
+		n, err := result.RowsAffected()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return nil, fmt.Errorf("pending TOTP setup is missing")
+		if n != 1 {
+			return fmt.Errorf("pending TOTP setup is missing or expired")
+		}
+		for _, key := range keys {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys(user_type,user_id,set_id,key_hash,state) VALUES(?,?,?,?,'pending_ack')`, userType, userID, setID, hashRecoveryKey(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return keys, nil
 }
@@ -205,13 +213,14 @@ func (s *TOTPService) DiscardPendingTOTPFor(userType string, userID int64) error
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM totp_pending_acknowledgements WHERE user_type=? AND user_id=?`, userType, userID); err != nil {
-			return fmt.Errorf("discard prior TOTP acknowledgement: %w", err)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=? AND state='pending_ack' AND set_id IN (SELECT set_id FROM recovery_acknowledgements WHERE user_type=? AND user_id=? AND credential_kind='totp')`, userType, userID, userType, userID); err != nil {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0`, userType, userID); err != nil {
-			return fmt.Errorf("discard prior pending TOTP setup: %w", err)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_acknowledgements WHERE user_type=? AND user_id=? AND credential_kind='totp' AND used_at IS NULL`, userType, userID); err != nil {
+			return err
 		}
-		return nil
+		_, err := tx.ExecContext(ctx, `DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND state!='active'`, userType, userID)
+		return err
 	})
 }
 
@@ -228,7 +237,7 @@ func (s *TOTPService) CreateTOTPActivationAcknowledgement(userType string, userI
 	}
 	var randomID [32]byte
 	if _, err := rand.Read(randomID[:]); err != nil {
-		return "", fmt.Errorf("generate TOTP acknowledgement ID: %w", err)
+		return "", err
 	}
 	id := base64.RawURLEncoding.EncodeToString(randomID[:])
 	idHash := sha256.Sum256([]byte(id))
@@ -236,23 +245,23 @@ func (s *TOTPService) CreateTOTPActivationAcknowledgement(userType string, userI
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var storedSecret, recoverySet string
-		var setupCreatedAt int64
-		if err := tx.QueryRowContext(ctx, `SELECT secret,backup_codes,created_at FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0 AND backup_codes!='[]' AND created_at>=?`, userType, userID, now.Add(-totpActivationAcknowledgementTTL).Unix()).Scan(&storedSecret, &recoverySet, &setupCreatedAt); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrTOTPActivationAcknowledgementInvalid
-			}
-			return fmt.Errorf("load pending TOTP setup for acknowledgement: %w", err)
+		var credentialID int64
+		var setID string
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_ack' AND pending_expires_at>?`, userType, userID, now.Unix()).Scan(&credentialID); err != nil {
+			return ErrTOTPActivationAcknowledgementInvalid
 		}
-		secretHash := sha256.Sum256([]byte(storedSecret))
-		recoveryHash := sha256.Sum256([]byte(recoverySet))
-		if _, err := tx.ExecContext(ctx, `DELETE FROM totp_pending_acknowledgements WHERE user_type=? AND user_id=?`, userType, userID); err != nil {
-			return fmt.Errorf("replace prior TOTP acknowledgement: %w", err)
+		if err := tx.QueryRowContext(ctx, `SELECT set_id FROM recovery_keys WHERE user_type=? AND user_id=? AND state='pending_ack' GROUP BY set_id ORDER BY MAX(id) DESC LIMIT 1`, userType, userID).Scan(&setID); err != nil {
+			return ErrTOTPActivationAcknowledgementInvalid
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO totp_pending_acknowledgements(id_hash,user_type,user_id,setup_created_at,secret_hash,recovery_hash,expires_at) VALUES(?,?,?,?,?,?,?)`, hex.EncodeToString(idHash[:]), userType, userID, setupCreatedAt, hex.EncodeToString(secretHash[:]), hex.EncodeToString(recoveryHash[:]), now.Add(totpActivationAcknowledgementTTL).Unix()); err != nil {
-			return fmt.Errorf("store TOTP acknowledgement: %w", err)
+		digest, err := recoveryKeySetDigest(ctx, tx, userType, userID, setID)
+		if err != nil {
+			return err
 		}
-		return nil
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_acknowledgements WHERE user_type=? AND user_id=? AND credential_kind='totp' AND used_at IS NULL`, userType, userID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO recovery_acknowledgements(id_hash,user_type,user_id,credential_kind,credential_id,set_id,set_digest,expires_at) VALUES(?,?,?,'totp',?,?,?,?)`, hex.EncodeToString(idHash[:]), userType, userID, fmt.Sprint(credentialID), setID, digest, now.Add(totpActivationAcknowledgementTTL).Unix())
+		return err
 	})
 	if err != nil {
 		return "", err
@@ -271,59 +280,52 @@ func (s *TOTPService) ConfirmTOTPActivationByAcknowledgement(userType string, us
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	expired := false
-	invalid := false
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var setupCreatedAt, expiresAt int64
-		var expectedSecretHash, expectedRecoveryHash string
-		err := tx.QueryRowContext(ctx, `SELECT setup_created_at,secret_hash,recovery_hash,expires_at FROM totp_pending_acknowledgements WHERE id_hash=? AND user_type=? AND user_id=?`, hex.EncodeToString(idHash[:]), userType, userID).Scan(&setupCreatedAt, &expectedSecretHash, &expectedRecoveryHash, &expiresAt)
+		var credentialID int64
+		var credentialText, setID, digest string
+		var expires int64
+		err := tx.QueryRowContext(ctx, `SELECT credential_id,set_id,set_digest,expires_at FROM recovery_acknowledgements WHERE id_hash=? AND user_type=? AND user_id=? AND credential_kind='totp' AND used_at IS NULL`, hex.EncodeToString(idHash[:]), userType, userID).Scan(&credentialText, &setID, &digest, &expires)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrTOTPActivationAcknowledgementInvalid
 		}
 		if err != nil {
-			return fmt.Errorf("load TOTP acknowledgement: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM totp_pending_acknowledgements WHERE id_hash=?`, hex.EncodeToString(idHash[:])); err != nil {
-			return fmt.Errorf("consume TOTP acknowledgement: %w", err)
-		}
-		var storedSecret, recoverySet string
-		var currentSetupCreatedAt int64
-		err = tx.QueryRowContext(ctx, `SELECT secret,backup_codes,created_at FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0 AND backup_codes!='[]'`, userType, userID).Scan(&storedSecret, &recoverySet, &currentSetupCreatedAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			invalid = true
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("load pending TOTP setup for acknowledgement: %w", err)
-		}
-		currentSecretHash := sha256.Sum256([]byte(storedSecret))
-		currentRecoveryHash := sha256.Sum256([]byte(recoverySet))
-		if currentSetupCreatedAt != setupCreatedAt || hex.EncodeToString(currentSecretHash[:]) != expectedSecretHash || hex.EncodeToString(currentRecoveryHash[:]) != expectedRecoveryHash {
-			invalid = true
-			return nil
-		}
-		if now >= expiresAt {
-			expired = true
-			_, err := tx.ExecContext(ctx, `DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND enabled=0 AND created_at=? AND secret=?`, userType, userID, setupCreatedAt, storedSecret)
 			return err
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET enabled=1 WHERE user_type=? AND user_id=? AND enabled=0 AND backup_codes!='[]' AND created_at=? AND secret=?`, userType, userID, setupCreatedAt, storedSecret)
-		if err != nil {
-			return fmt.Errorf("activate acknowledged TOTP setup: %w", err)
+		if parsed, parseErr := strconv.ParseInt(credentialText, 10, 64); parseErr != nil {
+			return ErrTOTPActivationAcknowledgementInvalid
+		} else {
+			credentialID = parsed
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("check acknowledged TOTP activation: %w", err)
+		if now >= expires {
+			expired = true
+			return nil
 		}
-		if count != 1 {
+		actual, err := recoveryKeySetDigest(ctx, tx, userType, userID, setID)
+		if err != nil {
+			return err
+		}
+		if actual != digest {
 			return ErrTOTPActivationAcknowledgementInvalid
 		}
-		return nil
+		result, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET state='active',pending_expires_at=NULL WHERE id=? AND user_type=? AND user_id=? AND state='pending_ack' AND pending_expires_at>?`, credentialID, userType, userID, now)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n != 1 {
+			return ErrTOTPActivationAcknowledgementInvalid
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE recovery_keys SET state='active' WHERE user_type=? AND user_id=? AND set_id=? AND state='pending_ack'`, userType, userID, setID); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=? AND set_id<>?`, userType, userID, setID); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE recovery_acknowledgements SET used_at=? WHERE id_hash=? AND used_at IS NULL`, now, hex.EncodeToString(idHash[:]))
+		return err
 	})
 	if err != nil {
 		return err
-	}
-	if invalid {
-		return ErrTOTPActivationAcknowledgementInvalid
 	}
 	if expired {
 		return ErrTOTPActivationAcknowledgementExpired
@@ -364,27 +366,29 @@ func (s *TOTPService) RegenerateRecoveryKeysFor(userType string, userID int64) (
 	if err != nil {
 		return nil, err
 	}
-	hashes := make([]string, len(keys))
-	for index, key := range keys {
-		hashes[index], err = s.HashRecoveryKey(key)
-		if err != nil {
-			return nil, fmt.Errorf("hash recovery key: %w", err)
+	setID := uuid.NewString()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var factorCount int
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM totp_secrets WHERE user_type=? AND user_id=? AND state='active')+(SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active')`, userType, userID, userType, userID).Scan(&factorCount); err != nil {
+			return err
 		}
-	}
-	encoded, err := json.Marshal(hashes)
+		if factorCount == 0 {
+			return fmt.Errorf("no active MFA credential")
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=?`, userType, userID); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys(user_type,user_id,set_id,key_hash,state) VALUES(?,?,?,?,'active')`, userType, userID, setID, hashRecoveryKey(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("encode recovery keys: %w", err)
-	}
-	result, err := s.store.UsersDB.Exec(`UPDATE totp_secrets SET backup_codes=? WHERE user_type=? AND user_id=? AND enabled=1`, string(encoded), userType, userID)
-	if err != nil {
-		return nil, fmt.Errorf("replace TOTP recovery keys: %w", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return nil, fmt.Errorf("check TOTP recovery key update: %w", err)
-	}
-	if changed != 1 {
-		return nil, fmt.Errorf("TOTP is not enabled for this account")
+		return nil, fmt.Errorf("replace recovery keys: %w", err)
 	}
 	return keys, nil
 }
@@ -479,50 +483,35 @@ func (s *TOTPService) EnableTOTPFor(userType string, userID int64, secret string
 	if (userType != "user" && userType != "admin") || userID <= 0 {
 		return nil, fmt.Errorf("invalid TOTP account")
 	}
-	// Generate recovery keys per PART 23 line 20024
-	recoveryKeys, err := s.GenerateRecoveryKeys()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate recovery keys: %w", err)
-	}
-
-	// Hash each recovery key with SHA-256 before storing per AI.md PART 11.
-	hashedKeys := make([]string, len(recoveryKeys))
-	for i, key := range recoveryKeys {
-		hashed, err := s.HashRecoveryKey(key)
-		if err != nil {
-			return nil, fmt.Errorf("failed to hash recovery key: %w", err)
-		}
-		hashedKeys[i] = hashed
-	}
-
-	// Encrypt the secret at rest with AES-256-GCM per AI.md PART 11
-	// ("2FA secrets | Always encrypted | AES-256-GCM (server key)").
-	storedSecret, keyVersion, err := s.encryptSecret(secret)
+	keys, err := s.GenerateRecoveryKeys()
 	if err != nil {
 		return nil, err
 	}
-
-	// Convert hashed keys to JSON for storage
-	// Format: ["hash1", "hash2", ...]
-	backupCodesJSON := fmt.Sprintf("[\"%s\"]", strings.Join(hashedKeys, "\",\""))
-
-	// Store TOTP secret and recovery keys in database per PART 23 line 7010-7021
-	query := `INSERT INTO totp_secrets (user_type, user_id, secret, enabled, backup_codes, created_at, key_version)
-	          VALUES (?, ?, ?, 1, ?, strftime('%s', 'now'), ?)
-	          ON CONFLICT(user_type, user_id) DO UPDATE SET
-	          secret = excluded.secret,
-	          enabled = 1,
-	          backup_codes = excluded.backup_codes,
-	          created_at = strftime('%s', 'now'),
-	          key_version = excluded.key_version`
-
-	_, err = s.store.UsersDB.Exec(query, userType, userID, storedSecret, backupCodesJSON, keyVersion)
+	stored, _, err := s.encryptSecret(secret)
+	if err != nil {
+		return nil, err
+	}
+	setID := uuid.NewString()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,pending_expires_at,created_at) VALUES(?,?,?,'active',NULL,strftime('%s','now')) ON CONFLICT(user_type,user_id) DO UPDATE SET secret=excluded.secret,state='active',pending_expires_at=NULL,created_at=excluded.created_at,last_used=NULL`, userType, userID, stored); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=?`, userType, userID); err != nil {
+			return err
+		}
+		for _, key := range keys {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys(user_type,user_id,set_id,key_hash,state) VALUES(?,?,?,?,'active')`, userType, userID, setID, hashRecoveryKey(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to store TOTP secret: %w", err)
 	}
-
-	// Return plaintext recovery keys to show user ONCE per PART 23 line 20026
-	return recoveryKeys, nil
+	return keys, nil
 }
 
 // DisableTOTP disables TOTP for a user
@@ -532,20 +521,50 @@ func (s *TOTPService) DisableTOTP(userID int64) error {
 
 // DisableTOTPFor disables TOTP and deletes recovery codes for either account type.
 func (s *TOTPService) DisableTOTPFor(userType string, userID int64) error {
+	return s.disableTOTPFor(userType, userID, false)
+}
+
+// DisableTOTPForWithMFA atomically preserves another active factor when MFA
+// is required for this account.
+func (s *TOTPService) DisableTOTPForWithMFA(userType string, userID int64, required bool, methodPolicy ...[]string) error {
+	return s.disableTOTPFor(userType, userID, required, methodPolicy...)
+}
+
+func (s *TOTPService) disableTOTPFor(userType string, userID int64, required bool, methodPolicy ...[]string) error {
 	if (userType != "user" && userType != "admin") || userID <= 0 {
 		return fmt.Errorf("invalid TOTP account")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		if required {
+			methods := []string{"totp", "passkey"}
+			if len(methodPolicy) > 0 {
+				methods = methodPolicy[0]
+			}
+			allowPasskey, allowTOTP := false, false
+			for _, m := range methods {
+				allowPasskey = allowPasskey || m == "passkey"
+				allowTOTP = allowTOTP || m == "totp"
+			}
+			if !allowTOTP {
+				return disableTOTPInTx(ctx, tx, userType, userID)
+			}
+			var n int
+			if allowPasskey {
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active'`, userType, userID).Scan(&n); err != nil {
+					return err
+				}
+			}
+			if n == 0 {
+				return ErrLastMFAFactor
+			}
+		}
 		return disableTOTPInTx(ctx, tx, userType, userID)
 	})
 	if err != nil {
 		return fmt.Errorf("failed to delete TOTP credentials: %w", err)
 	}
-
-	// Note: Email notification handled by caller (handler layer has access to EmailService)
-
 	return nil
 }
 
@@ -553,9 +572,13 @@ func disableTOTPInTx(ctx context.Context, tx *sql.Tx, userType string, userID in
 	if _, err := tx.ExecContext(ctx, `DELETE FROM totp_secrets WHERE user_type=? AND user_id=?`, userType, userID); err != nil {
 		return fmt.Errorf("delete TOTP secret: %w", err)
 	}
-	if userType == "user" {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_id=?`, fmt.Sprintf("%d", userID)); err != nil {
-			return fmt.Errorf("delete user recovery keys: %w", err)
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active'`, userType, userID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_keys WHERE user_type=? AND user_id=?`, userType, userID); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -569,46 +592,41 @@ func (s *TOTPService) UseRecoveryKey(userID int64, key string) error {
 // UseRecoveryKeyFor consumes a recovery key for either an administrator or a
 // regular user without exposing which account type failed.
 func (s *TOTPService) UseRecoveryKeyFor(userType string, userID int64, key string) error {
-	if userType != "admin" && userType != "user" {
+	if (userType != "admin" && userType != "user") || userID <= 0 {
 		return fmt.Errorf("invalid recovery account type")
 	}
-	// Normalize key: case-insensitive per PART 23 line 20030
-	key = strings.ToLower(strings.TrimSpace(key))
-
-	// Read-modify-write must be atomic: two concurrent requests presenting the
-	// same recovery key could otherwise both pass verification before either
-	// write lands (TOCTOU), consuming a single-use key twice. Wrap the whole
-	// read/verify/update cycle in one transaction.
-	return s.store.WriteUsers(context.Background(), func(tx *sql.Tx) error {
-		var backupCodesJSON string
-		query := `SELECT backup_codes FROM totp_secrets WHERE user_type = ? AND user_id = ? AND enabled = 1`
-		if err := tx.QueryRow(query, userType, userID).Scan(&backupCodesJSON); err != nil {
-			return fmt.Errorf("no active 2FA found")
+	keyHash := hashRecoveryKey(strings.ToLower(strings.TrimSpace(key)))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id,key_hash FROM recovery_keys WHERE user_type=? AND user_id=? AND state='active' AND used_at IS NULL`, userType, userID)
+		if err != nil {
+			return err
 		}
-		var hashes []string
-		if backupCodesJSON != "" {
-			if err := json.Unmarshal([]byte(backupCodesJSON), &hashes); err != nil {
-				return fmt.Errorf("failed to parse backup codes: %w", err)
+		var match int64
+		for rows.Next() {
+			var id int64
+			var hash string
+			if err := rows.Scan(&id, &hash); err != nil {
+				return errors.Join(err, rows.Close())
+			}
+			if subtle.ConstantTimeCompare([]byte(strings.ToLower(hash)), []byte(keyHash)) == 1 {
+				match = id
 			}
 		}
-		matchedIndex := -1
-		for i, hash := range hashes {
-			if s.VerifyRecoveryKey(key, hash) {
-				matchedIndex = i
-				break
-			}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
 		}
-		if matchedIndex == -1 {
+		if match == 0 {
 			return fmt.Errorf("invalid or already used recovery key")
 		}
-		hashes = append(hashes[:matchedIndex], hashes[matchedIndex+1:]...)
-		newBackupCodes, err := json.Marshal(hashes)
+		result, err := tx.ExecContext(ctx, `UPDATE recovery_keys SET used_at=? WHERE id=? AND user_type=? AND user_id=? AND state='active' AND used_at IS NULL`, time.Now().UTC().Unix(), match, userType, userID)
 		if err != nil {
-			return fmt.Errorf("failed to serialize backup codes: %w", err)
+			return err
 		}
-		updateQuery := `UPDATE totp_secrets SET backup_codes = ? WHERE user_type = ? AND user_id = ?`
-		if _, err := tx.Exec(updateQuery, string(newBackupCodes), userType, userID); err != nil {
-			return fmt.Errorf("failed to update backup codes: %w", err)
+		n, err := result.RowsAffected()
+		if err != nil || n != 1 {
+			return fmt.Errorf("invalid or already used recovery key")
 		}
 		return nil
 	})
@@ -621,27 +639,19 @@ func (s *TOTPService) GetRemainingRecoveryKeyCount(userID int64) (int, error) {
 
 // GetRemainingRecoveryKeyCountFor returns the remaining key count by account type.
 func (s *TOTPService) GetRemainingRecoveryKeyCountFor(userType string, userID int64) (int, error) {
-	var backupCodesJSON string
-	query := `SELECT backup_codes FROM totp_secrets WHERE user_type = ? AND user_id = ? AND enabled = 1`
-
-	err := s.store.UsersDB.QueryRow(query, userType, userID).Scan(&backupCodesJSON)
+	if (userType != "user" && userType != "admin") || userID <= 0 {
+		return 0, fmt.Errorf("invalid recovery account")
+	}
+	var count int
+	err := s.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM recovery_keys WHERE user_type=? AND user_id=? AND state='active' AND used_at IS NULL`, userType, userID).Scan(&count)
 	if err != nil {
-		return 0, fmt.Errorf("no active 2FA found")
+		return 0, fmt.Errorf("count recovery keys: %w", err)
 	}
-
-	// Count keys in JSON array
-	// Simple count: remove brackets, count comma-separated items
-	backupCodesJSON = strings.Trim(backupCodesJSON, "[]")
-	if backupCodesJSON == "" {
-		return 0, nil
-	}
-
-	hashes := strings.Split(backupCodesJSON, "\",\"")
-	return len(hashes), nil
+	return count, nil
 }
 
 // GetTOTPSecret retrieves the TOTP secret for a user, decrypting it if it
-// was stored encrypted (key_version > 0).
+// is stored in the canonical encrypted envelope.
 func (s *TOTPService) GetTOTPSecret(userID int64) (string, error) {
 	return s.GetTOTPSecretFor("user", userID)
 }
@@ -649,31 +659,16 @@ func (s *TOTPService) GetTOTPSecret(userID int64) (string, error) {
 // GetTOTPSecretFor retrieves an enabled TOTP secret for either account type.
 func (s *TOTPService) GetTOTPSecretFor(userType string, userID int64) (string, error) {
 	var secret string
-	var enabled int
-	var keyVersion int
-	query := `SELECT secret, enabled, key_version FROM totp_secrets WHERE user_type = ? AND user_id = ?`
-
-	err := s.store.UsersDB.QueryRow(query, userType, userID).Scan(&secret, &enabled, &keyVersion)
+	err := s.store.UsersDB.QueryRow(`SELECT secret FROM totp_secrets WHERE user_type=? AND user_id=? AND state='active'`, userType, userID).Scan(&secret)
 	if err != nil {
-		return "", fmt.Errorf("no TOTP secret found")
+		return "", fmt.Errorf("no active TOTP secret found")
 	}
-
-	if enabled != 1 {
-		return "", fmt.Errorf("TOTP not enabled")
-	}
-
-	return s.decryptSecret(secret, keyVersion)
+	return s.decryptSecret(secret, 1)
 }
 
 // HasTOTP checks if a user has TOTP enabled
 func (s *TOTPService) HasTOTP(userID int64) bool {
-	var enabled int
-	query := `SELECT enabled FROM totp_secrets WHERE user_type = 'user' AND user_id = ?`
-
-	err := s.store.UsersDB.QueryRow(query, userID).Scan(&enabled)
-	if err != nil {
-		return false
-	}
-
-	return enabled == 1
+	var count int
+	err := s.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=? AND state='active'`, userID).Scan(&count)
+	return err == nil && count > 0
 }

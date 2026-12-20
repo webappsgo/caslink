@@ -198,6 +198,23 @@ func TestBearerAuthMiddlewareAcceptsGlobalClusterAPIKey(t *testing.T) {
 	}
 }
 
+func TestBearerAuthMiddlewareDoesNotApplyAccountPasswordRestrictionToOperator(t *testing.T) {
+	st := newSchemaTestStore(t)
+	plaintext := strings.Repeat("o", 32)
+	operatorHash := sha256.Sum256([]byte(plaintext))
+	called := false
+	handler := BearerAuthMiddlewareWithOperator(service.NewTokenService(st), operatorHash[:])(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		called = true
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/administration/settings", nil)
+	request.Header.Set("Authorization", "Bearer "+plaintext)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !called {
+		t.Fatalf("operator request status=%d, called=%t, body=%s", response.Code, called, response.Body.String())
+	}
+}
+
 func TestBearerAuthMiddlewareFailsClosedWithoutOperatorHash(t *testing.T) {
 	called := false
 	mw := BearerAuthMiddlewareWithOperator(nil, nil)
@@ -393,6 +410,30 @@ func TestSecurityHeadersMiddlewareDevNoTLS(t *testing.T) {
 	}
 }
 
+func TestSecurityHeadersMiddlewareUsesCanonicalWebPolicy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Web.CSP.Mode = "report-only"
+	cfg.Web.HSTS.MaxAgeSeconds = 3600
+	cfg.Web.HSTS.IncludeSubdomains = false
+	mw := SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web)
+	w := httptest.NewRecorder()
+	mw(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Header().Get("Content-Security-Policy") != "" || w.Header().Get("Content-Security-Policy-Report-Only") == "" {
+		t.Fatalf("CSP mode was not applied: headers=%v", w.Header())
+	}
+	if got := w.Header().Get("Strict-Transport-Security"); got != "max-age=3600" {
+		t.Fatalf("HSTS directives = %q, want max-age=3600 without preload-ineligible directives", got)
+	}
+
+	cfg.Web.CSP.Enabled = false
+	cfg.Web.HSTS.Enabled = false
+	w = httptest.NewRecorder()
+	SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web)(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Header().Get("Content-Security-Policy") != "" || w.Header().Get("Content-Security-Policy-Report-Only") != "" || w.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatalf("disabled CSP/HSTS policy emitted headers: %v", w.Header())
+	}
+}
+
 // TestRateBucketAllow verifies the sliding-window limiter allows up to
 // `limit` requests and rejects the next one within the same window.
 func TestRateBucketAllow(t *testing.T) {
@@ -471,8 +512,45 @@ func TestAuthenticationRateLimitUsesIPAndHashedLoginIdentifier(t *testing.T) {
 	}
 }
 
+func TestAuthenticationEndpointLimitsAreFixedAndNotConfigurable(t *testing.T) {
+	tests := []struct {
+		path    string
+		name    string
+		limit   int
+		seconds int
+	}{
+		{"/server/auth/login", "auth_login", 5, 900},
+		{"/server/auth/password/reset", "auth_password_reset", 3, 3600},
+		{"/server/auth/register", "auth_registration", 5, 3600},
+	}
+	for _, test := range tests {
+		name, class, ok := authRateLimitClass(httptest.NewRequest(http.MethodPost, test.path, nil))
+		if !ok || name != test.name || class.Requests != test.limit || class.Window != test.seconds {
+			t.Errorf("authRateLimitClass(%q) = %q %+v %v", test.path, name, class, ok)
+		}
+	}
+}
+
+func TestAuthenticationEndpointLimitsDoNotThrottlePageLoads(t *testing.T) {
+	paths := []string{
+		"/server/auth/login",
+		"/server/auth/register",
+		"/server/auth/password/forgot",
+		"/server/auth/password/reset",
+		"/server/auth/username/forgot",
+	}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			name, _, ok := authRateLimitClass(httptest.NewRequest(http.MethodGet, path, nil))
+			if ok {
+				t.Fatalf("GET %s received authentication attempt limit %q", path, name)
+			}
+		})
+	}
+}
+
 func TestRateLimitClassRecognizesAPIHealthRoute(t *testing.T) {
-	policy := config.DefaultConfig().Server.RateLimit
+	policy := config.DefaultConfig().RateLimit
 	name, _ := rateLimitClass(httptest.NewRequest(http.MethodGet, "/api/v1/server/healthz", nil), policy)
 	if name != "health" {
 		t.Fatalf("health route class = %q, want health", name)
@@ -542,7 +620,7 @@ func TestRateLimitMiddlewareUsesAccountBucketsForSignedSessions(t *testing.T) {
 	}
 
 	limiter := NewRateLimiter()
-	policy := config.DefaultConfig().Server.RateLimit
+	policy := config.DefaultConfig().RateLimit
 	policy.Read = config.RateLimitClass{Requests: 1, Window: 60}
 	policy.GlobalBurst = 100
 	limiter.SetPolicy(policy)
@@ -611,7 +689,7 @@ func TestRateLimitMiddlewareBucketsInvalidAndExpiredSessionsByIP(t *testing.T) {
 	}
 
 	limiter := NewRateLimiter()
-	policy := config.DefaultConfig().Server.RateLimit
+	policy := config.DefaultConfig().RateLimit
 	policy.Read = config.RateLimitClass{Requests: 1, Window: 60}
 	policy.GlobalBurst = 100
 	limiter.SetPolicy(policy)
@@ -657,13 +735,14 @@ func TestRateLimiterFallsBackToLocalCountersWhenRedisIsUnavailable(t *testing.T)
 	st := store.NewTestClusterStoreFromStore(base, "postgres", "redis", cache)
 	limiter := NewRateLimiter()
 	limiter.store = st
-	if allowed, _ := limiter.allowWithBackend(context.Background(), "read:test-client", 1, time.Minute); !allowed {
+	window := 24 * time.Hour
+	if allowed, _ := limiter.allowWithBackend(context.Background(), "read:test-client", 1, window); !allowed {
 		t.Fatal("first local fallback request should be allowed")
 	}
 	if !st.CacheFallback() {
 		t.Fatal("cache outage should be exposed as a local-counter fallback")
 	}
-	if allowed, _ := limiter.allowWithBackend(context.Background(), "read:test-client", 1, time.Minute); allowed {
+	if allowed, _ := limiter.allowWithBackend(context.Background(), "read:test-client", 1, window); allowed {
 		t.Fatal("local fallback must continue enforcing configured limits")
 	}
 }
@@ -871,7 +950,7 @@ func TestRateLimiterCapsRestoredCountersByRecentUse(t *testing.T) {
 // configured read class.
 func TestRateLimitMiddlewareReadClassAppliesToGET(t *testing.T) {
 	rl := NewRateLimiter()
-	policy := config.DefaultConfig().Server.RateLimit
+	policy := config.DefaultConfig().RateLimit
 	policy.Read = config.RateLimitClass{Requests: 2, Window: 60}
 	rl.SetPolicy(policy)
 	mw := RateLimitMiddleware(rl)
@@ -924,17 +1003,14 @@ func TestRateLimitMiddlewareLoginPathLimited(t *testing.T) {
 
 func TestRateLimitMiddlewareClusterJoinUsesAuthenticationLimit(t *testing.T) {
 	rl := NewRateLimiter()
-	policy := config.DefaultConfig().Server.RateLimit
-	policy.Auth.Login = config.RateLimitClass{Requests: 2, Window: 60}
-	rl.SetPolicy(policy)
 	mw := RateLimitMiddleware(rl)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 6; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/nodes/join", nil)
 		req.RemoteAddr = "192.0.2.40:1234"
 		w := httptest.NewRecorder()
 		mw(okHandler()).ServeHTTP(w, req)
 		want := http.StatusOK
-		if i == 2 {
+		if i == 5 {
 			want = http.StatusTooManyRequests
 		}
 		if w.Code != want {
@@ -1148,6 +1224,23 @@ func TestRealIPMiddlewarePreservesPeerAndStripsUntrustedHeaders(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), untrusted)
 	if !trustedSeen || !untrustedSeen {
 		t.Fatalf("trusted context observed=%t, untrusted context observed=%t", trustedSeen, untrustedSeen)
+	}
+}
+
+func TestRealIPMiddlewareUsesUpdatedProxyHeaderImmediately(t *testing.T) {
+	resolver := config.NewTrustedProxyResolver(nil)
+	handler := realIPMiddleware(resolver, "auto")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("resolved-client", r.RemoteAddr)
+	}))
+	resolver.UpdateClientIPHeader("X-Real-IP")
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.RemoteAddr = "10.0.0.1:8080"
+	request.Header.Set("X-Forwarded-For", "203.0.113.10")
+	request.Header.Set("X-Real-IP", "203.0.113.11")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if got := response.Header().Get("resolved-client"); got != "203.0.113.11" {
+		t.Fatalf("resolved client IP = %q, want 203.0.113.11", got)
 	}
 }
 
@@ -1599,7 +1692,7 @@ func TestOptionalUserAuthAllowsGuestsAndInvalidSessions(t *testing.T) {
 
 func TestOptionalUserAuthAttachesValidSessionAndRestrictsPasswordChangeSession(t *testing.T) {
 	st := newSchemaTestStore(t)
-	result, err := st.UsersDB.Exec(`INSERT INTO users(username,email,password_hash,password_temporary) VALUES(?,?,?,0)`, "optional-user", "optional@example.test", "unused-test-hash")
+	result, err := st.UsersDB.Exec(`INSERT INTO users(username,email,password_hash,must_change_password) VALUES(?,?,?,0)`, "optional-user", "optional@example.test", "unused-test-hash")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1625,7 +1718,7 @@ func TestOptionalUserAuthAttachesValidSessionAndRestrictsPasswordChangeSession(t
 		t.Fatalf("valid session response = %d, user = %+v", w.Code, gotUser)
 	}
 
-	if _, err := st.UsersDB.Exec(`UPDATE user_sessions SET must_change_password = 1 WHERE id = ?`, sessionID); err != nil {
+	if _, err := st.UsersDB.Exec(`UPDATE users SET must_change_password = 1 WHERE id = ?`, userID); err != nil {
 		t.Fatal(err)
 	}
 	w = httptest.NewRecorder()
@@ -1653,7 +1746,7 @@ func TestUserAuthMiddlewareExpiredFetchSignalsSessionExpiry(t *testing.T) {
 
 func TestUserAuthMiddlewareRestrictsTemporaryPasswordSession(t *testing.T) {
 	st := newSchemaTestStore(t)
-	result, err := st.UsersDB.Exec(`INSERT INTO users(username,email,password_hash,password_temporary) VALUES(?,?,?,1)`, "forced-user", "forced@example.test", "unused-test-hash")
+	result, err := st.UsersDB.Exec(`INSERT INTO users(username,email,password_hash,must_change_password) VALUES(?,?,?,1)`, "forced-user", "forced@example.test", "unused-test-hash")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1672,6 +1765,87 @@ func TestUserAuthMiddlewareRestrictsTemporaryPasswordSession(t *testing.T) {
 	UserAuthMiddleware(authService)(okHandler()).ServeHTTP(response, request)
 	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/auth/login?password_change_required=1" {
 		t.Fatalf("restricted session status=%d location=%q", response.Code, response.Header().Get("Location"))
+	}
+}
+
+func TestPasswordChangeRestrictionCoversPublicRoutesAndBearerTokens(t *testing.T) {
+	st := newSchemaTestStore(t)
+	authService := service.NewAuthService(st)
+	user, err := authService.RegisterUser(t.Context(), "password-restricted", "password-restricted@example.test", "temporary-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `UPDATE users SET must_change_password=1 WHERE id=?`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	sessionID, err := authService.CreateUserSession(t.Context(), user.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	middleware := PasswordChangeRestrictionMiddleware(authService, "/api/v1")
+	request := httptest.NewRequest(http.MethodGet, "/server/about", nil)
+	request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("user"), Value: sessionID})
+	response := httptest.NewRecorder()
+	middleware(page).ServeHTTP(response, request)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/auth/password/change-required" {
+		t.Fatalf("restricted public page status=%d location=%q", response.Code, response.Header().Get("Location"))
+	}
+	request = httptest.NewRequest(http.MethodGet, "/server/auth/password/change-required", nil)
+	request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("user"), Value: sessionID})
+	response = httptest.NewRecorder()
+	middleware(page).ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("restricted password-change form status=%d", response.Code)
+	}
+
+	tokens := service.NewTokenService(st)
+	plaintext, err := tokens.CreateToken(t.Context(), user.ID, "user", "login", []string{"global"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bearer := BearerAuthMiddleware(tokens)(page)
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/server/auth/check", nil)
+	request.Header.Set("Authorization", "Bearer "+plaintext)
+	response = httptest.NewRecorder()
+	bearer.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "PASSWORD_CHANGE_REQUIRED") {
+		t.Fatalf("restricted bearer request status=%d body=%s", response.Code, response.Body.String())
+	}
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/change-required", nil)
+	request.Header.Set("Authorization", "Bearer "+plaintext)
+	response = httptest.NewRecorder()
+	bearer.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("restricted password-change request status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestPasswordChangeRestrictionPassesDeletedSessionsToAuthMiddleware(t *testing.T) {
+	st := newSchemaTestStore(t)
+	authService := service.NewAuthService(st)
+	if err := authService.CreatePrimaryAdmin(t.Context(), "expired-admin", "expired-admin-password", "expired-admin@caslink.test"); err != nil {
+		t.Fatal(err)
+	}
+	adminID, err := authService.PrimaryAdminID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID, err := authService.CreateSession(t.Context(), adminID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(t.Context(), `DELETE FROM admin_sessions WHERE id=?`, sessionID); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/server/administration/", nil)
+	request.Header.Set("Sec-Fetch-Dest", "empty")
+	request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("admin"), Value: sessionID})
+	response := httptest.NewRecorder()
+	handler := PasswordChangeRestrictionMiddleware(authService)(AdminAuthMiddleware(authService, "administration")(okHandler()))
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized || response.Header().Get("X-Caslink-Session-Expired") != "true" {
+		t.Fatalf("deleted admin session status=%d expired=%q body=%s, want 401 session-expired", response.Code, response.Header().Get("X-Caslink-Session-Expired"), response.Body.String())
 	}
 }
 
@@ -1738,6 +1912,85 @@ func TestAdminAuthMiddlewareCustomPathRedirect(t *testing.T) {
 
 	if loc := w.Header().Get("Location"); loc != "/server/auth/login" {
 		t.Errorf("Location = %q, want /server/auth/login", loc)
+	}
+}
+
+func TestPrimaryAdminRecoveryMiddlewareBlocksPrimaryOnly(t *testing.T) {
+	st := newSchemaTestStore(t)
+	authService := service.NewAuthService(st)
+	if err := authService.CreatePrimaryAdmin(t.Context(), "primary", "primary-password", "primary@caslink.test"); err != nil {
+		t.Fatal(err)
+	}
+	primaryID, err := authService.PrimaryAdminID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	primarySession, err := authService.CreateSession(t.Context(), primaryID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO admins(username,email,password_hash,is_primary) VALUES('secondary','secondary@caslink.test','unused',0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondaryID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondarySession, err := authService.CreateSession(t.Context(), secondaryID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configDir := t.TempDir()
+	if _, err := config.CreateSetupRecoveryTokenForScope(configDir, "restore"); err != nil {
+		t.Fatal(err)
+	}
+	protected := AdminAuthMiddleware(authService, "administration", configDir)(okHandler())
+	for _, tc := range []struct {
+		name, session, wantLocation string
+		wantStatus                  int
+	}{{"primary", primarySession, "/server/administration/setup", http.StatusSeeOther}, {"secondary", secondarySession, "", http.StatusOK}} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/server/administration", nil)
+			request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("admin"), Value: tc.session})
+			response := httptest.NewRecorder()
+			protected.ServeHTTP(response, request)
+			if response.Code != tc.wantStatus || response.Header().Get("Location") != tc.wantLocation {
+				t.Fatalf("status=%d location=%q body=%s", response.Code, response.Header().Get("Location"), response.Body.String())
+			}
+		})
+	}
+}
+
+func TestPrimaryAdminRecoveryMiddlewareRejectsPrimaryProfileToken(t *testing.T) {
+	st := newSchemaTestStore(t)
+	authService := service.NewAuthService(st)
+	if err := authService.CreatePrimaryAdmin(t.Context(), "primary", "primary-password", "primary@caslink.test"); err != nil {
+		t.Fatal(err)
+	}
+	primaryID, err := authService.PrimaryAdminID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := service.NewTokenService(st)
+	primaryToken, err := tokens.CreateToken(t.Context(), primaryID, "admin", "profile", []string{"global"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configDir := t.TempDir()
+	if _, err := config.CreateSetupRecoveryTokenForScope(configDir, "credentials"); err != nil {
+		t.Fatal(err)
+	}
+	record, err := tokens.ValidateToken(t.Context(), primaryToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/auth/check", nil)
+	request = request.WithContext(context.WithValue(request.Context(), bearerContextKey, record))
+	response := httptest.NewRecorder()
+	PrimaryAdminRecoveryMiddleware(configDir, tokens)(okHandler()).ServeHTTP(response, request)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("primary profile token recovery status=%d body=%s", response.Code, response.Body.String())
 	}
 }
 
@@ -1947,6 +2200,10 @@ func TestTokenScopeAllowsREST(t *testing.T) {
 func TestBearerAuthMiddlewareEnforcesTokenScopes(t *testing.T) {
 	st := newSchemaTestStore(t)
 	tokens := service.NewTokenService(st)
+	owner, err := service.NewAuthService(st).RegisterUser(t.Context(), "scope-owner", "scope-owner@example.test", "scope-owner-password")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name      string
 		scope     string
@@ -1969,7 +2226,7 @@ func TestBearerAuthMiddlewareEnforcesTokenScopes(t *testing.T) {
 			plaintext := test.plaintext
 			if plaintext == "" {
 				var err error
-				plaintext, err = tokens.CreateToken(t.Context(), 1, "user", test.name, []string{test.scope}, nil)
+				plaintext, err = tokens.CreateToken(t.Context(), owner.ID, "user", test.name, []string{test.scope}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2092,12 +2349,13 @@ func TestStatusRecorderCapturesExplicitStatus(t *testing.T) {
 // fakeAccessLogger records the arguments of the last Access() call so tests
 // can assert accessLogMiddleware invoked it correctly.
 type fakeAccessLogger struct {
-	called bool
-	ip     string
-	method string
-	path   string
-	status int
-	bytes  int
+	called         bool
+	ip             string
+	method         string
+	path           string
+	status         int
+	bytes          int
+	healthFailures []string
 }
 
 func (f *fakeAccessLogger) Access(ip, method, path, proto string, status, bytes int, duration time.Duration) {
@@ -2107,6 +2365,10 @@ func (f *fakeAccessLogger) Access(ip, method, path, proto string, status, bytes 
 	f.path = path
 	f.status = status
 	f.bytes = bytes
+}
+
+func (f *fakeAccessLogger) HealthCheckFailure(status int, path string) {
+	f.healthFailures = append(f.healthFailures, fmt.Sprintf("%d %s", status, path))
 }
 
 // TestAccessLogMiddlewareRecordsRequest verifies the middleware invokes the
@@ -2150,6 +2412,39 @@ func TestAccessLogMiddlewareNilLoggerDoesNotPanic(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", w.Code)
+	}
+}
+
+func TestAccessLogMiddlewareSuppressesSuccessfulHealthChecks(t *testing.T) {
+	for _, path := range []string{"/server/healthz", "/api/healthz", "/api/v1/server/healthz", "/healthz"} {
+		t.Run(path, func(t *testing.T) {
+			accessLogger := &fakeAccessLogger{}
+			request := httptest.NewRequest(http.MethodGet, path, nil)
+			response := httptest.NewRecorder()
+			accessLogMiddleware(accessLogger)(okHandler()).ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", response.Code)
+			}
+			if accessLogger.called || len(accessLogger.healthFailures) != 0 {
+				t.Fatalf("successful health check was logged: %#v", accessLogger)
+			}
+		})
+	}
+}
+
+func TestAccessLogMiddlewareLogsFailedHealthCheckToAccessAndError(t *testing.T) {
+	accessLogger := &fakeAccessLogger{}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/healthz", nil)
+	response := httptest.NewRecorder()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	accessLogMiddleware(accessLogger)(handler).ServeHTTP(response, request)
+	if response.Code != http.StatusServiceUnavailable || !accessLogger.called || accessLogger.status != http.StatusServiceUnavailable {
+		t.Fatalf("failed health request access log = %#v, status = %d", accessLogger, response.Code)
+	}
+	if len(accessLogger.healthFailures) != 1 || accessLogger.healthFailures[0] != "503 /api/v1/server/healthz" {
+		t.Fatalf("health failure error logs = %#v", accessLogger.healthFailures)
 	}
 }
 
@@ -2255,5 +2550,98 @@ func TestURLNormalizeMiddlewarePassesThroughCleanPath(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", w.Code)
+	}
+}
+
+func TestMFARequirementMiddlewareBlocksRequiredAccountsAndAllowsEnrollment(t *testing.T) {
+	admin := &service.Admin{ID: 7, Username: "alice"}
+	user := &service.User{ID: 9, Username: "bob"}
+	for _, tc := range []struct {
+		name, path, apiBase, wantURL string
+		accountType                  string
+		wantStatus                   int
+	}{
+		{name: "admin page blocked", path: "/server/admin/alice/profile", accountType: "admin", wantURL: "/server/admin/alice/profile/security", wantStatus: http.StatusForbidden},
+		{name: "admin enrollment allowed", path: "/server/admin/alice/profile/security", accountType: "admin", wantStatus: http.StatusOK},
+		{name: "admin API enrollment allowed", path: "/api/v1/server/admin/alice/profile/security/totp/setup", apiBase: "/api/v1", accountType: "admin", wantStatus: http.StatusOK},
+		{name: "user page blocked", path: "/users/profile", accountType: "user", wantURL: "/users/security", wantStatus: http.StatusForbidden},
+		{name: "user API enrollment allowed", path: "/api/v1/users/security/2fa/start", apiBase: "/api/v1", accountType: "user", wantStatus: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.accountType == "admin" {
+				request = request.WithContext(context.WithValue(request.Context(), adminContextKey, admin))
+			} else {
+				request = request.WithContext(context.WithValue(request.Context(), userContextKey, user))
+			}
+			middleware := MFARequirementMiddleware(nil, "admin", tc.apiBase, func() bool { return tc.accountType == "admin" }, func() bool { return tc.accountType == "user" })
+			recorder := httptest.NewRecorder()
+			middleware(okHandler()).ServeHTTP(recorder, request)
+			if recorder.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", recorder.Code, tc.wantStatus, recorder.Body.String())
+			}
+			if tc.wantURL != "" && !strings.Contains(recorder.Body.String(), tc.wantURL) {
+				t.Errorf("MFA response does not link to %q: %s", tc.wantURL, recorder.Body.String())
+			}
+			if tc.wantStatus == http.StatusForbidden && !strings.Contains(recorder.Body.String(), "MFA enrollment required") {
+				t.Errorf("missing MFA enrollment message: %s", recorder.Body.String())
+			}
+		})
+	}
+}
+
+func TestMFARequirementMiddlewareRequiresAConfiguredFactorMethod(t *testing.T) {
+	admin := &service.Admin{ID: 71, Username: "alice", TOTPEnabled: true}
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/alice/profile", nil)
+	request = request.WithContext(context.WithValue(request.Context(), adminContextKey, admin))
+	methods := []string{"passkey"}
+	middleware := MFARequirementMiddleware(nil, "admin", "/api/v1", func() bool { return true }, func() bool { return false }, func() []string { return methods })
+	recorder := httptest.NewRecorder()
+	middleware(okHandler()).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("TOTP-only account under passkey-only policy status = %d, want 403", recorder.Code)
+	}
+
+	methods = []string{"totp"}
+	recorder = httptest.NewRecorder()
+	middleware(okHandler()).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("TOTP-only account under TOTP policy status = %d, want 200", recorder.Code)
+	}
+}
+
+func TestMFAEnrollmentRouteAllowlistIsNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{path: "/users/security", want: true},
+		{path: "/users/security/recovery-keys/ack", want: true},
+		{path: "/api/v1/users/reauthenticate", want: true},
+		{path: "/api/v1/users/security/sessions", want: false},
+		{path: "/server/admin/alice/profile/security/totp/verify", want: true},
+		{path: "/server/admin/alice/profile/security/sessions", want: false},
+	} {
+		if got := mfaEnrollmentRouteAllowed(http.MethodGet, tc.path, "admin", "/api/v1"); got != tc.want {
+			t.Errorf("mfaEnrollmentRouteAllowed(%q) = %t, want %t", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestMFAEnrollmentLogoutExemptionMatchesRegisteredPOSTRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		want         bool
+	}{
+		{method: http.MethodPost, path: "/server/auth/logout", want: true},
+		{method: http.MethodPost, path: "/api/v1/server/auth/logout", want: true},
+		{method: http.MethodGet, path: "/server/auth/logout", want: false},
+		{method: http.MethodGet, path: "/api/v1/server/auth/logout", want: false},
+		{method: http.MethodPost, path: "/server/admin/alice/logout", want: false},
+		{method: http.MethodPost, path: "/users/csrf/refresh", want: false},
+	} {
+		if got := mfaEnrollmentRouteAllowed(tc.method, tc.path, "admin", "/api/v1"); got != tc.want {
+			t.Errorf("mfaEnrollmentRouteAllowed(%s, %q) = %t, want %t", tc.method, tc.path, got, tc.want)
+		}
 	}
 }
