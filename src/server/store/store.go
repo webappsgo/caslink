@@ -759,7 +759,7 @@ func (s *Store) schemaColumnExists(ctx context.Context, db *sql.DB, table, colum
 			prefix = "usr_"
 		}
 	}
-	table = prefix + table
+	table = schemaTableName(prefix, table)
 	switch s.driver {
 	case "sqlite", "sqlite2", "sqlite3", "libsql", "turso", "":
 		rows, err := db.QueryContext(ctx, `PRAGMA table_info("`+strings.ReplaceAll(table, `"`, `""`)+`")`)
@@ -794,6 +794,13 @@ func (s *Store) schemaColumnExists(ctx context.Context, db *sql.DB, table, colum
 	default:
 		return false, fmt.Errorf("unsupported schema metadata driver %q", s.driver)
 	}
+}
+
+func schemaTableName(prefix, table string) string {
+	if prefix == "" || strings.HasPrefix(table, prefix) {
+		return table
+	}
+	return prefix + table
 }
 
 // Open opens both databases using SQLite (default, backward-compatible entry point).
@@ -1502,7 +1509,7 @@ func (s *Store) initServerSchema() error {
 		`CREATE TABLE IF NOT EXISTS srv_config_meta (
 			id         INTEGER PRIMARY KEY CHECK (id = 1),
 			version    BIGINT NOT NULL DEFAULT 0,
-			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+			updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
 		)`,
 		`CREATE TABLE IF NOT EXISTS replication_sequence (
 			id INTEGER PRIMARY KEY, seq BIGINT NOT NULL

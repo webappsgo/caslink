@@ -184,7 +184,8 @@ var conflictNothingPattern = regexp.MustCompile(`(?is)\s+ON\s+CONFLICT\s*\(([^)]
 var conflictUpdateWherePattern = regexp.MustCompile(`(?is)\s+ON\s+CONFLICT\s*\([^)]*\)\s+DO\s+UPDATE\s+SET\s+(.+?)\s+WHERE\s+(.+?)\s*;?\s*$`)
 var conflictUpdatePattern = regexp.MustCompile(`(?is)\s+ON\s+CONFLICT\s*\([^)]*\)\s+DO\s+UPDATE\s+SET\s+(.+?)\s*;?\s*$`)
 var excludedValuePattern = regexp.MustCompile(`(?i)excluded\.([a-z_][a-z0-9_]*)`)
-var booleanDefaultPattern = regexp.MustCompile(`(?i)\bBOOLEAN\s+DEFAULT\s+0\b`)
+var booleanDefaultPattern = regexp.MustCompile(`(?i)\bBOOLEAN(\s+NOT NULL)?\s+DEFAULT\s+([01])\b`)
+var blobPattern = regexp.MustCompile(`(?i)\bBLOB\b`)
 var partialIndexPredicatePattern = regexp.MustCompile(`(?is)(CREATE\s+(?:UNIQUE\s+)?INDEX\s+[^;]+?)\s+WHERE\s+[^;]+$`)
 var createTableIfMissingPattern = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\s*(\()`)
 var createIndexIfMissingPattern = regexp.MustCompile(`(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\s+ON\s+([a-z_][a-z0-9_]*)\s*(\([^;]+)`)
@@ -373,10 +374,18 @@ func adaptSQLDialect(query, dialect string) string {
 	case "postgres":
 		if schemaDDLPattern.MatchString(query) {
 			query = autoIncrementPattern.ReplaceAllString(query, "BIGSERIAL PRIMARY KEY")
+			query = blobPattern.ReplaceAllString(query, "BYTEA")
 			query = textKeyPattern.ReplaceAllString(query, "VARCHAR(255) $1")
 			query = sqliteEpochPattern.ReplaceAllString(query, "(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)::BIGINT)")
 			query = datetimePattern.ReplaceAllString(query, "TIMESTAMP")
-			query = booleanDefaultPattern.ReplaceAllString(query, "BOOLEAN DEFAULT FALSE")
+			query = booleanDefaultPattern.ReplaceAllStringFunc(query, func(match string) string {
+				parts := booleanDefaultPattern.FindStringSubmatch(match)
+				defaultValue := "FALSE"
+				if parts[2] == "1" {
+					defaultValue = "TRUE"
+				}
+				return "BOOLEAN" + parts[1] + " DEFAULT " + defaultValue
+			})
 		}
 		query = sqliteEpochFunctionPattern.ReplaceAllString(query, "EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)::BIGINT")
 		query = sqliteDateFunctionPattern.ReplaceAllString(query, "TO_CHAR($1, 'YYYY-MM-DD')")

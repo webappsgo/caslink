@@ -70,7 +70,7 @@ func (s *UserRoleService) Seed(ctx context.Context, seeds []UserRoleSeed) error 
 			}
 			now := time.Now().UTC()
 			if _, err := tx.ExecContext(ctx, `INSERT INTO server_roles (id, name, permissions_json, builtin, created_at, updated_at)
-				SELECT ?, ?, ?, 1, ?, ? WHERE NOT EXISTS (SELECT 1 FROM server_roles WHERE id = ? OR name = ?)`, name, name, string(encoded), now, now, name, name); err != nil {
+				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM server_roles WHERE id = ? OR name = ?)`, name, name, string(encoded), true, now, now, name, name); err != nil {
 				return fmt.Errorf("seed role %q: %w", name, err)
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE users SET role_id = ? WHERE role = ? AND (role_id IS NULL OR role_id = 'user')`, name, name); err != nil {
@@ -154,7 +154,7 @@ func (s *UserRoleService) Create(ctx context.Context, name string, permissions [
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := s.store.UsersDB.ExecContext(ctx, `INSERT INTO server_roles (id, name, permissions_json, builtin, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)`, role.ID, name, string(encoded), now, now); err != nil {
+	if _, err := s.store.UsersDB.ExecContext(ctx, `INSERT INTO server_roles (id, name, permissions_json, builtin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, role.ID, name, string(encoded), false, now, now); err != nil {
 		var existing string
 		if queryErr := s.store.UsersDB.QueryRowContext(ctx, `SELECT id FROM server_roles WHERE name = ?`, name).Scan(&existing); queryErr == nil {
 			return nil, ErrRoleConflict
@@ -238,7 +238,7 @@ func (s *UserRoleService) Delete(ctx context.Context, id, replacementID string) 
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET role_id = ? WHERE role_id = ?`, replacementID, id); err != nil {
 			return fmt.Errorf("reassign users to replacement role: %w", err)
 		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM server_roles WHERE id = ? AND builtin = 0`, id)
+		result, err := tx.ExecContext(ctx, `DELETE FROM server_roles WHERE id = ? AND builtin = ?`, id, false)
 		if err != nil {
 			return fmt.Errorf("delete role: %w", err)
 		}

@@ -318,6 +318,12 @@ func (s *ClusterService) CheckSecretRotationHealth(ctx context.Context) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	// The first node rotates shared secrets before its startup heartbeat creates
+	// the initial node row. With no registered nodes, this is single-node
+	// bootstrap and the quorum is one.
+	if active == 0 {
+		return nil
+	}
 	if degraded != "" {
 		return fmt.Errorf("node %s reports degraded; cluster secret rotation is refused", degraded)
 	}
@@ -580,6 +586,7 @@ func parseClusterSecretTimestamp(value string) (time.Time, error) {
 		time.RFC3339,
 		"2006-01-02 15:04:05.999999999 -0700 MST",
 		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-07",
 		"2006-01-02 15:04:05.999999999",
 		"2006-01-02 15:04:05",
 	} {

@@ -716,7 +716,7 @@ func (s *BillingService) CreateCheckout(ctx context.Context, accountID, invoiceI
 			return BillingCheckout{}, "", err
 		}
 		var testMode bool
-		if err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id=? AND enabled=1 AND state='ACTIVE'`, providerID).Scan(&testMode); err != nil {
+		if err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id=? AND enabled=? AND state='ACTIVE'`, providerID, true).Scan(&testMode); err != nil {
 			return BillingCheckout{}, "", err
 		}
 		attemptID, err := billingID()

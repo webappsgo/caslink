@@ -10,6 +10,17 @@ import (
 	"github.com/webappsgo/caslink/src/server/store"
 )
 
+func TestParseClusterSecretTimestampAcceptsPostgreSQLOffset(t *testing.T) {
+	got, err := parseClusterSecretTimestamp("2026-12-21 02:39:55.480039+00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, time.December, 21, 2, 39, 55, 480039000, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("parseClusterSecretTimestamp() = %s, want %s", got, want)
+	}
+}
+
 func clusterHealthTestService(t *testing.T) *ClusterService {
 	t.Helper()
 	svc := newClusterTestStore(t)
@@ -197,6 +208,13 @@ func TestSecretRotationHealthRequiresCurrentLoadedNodeMajority(t *testing.T) {
 				t.Fatalf("CheckSecretRotationHealth() error = %v, want no-quorum rejection", err)
 			}
 		})
+	}
+}
+
+func TestSecretRotationHealthAllowsFirstNodeBootstrap(t *testing.T) {
+	svc := clusterHealthTestService(t)
+	if err := svc.CheckSecretRotationHealth(context.Background()); err != nil {
+		t.Fatalf("CheckSecretRotationHealth() with no registered nodes = %v, want bootstrap quorum of one", err)
 	}
 }
 

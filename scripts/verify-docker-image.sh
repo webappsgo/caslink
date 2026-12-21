@@ -11,12 +11,17 @@ if [ "$#" -ne 1 ]; then
 fi
 
 image="$1"
-require_overlay="${REQUIRE_OVERLAY:-0}"
-bootstrap_timeout="${CASLINK_TOR_BOOTSTRAP_TIMEOUT:-180}"
 if ! command -v docker >/dev/null 2>&1; then
 	printf 'Required command is missing: docker\n' >&2
 	exit 1
 fi
+container_port="$(docker image inspect --format '{{json .Config.ExposedPorts}}' "$image" | sed -n 's/.*"\([0-9][0-9]*\)\/tcp".*/\1/p')"
+if [ -z "$container_port" ]; then
+	printf 'Image does not expose a TCP port for health checks.\n' >&2
+	exit 1
+fi
+require_overlay="${REQUIRE_OVERLAY:-0}"
+bootstrap_timeout="${CASLINK_TOR_BOOTSTRAP_TIMEOUT:-180}"
 case "$bootstrap_timeout" in
 	''|*[!0-9]*|0)
 	printf 'CASLINK_TOR_BOOTSTRAP_TIMEOUT must be a positive integer.\n' >&2
@@ -32,6 +37,7 @@ container="caslink-${suffix}"
 trap 'docker stop --time 5 "$container" >/dev/null 2>&1 || true' EXIT
 
 docker run --detach --rm --no-healthcheck --name "$container" "$image" >/dev/null
+health_url="http://127.0.0.1:${container_port}/api/v1/server/healthz"
 elapsed=0
 tor_status=""
 health_response_seen=0
@@ -40,7 +46,7 @@ while [ "$elapsed" -lt "$bootstrap_timeout" ]; do
 		printf 'Image container exited before the health endpoint became available.\n' >&2
 		exit 1
 	fi
-	response="$(docker exec "$container" curl -q --silent --show-error --max-time 5 --header 'Accept: application/json' http://127.0.0.1/api/v1/server/healthz 2>/dev/null || true)"
+	response="$(docker exec "$container" curl -q --silent --show-error --max-time 5 --header 'Accept: application/json' "$health_url" 2>/dev/null || true)"
 	if [ -n "$response" ]; then
 		health_response_seen=1
 	fi

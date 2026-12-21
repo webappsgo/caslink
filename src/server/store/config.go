@@ -73,7 +73,7 @@ func (s *Store) clusterConfigMetaTable() string {
 
 func (s *Store) advanceClusterConfigVersion(ctx context.Context, tx *sql.Tx) error {
 	if s.ClusterEnabled() {
-		_, err := tx.ExecContext(ctx, `UPDATE srv_config_meta SET version=version+1,updated_at=CURRENT_TIMESTAMP WHERE id=1`)
+		_, err := tx.ExecContext(ctx, `UPDATE srv_config_meta SET version=version+1,updated_at=? WHERE id=1`, time.Now().UTC().Unix())
 		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE config_meta SET version=version+1,updated_at=? WHERE id=1`, time.Now().UTC().Unix())
@@ -567,7 +567,15 @@ func rotateCSRFTokenSecretTx(ctx context.Context, tx *sql.Tx, now time.Time, gra
 }
 
 func parseSecretUpdatedAt(value string) (time.Time, error) {
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05"} {
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05.999999999-07",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05-07",
+		"2006-01-02 15:04:05",
+	} {
 		if parsed, err := time.Parse(layout, value); err == nil {
 			return parsed.UTC(), nil
 		}

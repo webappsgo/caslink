@@ -43,6 +43,17 @@ func TestConfigWritesAdvanceRevisionAndDatabaseVersionAtomically(t *testing.T) {
 	}
 }
 
+func TestParseSecretUpdatedAtAcceptsPostgreSQLTimestampOffset(t *testing.T) {
+	got, err := parseSecretUpdatedAt("2026-12-21 02:39:55.480039+00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, time.December, 21, 2, 39, 55, 480039000, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("parseSecretUpdatedAt() = %s, want %s", got, want)
+	}
+}
+
 func TestInstallationSecretGraceExpiresAtRecordedTimestamp(t *testing.T) {
 	st := newSchemaTestStore(t)
 	ctx := context.Background()

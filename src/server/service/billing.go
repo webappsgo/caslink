@@ -236,7 +236,7 @@ func (s *BillingService) initSchema(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS billing_plans (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL, monthly_minor INTEGER NOT NULL DEFAULT 0, yearly_minor INTEGER NOT NULL DEFAULT 0, trial_days INTEGER NOT NULL DEFAULT 0, grace_days INTEGER NOT NULL DEFAULT 7, visibility TEXT NOT NULL DEFAULT 'public', limits_json TEXT NOT NULL DEFAULT '{}', active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_subscriptions (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan_id TEXT NOT NULL, state TEXT NOT NULL, cycle TEXT NOT NULL, currency TEXT NOT NULL, period_start INTEGER NOT NULL, period_end INTEGER NOT NULL, trial_end INTEGER NOT NULL DEFAULT 0, cancel_at_period_end INTEGER NOT NULL DEFAULT 0, cancelled_at INTEGER NOT NULL DEFAULT 0, provider_id TEXT NOT NULL DEFAULT '', provider_reference TEXT NOT NULL DEFAULT '', idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_events (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL, old_state TEXT NOT NULL DEFAULT '', new_state TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS billing_providers (id TEXT PRIMARY KEY, category TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'UNCONFIGURED', enabled INTEGER NOT NULL DEFAULT 0, test_mode INTEGER NOT NULL DEFAULT 1, priority INTEGER NOT NULL DEFAULT 100, credentials_ciphertext TEXT NOT NULL DEFAULT '', settings_json TEXT NOT NULL DEFAULT '{}', last_health_at INTEGER NOT NULL DEFAULT 0, last_error_code TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS billing_providers (id TEXT PRIMARY KEY, category TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'UNCONFIGURED', enabled BOOLEAN NOT NULL DEFAULT FALSE, test_mode BOOLEAN NOT NULL DEFAULT TRUE, priority INTEGER NOT NULL DEFAULT 100, credentials_ciphertext TEXT NOT NULL DEFAULT '', settings_json TEXT NOT NULL DEFAULT '{}', last_health_at INTEGER NOT NULL DEFAULT 0, last_error_code TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_payment_methods (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, provider_id TEXT NOT NULL, provider_reference TEXT NOT NULL, method_type TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '', is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE(provider_id, provider_reference))`,
 		`CREATE TABLE IF NOT EXISTS billing_payment_method_setups (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, provider_id TEXT NOT NULL, customer_reference TEXT NOT NULL DEFAULT '', checkout_reference TEXT NOT NULL DEFAULT '', checkout_url TEXT NOT NULL DEFAULT '', setup_intent_reference TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_refunds (id TEXT PRIMARY KEY, invoice_id TEXT NOT NULL, payment_attempt_id TEXT NOT NULL, provider_id TEXT NOT NULL, provider_reference TEXT NOT NULL, amount_minor INTEGER NOT NULL, currency TEXT NOT NULL, reason TEXT NOT NULL, state TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
@@ -912,7 +912,7 @@ func (s *BillingService) SaveProviderCredentials(ctx context.Context, id string,
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET credentials_ciphertext=?,state='TESTING',enabled=0,updated_at=? WHERE id=?`, ciphertext, nowUnix(), id)
+	result, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET credentials_ciphertext=?,state='TESTING',enabled=?,updated_at=? WHERE id=?`, ciphertext, false, nowUnix(), id)
 	if err != nil {
 		return err
 	}
@@ -1028,7 +1028,7 @@ func (s *BillingService) TestProvider(ctx context.Context, id, actorType, actorI
 		_ = s.audit(ctx, actorType, actorID, "provider.test", "provider", id, id, "failed", "CREDENTIAL_VALIDATION_FAILED", ip, "")
 		return ErrBillingProvider
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET state='DISABLED',last_health_at=?,last_error_code='',updated_at=? WHERE id=? AND enabled=0`, nowUnix(), nowUnix(), id); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET state='DISABLED',last_health_at=?,last_error_code='',updated_at=? WHERE id=? AND enabled=?`, nowUnix(), nowUnix(), id, false); err != nil {
 		return err
 	}
 	return s.audit(ctx, actorType, actorID, "provider.test", "provider", id, id, "success", "", ip, "")
@@ -1343,7 +1343,7 @@ func (s *BillingService) CalculateTax(ctx context.Context, country, region, serv
 
 // ProvidersInPriorityOrder returns enabled external adapters in failover order.
 func (s *BillingService) ProvidersInPriorityOrder(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM billing_providers WHERE id<>'manual' AND enabled=1 AND state='ACTIVE' ORDER BY priority,id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM billing_providers WHERE id<>'manual' AND enabled=? AND state='ACTIVE' ORDER BY priority,id`, true)
 	if err != nil {
 		return nil, err
 	}

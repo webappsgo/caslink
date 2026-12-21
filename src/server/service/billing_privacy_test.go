@@ -228,7 +228,7 @@ func TestAccountDeletionDrainsProviderCleanupOutbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE billing_providers SET credentials_ciphertext=?,test_mode=1,enabled=1 WHERE id='stripe'`, credentialCiphertext); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE billing_providers SET credentials_ciphertext=?,test_mode=?,enabled=? WHERE id='stripe'`, credentialCiphertext, true, true); err != nil {
 		t.Fatal(err)
 	}
 	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES('billing-delete','billing-delete@example.test','hash')`)

@@ -36,6 +36,11 @@ func TestAdaptSQLDialectDDLAndConflictSyntax(t *testing.T) {
 	if got := adaptSQLDialect(base, "postgres"); got != postgres {
 		t.Fatalf("PostgreSQL DDL adaptation = %q, want %q", got, postgres)
 	}
+	portableTypes := `CREATE TABLE IF NOT EXISTS uploads (id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL, enabled BOOLEAN NOT NULL DEFAULT 1, visible BOOLEAN DEFAULT 0)`
+	postgresTypes := `CREATE TABLE IF NOT EXISTS uploads (id BIGSERIAL PRIMARY KEY, data BYTEA NOT NULL, enabled BOOLEAN NOT NULL DEFAULT TRUE, visible BOOLEAN DEFAULT FALSE)`
+	if got := adaptSQLDialect(portableTypes, "postgres"); got != postgresTypes {
+		t.Fatalf("PostgreSQL portable type adaptation = %q, want %q", got, postgresTypes)
+	}
 	mysql := `INSERT INTO config (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`
 	if got, want := adaptSQLDialect(mysql, "mysql"), `INSERT INTO config (key,value) VALUES (?,?) ON DUPLICATE KEY UPDATE value=VALUES(value)`; got != want {
 		t.Fatalf("MySQL upsert adaptation = %q, want %q", got, want)
@@ -74,6 +79,22 @@ func TestAdaptSQLServerDDLAndUpserts(t *testing.T) {
 	upsert := adaptSQLDialect(`INSERT INTO config (key,value,updated_at,updated_by) VALUES (?,?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by`, "sqlserver")
 	if !strings.HasPrefix(upsert, "MERGE config WITH (HOLDLOCK)") || !strings.Contains(upsert, "WHEN MATCHED THEN UPDATE SET target.[value] = source.[value]") {
 		t.Fatalf("SQL Server upsert adaptation = %q", upsert)
+	}
+}
+
+func TestSchemaTableNameAppliesPrefixOnce(t *testing.T) {
+	for _, test := range []struct {
+		prefix string
+		table  string
+		want   string
+	}{
+		{prefix: "srv_", table: "cluster_join_tokens", want: "srv_cluster_join_tokens"},
+		{prefix: "srv_", table: "srv_cluster_join_tokens", want: "srv_cluster_join_tokens"},
+		{prefix: "", table: "cluster_join_tokens", want: "cluster_join_tokens"},
+	} {
+		if got := schemaTableName(test.prefix, test.table); got != test.want {
+			t.Errorf("schemaTableName(%q, %q) = %q, want %q", test.prefix, test.table, got, test.want)
+		}
 	}
 }
 
