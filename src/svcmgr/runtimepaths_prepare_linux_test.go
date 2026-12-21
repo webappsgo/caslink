@@ -53,13 +53,16 @@ func TestPrepareRuntimePathsCreatesAndProtectsServicePaths(t *testing.T) {
 		t.Skip("root-owned runtime path preparation requires root inside the isolated Go test container")
 	}
 	root := t.TempDir()
+	if err := os.Chmod(root, 0755); err != nil {
+		t.Fatal(err)
+	}
 	configDir := filepath.Join(root, "etc", "caslink")
 	dataDir := filepath.Join(root, "var", "lib", "caslink")
 	cacheDir := filepath.Join(root, "var", "cache", "caslink")
 	logDir := filepath.Join(root, "var", "log", "caslink")
 	backupDir := filepath.Join(root, "var", "backup", "caslink")
 	pidFile := filepath.Join(root, "run", "caslink", "caslink.pid")
-	databaseDir := filepath.Join(dataDir, "custom-db")
+	databaseDir := filepath.Join(root, "database", "sqlite")
 	if err := os.MkdirAll(configDir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +114,13 @@ func TestPrepareRuntimePathsCreatesAndProtectsServicePaths(t *testing.T) {
 		if int(stat.Uid) != wantUID || int(stat.Gid) != wantGID {
 			t.Errorf("owner(%s) = %d:%d, want %d:%d", path, stat.Uid, stat.Gid, wantUID, wantGID)
 		}
+	}
+	databaseParentInfo, err := os.Stat(filepath.Dir(databaseDir))
+	if err != nil {
+		t.Fatalf("stat database parent directory: %v", err)
+	}
+	if got := databaseParentInfo.Mode().Perm(); got&0111 != 0111 {
+		t.Errorf("database parent directory mode = %04o, want all execute bits set", got)
 	}
 }
 

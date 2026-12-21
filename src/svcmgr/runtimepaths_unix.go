@@ -202,6 +202,22 @@ func setAuditLogFileMode(logDir, auditFilename string, owner *pathOwner, gid int
 }
 
 func enforcePrivatePaths(configDir, dataDir, databaseDir string, owner *pathOwner) error {
+	databaseParent := filepath.Dir(databaseDir)
+	if databaseDir != "" && databaseParent != "." && databaseParent != string(filepath.Separator) {
+		if err := os.MkdirAll(databaseParent, 0755); err != nil {
+			return fmt.Errorf("create database parent directory %s: %w", databaseParent, err)
+		}
+		info, err := os.Lstat(databaseParent)
+		if err != nil {
+			return fmt.Errorf("inspect database parent directory %s: %w", databaseParent, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("database parent path %s is not a real directory (mode %s)", databaseParent, info.Mode())
+		}
+		if err := os.Chmod(databaseParent, info.Mode().Perm()|0111); err != nil {
+			return fmt.Errorf("make database parent directory traversable %s: %w", databaseParent, err)
+		}
+	}
 	privateDirs := runtimePrivateDirs(configDir, dataDir, databaseDir)
 	for _, path := range privateDirs {
 		if err := os.MkdirAll(path, 0700); err != nil {

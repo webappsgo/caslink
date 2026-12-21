@@ -1,5 +1,8 @@
-#!/bin/sh
+#!/usr/bin/env sh
 # @@License : MIT
+##@Version           :  202612201953-git
+# shellcheck disable=SC2034
+VERSION="202612201953-git"
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -9,14 +12,14 @@ fi
 
 image="$1"
 require_overlay="${REQUIRE_OVERLAY:-0}"
-bootstrap_timeout="${TOR_BOOTSTRAP_TIMEOUT:-180}"
+bootstrap_timeout="${CASLINK_TOR_BOOTSTRAP_TIMEOUT:-180}"
 if ! command -v docker >/dev/null 2>&1; then
 	printf 'Required command is missing: docker\n' >&2
 	exit 1
 fi
 case "$bootstrap_timeout" in
 	''|*[!0-9]*|0)
-	printf 'TOR_BOOTSTRAP_TIMEOUT must be a positive integer.\n' >&2
+	printf 'CASLINK_TOR_BOOTSTRAP_TIMEOUT must be a positive integer.\n' >&2
 	exit 2
 ;;
 esac
@@ -41,7 +44,7 @@ while [ "$elapsed" -lt "$bootstrap_timeout" ]; do
 	if [ -n "$response" ]; then
 		health_response_seen=1
 	fi
-	tor_status="$(printf '%s' "$response" | sed -n 's/.*"tor":{"enabled":[^,]*,"running":[^,]*,"status":"\([^"]*\)".*/\1/p')"
+	tor_status="$(printf '%s' "$response" | tr -d '\r\n' | sed -n 's/.*"features"[[:space:]]*:[[:space:]]*{[[:space:]]*"tor"[[:space:]]*:[[:space:]]*{[^}]*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
 	if [ "$tor_status" = healthy ]; then
 		printf 'Image command and Tor health checks passed.\n'
 		exit 0
@@ -67,3 +70,4 @@ fi
 
 printf 'Tor did not become healthy within %s seconds (status: %s).\n' "$bootstrap_timeout" "${tor_status:-unavailable}" >&2
 exit 1
+# vim: set filetype=sh:
