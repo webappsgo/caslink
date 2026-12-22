@@ -462,7 +462,8 @@ corresponding bearer token. Connections send JSON text frames for notifications,
 unread counts, and 25-second pings; clients send `read`, `read_all`, and `pong`
 frames. Frames are limited to 64 KiB, each account may hold five connections,
 and a connection without a pong for 60 seconds is closed. Browser notification
-pages remain available as the polling fallback.
+pages remain available without JavaScript and use server-rendered meta refresh
+as their reconnect fallback.
 
 The admin route's exact base is intentionally not exposed by autodiscovery. See [Admin Panel](admin.md) for the corresponding browser pages and [Security](security.md) for the authentication and reporting model.
 

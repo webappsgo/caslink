@@ -110,6 +110,7 @@ custom_domains:   true
 | Path | Method | Description |
 |------|--------|-------------|
 | `/server/federation` | GET | Browse public federation peers and shared announcements |
+| `/server/build-events` | GET | Receive the current public build stamp as a server-sent event stream; the stream stays open and sends keep-alive comments until the client disconnects |
 | `/server/{admin_path}/federation` | GET | Manage federation peers and imported announcements |
 | `/server/{admin_path}/federation/peers` | POST | Add a federation peer from the admin form |
 | `/server/{admin_path}/federation/enabled` | POST | Update whether federation is enabled |
@@ -171,6 +172,10 @@ custom_domains:   true
 | `/users/billing/payment-methods/setup` | POST | Set up a payment method; only when `server.features.billing.enabled` is true |
 | `/users/billing/invoices/{invoice_id}` | GET | View an owned invoice; only when `server.features.billing.enabled` is true |
 | `/users/billing/invoices/{invoice_id}/export` | GET | Download an owned invoice export; only when `server.features.billing.enabled` is true (attachment, not a page) |
+
+### Internal server routes
+
+- `GET /server/build-events`: public, read-only build-change stream used by the PART 16 restart monitor; requires `Accept: text/event-stream`, has no request body or query fields, and returns `200 text/event-stream` with the current public build stamp in `X-Build` and an initial `event: build` whose `data` is that stamp. The connection stays open with a keep-alive comment every 15 seconds until the client disconnects or the server stops; it writes no persistent state and emits no audit event. A request that does not accept `text/event-stream` returns `406`; a writer without streaming support returns `500`. During maintenance the normal `503` response includes `Retry-After`; clients retry with the specified delay or bounded exponential backoff and jitter.
 
 ### API routes
 
@@ -288,7 +293,8 @@ custom_domains:   true
 
 | Feature / file | Page or component | User action | Why HTML and CSS cannot do it |
 |---------------|------------------|-------------|-------------------------------|
-| Recovery key TXT download (`app.js`) | User and Server Admin recovery-key pages | Select Download as TXT while one-time TOTP or passkey recovery keys are visible | The browser must assemble visible one-time values into a local file without sending them back to the server or embedding them in an attribute or URL |
-| Passkey authentication (`auth-passkey-login.js`) | Server Admin and regular-user sign-in pages | Choose sign in with a passkey | WebAuthn requires the browser's credential API to create an assertion from the server challenge |
-| Server Admin passkey registration (`admin-security-passkeys.js`) | Server Admin security page | Submit the passkey registration form and acknowledge saving recovery keys | WebAuthn requires the browser's credential API to create an attestation from the server challenge |
-| Regular-user passkey registration (`user-security-passkeys.js`) | Regular-user passkey security page | Register a passkey and acknowledge saving recovery keys | WebAuthn requires the browser's credential API to create an attestation from the server challenge |
+| Recovery key TXT download (`static/js/pages/recovery-key-download.js`) | User and Server Admin recovery-key pages | Select Download as TXT while one-time TOTP or passkey recovery keys are visible | The browser must assemble visible one-time values into a local file without sending them back to the server or embedding them in an attribute or URL |
+| Passkey authentication (`static/js/pages/auth-passkey-login.js`) | Server Admin and regular-user sign-in pages | Choose sign in with a passkey | WebAuthn requires the browser's credential API to create an assertion from the server challenge |
+| Server Admin passkey registration (`static/js/pages/admin-security-passkeys.js`) | Server Admin security page | Submit the passkey registration form and acknowledge saving recovery keys | WebAuthn requires the browser's credential API to create an attestation from the server challenge |
+| Regular-user passkey registration (`static/js/pages/user-security-passkeys.js`) | Regular-user passkey security page | Register a passkey and acknowledge saving recovery keys | WebAuthn requires the browser's credential API to create an attestation from the server challenge |
+| Debug component gallery (`static/js/pages/debug-gallery.js`) | Debug component gallery | Open and close the displayed popover and modal examples | The page demonstrates native component interaction states for visual review |
