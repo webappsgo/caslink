@@ -110,7 +110,6 @@ custom_domains:   true
 | Path | Method | Description |
 |------|--------|-------------|
 | `/server/federation` | GET | Browse public federation peers and shared announcements |
-| `/server/build-events` | GET | Receive the current public build stamp as a server-sent event stream; the stream stays open and sends keep-alive comments until the client disconnects |
 | `/server/{admin_path}/federation` | GET | Manage federation peers and imported announcements |
 | `/server/{admin_path}/federation/peers` | POST | Add a federation peer from the admin form |
 | `/server/{admin_path}/federation/enabled` | POST | Update whether federation is enabled |
@@ -172,10 +171,6 @@ custom_domains:   true
 | `/users/billing/payment-methods/setup` | POST | Set up a payment method; only when `server.features.billing.enabled` is true |
 | `/users/billing/invoices/{invoice_id}` | GET | View an owned invoice; only when `server.features.billing.enabled` is true |
 | `/users/billing/invoices/{invoice_id}/export` | GET | Download an owned invoice export; only when `server.features.billing.enabled` is true (attachment, not a page) |
-
-### Internal server routes
-
-- `GET /server/build-events`: public, read-only build-change stream used by the PART 16 restart monitor; requires `Accept: text/event-stream`, has no request body or query fields, and returns `200 text/event-stream` with the current public build stamp in `X-Build` and an initial `event: build` whose `data` is that stamp. The connection stays open with a keep-alive comment every 15 seconds until the client disconnects or the server stops; it writes no persistent state and emits no audit event. A request that does not accept `text/event-stream` returns `406`; a writer without streaming support returns `500`. During maintenance the normal `503` response includes `Retry-After`; clients retry with the specified delay or bounded exponential backoff and jitter.
 
 ### API routes
 
