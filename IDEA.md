@@ -115,6 +115,7 @@ custom_domains:   true
 | `/server/{admin_path}/federation/enabled` | POST | Update whether federation is enabled |
 | `/server/{admin_path}/federation/peer-action` | POST | Perform an action on a configured federation peer |
 | `/server/{admin_path}/federation/imported/purge` | POST | Purge imported federation announcements |
+| `/server/{admin_path}/{admin_username}/notifications` | GET | View the authenticated admin's notification center; `Accept: application/json` returns the same current history and unread count |
 | `/server/{admin_path}/billing/plans` | GET | Manage billing plans |
 | `/server/{admin_path}/billing/providers` | GET | Review configured billing providers |
 | `/server/{admin_path}/billing/invoices` | GET | Review and record billing invoices |
@@ -147,6 +148,7 @@ custom_domains:   true
 | `/server/preferences/tokens` | GET | Review and manage browser preference synchronization tokens |
 | `/server/preferences/tokens` | POST | Create, rotate, or revoke a preference synchronization token |
 | `/users/dashboard` | GET | View the signed-in user's dashboard |
+| `/users/notifications` | GET | View the signed-in user's notification center; `Accept: application/json` returns the same current history and unread count |
 | `/users/profile` | GET | View and update the signed-in user's profile |
 | `/users/settings/privacy` | GET | Review privacy and consent settings |
 | `/users/settings/privacy` | POST | Save privacy and consent settings |
@@ -284,6 +286,9 @@ custom_domains:   true
 
 ### JavaScript features
 
-| Feature | User action | Why HTML and CSS cannot do it |
-|---------|-------------|--------------------------------|
-| Recovery key TXT download | Select Download as TXT while one-time TOTP or passkey recovery keys are visible | The browser must assemble visible one-time values into a local file without sending them back to the server or embedding them in an attribute or URL |
+| Feature / file | Page or component | User action | Why HTML and CSS cannot do it |
+|---------------|------------------|-------------|-------------------------------|
+| Recovery key TXT download (`app.js`) | User and Server Admin recovery-key pages | Select Download as TXT while one-time TOTP or passkey recovery keys are visible | The browser must assemble visible one-time values into a local file without sending them back to the server or embedding them in an attribute or URL |
+| Passkey authentication (`auth-passkey-login.js`) | Server Admin and regular-user sign-in pages | Choose sign in with a passkey | WebAuthn requires the browser's credential API to create an assertion from the server challenge |
+| Server Admin passkey registration (`admin-security-passkeys.js`) | Server Admin security page | Submit the passkey registration form and acknowledge saving recovery keys | WebAuthn requires the browser's credential API to create an attestation from the server challenge |
+| Regular-user passkey registration (`user-security-passkeys.js`) | Regular-user passkey security page | Register a passkey and acknowledge saving recovery keys | WebAuthn requires the browser's credential API to create an attestation from the server challenge |
