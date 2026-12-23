@@ -404,8 +404,8 @@ User link publication is available at `POST {api_base_path}/users/urls/{code}/fe
 | GET/POST | `/security/blocked-ips` | List IP blocks or add a manual block |
 | GET/DELETE | `/security/blocked-ips/{ip}` | Read or remove an IP block |
 | DELETE | `/security/blocked-ips/expired` | Purge only expired, unreleased temporary blocks |
-| GET/POST | `/security/allowlist` | List trusted IP/CIDR entries or add one with an optional description; addresses normalize to `/32` or `/128`, broad prefixes are rejected, and duplicate normalized entries return `409` |
-| DELETE | `/security/allowlist/{id}` | Remove an entry by the unpadded base64url ID of its normalized CIDR |
+| GET/POST | `/security/allowlist` | List trusted IP/CIDR entries or add one with an optional description; YAML-seeded entries are listed as `config` and are read-only, while admin entries persist in the shared server-list table; addresses normalize to `/32` or `/128`, broad prefixes are rejected, and duplicate normalized entries return `409` |
+| DELETE | `/security/allowlist/{id}` | Remove an admin-added entry by the unpadded base64url ID of its normalized CIDR; deleting a YAML-seeded entry returns `409` |
 | GET | `/security/allowlist/check/{ip}` | Check an IP; an allowlisted response includes its matching CIDR and description, a non-match returns `{ "allowlisted": false }`, and invalid addresses return `422` |
 | GET | `/security/tokens` | List only the authenticated administrator's token metadata; plaintext and other admins' records are never returned |
 | DELETE | `/security/tokens/{id}` | Revoke one of the authenticated administrator's tokens; unknown and foreign IDs both return `404` |

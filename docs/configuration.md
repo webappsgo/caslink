@@ -799,7 +799,7 @@ The following entries complete the key-level catalog for settings not grouped in
 
 | Key | Type | Default | Restart | Meaning |
 |-----|------|---------|---------|---------|
-| `security.allowlist` | List | `# IPv4 - cidr: 10.0.0.0/8 descripti...` | No | IPs and CIDR ranges that bypass blocklists and country blocking |
+| `security.allowlist` | List | `[]` | No | YAML-seeded IPs and CIDR ranges that bypass IP blocklists, rate limits, and country blocking; entries are read-only in the admin UI. Invalid entries, including IPv4 prefixes broader than `/8` and IPv6 prefixes broader than `/16`, are skipped with one warning per distinct invalid entry; normalized duplicates keep the first entry and produce one warning |
 | `security.ip_block.enabled` | Boolean | `true` | No | Block abusive IPs |
 | `security.ip_block.escalation` | Boolean | `true` | No | Lengthen the block of a repeat offender |
 | `security.ip_block.first_duration` | Duration | `1h` | No | First block length |

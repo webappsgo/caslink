@@ -148,9 +148,9 @@ requirements and remaining verification are recorded in TODO.AI.md.
   Docker binary/HTTP smoke checks.
 - The full wrapped browser E2E rerun passed on 2026-12-07. The registered-page
   matrix completed 3,797 dark/light theme and viewport cases in 3,224.06 seconds;
-  the build-monitor health-poll test, no-JavaScript flows, and interactive
-  browser tests also passed. This verified the fix for the nonexistent
-  `/version` polling route by using the public health endpoint.
+  the build-change recovery test, no-JavaScript flows, and interactive browser
+  tests also passed. Build changes are detected from normal same-origin
+  response headers; no build-events or health-poll route is used.
 - Wrapped `make build DOCKER_MEM=10g DOCKER_CPUS=4 DOCKER_TIMEOUT=3600`: pass
   for server and CLI on all eight supported targets.
 - `.readthedocs.yaml` now matches AI.md's Ubuntu LTS alias and Python 3.14;
