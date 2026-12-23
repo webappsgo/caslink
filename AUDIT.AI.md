@@ -3,6 +3,22 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
+## Verification completed through 2026-12-22
+
+- On 2026-12-22, the PART 16/17 frontend follow-up removed page polling from
+  Tor vanity status and notification history. Notification history now loads
+  once after the WebSocket reconnects; the rendered page remains the no-JS
+  fallback. The restart client no longer creates an undocumented endpoint or
+  a health-poll loop: it compares build stamps on same-origin responses and
+  shows an accessible reconnect status when requests or the notification
+  WebSocket fail. Page-specific passkey, recovery-key, and debug-gallery
+  scripts are scoped under `static/js/pages/`. Focused wrapped Go tests and
+  browser E2E checks passed; the linux/amd64 build passed; scoped
+  `golangci-lint` reported 0 issues; JavaScript syntax and `git diff --check`
+  passed. A package-wide `go test` run exceeded its 10-minute bound without
+  completion evidence. Broader PART 16/17 page and locale conformance remains
+  open below.
+
 ## Verification completed through 2026-12-19
 
 - On 2026-12-19, the current runtime source passed the wrapped full browser
@@ -245,8 +261,11 @@ the referenced TODO.AI.md entries are complete.
   and organization member management.
 7. **Configuration, localization, and UI conformance** — full locale parity,
    browser privacy signals, page/component coverage, tracking, CSRF, and shared
-   formatting adoption remain open. The admin renderer now converts legacy
-   dynamic `.card` fragments into labelled section cards, with focused tests.
+   formatting adoption remain open. This pass removed Tor status and
+   notification-history polling, scoped page-specific scripts, and restored
+   the PART 16 reconnect status in the shared shell. The admin renderer now
+   converts legacy dynamic `.card` fragments into labelled section cards,
+   with focused tests.
   Route-specific loose content and heading checks remain. Backup and audit-log
   pages now have localized copy; broader page and locale audits remain open.
   See the TODO.AI.md entries for PART 16 template/page/component conformance,
