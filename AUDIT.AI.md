@@ -3,6 +3,19 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
+## Verification completed through 2026-12-23
+
+- The full wrapped browser E2E suite passed in 6,399.103 seconds on
+  2026-12-23, including registered-page/theme/viewport conformance,
+  server-rendered and interactive flows, and both security-disclosure review
+  flows. The full-source `golangci-lint run ./...` gate passed with 0 issues;
+  the all-platform `make build DOCKER_TIMEOUT=3600` completed server and CLI
+  builds for Linux, Darwin, Windows, and FreeBSD on amd64/arm64; and strict
+  MkDocs passed. The full wrapped `make test` gate had passed earlier in this
+  implementation pass at 62.5% coverage. The latest AI.md changes came from a
+  separate session and were not authored here. Provider CI still requires a
+  pushed commit.
+
 ## Verification completed through 2026-12-22
 
 - On 2026-12-22, the PART 16/17 frontend follow-up removed page polling from
