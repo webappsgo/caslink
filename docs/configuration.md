@@ -1363,6 +1363,22 @@ key. Unencrypted restores do not change the scheduled-backup password.
 
 ### Email / Notifications
 
+Disk alerts inspect the filesystems that contain the data, log, and backup
+directories. Each filesystem is reported once per server node.
+
+```yaml
+notify:
+  disk_low:
+    enabled: true
+    threshold_percent: 85
+    repeat: 24h
+```
+
+The built-in `scheduler.disk_check` task runs every five minutes by default.
+An alert repeats after the configured interval while usage stays above the
+threshold. Recovery clears the alert after usage falls five percentage points
+below the threshold.
+
 ```yaml
 notify:
   email:
