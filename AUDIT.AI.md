@@ -3,6 +3,20 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
+## Verification completed through 2026-12-24
+
+- PART 6 debug routes now match AI.md: `/debug/vars` omits `cmdline`; custom
+  debug and pprof GET routes require the operator token; disabled-debug access
+  returns 404. The authenticated component-gallery E2E covers all four theme/
+  direction combinations, the catalog, and required states. Focused E2E checks
+  passed for the gallery, all ten custom debug endpoints, and all eleven pprof
+  GET routes. The full wrapped `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600`
+  gate passed at 62.6% coverage, full wrapped `golangci-lint run` passed with
+  0 issues, and `make build DOCKER_MEM=8g DOCKER_TIMEOUT=3600` built server and
+  CLI binaries for all eight platforms. The AI.md-required API/SSE build stamp
+  response test and focused build-change E2E also passed; AI.md defines no
+  `/server/build-events` route, so none was added.
+
 ## Verification completed through 2026-12-23
 
 - The full wrapped browser E2E suite passed in 6,399.103 seconds on

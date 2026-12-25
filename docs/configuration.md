@@ -729,15 +729,15 @@ The following entries complete the key-level catalog for settings not grouped in
 | Key | Type | Default | Restart | Meaning |
 |-----|------|---------|---------|---------|
 | `scheduler.geoip_update.enabled` | Boolean | `true` | No | Run the geoip update task |
-| `scheduler.geoip_update.schedule` | Cron expression or interval | `"0 3 * * 0"` | No | Cron expression or `@every {duration}` |
+| `scheduler.geoip_update.schedule` | Cron expression or interval | Random minute on Sunday from 03:00 to 05:59, persisted at first run | No | Cron expression or `@every {duration}` |
 | `scheduler.geoip_update.retry_on_fail` | Boolean | `true` | No | Retry the geoip update task after a failure |
 | `scheduler.geoip_update.retry_delay` | Duration | `1h` | No | Wait before the retry |
 | `scheduler.blocklist_update.enabled` | Boolean | `true` | No | Run the blocklist update task |
-| `scheduler.blocklist_update.schedule` | Cron expression or interval | `"0 4 * * *"` | No | Cron expression or `@every {duration}` |
+| `scheduler.blocklist_update.schedule` | Cron expression or interval | Random minute from 03:00 to 05:59, persisted at first run | No | Cron expression or `@every {duration}` |
 | `scheduler.blocklist_update.retry_on_fail` | Boolean | `true` | No | Retry the blocklist update task after a failure |
 | `scheduler.blocklist_update.retry_delay` | Duration | `1h` | No | Wait before the retry |
 | `scheduler.cve_update.enabled` | Boolean | `true` | No | Run the cve update task |
-| `scheduler.cve_update.schedule` | Cron expression or interval | `"0 5 * * *"` | No | Cron expression or `@every {duration}` |
+| `scheduler.cve_update.schedule` | Cron expression or interval | Random minute from 03:00 to 05:59, persisted at first run | No | Cron expression or `@every {duration}` |
 | `scheduler.cve_update.retry_on_fail` | Boolean | `true` | No | Retry the cve update task after a failure |
 | `scheduler.cve_update.retry_delay` | Duration | `5m` | No | Wait before the retry |
 | `scheduler.log_rotation.enabled` | Boolean | `true` | No | Run the log rotation task |
@@ -754,7 +754,7 @@ The following entries complete the key-level catalog for settings not grouped in
 | `scheduler.healthcheck_self.schedule` | Cron expression or interval | `"@every 5m"` | No | Cron expression or `@every {duration}` |
 | `scheduler.tor_health.enabled` | Boolean | `true` | No | Run the tor health task |
 | `scheduler.tor_health.schedule` | Cron expression or interval | `"@every 10m"` | No | Cron expression or `@every {duration}` |
-| `scheduler.update_check.schedule` | Cron expression or interval | `"0 6 * * *"` | No | Cron expression or `@every {duration}` |
+| `scheduler.update_check.schedule` | Cron expression or interval | Random minute from 03:00 to 05:59, persisted at first run | No | Cron expression or `@every {duration}` |
 | `scheduler.update_check.enabled` | Boolean | `true` | No | Run the update check task |
 | `scheduler.public_ip_refresh.schedule` | Cron expression or interval | `"@every 12h"` | No | Cron expression or `@every {duration}` |
 | `scheduler.public_ip_refresh.enabled` | Boolean | `true` | No | Run the public ip refresh task |
@@ -1330,7 +1330,7 @@ scheduler:
   timezone: America/New_York
   catch_up_window: 1h
   geoip_update:
-    schedule: "0 3 * * 0"
+    schedule: "17 4 * * 0" # Example operator override; the first-run default is randomized.
     enabled: true
   backup_daily:
     schedule: "0 2 * * *"
