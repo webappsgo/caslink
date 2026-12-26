@@ -363,6 +363,10 @@ TODO.AI.md.
 - Re-running all cases in that focused test through `tests/e2e.sh` passed in
   3.496 seconds. The full browser gate remains open until a current full run
   passes after implementation changes.
+- The current build-change browser fixture no longer intercepts mutation or
+  raw-stream requests through CDP. Browser-native synthetic responses now
+  exercise body consumption and EOF, and the focused current test passes;
+  rerun the full browser gate after implementation changes.
 - Before the token lifecycle edits, full `make test` and all eight platform
   builds passed; this token change was checked with the wrapped service/store
   package suites and focused lint. AI.md remains unchanged.
