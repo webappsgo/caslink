@@ -189,6 +189,7 @@ API paths below are beneath `{api_base_path}/users`; authenticated operations re
 | POST | `/urls/import` | Import links |
 | POST | `/urls/{code}/federation` | Publish/unpublish an eligible owned public link with `{ "published": true|false }` |
 | GET/POST | `/domains`, `/domains/{domain}/verify` | Add and verify custom domains |
+| POST | `/domains/{domain}/target` | Select the domain target; this project currently accepts `{"target":null}` for the owner's main namespace |
 | GET | `/domains/{domain}`, `/dns`, `/ssl` | Read domain, DNS, and SSL state |
 | POST | `/domains/{domain}/ssl`, `/ssl/renew` | Configure or renew domain SSL |
 | DELETE | `/domains/{domain}` | Remove a custom domain |
@@ -241,6 +242,7 @@ Organization owners and admins can view `/api/v1/orgs/{slug}/email` and submit a
 | POST | `/invite/accept/{token}` | Accept an invitation for the signed-in account with a verified matching email |
 | POST | `/{slug}/transfer` | Transfer ownership |
 | GET/POST | `/{slug}/domains` | List or add organization domains |
+| POST | `/{slug}/domains/{domain}/target` | Select the domain target; this project currently accepts `{"target":null}` for the organization's main namespace |
 | GET | `/{slug}/domains/{domain}` and `/dns`, `/ssl` | Read domain state |
 | POST | `/{slug}/domains/{domain}/verify`, `/ssl`, `/ssl/renew` | Verify or configure SSL |
 | DELETE | `/{slug}/domains/{domain}` | Remove a domain |
