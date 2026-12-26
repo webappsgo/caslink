@@ -351,9 +351,7 @@ only by `--config` or `CONFIG_DIR`.
 | `security.blocklists.reject_message` | Text | Empty (translated forbidden message) | No | Override the translated rejection message shown for a blocklist match. |
 | `security.ip_block.history_retention_days` | Integer days | `90` | No | Retain released or expired IP-block history. |
 | `security.reports.retention_days` | Integer days | `365` | No | Retain closed coordinated-disclosure reports. |
-| `data.cve.source` | URL | `https://services.nvd.nist.gov/rest/json/cves/2.0` | No | Select the NVD API used by the daily CVE update task. |
-| `data.cve.filter_by_cpe` | Boolean | `false` | No | Keep the complete NVD feed; dependency-to-CPE filtering is not enabled. |
-| `data.cve.api_key` | Secret string | Empty | No | Store the NVD API key only in `secrets.yml` to raise the CVE update request limit. If found in `server.yml` or a `server.d/` drop-in, it is moved to `secrets.yml` at startup. |
+| `data.cve.source` | URL | `https://nvd.nist.gov/feeds/json/cve/2.0` | No | Select the NVD JSON 2.0 data-feed directory used by the daily CVE update task. |
 | `data.trivy.enabled` | Boolean | `false` | No | Enable the optional Trivy vulnerability database update. |
 | `data.trivy.source` | OCI image reference | `ghcr.io/aquasecurity/trivy-db:2` | No | Select the Trivy database OCI artifact. |
 | `user.registration.require_email_verification` | Boolean | `true` | No | Require a verified e-mail; verification is automatic when SMTP is unavailable. |

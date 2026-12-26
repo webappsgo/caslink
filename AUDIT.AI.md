@@ -3,6 +3,35 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
+## Verification completed through 2026-12-25
+- Current-source wrapped `make test DOCKER_TIMEOUT=3600` passed all packages, vet/static/security analysis, Docker binary/HTTP smoke checks, and 62.4% coverage.
+- Current-source `make build DOCKER_TIMEOUT=3600` passed for server and CLI on linux, darwin, windows and freebsd, amd64 and arm64.
+- Focused `golangci-lint run ./src/server/service ./src/server/store ./src/scheduler` passes with 0 issues after the Mixed Mode and URL event-capture changes.
+- Click recording now captures the inserted click row in the same transaction; generated IDs use `RETURNING`, SQL Server `OUTPUT INSERTED.id`, or the driver result as supported. The focused click persistence and URL event-path tests pass.
+- URL creation, update and deletion now emit complete transactional row events for the URL and its click statistics/QR children. Deletion orders child events before the parent. Focused URL service tests pass; event capture for other application writes remains open in TODO.AI.md.
+- URL creation for anonymous, user-owned and organization-owned links now uses the row-event transaction wrapper and captures the complete stored row when Mixed Mode replication is active. Focused URL service tests pass; other application mutations remain open in TODO.AI.md.
+- Store and scheduler package suites pass after adding typed complete-row capture from the mutating transaction. The capture helper preserves nullable values, booleans, timestamps, large integers and binary data; wiring application mutation paths remains open in TODO.AI.md.
+- Mixed Mode retention now locks replica registration against pruning, retains all history while any registered replica has an empty acknowledgement, removes outbox rows and Valkey Stream entries strictly below the slowest acknowledged sequence, and runs as a daily global scheduler task. The focused store/scheduler tests and a Valkey-backed stream-retention integration test passed. Application-write row capture and live cross-engine conformance remain open in TODO.AI.md.
+
+- This pass corrected the setup services wizard to expose only the existing
+  TLS/ACME settings allowed by PART 5 and to return to login without creating
+  a session. It also fixed the unread notification badge's missing ARIA role
+  and localized live-update label, narrowed the build-stream E2E interception
+  to its exact URL, and routed CLI health requests through the shared retry
+  helper with body-read error handling.
+- The wrapped full `make test DOCKER_TIMEOUT=3600` gate passed at 62.4%
+  coverage, including vet, Staticcheck, govulncheck, shell checks, all packages,
+  and Docker binary/HTTP checks. The all-platform server/CLI build passed for
+  Linux, Darwin, Windows, and FreeBSD on amd64/arm64. The full wrapped browser
+  E2E suite passed in 3,667.552 seconds, including the registered-page/theme/
+  viewport matrix and interactive, security, and no-JavaScript flows. Wrapped
+  `golangci-lint run` reported 0 issues. The earlier E2E failures in notification
+  badge accessibility and stream interception are resolved.
+- AI.md was not changed. Its API/SSE build-stamp response-header behavior is
+  covered by the server middleware test and build-change browser checks. Open
+  findings below remain open, including mixed-mode row-event capture, SQL
+  portability, and the broader feature and page audits recorded in TODO.AI.md.
+
 ## Verification completed through 2026-12-24
 
 - PART 6 debug routes now match AI.md: `/debug/vars` omits `cmdline`; custom
@@ -13,9 +42,8 @@ requirements and remaining verification are recorded in TODO.AI.md.
   GET routes. The full wrapped `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600`
   gate passed at 62.6% coverage, full wrapped `golangci-lint run` passed with
   0 issues, and `make build DOCKER_MEM=8g DOCKER_TIMEOUT=3600` built server and
-  CLI binaries for all eight platforms. The AI.md-required API/SSE build stamp
-  response test and focused build-change E2E also passed; AI.md defines no
-  `/server/build-events` route, so none was added.
+  CLI binaries for all eight platforms. The AI.md-required API/SSE build-stamp
+  response test and focused build-change E2E also passed.
 
 ## Verification completed through 2026-12-23
 
@@ -272,8 +300,14 @@ the referenced TODO.AI.md entries are complete.
    public requests only read its cached snapshot. Current AI.md PART 19 marks
    `database_check` non-skippable (`No` in the task table); an earlier note
    treating its skippability as unspecified is stale.
-   Failure-threshold notifications and SQLite mirror fallback/journal replay
-   remain absent. The SAML certificate rotation
+   Local database-error alerts now use the configured consecutive-failure
+   threshold, repeat interval, credential-redacted last-error detail, one-minute schedule key,
+   and recovery log; focused wrapped tests pass. Remote outage failover now uses
+   an always-on SQLite mirror with an atomic replay journal, idempotent recovery,
+   conflict audit, incremental normal sync, full-sync recovery gating, degraded
+   health/UI state, immediate alerts, and rotation refusal. Focused wrapped store,
+   scheduler, and server tests pass; full project gates and cross-node recovery
+   verification remain open. The SAML certificate rotation
    state machine exists, but startup recovery, shared writes, and cross-node
    apply remain incomplete. Live/runtime and full
    contract verification also remains open for Tor, I2P, billing, and
@@ -319,3 +353,81 @@ the referenced TODO.AI.md entries are complete.
 AI.md-only contradictions and underspecified template behavior belong in the
 user-designated `/root/Projects/github/webappsgo/TODO.SERVER.md` inbox, not in
 TODO.AI.md.
+
+## Verification update — 2026-12-26
+
+- The current full browser E2E run completed after 3,541 seconds and failed
+  only in `TestTier3BuildChangeWaitsForMutationAndStreamConsumption/stream_waits_until_EOF`.
+  The fixture's CDP `Fetch.fulfillRequest` returned `Invalid InterceptionId`;
+  the remaining E2E cases passed.
+- Re-running all cases in that focused test through `tests/e2e.sh` passed in
+  3.496 seconds. The full browser gate remains open until a current full run
+  passes after implementation changes.
+- Before the token lifecycle edits, full `make test` and all eight platform
+  builds passed; this token change was checked with the wrapped service/store
+  package suites and focused lint. AI.md remains unchanged.
+- Token lifecycle Mixed Mode capture now covers the token table's application
+  writes across creation, activity updates, rotation, revocation, SAML binding,
+  recovery, organization cleanup, and account removal. The wrapped service and
+  store package suites pass, and focused `golangci-lint` reports zero issues.
+  Mixed Mode still lacks capture for the rest of the application's tables.
+- PART 9 retry review found every shared `DoWithResponse` caller returns typed
+  `HTTPStatusError` values for non-success responses. Added a regression for
+  response-body loss after a POST: the request retries only with an
+  idempotency key, and each attempt replays the full body. The retry test matrix
+  covers the complete retryable status set and final `500`, `501`, and `404`
+  statuses. Raw `http.Client.Do` scanning found only the shared helper and the
+  bounded local readiness probe. CLI QR and TUI JSON callers now consume
+  response bodies inside the retry helper, with regressions for truncated GET
+  bodies retrying successfully. Wrapped CLI, TUI and retry package tests pass;
+  scoped lint reports zero issues. The complete outbound
+  idempotency/context inventory remains open.
+- Added `DoRequestWithResponse` for existing request objects and moved Paddle
+  and PayPal subscription GET body consumption inside the shared retry loop.
+  Truncated-body regressions pass in the wrapped helper and service tests;
+  `golangci-lint` reports zero issues for those packages.
+- Stripe charge and checkout response decoding now runs inside the retry loop;
+  the requests reuse their receiver-honored idempotency keys when a response
+  body is lost. The full wrapped helper/service package suites pass, and
+  scoped lint reports zero issues after the change.
+- The shared retry classifier now recognizes PayPal's `PayPal-Request-Id` as
+  an idempotency key. PayPal checkout response decoding runs inside the retry
+  loop and a truncated-body regression verifies the same key is reused. These
+  regressions pass in the full wrapped `httpretry` and service package suites;
+  scoped lint reports zero issues.
+- PART 19 task deadlines previously started after primary election and lock
+  acquisition, and the initial running-state update used unbounded `Exec`.
+  The deadline now covers election, lock acquisition, task execution, and a
+  five-second-capped `ExecContext` state update; lock acquisition inherits the
+  run context. A cancellation regression was added. Scheduler package checks
+  pass through the wrapped Docker test gate, and scoped `golangci-lint` reports
+  zero issues. Child-call timeout auditing remains open.
+- The current wrapped `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` gate passed
+  at 62.4% coverage, including vet, Staticcheck, govulncheck, shell checks, all
+  packages, and Docker binary/HTTP/setup smoke tests. The scanner reported no
+  vulnerabilities in code paths reachable from the application.
+- The current `make build DOCKER_MEM=8g DOCKER_TIMEOUT=3600` passed for server
+  and CLI binaries on linux, darwin, windows, and freebsd for amd64 and arm64.
+  The latest full browser E2E remains outstanding after the current source
+  changes.
+- Current full-project `golangci-lint run ./...` passed through the wrapped
+  Docker lint gate with 0 issues.
+- PART 9 outbound-call review confirmed that the scheduler dataset download
+  uses the task context with a 30-second request timeout, and Tor/I2P health
+  checks queue manager-owned restarts without waiting through restart backoff.
+  Paddle's public API reference sitemap has no idempotency-specific page, so
+  transaction creation remains non-replayable after response-body failure
+  until receiver support is confirmed. No speculative retry change was kept.
+  The final source passed the wrapped focused retry/provider tests and scoped
+  `golangci-lint` (`0 issues`) after that change was removed.
+- PART 19 disk alerts now keep separate in-app and email repeat timestamps and
+  update each only after successful delivery. A wrapped scheduler regression
+  verifies a failed email is retried; the full scheduler package suite passes,
+  and scoped `golangci-lint` reports zero issues. The SSL-renewal comment was
+  corrected to the current fixed 30-day threshold from AI.md.
+- PART 19 global task locks now release immediately after task execution,
+  before scheduler state updates and failure notifications; post-run
+  notifications and audit writes use a shared five-second context. A wrapped
+  regression holds failure email delivery open and verifies the lock is already
+  clear. The focused regression and scheduler lint pass; rerun the full project
+  gate after the current scheduler changes.
