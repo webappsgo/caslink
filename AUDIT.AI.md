@@ -367,6 +367,18 @@ TODO.AI.md.
   raw-stream requests through CDP. Browser-native synthetic responses now
   exercise body consumption and EOF, and the focused current test passes;
   rerun the full browser gate after implementation changes.
+- After that fixture change, the unfiltered browser suite passed in
+  4,376.633 seconds, including all 5,318 registered-page theme/viewport
+  cases and the build-stamp, mutation-body, EOF, and SSE flows. The current
+  wrapped `make test` gate passed at 62.7% coverage, and full-project
+  `golangci-lint run ./...` passed with 0 issues. The all-platform build
+  remains valid because this follow-up changed only E2E test and tracking
+  files; the production source is unchanged from its successful build.
+- PART 8/18 remote-database recovery now has a two-node regression covering
+  independent local journals, first-replay remote-wins conflict handling,
+  journal clearing, and conflict auditing. Its focused store test and the
+  full wrapped project test gate pass. The corresponding implementation
+  checklist item is complete.
 - Before the token lifecycle edits, full `make test` and all eight platform
   builds passed; this token change was checked with the wrapped service/store
   package suites and focused lint. AI.md remains unchanged.
