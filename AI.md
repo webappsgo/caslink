@@ -5277,7 +5277,7 @@ IDEA.md (project spec - update as needed)
 5. **Production** - Production deployment instructions (Docker, binary, systemd)
 6. **Client** - Client installation and usage (if applicable)
 7. **Configuration** - Key configuration options
-8. **API** - API endpoints summary with full URLs if `{official_site}` is set
+8. **API** - API endpoints summary with relative paths; a runnable example uses `https://YOUR_SERVER`, never one built from `{official_site}` ("URL Standards")
 9. **Other** - Additional info (troubleshooting, FAQ, etc.)
 10. **Development** - Development setup (last content section, for contributors only; the closing Disclaimer and License sections follow it)
 11. **Disclaimer** - Clear, readable disclaimer (see template below)
@@ -7944,7 +7944,7 @@ Repeated slashes are collapsed BEFORE any trailing-slash redirect, so `///` norm
 
 ### File Path Security
 
-**When constructing file paths from user input, ALWAYS validate the result stays within bounds:**
+**When constructing file paths from user input, ALWAYS validate the result stays within bounds:** A path inside the bounds is still checked for its type before use ("Path Checks").
 
 ```go
 // SafeFilePath ensures path stays within base directory
@@ -8530,6 +8530,12 @@ CREATE TABLE IF NOT EXISTS srv_cluster_state (
 | `user_sessions` / `usr_user_sessions` | User web sessions |
 | `custom_domains` / `usr_custom_domains` | User/org custom domains with SSL (optional) |
 | `custom_domain_audit` / `usr_custom_domain_audit` | Custom domain audit log (optional) |
+| `login_failures` / `usr_login_failures` | Failed logins of users and admins, for the lockout windows |
+| `account_locks` / `usr_account_locks` | Permanent account locks of users and admins |
+| `push_subscriptions` / `usr_push_subscriptions` | Browser push subscriptions (optional) |
+| `admin_notifications` / `usr_admin_notifications` | Server Admin WebUI notifications |
+| `user_notifications` / `usr_user_notifications` | Regular User WebUI notifications |
+| `user_api_daily_counts` / `usr_user_api_daily_counts` | Daily API request count per user |
 
 **Other persistent tables (the rest of the registry).** Every persistent table of this template is registered here, in the list of its owner's store, and has exactly the two names of "Table names" (the SQLite name, and the prefix plus that name in a remote database): a table defined by a later part takes the store of its owner and nothing else decides the prefix. A project table not listed follows "Project-owned tables".
 
@@ -11456,6 +11462,7 @@ func FromEnv() {
 | Dependencies | None at runtime |
 | Build | **CGO_ENABLED=0** |
 | Libraries | Pure Go only (no CGO) |
+| One exception | The optional `gui` build of the client ("GUI build separation"): an extra artifact that depends on the system loader, never one of the required binaries |
 
 ## Default Behavior
 
@@ -12601,7 +12608,7 @@ Exit Codes (0 success, 1 error, 2 usage; the codes above 2 this binary can retur
 
 ## Directory Flags
 
-**All directory flags MUST create directories if they don't exist.**
+**All directory flags MUST create directories if they don't exist** ("Path Checks").
 
 | Flag | Type | Default (Linux root) | Default (Linux user) |
 |------|------|----------------------|----------------------|
@@ -12615,279 +12622,6 @@ Exit Codes (0 success, 1 error, 2 usage; the codes above 2 this binary can retur
 **Note:** `--backup` prefers the system backup dir if writable. Fallback is mode-aware: system mode (started as root) falls back to `{data_dir}/backup/` — never a `$HOME`-derived path; user mode falls back to the user dir. See `GetBackupDir()` in PART 8. That choice is the primary `{backup_dir}`; when it is unavailable later, backups go to `{data_dir}/backup/` and are synced back ("Backup Directory Fallback", PART 21).
 
 **Directory mode is locked at process start.** System vs user paths are decided ONCE from the EUID at startup, before any privilege drop, and cached for the process lifetime. Never resolve `~` or `$HOME` after the privilege drop — the service account's HOME points at `{data_dir}` (e.g. `/var/lib/{internal_org}/{internal_name}`), so a late `$HOME` lookup nests user-style paths like `.local/share/Backups/` inside the system data dir.
-
-### Directory Validation Rules
-
-| Rule | Description |
-|------|-------------|
-| **Create if missing** | All directories are created with proper permissions if they don't exist |
-| **Permissions (root)** | Directories: `0755`, Files: `0644`, PID: `0644`, except the private paths below |
-| **Permissions (user)** | Directories: `0700`, Files: `0600`, PID: `0600` |
-| **Backup archives** | Created `0600`, owned by the service identity `{internal_name}:{internal_name}`. A root-run `--maintenance backup` (and any other root write into `{backup_dir}`) chowns every file and directory it creates to the service identity, so the service can later read, verify and prune them. A retention sweep that cannot delete a file logs a WARN with the path and mode, continues, and never fails the backup |
-| **Private paths (root AND user mode)** | Directories `0700` and files `0600`, whoever runs the server, on: `{config_dir}/server.yml`, `{config_dir}/secrets.yml`, `{config_dir}/setup_token.txt` (the setup-token hash, while setup is pending), `{config_dir}/server.d/` and its drop-ins, `{data_dir}/assets/`, `{config_dir}/ssl/`, `{config_dir}/tor/`, `{config_dir}/i2p/`, `{data_dir}/security/` and `{data_dir}/tor/` INCLUDING `tor/site/`, each with EVERYTHING below it. `secrets.yml` holds `server.token`, the encryption key and every other credential, and an operator may hand-write a secret into `server.yml` or a drop-in until the next start moves it, so those files are private too. Files and directories are CREATED with these modes (never created `0644`/`0755` and fixed later) |
-| **Private path enforcement** | `enforcePrivate` runs on every private path at every start, BEFORE the first read of `server.yml` and BEFORE any child process (tor, i2pd) is spawned. A wrong mode is FIXED, never reported as a config load failure; only a path that is neither private nor fixable stops the start, with an error naming the path and its mode (never any content). The unit test builds the tree at `0755`/`0644` and asserts every private path ends `0700`/`0600`, `tor/site` and `server.yml` included |
-| **Windows private ACL (system mode)** | Under `%ProgramData%` the inherited ACL lets `BUILTIN\Users` read, so every private path gets a PROTECTED ACL (inheritance removed) granting Full Control only to `NT SERVICE\{internal_name}` (the service identity), `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators`, applied to the directory with inheritance to its children (`icacls "{path}" /inheritance:r /grant:r "NT SERVICE\{internal_name}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F"`, or the equivalent `SetNamedSecurityInfo` call). User mode keeps the ACL inherited from `%APPDATA%` and `%LOCALAPPDATA%`, which already is user-only. `enforcePrivate` applies it at every start like the Unix modes |
-| **PID directory (root)** | `/var/run/{internal_org}/{internal_name}/`, one directory per service, `0755`, owned by `{internal_name}:{internal_name}`, created in the root phase (PART 8 startup step 8b) or by the init script before the start. Never a directory shared between services of one org: a service account can then remove only its own PID file on shutdown and can never touch another service's |
-| **Parent dirs** | Create parent directories as needed (`mkdir -p` equivalent) |
-| **Validate writable** | Not being able to read and write an app directory is a major bug: fail fast. The one exception is `{backup_dir}`, which may be remote: the server starts and backups go to `{data_dir}/backup/` until it is back ("Backup Directory Fallback", PART 21) |
-| **Create on demand** | Startup creates the app directories themselves, because their parents may not be writable after the privilege drop. Any directory below an app directory is created by whatever needs it, at any time, with these modes; no code fails merely because such a directory is missing, and being unable to create one on a writable filesystem is a bug in the app |
-| **Log on create** | Log directory creation at INFO level |
-| **Every start** | Creation, ownership and modes are checked and repaired on EVERY start (PART 8 startup steps 8a-8d, or step 9 in user mode), recursively on every app path except `{backup_dir}`, whose directory alone is handled; only an entry whose owner or mode differs is changed, and each repair is logged at INFO with the path and the old and new values |
-| **Never world-writable** | The only modes the app uses are `0700`/`0600` (private and user mode), `0755`/`0644` (general paths in system mode) and `2750`/`0640` (the audit log group, PART 8 step 8d3). No path the app owns is ever group- or world-writable (`0777`, `0666`, `0775`, `0664`, sticky `1777` included); such a bit is removed at the next start |
-
-### Symlinked App Paths
-
-**Any path the app owns may be a symlink to a place the operator chooses**, for example `{config_dir}/server.d` -> `/my_external_dir`, `{data_dir}/assets` -> `/srv/{some_dir}/assets`, or the SQLite file `{db_dir}/server.db` -> `/opt/databases/{project_name}/server.db`. The app uses the link as if the target were at that path.
-
-| Rule | Behavior |
-|------|----------|
-| **Which paths** | Every app directory (`{config_dir}`, `{data_dir}`, `{cache_dir}`, `{log_dir}`, `{backup_dir}`, `{db_dir}`, and every directory below them such as `server.d/`, `assets/`, `ssl/`, `tor/`) and every app file (`server.yml`, `secrets.yml`, the database files) may be a symlink; the target may be anywhere |
-| **Resolution** | Resolved once per start (the real path, all link levels), before the root phase uses it, and logged at INFO as `{path} -> {target}`. A dangling link to a missing DIRECTORY gets that directory created at the target (with its parents); a dangling link to a missing file is treated as the missing file (created at the target when the app creates that file). A link loop, or a link whose target cannot be resolved, is an error naming the path; for a required path it is a startup error, for an optional one a WARN and the feature stays off |
-| **Ownership and modes** | The every-start repair (PART 8 startup steps 8c and 8d, or step 9 in user mode) applies to the TARGET exactly as it would to the original path: the same owner and the same modes (`{backup_dir}`: the directory itself only). A target the service cannot change (an NFS root-squash mount, a read-only mount, a file the process does not own) is used as it is with ONE warning per start naming the path, under the same read-only rules as "Configuration Files" → Permissions, EXCEPT a private path ("Private paths") whose target group or others can access: it cannot be made private, so the start stops with the error of "Private path enforcement" |
-| **Nested links** | The recursive repair never follows a symlink it finds INSIDE an app tree: only the app paths above are resolved. A symlink inside an app tree (an individual drop-in in `server.d/`, an image in `assets/`) may point anywhere and is READ through the link, but the app never writes, chowns or chmods it; a change to a key that such a drop-in supplies is refused like any read-only file ("Where a change is written"), and an asset behind such a link cannot be replaced or deleted from the admin panel |
-| **SQLite** | The database is opened at its RESOLVED path, so SQLite's `-wal`, `-shm` and `-journal` files sit beside the real file, on the same filesystem; the target directory must be writable by the service user (it is repaired like the file). A backup copies the content of the target, and a restore writes through to the target, never replacing the link with a file |
-| **Never replaced** | The app never replaces a symlink with a real file or directory: an atomic write (temporary file, fsync, rename) happens in the TARGET's directory, and the old-layout rename of `yaml.d/` to `server.d/` renames the link, not its target |
-
-### Implementation
-
-```go
-// EnsureDir creates directory with proper permissions if it doesn't exist
-func EnsureDir(path string, isRoot bool) error {
-    perm := os.FileMode(0700)
-    if isRoot {
-        perm = 0755
-    }
-
-    if err := os.MkdirAll(path, perm); err != nil {
-        return fmt.Errorf("failed to create directory %s: %w", path, err)
-    }
-
-    // Verify writable
-    testFile := filepath.Join(path, ".write-test")
-    if err := os.WriteFile(testFile, []byte{}, 0600); err != nil {
-        return fmt.Errorf("directory %s is not writable: %w", path, err)
-    }
-    os.Remove(testFile)
-
-    return nil
-}
-
-// EnsurePIDFile creates PID file directory and validates path
-func EnsurePIDFile(path string, isRoot bool) error {
-    dir := filepath.Dir(path)
-    return EnsureDir(dir, isRoot)
-}
-```
-
-### PID File Handling
-
-**Stale PID detection is REQUIRED.** A crash or kill -9 leaves stale PID files.
-
-**Two PID files, never one:** the server's OWN PID file is `/var/run/{internal_org}/{internal_name}/{internal_name}.pid` (steps 11-12 of the startup). A service manager that needs a PID file of its own (OpenRC `pidfile` with `command_background=true`, FreeBSD `daemon -P`, SysV `start-stop-daemon --make-pidfile`) uses a DIFFERENT path, `/var/run/{internal_org}-{internal_name}.pid`; sharing the path makes the server read the supervisor's PID as its own and exit "already running".
-
-**Containers and Windows: no PID file.** On Windows the Service Control Manager tracks the process, so the PID file steps are skipped there too (`--status` on Windows asks the Service Control Manager for the service state and the health endpoint for health; when the SCM query itself fails (access denied, RPC error, service not installed) the report is still written, with the service state shown as `unknown` plus the failure class, and the exit code follows the health result alone). When `isContainer()` is true, skip PID file creation and checking entirely (the `server.pid: true` config default is ignored, exactly as it is on Windows, where the setting has no effect). On Unix outside containers `server.pid: false` skips the PID file steps (11 and 12) entirely, so a second instance is then not detected by PID. The container runtime supervises the process, and PIDs are namespace-local - a PID file on a mounted volume read from the host or another container points at the wrong process or produces a false "already running".
-
-```go
-// CheckPIDFile checks if PID file exists and if the process is still running
-// Returns: (isRunning bool, pid int, err error)
-func CheckPIDFile(pidPath string) (bool, int, error) {
-    data, err := os.ReadFile(pidPath)
-    if os.IsNotExist(err) {
-        // No PID file, not running
-        return false, 0, nil
-    }
-    if err != nil {
-        return false, 0, fmt.Errorf("reading pid file: %w", err)
-    }
-
-    pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-    if err != nil {
-        // Corrupt PID file - remove it
-        os.Remove(pidPath)
-        return false, 0, nil
-    }
-
-    // Check if process is running
-    if !isProcessRunning(pid) {
-        // Stale PID file - remove it
-        os.Remove(pidPath)
-        return false, 0, nil
-    }
-
-    // Process exists - verify it's actually our process (not PID reuse)
-    if !isOurProcess(pid) {
-        // PID was reused by another process - remove stale file
-        os.Remove(pidPath)
-        return false, 0, nil
-    }
-
-    return true, pid, nil
-}
-
-// Process checking is platform-dependent - see pid_unix.go and pid_windows.go
-
-// ownExeName is the base name of the running executable as installed. Users may rename any binary, so every identity check
-// compares against this value and never against the literal {project_name}; the -cli binary still differs because it is a
-// different file with its own name.
-func ownExeName() string {
-    exe, err := os.Executable()
-    if err != nil {
-        return "{project_name}"
-    }
-    return filepath.Base(exe)
-}
-
-// --- pid_unix.go ---
-//go:build !windows
-// +build !windows
-
-// isProcessRunning checks if a process with given PID exists (Unix)
-func isProcessRunning(pid int) bool {
-    process, err := os.FindProcess(pid)
-    if err != nil {
-        return false
-    }
-    // On Unix, FindProcess always succeeds - need to send signal 0
-    err = process.Signal(syscall.Signal(0))
-    if err == nil {
-        return true
-    }
-    // EPERM means the process exists but belongs to another user - it IS running
-    return errors.Is(err, syscall.EPERM)
-}
-
-// isOurProcess verifies the process is actually our binary (Unix)
-func isOurProcess(pid int) bool {
-    // Read /proc/{pid}/exe symlink (Linux)
-    exePath, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-    if err != nil {
-        // On macOS/BSD, use ps command
-        return isOurProcessDarwin(pid)
-    }
-    // Exact match against this binary's own (possibly renamed) name - substring matching would also match the -cli binary;
-    // after an in-place upgrade the kernel reports the replaced file as "<path> (deleted)"
-    return filepath.Base(strings.TrimSuffix(exePath, " (deleted)")) == ownExeName()
-}
-
-// isOurProcessDarwin checks process on macOS/BSD
-func isOurProcessDarwin(pid int) bool {
-    cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=")
-    output, err := cmd.Output()
-    if err != nil {
-        return false
-    }
-    // Exact match against this binary's own (possibly renamed) name - substring matching would also match the -cli binary
-    return filepath.Base(strings.TrimSpace(string(output))) == ownExeName()
-}
-
-// --- pid_windows.go ---
-//go:build windows
-// +build windows
-
-// isProcessRunning checks if a process with given PID exists (Windows)
-// stillActive is the exit code GetExitCodeProcess reports for a running process (STILL_ACTIVE, 259);
-// golang.org/x/sys/windows does not export it
-const stillActive = 259
-
-func isProcessRunning(pid int) bool {
-    // OpenProcess takes the PID and returns a real process handle (a PID is NOT a handle)
-    handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-    if err != nil {
-        return false
-    }
-    defer windows.CloseHandle(handle)
-    var exitCode uint32
-    if err := windows.GetExitCodeProcess(handle, &exitCode); err != nil {
-        return false
-    }
-    return exitCode == stillActive
-}
-
-// isOurProcess verifies the process is actually our binary (Windows)
-func isOurProcess(pid int) bool {
-    // Use Windows API to get process image name
-    handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
-    if err != nil {
-        return false
-    }
-    defer windows.CloseHandle(handle)
-
-    var buf [windows.MAX_PATH]uint16
-    var size uint32 = windows.MAX_PATH
-    err = windows.QueryFullProcessImageName(handle, 0, &buf[0], &size)
-    if err != nil {
-        return false
-    }
-    exePath := windows.UTF16ToString(buf[:size])
-    // Exact match (case-insensitive) against this binary's own (possibly renamed) name - substring matching would also match the -cli binary
-    base := filepath.Base(exePath)
-    return strings.EqualFold(base, ownExeName())
-}
-
-// WritePIDFile writes current process PID to file
-func WritePIDFile(pidPath string) error {
-    // Containers: skip entirely - the runtime supervises the process, and a
-    // namespace-local pid in a PID file is wrong when read across namespaces
-    if isContainer() {
-        return nil
-    }
-
-    // Check for existing running instance first
-    running, existingPID, err := CheckPIDFile(pidPath)
-    if err != nil {
-        return err
-    }
-    if running {
-        return fmt.Errorf("already running (pid %d)", existingPID)
-    }
-
-    // Write our PID: 0644 when the process started elevated (system mode), 0600 in user mode (the permissions table above)
-    mode := os.FileMode(0600)
-    if startedElevated {
-        mode = 0644
-    }
-    pid := os.Getpid()
-    return os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), mode)
-}
-
-// RemovePIDFile removes PID file on shutdown
-func RemovePIDFile(pidPath string) error {
-    return os.Remove(pidPath)
-}
-```
-
-**Startup Flow:**
-
-```
-0. Running in a container (isContainer()) -> skip PID file entirely
-1. Check if PID file exists
-   ├─► No  → Create PID file, start server
-   └─► Yes → Read PID from file
-             ├─► Process running AND is our binary → Exit "already running"
-             ├─► Process running BUT different binary → Remove stale, start
-             └─► Process not running → Remove stale, start
-```
-
-**Shutdown Flow:**
-
-```
-1. Receive SIGTERM/SIGINT
-2. Graceful shutdown, in this order:
-   a. Set the shutdown flag (readiness reports not-ready), then stop accepting new connections
-   b. Close long-lived connections (SSE, WebSocket, long-poll) with a clean close
-      (SSE: send `event: shutdown` then end the stream); clients reconnect with
-      backoff + jitter (SSE sends `retry: 3000`), they never wait on a dead socket
-   c. Drain in-flight requests (bounded by the shutdown timeout)
-   d. Stop child processes (Tor, I2P), close the database, then flush logs last
-3. Remove PID file
-4. Exit
-```
-
-**Important:**
-- Always remove PID file in signal handlers
-- Use defer + signal handler for cleanup
-- Check for stale PIDs on EVERY startup
-- Verify process identity to handle PID reuse
 
 ### Startup Never Fails (Degrade, Never Exit)
 
@@ -14912,7 +14646,7 @@ CREATE TABLE IF NOT EXISTS org_preferences (
     -- Visibility Settings
     -- Show member list publicly
     show_members    INTEGER NOT NULL DEFAULT 1,
-    -- Show org activity publicly
+    -- Show org activity publicly (only when IDEA.md defines organization activity)
     show_activity   INTEGER NOT NULL DEFAULT 1,
 
     -- Notification Settings
@@ -15083,6 +14817,95 @@ CREATE INDEX IF NOT EXISTS idx_user_activity_user ON user_activity(user_id, even
 
 -- Retention (the daily security_cleanup task): login rows older than 90 days
 -- DELETE FROM user_activity WHERE event_type = 'login' AND created_at < strftime('%s', 'now', '-90 days');
+
+-- ----------------------------------------------------------------------------
+-- Account Lockout (Regular Users and Server Admins, "Account Lockout")
+-- ----------------------------------------------------------------------------
+-- One row per failed login of an existing account; the rows give the rolling windows
+-- Older same-purpose tables under other names are copied into these once (a user_id row is account_kind user) and left unused
+CREATE TABLE IF NOT EXISTS login_failures (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    -- user or admin
+    account_kind TEXT NOT NULL,
+    -- users.id or admins.id
+    account_id   INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_login_failures_account ON login_failures(account_kind, account_id, created_at);
+
+-- Permanent locks only; a timed lock is the account row's locked_until
+CREATE TABLE IF NOT EXISTS account_locks (
+    account_kind TEXT NOT NULL,
+    account_id   INTEGER NOT NULL,
+    created_at   INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+    PRIMARY KEY (account_kind, account_id)
+);
+
+-- Retention (security_cleanup): failures older than the longest lockout window are deleted;
+-- a successful login, a password reset or an admin unlock deletes the account's rows in both tables
+
+-- ----------------------------------------------------------------------------
+-- Browser Push Subscriptions (ONLY if IDEA.md requires closed-app notifications)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    endpoint     TEXT NOT NULL UNIQUE,
+    p256dh       TEXT NOT NULL,
+    auth         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
+    last_used_at INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
+
+-- ----------------------------------------------------------------------------
+-- WebUI Notifications ("Notification Storage")
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS admin_notifications (
+    -- "notif_" plus a ULID
+    id         TEXT PRIMARY KEY,
+    admin_id   INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+    type       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    message    TEXT NOT NULL,
+    link       TEXT,
+    read       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_notifications_admin ON admin_notifications(admin_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_notifications (
+    -- "notif_" plus a ULID
+    id         TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    type       TEXT NOT NULL,
+    title      TEXT NOT NULL,
+    message    TEXT NOT NULL,
+    link       TEXT,
+    read       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_notifications_user ON user_notifications(user_id, created_at DESC);
+
+-- Retention (security_cleanup): rows older than notify.retention_days, and beyond the newest 100 of an account
+
+-- ----------------------------------------------------------------------------
+-- Daily API Request Counts (read by the moderation detail)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS user_api_daily_counts (
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- UTC date, YYYY-MM-DD
+    day      TEXT NOT NULL,
+    -- authenticated API requests of this user on that day; buffered writes are allowed
+    requests INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day)
+);
+
+-- Retention (security_cleanup): rows older than 13 months
 
 -- ----------------------------------------------------------------------------
 -- Passkeys (WebAuthn/FIDO2 credentials)
@@ -16535,8 +16358,325 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 4. **API Response URLs**: All URLs in API responses must be absolute, using detected values
 5. **Swagger/OpenAPI**: Server URL must be detected, not hardcoded
 
----
+## Files, Directories, Links and Sockets
 
+**Every rule about what is on disk, and what must be true before it is used, is in this sub-part; other sections point here.** Checking path strings from users is "Path Normalization & Validation".
+
+### Path Checks
+
+**Check the type, not just the name. This is the one place for the rules about what a path must be before it is used; other rules point here.**
+
+| Expected | Test |
+|----------|------|
+| Directory, or a link to one | `test -d` |
+| Regular file, or a link to one | `test -f` |
+| Program to run | `test -f` and `test -x` |
+| Socket, named pipe | `test -S`, `test -p` |
+| Anything | `test -e` |
+| Nothing | `! -e` and `! -L`: a broken link fails `-e` but still occupies the name |
+
+In code: `os.Stat` with `IsDir()`, `Mode().IsRegular()` or the `Mode()` type bits, which follow links; for "nothing", `os.Lstat` returning `fs.ErrNotExist`.
+
+- **Missing:** a directory or file that may be created is created, with its parent directories; anything required that cannot be created is an error naming the path
+- **Wrong type:** an error that names the path, what was expected and what was found. It is never deleted, renamed or replaced to make it fit, with the one exception of "A file where a directory belongs"
+- **Not expected:** where nothing should be there, something there is an error or is left alone, never overwritten
+- **A check that fails for another reason** (permission denied, I/O error) is an error, not "missing"
+- **Links:** a test follows them. How app paths that are links resolve, what is never followed and that a link is never replaced: "Symlinked App Paths" below
+- **Where another user or process could swap the path,** check what was actually opened (the handle), not only the name
+- **App directories:** startup creates them, because their parents may not be writable after the privilege drop. Any directory below one is created by whatever needs it, at any time, with the modes of "Directory Validation Rules"; no code fails merely because such a directory is missing, and being unable to create one on a writable filesystem is a bug in the app. `{backup_dir}` may be remote ("Backup Directory Fallback", PART 21)
+- Modes and ownership: "Directory Validation Rules"
+
+**A file where a directory belongs.** It is deleted and the directory created, and only when every one of these is true:
+
+- the path is, or is inside, the app's own directory tree (`.../{internal_org}/{internal_name}` and everything below it, or `/config/{project_name}` and `/data/{project_name}` in a container). Where it is does the deciding, not how it was named: a flag, variable or setting that points elsewhere never makes a file there deletable
+- what is there is a regular file: not a link, not a socket, pipe or device
+- the deletion is logged as a warning naming the path
+
+In doubt, do not delete: report the wrong type. The reverse never applies: a directory where a file is expected is never deleted.
+
+| Found where a directory is expected | Action |
+|-------------------------------------|--------|
+| `{config_dir}` at its default, `.../{internal_org}/{internal_name}`, is a regular file | Delete it, create the directory, log it |
+| `{config_dir}` set to `/etc/aliases`, or to any path outside that tree, and a file is there | **Do not delete.** Error naming the path |
+| A link, at the app's own path, that points to a file | **Do not delete.** The link was made on purpose ("Symlinked App Paths"): error |
+
+### Directory Validation Rules
+
+| Rule | Description |
+|------|-------------|
+| **Existence and type** | What must be there, creating what is missing, and wrong types: "Path Checks" |
+| **Permissions (root)** | Directories: `0755`, Files: `0644`, PID: `0644`, except the private paths below |
+| **Permissions (user)** | Directories: `0700`, Files: `0600`, PID: `0600` |
+| **Backup archives** | Created `0600`, owned by the service identity `{internal_name}:{internal_name}`. A root-run `--maintenance backup` (and any other root write into `{backup_dir}`) chowns every file and directory it creates to the service identity, so the service can later read, verify and prune them. A retention sweep that cannot delete a file logs a WARN with the path and mode, continues, and never fails the backup |
+| **Private paths (root AND user mode)** | Directories `0700` and files `0600`, whoever runs the server, on: `{config_dir}/server.yml`, `{config_dir}/secrets.yml`, `{config_dir}/setup_token.txt` (the setup-token hash, while setup is pending), `{config_dir}/server.d/` and its drop-ins, `{data_dir}/assets/`, `{config_dir}/ssl/`, `{config_dir}/tor/`, `{config_dir}/i2p/`, `{data_dir}/security/` and `{data_dir}/tor/` INCLUDING `tor/site/`, each with EVERYTHING below it. `secrets.yml` holds `server.token`, the encryption key and every other credential, and an operator may hand-write a secret into `server.yml` or a drop-in until the next start moves it, so those files are private too. Files and directories are CREATED with these modes (never created `0644`/`0755` and fixed later) |
+| **Private path enforcement** | `enforcePrivate` runs on every private path at every start, BEFORE the first read of `server.yml` and BEFORE any child process (tor, i2pd) is spawned. A wrong mode is FIXED, never reported as a config load failure; only a path that is neither private nor fixable stops the start, with an error naming the path and its mode (never any content). The unit test builds the tree at `0755`/`0644` and asserts every private path ends `0700`/`0600`, `tor/site` and `server.yml` included |
+| **Windows private ACL (system mode)** | Under `%ProgramData%` the inherited ACL lets `BUILTIN\Users` read, so every private path gets a PROTECTED ACL (inheritance removed) granting Full Control only to `NT SERVICE\{internal_name}` (the service identity), `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators`, applied to the directory with inheritance to its children (`icacls "{path}" /inheritance:r /grant:r "NT SERVICE\{internal_name}:(OI)(CI)F" "NT AUTHORITY\SYSTEM:(OI)(CI)F" "BUILTIN\Administrators:(OI)(CI)F"`, or the equivalent `SetNamedSecurityInfo` call). User mode keeps the ACL inherited from `%APPDATA%` and `%LOCALAPPDATA%`, which already is user-only. `enforcePrivate` applies it at every start like the Unix modes |
+| **PID directory (root)** | `/var/run/{internal_org}/{internal_name}/`, one directory per service, `0755`, owned by `{internal_name}:{internal_name}`, created in the root phase (PART 8 startup step 8b) or by the init script before the start. Never a directory shared between services of one org: a service account can then remove only its own PID file on shutdown and can never touch another service's |
+| **Validate writable** | Not being able to read and write an app directory is a major bug: fail fast. The one exception is `{backup_dir}`, which may be remote: the server starts and backups go to `{data_dir}/backup/` until it is back ("Backup Directory Fallback", PART 21) |
+| **Log on create** | Log directory creation at INFO level |
+| **Every start** | Creation, ownership and modes are checked and repaired on EVERY start (PART 8 startup steps 8a-8d, or step 9 in user mode), recursively on every app path except `{backup_dir}`, whose directory alone is handled; only an entry whose owner or mode differs is changed, and each repair is logged at INFO with the path and the old and new values |
+| **Never world-writable** | The only modes the app uses are `0700`/`0600` (private and user mode), `0755`/`0644` (general paths in system mode) and `2750`/`0640` (the audit log group, PART 8 step 8d3). No path the app owns is ever group- or world-writable (`0777`, `0666`, `0775`, `0664`, sticky `1777` included); such a bit is removed at the next start |
+
+### Symlinked App Paths
+
+**Any path the app owns may be a symlink to a place the operator chooses**, for example `{config_dir}/server.d` -> `/my_external_dir`, `{data_dir}/assets` -> `/srv/{some_dir}/assets`, or the SQLite file `{db_dir}/server.db` -> `/opt/databases/{project_name}/server.db`. The app uses the link as if the target were at that path.
+
+| Rule | Behavior |
+|------|----------|
+| **Which paths** | Every app directory (`{config_dir}`, `{data_dir}`, `{cache_dir}`, `{log_dir}`, `{backup_dir}`, `{db_dir}`, and every directory below them such as `server.d/`, `assets/`, `ssl/`, `tor/`) and every app file (`server.yml`, `secrets.yml`, the database files) may be a symlink; the target may be anywhere |
+| **Resolution** | Resolved once per start (the real path, all link levels), before the root phase uses it, and logged at INFO as `{path} -> {target}`. A dangling link to a missing DIRECTORY gets that directory created at the target (with its parents); a dangling link to a missing file is treated as the missing file (created at the target when the app creates that file). A link loop, or a link whose target cannot be resolved, is an error naming the path; for a required path it is a startup error, for an optional one a WARN and the feature stays off |
+| **Ownership and modes** | The every-start repair (PART 8 startup steps 8c and 8d, or step 9 in user mode) applies to the TARGET exactly as it would to the original path: the same owner and the same modes (`{backup_dir}`: the directory itself only). A target the service cannot change (an NFS root-squash mount, a read-only mount, a file the process does not own) is used as it is with ONE warning per start naming the path, under the same read-only rules as "Configuration Files" → Permissions, EXCEPT a private path ("Private paths") whose target group or others can access: it cannot be made private, so the start stops with the error of "Private path enforcement" |
+| **Nested links** | The recursive repair never follows a symlink it finds INSIDE an app tree: only the app paths above are resolved. A symlink inside an app tree (an individual drop-in in `server.d/`, an image in `assets/`) may point anywhere and is READ through the link, but the app never writes, chowns or chmods it; a change to a key that such a drop-in supplies is refused like any read-only file ("Where a change is written"), and an asset behind such a link cannot be replaced or deleted from the admin panel |
+| **SQLite** | The database is opened at its RESOLVED path, so SQLite's `-wal`, `-shm` and `-journal` files sit beside the real file, on the same filesystem; the target directory must be writable by the service user (it is repaired like the file). A backup copies the content of the target, and a restore writes through to the target, never replacing the link with a file |
+| **Never replaced** | The app never replaces a symlink with a real file or directory: an atomic write (temporary file, fsync, rename) happens in the TARGET's directory, and the old-layout rename of `yaml.d/` to `server.d/` renames the link, not its target |
+
+### Implementation
+
+```go
+// EnsureDir creates directory with proper permissions if it doesn't exist
+func EnsureDir(path string, isRoot bool) error {
+    perm := os.FileMode(0700)
+    if isRoot {
+        perm = 0755
+    }
+
+    if err := os.MkdirAll(path, perm); err != nil {
+        return fmt.Errorf("failed to create directory %s: %w", path, err)
+    }
+
+    // Verify writable
+    testFile := filepath.Join(path, ".write-test")
+    if err := os.WriteFile(testFile, []byte{}, 0600); err != nil {
+        return fmt.Errorf("directory %s is not writable: %w", path, err)
+    }
+    os.Remove(testFile)
+
+    return nil
+}
+
+// EnsurePIDFile creates PID file directory and validates path
+func EnsurePIDFile(path string, isRoot bool) error {
+    dir := filepath.Dir(path)
+    return EnsureDir(dir, isRoot)
+}
+```
+
+### PID File Handling
+
+**Stale PID detection is REQUIRED.** A crash or kill -9 leaves stale PID files.
+
+**Two PID files, never one:** the server's OWN PID file is `/var/run/{internal_org}/{internal_name}/{internal_name}.pid` (steps 11-12 of the startup). A service manager that needs a PID file of its own (OpenRC `pidfile` with `command_background=true`, FreeBSD `daemon -P`, SysV `start-stop-daemon --make-pidfile`) uses a DIFFERENT path, `/var/run/{internal_org}-{internal_name}.pid`; sharing the path makes the server read the supervisor's PID as its own and exit "already running".
+
+**Containers and Windows: no PID file.** On Windows the Service Control Manager tracks the process, so the PID file steps are skipped there too (`--status` on Windows asks the Service Control Manager for the service state and the health endpoint for health; when the SCM query itself fails (access denied, RPC error, service not installed) the report is still written, with the service state shown as `unknown` plus the failure class, and the exit code follows the health result alone). When `isContainer()` is true, skip PID file creation and checking entirely (the `server.pid: true` config default is ignored, exactly as it is on Windows, where the setting has no effect). On Unix outside containers `server.pid: false` skips the PID file steps (11 and 12) entirely, so a second instance is then not detected by PID. The container runtime supervises the process, and PIDs are namespace-local - a PID file on a mounted volume read from the host or another container points at the wrong process or produces a false "already running".
+
+```go
+// CheckPIDFile checks if PID file exists and if the process is still running
+// Returns: (isRunning bool, pid int, err error)
+func CheckPIDFile(pidPath string) (bool, int, error) {
+    data, err := os.ReadFile(pidPath)
+    if os.IsNotExist(err) {
+        // No PID file, not running
+        return false, 0, nil
+    }
+    if err != nil {
+        return false, 0, fmt.Errorf("reading pid file: %w", err)
+    }
+
+    pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+    if err != nil {
+        // Corrupt PID file - remove it
+        os.Remove(pidPath)
+        return false, 0, nil
+    }
+
+    // Check if process is running
+    if !isProcessRunning(pid) {
+        // Stale PID file - remove it
+        os.Remove(pidPath)
+        return false, 0, nil
+    }
+
+    // Process exists - verify it's actually our process (not PID reuse)
+    if !isOurProcess(pid) {
+        // PID was reused by another process - remove stale file
+        os.Remove(pidPath)
+        return false, 0, nil
+    }
+
+    return true, pid, nil
+}
+
+// Process checking is platform-dependent - see pid_unix.go and pid_windows.go
+
+// ownExeName is the base name of the running executable as installed. Users may rename any binary, so every identity check
+// compares against this value and never against the literal {project_name}; the -cli binary still differs because it is a
+// different file with its own name.
+func ownExeName() string {
+    exe, err := os.Executable()
+    if err != nil {
+        return "{project_name}"
+    }
+    return filepath.Base(exe)
+}
+
+// --- pid_unix.go ---
+//go:build !windows
+// +build !windows
+
+// isProcessRunning checks if a process with given PID exists (Unix)
+func isProcessRunning(pid int) bool {
+    process, err := os.FindProcess(pid)
+    if err != nil {
+        return false
+    }
+    // On Unix, FindProcess always succeeds - need to send signal 0
+    err = process.Signal(syscall.Signal(0))
+    if err == nil {
+        return true
+    }
+    // EPERM means the process exists but belongs to another user - it IS running
+    return errors.Is(err, syscall.EPERM)
+}
+
+// isOurProcess verifies the process is actually our binary (Unix)
+func isOurProcess(pid int) bool {
+    // Read /proc/{pid}/exe symlink (Linux)
+    exePath, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+    if err != nil {
+        // On macOS/BSD, use ps command
+        return isOurProcessDarwin(pid)
+    }
+    // Exact match against this binary's own (possibly renamed) name - substring matching would also match the -cli binary;
+    // after an in-place upgrade the kernel reports the replaced file as "<path> (deleted)"
+    return filepath.Base(strings.TrimSuffix(exePath, " (deleted)")) == ownExeName()
+}
+
+// isOurProcessDarwin checks process on macOS/BSD
+func isOurProcessDarwin(pid int) bool {
+    cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=")
+    output, err := cmd.Output()
+    if err != nil {
+        return false
+    }
+    // Exact match against this binary's own (possibly renamed) name - substring matching would also match the -cli binary
+    return filepath.Base(strings.TrimSpace(string(output))) == ownExeName()
+}
+
+// --- pid_windows.go ---
+//go:build windows
+// +build windows
+
+// isProcessRunning checks if a process with given PID exists (Windows)
+// stillActive is the exit code GetExitCodeProcess reports for a running process (STILL_ACTIVE, 259);
+// golang.org/x/sys/windows does not export it
+const stillActive = 259
+
+func isProcessRunning(pid int) bool {
+    // OpenProcess takes the PID and returns a real process handle (a PID is NOT a handle)
+    handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+    if err != nil {
+        return false
+    }
+    defer windows.CloseHandle(handle)
+    var exitCode uint32
+    if err := windows.GetExitCodeProcess(handle, &exitCode); err != nil {
+        return false
+    }
+    return exitCode == stillActive
+}
+
+// isOurProcess verifies the process is actually our binary (Windows)
+func isOurProcess(pid int) bool {
+    // Use Windows API to get process image name
+    handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
+    if err != nil {
+        return false
+    }
+    defer windows.CloseHandle(handle)
+
+    var buf [windows.MAX_PATH]uint16
+    var size uint32 = windows.MAX_PATH
+    err = windows.QueryFullProcessImageName(handle, 0, &buf[0], &size)
+    if err != nil {
+        return false
+    }
+    exePath := windows.UTF16ToString(buf[:size])
+    // Exact match (case-insensitive) against this binary's own (possibly renamed) name - substring matching would also match the -cli binary
+    base := filepath.Base(exePath)
+    return strings.EqualFold(base, ownExeName())
+}
+
+// WritePIDFile writes current process PID to file
+func WritePIDFile(pidPath string) error {
+    // Containers: skip entirely - the runtime supervises the process, and a
+    // namespace-local pid in a PID file is wrong when read across namespaces
+    if isContainer() {
+        return nil
+    }
+
+    // Check for existing running instance first
+    running, existingPID, err := CheckPIDFile(pidPath)
+    if err != nil {
+        return err
+    }
+    if running {
+        return fmt.Errorf("already running (pid %d)", existingPID)
+    }
+
+    // Write our PID: 0644 when the process started elevated (system mode), 0600 in user mode (the permissions table above)
+    mode := os.FileMode(0600)
+    if startedElevated {
+        mode = 0644
+    }
+    pid := os.Getpid()
+    return os.WriteFile(pidPath, []byte(strconv.Itoa(pid)), mode)
+}
+
+// RemovePIDFile removes PID file on shutdown
+func RemovePIDFile(pidPath string) error {
+    return os.Remove(pidPath)
+}
+```
+
+**Startup Flow:**
+
+```
+0. Running in a container (isContainer()) -> skip PID file entirely
+1. Check if PID file exists
+   ├─► No  → Create PID file, start server
+   └─► Yes → Read PID from file
+             ├─► Process running AND is our binary → Exit "already running"
+             ├─► Process running BUT different binary → Remove stale, start
+             └─► Process not running → Remove stale, start
+```
+
+**Shutdown Flow:**
+
+```
+1. Receive SIGTERM/SIGINT
+2. Graceful shutdown, in this order:
+   a. Set the shutdown flag (readiness reports not-ready), then stop accepting new connections
+   b. Close long-lived connections (SSE, WebSocket, long-poll) with a clean close
+      (SSE: send `event: shutdown` then end the stream); clients reconnect with
+      backoff + jitter (SSE sends `retry: 3000`), they never wait on a dead socket
+   c. Drain in-flight requests (bounded by the shutdown timeout)
+   d. Stop child processes (Tor, I2P), close the database, then flush logs last
+3. Remove PID file
+4. Exit
+```
+
+**Important:**
+- Always remove PID file in signal handlers
+- Use defer + signal handler for cleanup
+- Check for stale PIDs on EVERY startup
+- Verify process identity to handle PID reuse
+
+### Socket Files
+
+- A socket path holds a socket or nothing ("Path Checks"); anything else there is a wrong type and is left alone
+- A stale socket, one that answers no connection, is removed before listening; a socket that answers is never removed
+
+---
 
 # PART 9: ERROR HANDLING & CACHING
 
@@ -17045,7 +17185,7 @@ func runScheduledBackup(ctx context.Context) error {
 | Schema changes | Idempotent `ALTER TABLE` on startup |
 | No migrations table | Keep it simple |
 
-See **Database Schema for Configuration** section in PART 5 for full table definitions.
+Table names and their stores are listed in **Full Database Schema Summary** (PART 5); each table is defined in the PART that owns it.
 
 ### Schema Updates (Idempotent Approach)
 
@@ -17916,7 +18056,7 @@ When `DEBUG=true` is active and an error occurs, the canonical error body (PART 
 
 **Rule:** when implementing a feature, walk every layer. Don't assume "the input validator caught it" or "the output template will escape it" — write the code as if every other layer is broken.
 
-**Response-time floor.** Covered endpoints: login (every method that checks a password, token or code), password forgot and reset, username forgot, account activation and invite-token checks, email verification, registration, and any other endpoint whose answer would differ by whether an account or resource exists. A covered response is measured from the moment the request was read, on a monotonic clock, and delayed (a sleep, never a busy wait) until at least 100 ms have elapsed; a response already slower than 100 ms is never delayed further, and the floor is a constant, not a setting. Parity is judged between the outcomes of ONE endpoint (a client chooses the endpoint, so no outcome of another endpoint is a comparison): an endpoint whose natural work exceeds the floor, such as a login that always runs the Argon2id verification, stays equal across its outcomes because every outcome performs that same work, and an endpoint that does no slow work (a bearer or invite-token check) is lifted to the floor by the padding. The expensive work is NOT skipped for a missing account: a login for an unknown identifier verifies the submitted password against a fixed dummy Argon2id hash with the same parameters, so the slow path runs either way and the floor only absorbs the remainder. The work after the credential check is part of that same natural work: it is a fixed, short set of writes with no other I/O. A success inserts its token or session row, sets the account row's `last_login`, resets `failed_attempts` and, for a regular account, inserts one `user_activity` row (`login`, `success`); a failure updates the account row's `failed_attempts` and `locked_until` and, for a regular account that exists, inserts one `user_activity` row (`login`, `failure`). The writes to one database file are ONE transaction (one commit). A regular account's rows are all in `users.db`, so its outcome is one commit. An admin's session row is in `server.db` and its account row in `users.db` (PART 10), and SQLite cannot commit two files as one transaction, so an admin success is two commits in this order: the `users.db` account update first, then the `server.db` session insert, and the login is complete only after the second (when the second fails the answer is `500`, no session exists and only the reset counter remains); an admin failure writes only `users.db`; in one shared remote database every outcome is one transaction. Each outcome then appends ONE audit event to `audit.log` (`admin.login`, `admin.login_failed`, `user.login` or `user.login_failed`). An identifier that matches no account has no row to write: it only counts the failure in the `limit.auth_failures` counters and appends its audit event. The outcomes therefore differ by a few short single-row writes, and the 25 ms bound below is the test that this difference stays hidden. A rate-limited request (`429`) is not padded. Testable bound: against an idle server, 200 alternating requests of each outcome (known and unknown account, correct and wrong credential, valid and invalid token) must each have a median latency of at least 100 ms, and the medians of any two outcomes OF THE SAME ENDPOINT must differ by at most 25 ms (outcomes of different endpoints are not compared); this test belongs to the security test suite.
+**Response-time floor.** Covered endpoints: login (every method that checks a password, token or code), password forgot and reset, username forgot, account activation and invite-token checks, email verification, registration, and any other endpoint whose answer would differ by whether an account or resource exists. A covered response is measured from the moment the request was read, on a monotonic clock, and delayed (a sleep, never a busy wait) until at least 100 ms have elapsed; a response already slower than 100 ms is never delayed further, and the floor is a constant, not a setting. Parity is judged between the outcomes of ONE endpoint (a client chooses the endpoint, so no outcome of another endpoint is a comparison): an endpoint whose natural work exceeds the floor, such as a login that always runs the Argon2id verification, stays equal across its outcomes because every outcome performs that same work, and an endpoint that does no slow work (a bearer or invite-token check) is lifted to the floor by the padding. The expensive work is NOT skipped for a missing account: a login for an unknown identifier verifies the submitted password against a fixed dummy Argon2id hash with the same parameters, so the slow path runs either way and the floor only absorbs the remainder. The work after the credential check is part of that same natural work: it is a fixed, short set of writes with no other I/O. A success inserts its token or session row, sets the account row's `last_login`, resets `failed_attempts` and, for a regular account, inserts one `user_activity` row (`login`, `success`); a failure updates the account row's `failed_attempts` and `locked_until`, inserts one `login_failures` row (and a `account_locks` row at the permanent threshold) and, for a regular account that exists, inserts one `user_activity` row (`login`, `failure`). The writes to one database file are ONE transaction (one commit). A regular account's rows are all in `users.db`, so its outcome is one commit. An admin's session row is in `server.db` and its account row in `users.db` (PART 10), and SQLite cannot commit two files as one transaction, so an admin success is two commits in this order: the `users.db` account update first, then the `server.db` session insert, and the login is complete only after the second (when the second fails the answer is `500`, no session exists and only the reset counter remains); an admin failure writes only `users.db`; in one shared remote database every outcome is one transaction. Each outcome then appends ONE audit event to `audit.log` (`admin.login`, `admin.login_failed`, `user.login` or `user.login_failed`). An identifier that matches no account has no row to write: it only counts the failure in the `limit.auth_failures` counters and appends its audit event. The outcomes therefore differ by a few short single-row writes, and the 25 ms bound below is the test that this difference stays hidden. A rate-limited request (`429`) is not padded. Testable bound: against an idle server, 200 alternating requests of each outcome (known and unknown account, correct and wrong credential, valid and invalid token) must each have a median latency of at least 100 ms, and the medians of any two outcomes OF THE SAME ENDPOINT must differ by at most 25 ms (outcomes of different endpoints are not compared); this test belongs to the security test suite.
 
 ### Output Sanitization Pipeline
 
@@ -20841,7 +20981,7 @@ security:
 **Unlock Methods:**
 | Method | Who Can Do | When |
 |--------|------------|------|
-| Wait | System | Soft/hard lock expiry |
+| Wait | System | Soft/hard lock expiry (`locked_until` on the account row); a permanent lock is its `account_locks` row and never expires |
 | Password reset | User | Any lockout |
 | Admin unlock | Server admin | Any lockout |
 | Allowlisted IP | System | Never locked from trusted IPs |
@@ -22285,7 +22425,7 @@ func TrackingNoscript() template.HTML {
 <!-- In base template <head> section -->
 {{ trackingScript }}
 
-<!-- In <body>, after the toast region and the dialogs and before the one closing <script> (the simple provider's <noscript> pixel is invalid in <head>; it is not focusable, so the two skip links stay first; "Body and Page-Chrome Conformance" rule 1) -->
+<!-- In <body>, after the toast region and the dialogs and before the closing scripts (the simple provider's <noscript> pixel is invalid in <head>; it is not focusable, so the two skip links stay first; "Body and Page-Chrome Conformance" rule 1) -->
 {{ trackingNoscript }}
 ```
 
@@ -23687,7 +23827,7 @@ type StatsInfo struct {
 
 **Refresh contract (accessible, and the one definition of the countdown).** WCAG 2.2.1 and 2.2.2 fail a timed refresh the visitor cannot stop, so the page NEVER uses `<meta http-equiv="refresh">`.
 - **Always (no JavaScript):** a plain `Refresh` link to the same URL, beside the `Last checked` line. That is the working baseline.
-- **With JavaScript (an `app.js` enhancement, never required):** the page refreshes in place every 30 seconds and shows the `p.auto-refresh` line (`Auto-refreshing in {n}s`) with a `Pause` button (`aria-pressed`, label switching to `Resume`); a paused or reduced-motion visitor (`prefers-reduced-motion: reduce`) starts paused, and the countdown text is not a live region (it is not announced every second).
+- **With JavaScript (an `app.js` enhancement, never required; the one page-specific feature that lives in `app.js`, and the one timed refresh that is allowed):** the page refreshes in place every 30 seconds and shows the `p.auto-refresh` line (`Auto-refreshing in {n}s`) with a `Pause` button (`aria-pressed`, label switching to `Resume`); a paused or reduced-motion visitor (`prefers-reduced-motion: reduce`) starts paused, and the countdown text is not a live region (it is not announced every second).
 - **Without JavaScript** the `p.auto-refresh` line is not rendered, so the conformance assertion for the line applies only to the JavaScript run of the test.
 
 #### JSON (Accept: application/json)
@@ -27006,7 +27146,7 @@ formatURL(host, 8443, true)
 - HTTPS adds overhead without additional security benefit
 - The `.onion`/`.i2p` address is itself the cryptographic identity — an `https://` upgrade would only break the hidden service (no redirect, no HSTS, no upgrade-insecure-requests; see "Tor HTTP Semantics")
 
-**Footer timestamp format:** `%B %d, %Y at %H:%M:%S %Z` → `December 04, 2025 at 13:05:13 EST` is the ENGLISH form of the one user-facing timestamp contract, not a fixed layout: every user-facing timestamp (pages, footer, emails, TUI and CLI output) is rendered by `FormatTimeInZone` with the locale's `format.datetime` (the `en` locale file sets it to the Go layout `January 02, 2006 at 15:04:05 MST`; another language uses its own layout, month names and digits, "Time zone for formatting" and the locale-format table in PART 31), in the zone resolved per request (Tor `UTC`, then the user's timezone, then the server timezone; the user step exists only when the project has an account or preference timezone, and otherwise the chain is Tor `UTC`, then the server timezone; the health pages follow the same chain and have no timezone source of their own); the CLI and TUI use the CLI's language and the zone of the machine they run on (`TZ` when set, else the operating-system zone). Every `%B %d, %Y at %H:%M:%S %Z` written elsewhere in this document means this `en` rendering. Use `%Y-%m-%dT%H:%M:%S%:z` (RFC 3339) only where machine-readability matters (API responses, logs, health endpoints)
+**Footer timestamp format:** `%B %d, %Y at %H:%M:%S %Z` → `December 04, 2025 at 13:05:13 EST` is the ENGLISH form of the one user-facing timestamp contract, not a fixed layout: every user-facing timestamp (pages, footer, emails, TUI and CLI output) is rendered by `FormatTimeInZone` with the locale's `format.datetime` (the `en` locale file sets it to the Go layout `January 02, 2006 at 15:04:05 MST`; another language uses its own layout, month names and digits, "Time zone for formatting" and the locale-format table in PART 31), in the zone resolved per request (Tor `UTC`, then the user's timezone, then the server timezone; the user step exists only when the project has an account or preference timezone, and otherwise the chain is Tor `UTC`, then the server timezone; the health pages follow the same chain and have no timezone source of their own); the CLI and TUI use the CLI's language and the zone of the machine they run on (`TZ` when set, else the operating-system zone). Every `%B %d, %Y at %H:%M:%S %Z` written elsewhere in this document means this `en` rendering. The one exception is a live clock (a clock widget): it shows the time on the visitor's own device and may use that locale's short form. Use `%Y-%m-%dT%H:%M:%S%:z` (RFC 3339) only where machine-readability matters (API responses, logs, health endpoints) For a signed-in account whose `date_format` or `time_format` is not `auto`, that preference replaces the date or time part of the layout (PART 31); it is part of this contract, not an exception to it.
 
 **"Last update" MUST use build date, NEVER hardcoded.** Use `{build_datetime}` template variable, which derives from `BuildEpoch` (embedded via `-ldflags` at compile time) through the `init()`-computed `BuildDate`. This ensures the footer always shows when the binary was built, not a static date in the source code.
 
@@ -28833,7 +28973,10 @@ The viewport matrix of "Layout Integrity & Polish Contract (REQUIRED)" gains the
 - no table, image, `<pre>` or form control extends past its grid cell; a `.table-wrapper` that scrolls is allowed, and its own box must stay inside the cell;
 - at `lg` and up an editor or data page shows its aside beside the main block; below `lg` it is below it;
 - at 1920 px the main content of a list, editor or data page is at least 60% of the viewport width, and a credential form is no wider than `--container-xs`;
-- every filter field and every control has an accessible name from a visible label (a visually hidden label only on a search field).
+- every filter field and every control has an accessible name from a visible label (a visually hidden label only on a search field);
+- on a freshly loaded page no control that nobody has touched shows invalid styling (error border or message);
+- every button or button row below a form control is at least `--space-4` from it;
+- every visible timestamp matches the locale's `format.datetime`, or the signed-in account's date and time preference (a live clock excepted).
 
 ## Panels, Toggles, Button Use and Text Checks
 
@@ -35564,7 +35707,7 @@ These rules tighten the document skeleton of the public pages. The admin tree ke
 
 | No. | Rule |
 |-----|------|
-| 1 | **`<body>` children, in this order, and nothing else:** (1) the two skip links; (2) the site-wide announcement banner, when rendered, then `.banner-dock` (always rendered; the consent banner and the update banner live in it, "Banner dock"); (3) the `nav-checkbox`, when a drawer exists; (4) `<header class="site-header">`; (5) ONE `<main id="main-content" class="site-main">`; (6) ONE `<footer class="site-footer">`; (7) `.nav-panel` and `.nav-overlay`, when a drawer exists, as later siblings of `<main>`, AFTER the footer and never between `<main>` and the footer (the general-sibling combinator `~` from the `nav-checkbox` reaches them; "Drawer containment"); (8) the toast region, every `<dialog>` and, when the tracking provider has one, its `<noscript>` pixel; (9) ONE `<script>` element, the last. No wrapper `<div>` around header, main and footer: the sibling selectors of the drawer and the flex column of rule 3 need them to be direct children of `<body>` |
+| 1 | **`<body>` children, in this order, and nothing else:** (1) the two skip links; (2) the site-wide announcement banner, when rendered, then `.banner-dock` (always rendered; the consent banner and the update banner live in it, "Banner dock"); (3) the `nav-checkbox`, when a drawer exists; (4) `<header class="site-header">`; (5) ONE `<main id="main-content" class="site-main">`; (6) ONE `<footer class="site-footer">`; (7) `.nav-panel` and `.nav-overlay`, when a drawer exists, as later siblings of `<main>`, AFTER the footer and never between `<main>` and the footer (the general-sibling combinator `~` from the `nav-checkbox` reaches them; "Drawer containment"); (8) the toast region, every `<dialog>` and, when the tracking provider has one, its `<noscript>` pixel; (9) the `<script>` elements, last: `app.js`, then one for each scoped file the page requests ("Scoped JavaScript files"), and no other. No wrapper `<div>` around header, main and footer: the sibling selectors of the drawer and the flex column of rule 3 need them to be direct children of `<body>` |
 | 2 | **`<body>` attributes:** `class` only, holding at most one page hook (`page-{name}`, no rule of its own). Page data never sits in a `body` attribute (no `data-json`, no `data-widget`, no toast durations): configuration that `app.js` or a scoped file needs sits on the element it configures (the toast region), and data the visitor sees is rendered as content |
 | 3 | **`<body>` layout:** `body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; }`, `.site-main { flex: 1 0 auto; }` (the class every `<main id="main-content">` carries: never by element name, rule 14 of the header table, and never by ID, which the CSS lint forbids; the `id` exists only as the skip-link target) and the footer follows the content without a spacer element. At a 320 px viewport, with the drawer closed, the document is never wider than the viewport on any page (`scrollWidth <= clientWidth`): a wider page is a defect found by the test, not tuned away with `overflow-x: hidden` on `body` |
 | 4 | **Headings and brand:** the brand is a link, never a heading. The first heading is the one `<h1 class="page-title">`; the `<h1>`, the brand text and the first card `<h2>` never repeat the same word or phrase (a home page whose brand, `<h1>` and first card are all "Search" is a defect): the `<h1>` names the page and each `<h2>` names what its card does |
@@ -37144,7 +37287,7 @@ On first run, a one-time setup token is generated and displayed once only to an 
 
 During setup, the no-JavaScript TOTP enrollment forms post to `/server/{admin_path}/setup/totp/setup`, `/server/{admin_path}/setup/totp/verify`, and `/server/{admin_path}/setup/totp/recovery-keys/ack`. Each is CSRF-protected, carries the setup token in its hidden field, and validates that token on every request. These setup-scoped handlers call the same enrollment, verification, and acknowledgement services as the profile security handlers, but do not require a current password because the account is being enrolled before setup completes. Their API counterparts are the `/api/{api_version}/server/{admin_path}/setup/totp/...` routes and require the setup Bearer token.
 
-**The setup page works without JavaScript and calls ONLY the routes listed for it.** Each step is a plain server-rendered, CSRF-protected form that posts to a web route which calls the same service functions, token check and validation as the API step route of the same name, in the same order; JavaScript only enhances it. When it runs, its JavaScript verifies the token with `POST /api/{api_version}/server/{admin_path}/setup/verify`, sending `Authorization: Bearer <setup-token>`, and uses no other path: a `404` on a route such as `/server/admin/verify-token` means the page and the router disagree on the route or on `{admin_path}`. A test loads the setup page and asserts that every request target it makes exists in the router.
+**The setup page works without JavaScript and calls ONLY the routes listed for it.** Each step is a plain server-rendered form, CSRF-protected except the token entry form (it carries only `setup_token`: the token is the credential and no cookie exists yet), that posts to a web route which calls the same service functions, token check and validation as the API step route of the same name, in the same order; JavaScript only enhances it. When it runs, its JavaScript verifies the token with `POST /api/{api_version}/server/{admin_path}/setup/verify`, sending `Authorization: Bearer <setup-token>`, and uses no other path: a `404` on a route such as `/server/admin/verify-token` means the page and the router disagree on the route or on `{admin_path}`. A test loads the setup page and asserts that every request target it makes exists in the router.
 
 **Setup Wizard Steps (`/server/{admin_path}/setup`):**
 
@@ -41275,7 +41418,7 @@ Every project MUST include these scheduled tasks; a task marked "PART 34 only" e
 | `ssl_renewal` | Daily at 03:00 | Renew `{config_dir}/ssl/letsencrypt/{fqdn}/` certs when 30 days or fewer remain (the 30-day window is fixed; the run time is `scheduler.ssl_renewal.schedule`) | No |
 | `geoip_update` | Weekly (Sunday, random 03:00-05:59) | Download/update ip-location-db GeoIP databases | Yes |
 | `blocklist_update` | Daily, random 03:00-05:59 | Download/update IP/domain blocklists | Yes |
-| `security_cleanup` | Daily at 03:30 | Delete closed security reports per `security.reports.retention_days` (default `365`), remove released/expired IP-block history older than `security.ip_block.history_retention_days` (default `90`), delete the retired PGP private key (`pgp.priv.old.asc.enc`) 30 days after rotation, delete pre-migration database snapshots older than 7 days, delete `audit_log` mirror rows older than the mirror-retention horizon ("Audit Logging" → Mirror retention), and delete `user_activity` login rows older than 90 days | No |
+| `security_cleanup` | Daily at 03:30 | Delete expired rows of `login_failures`, `admin_notifications`, `user_notifications`, `user_api_daily_counts` and `user_activity` ("Full Database Schema Summary"); Delete closed security reports per `security.reports.retention_days` (default `365`), remove released/expired IP-block history older than `security.ip_block.history_retention_days` (default `90`), delete the retired PGP private key (`pgp.priv.old.asc.enc`) 30 days after rotation, delete pre-migration database snapshots older than 7 days, delete `audit_log` mirror rows older than the mirror-retention horizon ("Audit Logging" → Mirror retention), and delete `user_activity` login rows older than 90 days | No |
 | `keyserver_retry` | Every 15 minutes | Retry only persisted pending submissions whose `next_attempt` has passed (PGP publishing, PART 11); skip without a public key or pending publish state, and do nothing when no attempt is due | No |
 | `cve_update` | Daily, random 03:00-05:59 | Download/update CVE (NVD) and Trivy vulnerability databases — trivy has no separate scheduled task despite its own directory/config; this task owns it too | Yes |
 | `cookie_key_rotation` | Daily at 03:20 (`scheduler.cookie_key_rotation.schedule`) | Rotate `cookie_signing_key` once it is 90 days old ("Scheduled rotation of `cookie_signing_key`") | No |
@@ -41311,7 +41454,7 @@ Task activity is logged to log files only — the scheduler NEVER prints to the 
 | **DST** | Cron expressions are evaluated in that timezone. A local time that does not exist (the spring-forward gap) runs once at the first valid instant after the gap; a local time that occurs twice (the autumn overlap) runs once, at its first occurrence. `@every` and UTC schedules are unaffected |
 | **Task deadline** | Every run has a deadline, `scheduler.{id}.timeout`, and the default is the SMALLER of `1h` and half the gap between the task's runs (never below 10 seconds): `tor_health` and `i2p_health` (every 10 minutes) get 5 minutes, `health_probe` (every 30 seconds) 15 seconds, `token_cleanup` (every 15 minutes) 7 minutes 30 seconds; a daily or weekly task such as a backup or a dataset refresh keeps `1h`, and a project task that needs longer sets the key. When the deadline passes, the run's context is cancelled, the run is recorded `failed` with the error `task exceeded its {timeout} deadline` (the configured value), and the lock is released at once (the lease only covers a node that died). A task never waits longer than its own interval, so a task that hangs cannot hide for an hour |
 | **Calls inside a task** | Every network, process and database call a task makes takes the run's context AND has its own timeout shorter than the deadline (a dial, a probe and a health request at most 30 seconds each; a restart waits for its readiness check for at most the bootstrap time of its service; `tor_health` and `i2p_health` ask the service manager for the restart and return, and never wait for the manager's own restart backoff). A task that ends only because its deadline passed has a missing call timeout: that is a defect of the task, not of the deadline |
-| **Directories** | A task never needs `$HOME`, `$TMPDIR` or the working directory: it works in the app directories (config, data, cache, log and backup, and below them `{cache_dir}/tmp/` and the dataset directories under `{data_dir}/security/`). A directory below an app directory that is missing is created by the run that needs it ("Directory Validation Rules" → Create on demand), and a run removes only what it created. `{backup_dir}` may be remote: when it is unavailable, a backup run writes to `{data_dir}/backup/` ("Backup Directory Fallback", PART 21) |
+| **Directories** | A task never needs `$HOME`, `$TMPDIR` or the working directory: it works in the app directories (config, data, cache, log and backup, and below them `{cache_dir}/tmp/` and the dataset directories under `{data_dir}/security/`). A directory below an app directory that is missing is created by the run that needs it ("Path Checks"), and a run removes only what it created. `{backup_dir}` may be remote: when it is unavailable, a backup run writes to `{data_dir}/backup/` ("Backup Directory Fallback", PART 21) |
 | **Overlap** | A task that is still running when its next run is due is not started again: that occurrence is recorded `skipped` (DEBUG, no email) and the next occurrence after the running one finishes fires on its normal time. A global task is also single-flight across the cluster by its lock |
 
 **Self health check (`healthcheck_self`):** one `GET` of `{baseurl}/api/{api_version}/server/healthz` over loopback to the port the server has actually bound (the HTTPS listener when there is one, without certificate verification; `127.0.0.1` or `::1` for a wildcard bind, matching its address family), with no proxy and a fixed 10-second timeout. `200` succeeds, as does the `503` of maintenance mode (maintenance sends its own notification). Anything else fails the run. The handler reads only cached results ("Health Checks"), including before the first `health_probe` run, so this request never waits on a probe.
@@ -42218,7 +42361,7 @@ metrics:
 
 | Label | Values | Notes |
 |-------|--------|-------|
-| `method` | `password`, `api_token`, `oidc`, `ldap`, `2fa` | Auth method used |
+| `method` | `password`, `passkey`, `api_token`, `oidc`, `ldap`, `saml`, `2fa` | Auth method used |
 | `status` | `success`, `failed`, `blocked` | Attempt result |
 
 ### Business Metrics (if using PART 34 multi-user)
@@ -43535,7 +43678,7 @@ groups:
 
 **Only the selected items.** A backup reads the items of this table and nothing else. `{config_dir}` is never walked: only its listed items are opened, by name, so a file the table does not name there (a provisioning or entrypoint marker such as a `.service-account-created` file, an editor swap file, anything a script left behind) can neither fail a backup nor enter an archive. `{data_dir}` is walked only for `--include-data`, which adds every regular file below it except the database files (they are taken once, by the snapshot of their own rows) and without following symlinks; without the flag only the listed items under `{data_dir}` are opened. Every file the server or its entrypoint creates in `{config_dir}` or `{data_dir}` is owned by the service user (a step that runs as root creates it with `chown` to that user, or does not create it there). A SELECTED file that cannot be read fails the run, which sends `backup_failed`, and the error names the path, its owner and mode and the uid the server runs as (`open {path}: permission denied (owner {uid}, mode {mode}, running as {uid})`), never only the bare system error.
 
-**Where a backup stages its files.** The snapshot and the archive are staged in `{cache_dir}/tmp/` (the application's temporary directory, "Auto-cleaned"), with the archive finished beside its final path in the target directory (`{backup_dir}` or its fallback) so the rename stays on one filesystem. A backup never uses the project temp root of the build and test rules (`${TMPDIR:-$HOME/.local/tmp}/...`): that tree is for development and tests, and a service user's `$HOME` may not exist or be writable (`mkdir /root/.local: permission denied`). `{cache_dir}/tmp/` is created at startup with the other app directories (step 8b, or step 9 in user mode), and a run that finds it missing creates it ("Directory Validation Rules" → Create on demand), and `{backup_dir}` is the directory step 8b creates and step 8j probes.
+**Where a backup stages its files.** The snapshot and the archive are staged in `{cache_dir}/tmp/` (the application's temporary directory, "Auto-cleaned"), with the archive finished beside its final path in the target directory (`{backup_dir}` or its fallback) so the rename stays on one filesystem. A backup never uses the project temp root of the build and test rules (`${TMPDIR:-$HOME/.local/tmp}/...`): that tree is for development and tests, and a service user's `$HOME` may not exist or be writable (`mkdir /root/.local: permission denied`). `{cache_dir}/tmp/` is created at startup with the other app directories (step 8b, or step 9 in user mode), and a run that finds it missing creates it ("Path Checks"), and `{backup_dir}` is the directory step 8b creates and step 8j probes.
 
 **Remote database (PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso: every remote driver of the standard database; MongoDB is project-specific data only, never the standard database, so it is outside standard backup, restore and database selection):** the remote database itself is never part of a backup (its `app_secrets` rows are the one exception, exported as `app_secrets.json`), and that is neither an error nor a warning (a remote database is backed up by its own provider; the backup writes one `info` line naming the driver and records it as the manifest field `source_driver`). On restore with a remote driver configured, the archive's `app_secrets.json` is applied only when the remote has no `app_secrets` rows (a new setup generates them exactly as at first start); an archive taken with the SQLite driver (manifest `source_driver` is `sqlite`; an older archive without the field counts as SQLite exactly when its `contents` list both `server.db` and `users.db`) seeds an empty remote database from its restored local `server.db` and `users.db`, exactly as a new setup initializes it; a remote database that already holds application data (any row in a table other than `app_secrets`) is left untouched, which includes never seeding it from the archive's local databases. The two conditions are independent and never override one another: `app_secrets.json` is applied exactly when the remote has no `app_secrets` rows, whether or not it holds application data, and the seeding or untouched rule looks only at the application tables.
 
@@ -70094,7 +70237,7 @@ Organizations - only for projects with multi-user collaboration.
 | `POST /orgs/{slug}/transfer` | `member_id`, `password`, `confirm` (the slug typed; owner only, CSRF) | `POST /api/{api_version}/orgs/{slug}/transfer` |
 | `POST /orgs/{slug}/tokens/{token_id}/rotate` | none (CSRF only; owner or `admin`) | `POST /api/{api_version}/orgs/{slug}/tokens/{token_id}/rotate` |
 | `POST /orgs/new` | `name`, `slug`, optional `description`, optional `visibility` (`public` or `private`) | `POST /api/{api_version}/orgs`; `303` to the new organization |
-| `POST /orgs/{slug}/settings` | the writable fields `name`, `description`, `visibility` and the `org_preferences` keys `default_member_role`, `require_2fa`, `allow_invites`, `show_members` and `show_activity` (owner or `admin`, CSRF; an unchecked box is absent and means false) | `PATCH /api/{api_version}/orgs/{slug}` for the first three and `PATCH /api/{api_version}/orgs/{slug}/settings` for the rest; `303` back |
+| `POST /orgs/{slug}/settings` | the writable fields `name`, `description`, `visibility` and the `org_preferences` keys `default_member_role`, `require_2fa`, `allow_invites`, `show_members` and, only when IDEA.md defines organization activity, `show_activity` (owner or `admin`, CSRF; an unchecked box is absent and means false) | `PATCH /api/{api_version}/orgs/{slug}` for the first three and `PATCH /api/{api_version}/orgs/{slug}/settings` for the rest; `303` back |
 | `POST /orgs/{slug}/delete` | `confirm` (the slug, typed; owner only, CSRF) | `DELETE /api/{api_version}/orgs/{slug}` |
 | `POST /orgs/{slug}/members` | `user_id`, optional `role` (the rules of the paired API row) | `POST /api/{api_version}/orgs/{slug}/members` |
 | `POST /orgs/{slug}/members/{member_id}/role` | `role` (`member` or `admin`) | `PATCH /api/{api_version}/orgs/{slug}/members/{member_id}` |
@@ -72401,6 +72544,8 @@ Organization Email Settings (/orgs/acme-corp/email)
 | **Members** (default_role, require_2fa, allow_invites) | `org_preferences` table |
 | **Visibility** (show_members, show_activity) | `org_preferences` table |
 | **Notifications** (`notify_*`, `use_owner_email`; see "Organization notification preferences") | `org_preferences` table |
+
+`show_activity` is an organization setting only when IDEA.md defines organization activity (which public, organization-owned resources count); otherwise no form or API response carries it and the column stays unused. It exposes only the organization's own recent, explicitly public resources of those kinds, never private, unlisted, deleted, draft or test resources, member activity, audit events, IP addresses or inferred behavior.
 
 **Preferences are created on first access (lazy initialization):**
 ```go
