@@ -1,8 +1,8 @@
 # Translating Caslink
 
 `src/common/i18n/locales/en.json` is the source for user-facing translation
-keys. Translators never edit it; they translate its values. The server, CLI, and
-agent embed the same locale files, with no external locale files at runtime.
+keys. Translators never edit it; they translate its values. The server and CLI
+embed the same locale files, with no external locale files at runtime.
 
 ## Supported languages
 
@@ -20,7 +20,7 @@ registry and the language list in the README.
 | `ja` | Japanese | 日本語 | LTR | other |
 | `zh` | Chinese | 中文 | LTR | other |
 
-Every locale is complete across the server, CLI, and agent. Adding a language
+Every locale is complete across the server and CLI. Adding a language
 requires a complete embedded locale file, a registry entry with direction and
 plural categories, and an updated supported-language table in the project
 documentation in the same change. Runtime defaults include every embedded

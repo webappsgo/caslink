@@ -14,7 +14,7 @@ make test                   # Linters, vulnerability scan, unit tests, coverage,
 tests/run_tests.sh          # Docker-based binary and integration suite
 tests/incus.sh              # Explicit full service-lifecycle suite
 tests/e2e.sh                # On-demand browser checks; builds in Docker
-make docker                 # Host-platform image build and local tags; does not push
+make docker                 # Current-machine image build and local tags; does not push
 ```
 
 ## Project Structure
@@ -35,7 +35,7 @@ This project follows a strict specification in `AI.md`. All changes must comply 
 
 ## Testing
 
-Go builds and tests run in Docker containers. Never run project binaries directly on the host.
+Go builds and tests run in Docker containers. Never run project binaries directly on the machine outside those containers.
 
 ```bash
 make test                 # Linters, vulnerability scan, unit tests, coverage, and binary checks
@@ -82,7 +82,7 @@ The test scripts place runtime data in the project-scoped system temporary
 directory and clean up the containers and successful-run artifacts they create.
 Failure diagnostics may be retained there for troubleshooting.
 
-`make docker` loads the host-platform image into the local Docker image store,
+`make docker` loads the current-machine image into the local Docker image store,
 checks the required runtime commands, then starts the image and waits up to 180
 seconds for Tor to become healthy. If the container has no outbound network,
 the check reports a skip while Tor is `starting` or `unavailable`. Set

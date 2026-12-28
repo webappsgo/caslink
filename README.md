@@ -3,7 +3,7 @@
 [![CI](https://github.com/webappsgo/caslink/actions/workflows/ci.yml/badge.svg)](https://github.com/webappsgo/caslink/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/webappsgo/caslink)](https://github.com/webappsgo/caslink/releases)
 [![License](https://img.shields.io/github/license/webappsgo/caslink)](LICENSE.md)
-[![Documentation](https://readthedocs.org/projects/webappsgo-caslink/badge/?version=latest)](https://webappsgo-caslink.readthedocs.io/)
+[![Documentation](https://img.shields.io/badge/documentation-repository-blue)](https://github.com/webappsgo/caslink/tree/main/docs)
 
 ## About
 
@@ -64,7 +64,7 @@ On Linux, install the service definition from the downloaded binary with:
 sudo ./caslink-linux-amd64 --service --install
 ```
 
-The installer configures the detected service manager. See [Installation](docs/installation.md#system-service) for service control and removal commands.
+The installer configures the detected service manager. See [Installation](docs/installation.md#service-installation) for service control and removal commands.
 
 ## Client
 
@@ -101,7 +101,7 @@ The API also provides GraphQL and an OpenAPI document. See the [API reference](d
 - [Billing](docs/billing.md)
 - [Troubleshooting and installation](docs/installation.md)
 - [Translations](docs/translating.md)
-- Documentation is built with MkDocs Material and published on [Read the Docs](https://webappsgo-caslink.readthedocs.io/).
+- Documentation is built with MkDocs Material and available in the repository [docs directory](https://github.com/webappsgo/caslink/tree/main/docs).
 
 ## Development
 
@@ -122,4 +122,4 @@ This software is provided "as is" without warranty of any kind. Use it at your o
 
 ## License
 
-Caslink is distributed under the MIT license. Third-party license notices are included in [LICENSE.md](LICENSE.md).
+Caslink source is licensed under MIT. Binaries are licensed under GPL-3.0-or-later. Third-party license notices are included in [LICENSE.md](LICENSE.md).

@@ -35,3 +35,7 @@ requires a Bearer token.
 - [Configure billing](billing.md)
 - [Build and contribute](development.md)
 - [Translate the interface](translating.md)
+
+## License
+
+Source: MIT. Binaries: GPL-3.0-or-later. See the [repository license](https://github.com/webappsgo/caslink/blob/main/LICENSE.md).

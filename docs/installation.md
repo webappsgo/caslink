@@ -2,37 +2,31 @@
 
 ## Docker (Recommended)
 
-The Docker image listens on port 80 internally. Keep its runtime data in a disposable run directory under the project-scoped temporary root so it stays outside the repository. The production HTTP port is bound to Docker's bridge gateway; set `CASLINK_HTTP_PORT` if 64580 is already in use. To enable dual HTTP/HTTPS listeners, set `CASLINK_CONTAINER_PORTS=80,443`, configure TLS in `/config/server.yml`, then use `https://<host>:64443` (or set `CASLINK_HTTPS_PORT`):
+The Docker image listens on port 80 internally. Keep `/config` and `/data` in persistent directories so configuration, databases, and backups survive container replacement. The production HTTP port is bound to Docker's bridge gateway; set `CASLINK_HTTP_PORT` if 64580 is already in use. To enable dual HTTP/HTTPS listeners, set `CASLINK_CONTAINER_PORTS=80,443`, configure TLS in `/config/server.yml`, then use `https://<machine-name>:64443` (or set `CASLINK_HTTPS_PORT`):
 
 ```bash
-PROJECT_TMP_DIR="${PROJECT_TMP_DIR:-${TMPDIR:-$HOME/.local/tmp}/webappsgo/caslink}"
-mkdir -p "$PROJECT_TMP_DIR/runs"
-TEMP_DIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/caslink-XXXXXX")
-mkdir -p "$TEMP_DIR/volumes/config" "$TEMP_DIR/volumes/data"
+mkdir -p /srv/caslink/config /srv/caslink/data
 
 docker run -d \
   --name caslink \
   -e PORT="${CASLINK_CONTAINER_PORTS:-80}" \
   -p "172.17.0.1:${CASLINK_HTTP_PORT:-64580}:80" \
   -p "172.17.0.1:${CASLINK_HTTPS_PORT:-64443}:443" \
-  -v "$TEMP_DIR/volumes/config:/config:z" \
-  -v "$TEMP_DIR/volumes/data:/data:z" \
+  -v /srv/caslink/config:/config:z \
+  -v /srv/caslink/data:/data:z \
   ghcr.io/webappsgo/caslink:latest
 ```
 
-Open `http://172.17.0.1:64580/server/administration/setup` to run first-run setup when using the default admin path (`administration`). If `server.admin_path` is customized, replace `administration` with that path.
+Open `http://172.17.0.1:64580/server/administration/setup` to run first-run setup when using the default admin path (`administration`). If `server.admin_path` is customized, replace `administration` with that path. Back up `/srv/caslink/config` and `/srv/caslink/data` as persistent application state.
 
 ### Docker Compose
 
-Run the shipped production Compose file from a disposable project-scoped run directory. It includes the Valkey cache service and keeps its persistent data alongside the app's data:
+Run the shipped production Compose file from a persistent deployment directory. Its relative `volumes/` paths hold configuration and application/cache data, so keep the directory across container updates and back it up:
 
 ```bash
-PROJECT_TMP_DIR="${PROJECT_TMP_DIR:-${TMPDIR:-$HOME/.local/tmp}/webappsgo/caslink}"
-mkdir -p "$PROJECT_TMP_DIR/runs"
-TEMP_DIR=$(mktemp -d "$PROJECT_TMP_DIR/runs/caslink-XXXXXX")
-mkdir -p "$TEMP_DIR/volumes/config" "$TEMP_DIR/volumes/data"
-cp docker/docker-compose.yml "$TEMP_DIR/"
-cd "$TEMP_DIR" && docker compose up -d
+sudo mkdir -p /srv/caslink/volumes/config /srv/caslink/volumes/data
+sudo cp docker/docker-compose.yml /srv/caslink/
+cd /srv/caslink && sudo docker compose up -d
 ```
 
 Inside the container the app listens on port 80. The production Compose file does not set a development mode; the server defaults to production.
