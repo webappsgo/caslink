@@ -51,6 +51,33 @@ and page conformance, and removes the containers on exit. On failure, redacted
 server logs and browser artifacts are retained in the project-scoped system
 temporary directory printed by the script.
 
+### Database timestamp compatibility
+
+Run `tests/database_compatibility.sh` manually when a database driver, schema,
+or date/time mapping changes. It checks SQLite, PostgreSQL, MySQL, MariaDB,
+MSSQL, and libSQL against the year-2038 and year-9999 timestamp values from
+`AI.md`. The script is separate from `make test` and the ordinary push and pull
+request gates.
+
+The local run requires Docker and these environment variables for remote
+databases: `CASLINK_DB_COMPAT_POSTGRES_DSN`, `CASLINK_DB_COMPAT_MYSQL_DSN`,
+`CASLINK_DB_COMPAT_MARIADB_DSN`, `CASLINK_DB_COMPAT_MSSQL_DSN`, and
+`CASLINK_DB_COMPAT_LIBSQL_URL`. `CASLINK_DB_COMPAT_LIBSQL_TOKEN` supplies the
+libSQL authentication token. Each SQL account needs permission to create and
+drop a uniquely named compatibility table in its selected database. Keep DSNs
+and tokens in the provider's secret store; do not put credentials in the
+repository.
+
+GitHub, Gitea, and Forgejo run the suite from their scheduled CI workflow and
+allow a manual workflow dispatch. Configure the six `CASLINK_DB_COMPAT_*`
+secret values listed above in each provider. GitLab runs it in scheduled
+pipelines, using the same names as masked CI/CD variables. Jenkins runs it on
+the first day of January, April, July, and October during its existing scheduled
+build; add Jenkins Secret Text credentials with IDs `caslink-db-compat-postgres-dsn`,
+`caslink-db-compat-mysql-dsn`, `caslink-db-compat-mariadb-dsn`,
+`caslink-db-compat-mssql-dsn`, `caslink-db-compat-libsql-url`, and
+`caslink-db-compat-libsql-token`.
+
 The test scripts place runtime data in the project-scoped system temporary
 directory and clean up the containers and successful-run artifacts they create.
 Failure diagnostics may be retained there for troubleshooting.
