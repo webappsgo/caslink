@@ -323,7 +323,7 @@ only by `--config` or `CONFIG_DIR`.
 | `web.csrf.secure` | Enum | `auto` | No | Select the CSRF-cookie Secure policy. |
 | `web.csrf.exempt_paths` | Path list | Empty | No | List explicitly exempt CSRF paths. |
 | `i18n.default_language` | Language code | `en` | No | Set the fallback interface language. |
-| `i18n.available_languages` | Language-code list | `[en, es, fr, de, it, ar]` | No | Select languages enabled for the interface. |
+| `i18n.available_languages` | Language-code list | `[en, es, fr, de, it, ar, zh, ja]` | No | Select languages enabled for the interface; the required six plus every embedded project locale are enabled by default. |
 | `tracking.{type,id,url}` | String fields | Empty | No | Configure an analytics provider; tracking is opt-in and inactive until `type` is set. |
 | `scheduler.timezone` | IANA timezone | `America/New_York` | No | Evaluate scheduled tasks in this timezone. |
 | `scheduler.catch_up_window` | Duration | `1h` | No | Run a missed task at startup only when its scheduled time is within this window. |

@@ -53,7 +53,7 @@ for API operations.
 
 ## Metrics
 
-Metrics are enabled by default and expose Prometheus at `/server/metrics` and the versioned path `{api_base_path}/server/metrics` (default `{api_base_path}`: `/api/v1`). Unversioned aliases are `/api/metrics` and `/metrics`; the root alias is enabled by default. The `prometheus`, `grafana`, and `loki` services have separate bearer tokens generated into `secrets.yml`; tokens are never accepted in query parameters. The Grafana endpoint returns an importable dashboard, and the Loki endpoint returns a bounded, sanitized stream of recent logs. Restrict metrics paths at the network boundary even when token authentication is enabled. The admin metrics page reports status and configuration; it is not the scrape endpoint.
+Metrics are enabled by default and expose Prometheus at `/server/metrics` and the versioned path `{api_base_path}/server/metrics` (default `{api_base_path}`: `/api/v1`). Unversioned aliases are `/api/metrics` and `/metrics`; the root alias is enabled by default. The `prometheus`, `grafana`, and `loki` services have separate bearer tokens generated into `secrets.yml`; tokens are never accepted in query parameters. The Grafana endpoint returns an importable dashboard. The Loki endpoint returns a JSON delivery-status snapshot with no log content or remote probe. Restrict metrics paths at the network boundary even when token authentication is enabled. The admin metrics page reports status and configuration; it is not the scrape endpoint.
 
 ## Tor
 
