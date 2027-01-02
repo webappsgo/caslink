@@ -27,7 +27,7 @@ func TestValidateAutomatedClusterURL(t *testing.T) {
 		{name: "single label HTTP host", value: "http://primary:8080", valid: true, wantURL: "http://primary:8080"},
 		{name: "public HTTP", value: "http://primary.example.com", valid: false},
 		{name: "path", value: "https://primary.example.com/admin", valid: false},
-		{name: "credentials", value: "https://user:pass@primary.example.com", valid: false},
+		{name: "credentials", value: "https://user:pass@primary.example.com", valid: false}, // trufflehog:ignore
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 func TestMoveOperatorSetSecrets(t *testing.T) {
 	configDir := t.TempDir()
 	serverPath := filepath.Join(configDir, "server.yml")
-	serverData := []byte("# retained comment\nserver:\n  operator_token: hand-written\ndb:\n  url: postgres://user:password@db.example.test/app\n")
+	serverData := []byte("# retained comment\nserver:\n  operator_token: hand-written\ndb:\n  url: postgres://user:password@db.example.test/app\n") // trufflehog:ignore
 	if err := os.WriteFile(serverPath, serverData, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestMoveOperatorSetSecretsSkipsSymlinkedDropIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(t.TempDir(), "operator.yml")
-	original := []byte("db:\n  url: 'postgres://user:url-secret@db.example.test/app'\nauth:\n  oidc:\n    providers:\n      - name: corp\n        client_secret: provider-secret\n")
+	original := []byte("db:\n  url: 'postgres://user:url-secret@db.example.test/app'\nauth:\n  oidc:\n    providers:\n      - name: corp\n        client_secret: provider-secret\n") // trufflehog:ignore
 	if err := os.WriteFile(target, original, 0600); err != nil {
 		t.Fatal(err)
 	}

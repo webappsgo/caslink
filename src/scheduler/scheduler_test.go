@@ -626,7 +626,7 @@ func TestDatabaseDegradedTransitionNotifiesImmediately(t *testing.T) {
 }
 
 func TestSanitizeDatabaseProbeErrorRemovesConfiguredAndDSNSecrets(t *testing.T) {
-	input := "dial postgres://dbuser:dbpass@example.test/app password='other-secret'"
+	input := "dial postgres://dbuser:dbpass@example.test/app password='other-secret'" // trufflehog:ignore
 	got := sanitizeDatabaseProbeError(input, []string{"dbpass"})
 	for _, secret := range []string{"dbpass", "other-secret"} {
 		if strings.Contains(got, secret) {
