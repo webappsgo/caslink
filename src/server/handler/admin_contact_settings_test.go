@@ -116,3 +116,52 @@ func TestContactSettingsContentUsesSeparateCSRFTestForms(t *testing.T) {
 		}
 	}
 }
+
+func TestContactSettingsContentSanitizesPublicViewValues(t *testing.T) {
+	settings := validContactSettingsForTest()
+	settings.Webhooks["admin"]["generic"] = "https://hooks.example.test/?token=qzcontact123&keep=yes"
+	settings.DPOName = "Office at 192.168.1.8 /home/operator"
+	content := string(contactSettingsContent("en", settings, "csrf"))
+	for _, forbidden := range []string{"qzcontact123", "192.168.1.8", "/home/operator"} {
+		if strings.Contains(content, forbidden) {
+			t.Errorf("contact settings page exposed %q", forbidden)
+		}
+	}
+	if !strings.Contains(content, "https://hooks.example.test/?") || !strings.Contains(content, "keep=yes") || !strings.Contains(content, "[redacted]") {
+		t.Fatalf("contact settings omitted safe context or redaction markers")
+	}
+}
+
+func TestAdminContactSettingsPreservesRedactedWebhookQueryOnUnchangedFormPost(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	stored := "https://hooks.example.test/?token=qzcontact123"
+	h.cfg.Server.Contact.Admin.WebhooksGeneric = stored
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/contact", strings.NewReader("contact.admin.webhooks_generic=https%3A%2F%2Fhooks.example.test%2F"))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.AdminContactSettings(response, request)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("save contact settings status = %d: %s", response.Code, response.Body.String())
+	}
+	if got := h.cfg.Server.Contact.Admin.WebhooksGeneric; got != stored {
+		t.Fatalf("unchanged redacted webhook URL = %q, want saved URL preserved", got)
+	}
+}
+
+func TestAPIAdminContactSettingsPreservesRedactedWebhookURLOnUnchangedPatch(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	stored := "https://hooks.example.test/?token=qzcontact123"
+	h.cfg.Server.Contact.Admin.WebhooksGeneric = stored
+	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/administration/contact", strings.NewReader(`{"contact.admin.webhooks.generic":"https://hooks.example.test/"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	h.APIAdminContactSettings(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("API contact settings patch status = %d: %s", response.Code, response.Body.String())
+	}
+	if got := h.cfg.Server.Contact.Admin.WebhooksGeneric; got != stored {
+		t.Fatalf("unchanged redacted webhook URL = %q, want saved URL preserved", got)
+	}
+}

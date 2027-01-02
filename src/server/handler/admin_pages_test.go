@@ -107,6 +107,37 @@ func TestAPIAdminPagesHelpReadsAndPersistsMarkdown(t *testing.T) {
 	}
 }
 
+func TestAPIAdminPagesHelpSanitizesAndPreservesUnchangedContent(t *testing.T) {
+	h := &AdminHandler{cfg: config.DefaultConfig(), configDir: t.TempDir()}
+	stored := "Read https://example.test/?token=qzhelp123&keep=yes from /etc/caslink and 10.0.0.8"
+	h.cfg.Server.Pages.Help.Content = stored
+	get := httptest.NewRecorder()
+	h.APIAdminPagesHelp(get, httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/pages/help", nil))
+	var envelope struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(get.Body.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	shown := envelope.Data["content"]
+	for _, forbidden := range []string{"qzhelp123", "/etc/caslink", "10.0.0.8"} {
+		if strings.Contains(shown, forbidden) {
+			t.Errorf("help API exposed %q", forbidden)
+		}
+	}
+	body, err := json.Marshal(map[string]string{"content": shown})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/pages/help", strings.NewReader(string(body)))
+	patch.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	h.APIAdminPagesHelp(response, patch)
+	if response.Code != http.StatusOK || h.cfg.Server.Pages.Help.Content != stored {
+		t.Fatalf("unchanged sanitized content was not preserved: status=%d content=%q", response.Code, h.cfg.Server.Pages.Help.Content)
+	}
+}
+
 func TestAPIAdminPagesHelpRejectsUnknownFields(t *testing.T) {
 	h := &AdminHandler{cfg: config.DefaultConfig(), configDir: t.TempDir()}
 	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/pages/help", strings.NewReader(`{"content":"ok","enabled":true}`))

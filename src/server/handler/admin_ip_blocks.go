@@ -293,9 +293,12 @@ func (h *AdminHandler) IPBlockDetailPage(w http.ResponseWriter, r *http.Request)
 		expires = formatIPBlockTime(r, *block.ExpiresAt)
 	}
 	var body strings.Builder
+	sanitize := func(value, field string) string {
+		return template.HTMLEscapeString(jsonutil.SanitizeText(value, field))
+	}
 	body.WriteString(`<h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.ip_blocks.detail_title")) + `</h1><dl>`)
 	for _, item := range [][2]string{{i18n.Tr(r, "admin.ip_blocks.ip"), address}, {i18n.Tr(r, "admin.ip_blocks.type"), ipBlockTypeLabel(r, block.Type)}, {i18n.Tr(r, "admin.ip_blocks.reason"), ipBlockReasonLabel(r, block.Reason)}, {i18n.Tr(r, "admin.ip_blocks.blocked_at"), formatIPBlockTime(r, block.BlockedAt)}, {i18n.Tr(r, "admin.ip_blocks.expires_at"), expires}, {i18n.Tr(r, "admin.ip_blocks.offenses"), fmt.Sprint(block.OffenseCount)}} {
-		body.WriteString(`<dt>` + template.HTMLEscapeString(item[0]) + `</dt><dd>` + template.HTMLEscapeString(item[1]) + `</dd>`)
+		body.WriteString(`<dt>` + template.HTMLEscapeString(item[0]) + `</dt><dd>` + sanitize(item[1], "") + `</dd>`)
 	}
 	body.WriteString(`</dl><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin.ip_blocks.related_events")) + `</h2><p><a href="` + template.HTMLEscapeString(h.basePath()+"/logs/audit?q="+url.QueryEscape(address)) + `">` + template.HTMLEscapeString(i18n.Tr(r, "admin.ip_blocks.audit_log")) + `</a></p>`)
 	if len(events) == 0 {
@@ -303,7 +306,8 @@ func (h *AdminHandler) IPBlockDetailPage(w http.ResponseWriter, r *http.Request)
 	} else {
 		body.WriteString(`<ul>`)
 		for _, event := range events {
-			body.WriteString(`<li><time datetime="` + template.HTMLEscapeString(event.CreatedAt.Format(time.RFC3339)) + `">` + template.HTMLEscapeString(formatIPBlockTime(r, event.CreatedAt)) + `</time> — ` + template.HTMLEscapeString(event.Action) + ` — ` + template.HTMLEscapeString(event.Details) + `</li>`)
+			details := strings.ReplaceAll(event.Details, `\u0026`, "&")
+			body.WriteString(`<li><time datetime="` + template.HTMLEscapeString(event.CreatedAt.Format(time.RFC3339)) + `">` + template.HTMLEscapeString(formatIPBlockTime(r, event.CreatedAt)) + `</time> — ` + sanitize(event.Action, "") + ` — ` + sanitize(details, "message") + `</li>`)
 		}
 		body.WriteString(`</ul>`)
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/routecontract"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/service/securitykey"
@@ -64,7 +65,7 @@ func (h *AdminHandler) AdminSecurityReports(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		summary, _ := body["summary"].(string)
-		rows.WriteString(`<tr><td><a href="` + template.HTMLEscapeString("/server/"+h.adminPath+"/security/reports/"+report.TrackingID) + `">` + template.HTMLEscapeString(report.TrackingID) + `</a></td><td>` + template.HTMLEscapeString(summary) + `</td><td>` + template.HTMLEscapeString(t("severities."+report.Severity)) + `</td><td>` + template.HTMLEscapeString(t("statuses."+report.Status)) + `</td></tr>`)
+		rows.WriteString(`<tr><td><a href="` + template.HTMLEscapeString("/server/"+h.adminPath+"/security/reports/"+report.TrackingID) + `">` + template.HTMLEscapeString(report.TrackingID) + `</a></td><td>` + template.HTMLEscapeString(jsonutil.SanitizeText(summary, "message")) + `</td><td>` + template.HTMLEscapeString(t("severities."+report.Severity)) + `</td><td>` + template.HTMLEscapeString(t("statuses."+report.Status)) + `</td></tr>`)
 		rowCount++
 	}
 	if rowCount == 0 {
@@ -115,6 +116,14 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 			if field == "severity" {
 				value = t("severities." + value)
 			}
+			fieldType := ""
+			if field == "endpoint" {
+				fieldType = "url"
+			}
+			if field == "summary" || field == "steps" || field == "impact" || field == "suggested_fix" {
+				fieldType = "message"
+			}
+			value = jsonutil.SanitizeText(value, fieldType)
 			fmt.Fprintf(&b, `<dt>%s</dt><dd>%s</dd>`, template.HTMLEscapeString(label), template.HTMLEscapeString(value))
 		}
 	}
@@ -145,7 +154,7 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 		}
 		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, severity, selected, template.HTMLEscapeString(t("severities."+severity)))
 	}
-	fmt.Fprintf(&b, `</select><label for="researcher_comment">%s</label><textarea id="researcher_comment" name="researcher_comment" maxlength="2000">%s</textarea><label for="disclosure_date">%s</label><input id="disclosure_date" name="disclosure_date" type="date" value="%s"><label for="cve_id">%s</label><input id="cve_id" name="cve_id" maxlength="32" value="%s">`, template.HTMLEscapeString(t("researcher_comment")), template.HTMLEscapeString(report.Comment), template.HTMLEscapeString(t("expected_disclosure_date")), template.HTMLEscapeString(report.DisclosureDate), template.HTMLEscapeString(t("cve_identifier")), template.HTMLEscapeString(report.CVEID))
+	fmt.Fprintf(&b, `</select><label for="researcher_comment">%s</label><textarea id="researcher_comment" name="researcher_comment" maxlength="2000">%s</textarea><label for="disclosure_date">%s</label><input id="disclosure_date" name="disclosure_date" type="date" value="%s"><label for="cve_id">%s</label><input id="cve_id" name="cve_id" maxlength="32" value="%s">`, template.HTMLEscapeString(t("researcher_comment")), template.HTMLEscapeString(jsonutil.SanitizeText(report.Comment, "message")), template.HTMLEscapeString(t("expected_disclosure_date")), template.HTMLEscapeString(report.DisclosureDate), template.HTMLEscapeString(t("cve_identifier")), template.HTMLEscapeString(report.CVEID))
 	if researcherHasKey {
 		b.WriteString(`<label for="researcher_update">` + template.HTMLEscapeString(t("researcher_update")) + `</label><textarea id="researcher_update" name="researcher_update" maxlength="5000"></textarea>`)
 	}
@@ -245,6 +254,9 @@ func (h *AdminHandler) AdminSecurityReportUpdate(w http.ResponseWriter, r *http.
 		return
 	}
 	status, severity, comment, date := r.FormValue("status"), r.FormValue("severity"), strings.TrimSpace(r.FormValue("researcher_comment")), r.FormValue("disclosure_date")
+	if report.Comment != comment && jsonutil.SanitizeText(report.Comment, "message") == comment {
+		comment = report.Comment
+	}
 	cveID := strings.TrimSpace(r.FormValue("cve_id"))
 	researcherUpdate := strings.TrimSpace(r.FormValue("researcher_update"))
 	if len([]rune(researcherUpdate)) > 5000 {

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -33,10 +34,10 @@ func (h *AdminHandler) ConfigClusterSettings(w http.ResponseWriter, r *http.Requ
 	var idField string
 	if joined {
 		idField = fmt.Sprintf(`<p><strong>%s:</strong> <code>%s</code></p>`,
-			template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.node_id")), template.HTMLEscapeString(identity.ID))
+			template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.node_id")), template.HTMLEscapeString(jsonutil.SanitizeText(identity.ID, "")))
 	} else {
 		idField = fmt.Sprintf(`<label for="cluster-node-id">%s</label><input class="input" id="cluster-node-id" name="node_id" value="%s" required maxlength="63" pattern="[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?">`,
-			template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.node_id")), template.HTMLEscapeString(identity.ID))
+			template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.node_id")), template.HTMLEscapeString(jsonutil.SanitizeText(identity.ID, "")))
 	}
 	content := fmt.Sprintf(`<h1 class="page-title">%s</h1>
 <p>%s</p>
@@ -49,8 +50,8 @@ func (h *AdminHandler) ConfigClusterSettings(w http.ResponseWriter, r *http.Requ
 		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.settings_title")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.settings_description")), template.HTMLEscapeString(h.basePath()),
 		template.HTMLEscapeString(csrfTokenFromRequest(r)), idField,
-		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.display_name")), template.HTMLEscapeString(identity.DisplayName),
-		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.public_url")), template.HTMLEscapeString(identity.PublicURL),
+		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.display_name")), template.HTMLEscapeString(jsonutil.SanitizeText(identity.DisplayName, "")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.public_url")), template.HTMLEscapeString(jsonutil.SanitizeText(identity.PublicURL, "url")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_cluster.save_settings")))
 	message := ""
 	if r.URL.Query().Get("saved") == "1" {
@@ -111,6 +112,12 @@ func (h *AdminHandler) updateClusterIdentity(r *http.Request, input clusterIdent
 		return errors.New("cluster identity unavailable")
 	}
 	old := h.clusterService.LocalIdentity()
+	if input.PublicURL != old.PublicURL && input.PublicURL == jsonutil.SanitizeText(old.PublicURL, "url") {
+		input.PublicURL = old.PublicURL
+	}
+	if input.DisplayName != old.DisplayName && input.DisplayName == jsonutil.SanitizeText(old.DisplayName, "") {
+		input.DisplayName = old.DisplayName
+	}
 	identity := service.NodeIdentity{ID: old.ID, DisplayName: strings.TrimSpace(input.DisplayName), PublicURL: strings.TrimSpace(input.PublicURL)}
 	if utf8.RuneCountInString(identity.DisplayName) < 1 || utf8.RuneCountInString(identity.DisplayName) > 80 {
 		return service.ErrInvalidNodeIdentity

@@ -58,6 +58,27 @@ func TestEmailTemplateAdminDetailUsesDeclaredActions(t *testing.T) {
 	}
 }
 
+func TestEmailTemplateAdminDetailSanitizesPersistedContent(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	value := "Subject: Notice\n---\nHello {recipient_email}. Open https://example.test/?token=qzemail123&keep=yes from /etc/caslink and 10.0.0.9"
+	if err := h.emailTemplates.Save("password_reset", value); err != nil {
+		t.Fatal(err)
+	}
+	request := emailTemplateRouteRequest(http.MethodGet, "/server/admin/email/templates/password_reset", "password_reset", "")
+	request.AddCookie(seedAdminSession(t, h, authService))
+	response := httptest.NewRecorder()
+	h.AdminEmailTemplates(response, request)
+	body := response.Body.String()
+	for _, forbidden := range []string{"qzemail123", "/etc/caslink", "10.0.0.9"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("email template page exposed %q", forbidden)
+		}
+	}
+	if !strings.Contains(body, "keep=yes") {
+		t.Fatal("email template page omitted safe query context")
+	}
+}
+
 func TestEmailTemplateAdminDetailLocalizesTestControls(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	request := emailTemplateRouteRequest(http.MethodGet, "/server/admin/email/templates/password_reset?lang=fr", "password_reset", "")

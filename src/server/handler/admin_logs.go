@@ -400,9 +400,13 @@ func auditRecordHTML(r *http.Request, event auditLogRecord) string {
 		result = i18n.Tr(r, "common.error")
 	}
 	details, _ := json.Marshal(event.Details)
+	details = bytes.ReplaceAll(details, []byte(`\u0026`), []byte("&"))
+	sanitize := func(value, field string) string {
+		return template.HTMLEscapeString(jsonutil.SanitizeText(value, field))
+	}
 	return fmt.Sprintf(`<tr><td>%s</td><td><code translate="no">%s</code></td><td>%s</td><td>%s</td><td>%s</td><td><span class="badge">%s</span></td><td><details><summary>%s</summary><pre tabindex="0">%s</pre></details></td></tr>`,
-		template.HTMLEscapeString(when), template.HTMLEscapeString(event.Event), template.HTMLEscapeString(actor), template.HTMLEscapeString(target),
-		template.HTMLEscapeString(event.Actor.IP), template.HTMLEscapeString(result), template.HTMLEscapeString(i18n.Tr(r, "common.details")), template.HTMLEscapeString(string(details)))
+		sanitize(when, ""), sanitize(event.Event, ""), sanitize(actor, ""), sanitize(target, ""),
+		sanitize(event.Actor.IP, ""), sanitize(result, ""), template.HTMLEscapeString(i18n.Tr(r, "common.details")), sanitize(string(details), "message"))
 }
 
 func (h *AdminHandler) AdminLogAudit(w http.ResponseWriter, r *http.Request) {

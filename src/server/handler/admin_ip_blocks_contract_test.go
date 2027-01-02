@@ -448,6 +448,9 @@ func TestIPBlockDetailPageAndUpdateExportBulkContracts(t *testing.T) {
 	if err := auth.BlockIP(t.Context(), "203.0.113.71", "", "manual", 1, "198.51.100.2", "contract-test"); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.auditService.RecordEvent(t.Context(), nil, "system", "security.ip_blocked", "ip:203.0.113.71", "https://example.test/?token=qzblock123&keep=yes /etc/caslink 10.0.0.6", "203.0.113.71", ""); err != nil {
+		t.Fatal(err)
+	}
 	detailRequest := withIPBlockRouteParam(httptest.NewRequest(http.MethodGet, "/server/admin/security/blocked-ips/203.0.113.71", nil), "ip", "203.0.113.71")
 	detailRequest.AddCookie(cookie)
 	detailResponse := httptest.NewRecorder()
@@ -459,6 +462,14 @@ func TestIPBlockDetailPageAndUpdateExportBulkContracts(t *testing.T) {
 		if !strings.Contains(detailResponse.Body.String(), want) {
 			t.Errorf("detail page missing %q", want)
 		}
+	}
+	for _, forbidden := range []string{"qzblock123", "/etc/caslink", "10.0.0.6"} {
+		if strings.Contains(detailResponse.Body.String(), forbidden) {
+			t.Errorf("IP block detail exposed %q", forbidden)
+		}
+	}
+	if !strings.Contains(detailResponse.Body.String(), "[redacted]") {
+		t.Fatal("IP block detail omitted safe context or redaction markers")
 	}
 	update := withIPBlockRouteParam(httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/blocked-ips/203.0.113.71", strings.NewReader(`{"extend":"24h"}`)), "ip", "203.0.113.71")
 	update = withAdminTokenOwner(update, 1)

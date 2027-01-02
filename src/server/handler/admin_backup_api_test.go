@@ -276,6 +276,9 @@ func TestConfigBackupManagementRendersDeclaredNoJSPActions(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Backup, "caslink_backup_2026-12-02.tar.gz"), []byte("archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Backup, "caslink_backup_10.0.0.1.tar.gz"), []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cookie := seedAdminSession(t, h, auth)
 	request := httptest.NewRequest(http.MethodGet, "/server/admin/backup", nil)
 	request.AddCookie(cookie)
@@ -300,6 +303,9 @@ func TestConfigBackupManagementRendersDeclaredNoJSPActions(t *testing.T) {
 	}
 	if strings.Contains(response.Body.String(), `class="card"`) {
 		t.Error("backup page contains legacy unlabelled card markup")
+	}
+	if strings.Contains(response.Body.String(), "10.0.0.1") || !strings.Contains(response.Body.String(), "[redacted].tar.gz") {
+		t.Error("backup page did not sanitize the internal address in a file name")
 	}
 }
 

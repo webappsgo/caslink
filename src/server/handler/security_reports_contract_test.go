@@ -112,7 +112,7 @@ func TestSecurityReportAdminPagesRequireSession(t *testing.T) {
 func TestSecurityReportAdminViewsDecryptAndEscapeReportContent(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)
-	plain := []byte(`{"summary":"<script>alert(1)</script>","steps":"private reproduction steps","impact":"account takeover"}`)
+	plain := []byte(`{"summary":"<script>alert(1)</script> https://example.test/?token=qzreport123 and 10.0.0.7 /etc/caslink","steps":"private reproduction steps","impact":"account takeover"}`)
 	securityReportRecord(t, st, h, "sec_0123456789abcdef", "aes-256-gcm", plain)
 
 	for name, handler := range map[string]http.HandlerFunc{"list": h.AdminSecurityReports, "detail": h.AdminSecurityReport} {
@@ -139,6 +139,9 @@ func TestSecurityReportAdminViewsDecryptAndEscapeReportContent(t *testing.T) {
 			}
 			if strings.Contains(body, "<script>alert(1)</script>") || !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 				t.Fatal("report summary was not HTML escaped")
+			}
+			if strings.Contains(body, "qzreport123") || strings.Contains(body, "10.0.0.7") || strings.Contains(body, "/etc/caslink") {
+				t.Fatal("report summary exposed unsanitized content")
 			}
 		})
 	}

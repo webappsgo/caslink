@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -179,7 +180,7 @@ func (h *AdminHandler) AdminServerInvitePage(w http.ResponseWriter, r *http.Requ
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_title")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_created")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_url")),
-		template.HTMLEscapeString(inviteURL),
+		template.HTMLEscapeString(jsonutil.SanitizeText(inviteURL, "url")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_uses")), template.HTMLEscapeString(uses),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_expires_at")), template.HTMLEscapeString(expires), base,
 		template.HTMLEscapeString(i18n.T(lang, "common.done")),

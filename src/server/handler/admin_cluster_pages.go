@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -54,7 +55,7 @@ func (h *AdminHandler) ConfigClusterNode(w http.ResponseWriter, r *http.Request)
 		if v == "" {
 			return tr("unavailable")
 		}
-		return template.HTMLEscapeString(v)
+		return template.HTMLEscapeString(jsonutil.SanitizeText(v, ""))
 	}
 	percent := func(v *float64) string {
 		if v == nil {
@@ -76,13 +77,13 @@ func (h *AdminHandler) ConfigClusterNode(w http.ResponseWriter, r *http.Request)
 	if connection == "" {
 		connection = tr("unavailable")
 	} else {
-		connection = template.HTMLEscapeString(connection)
+		connection = template.HTMLEscapeString(jsonutil.SanitizeText(connection, ""))
 	}
 	databaseStatus := telemetry.DatabaseStatus
 	if databaseStatus == "" {
 		databaseStatus = tr("unavailable")
 	} else {
-		databaseStatus = template.HTMLEscapeString(databaseStatus)
+		databaseStatus = template.HTMLEscapeString(jsonutil.SanitizeText(databaseStatus, ""))
 	}
 	dbLatency := tr("unavailable")
 	if telemetry.DatabaseLatency != nil {
@@ -92,9 +93,9 @@ func (h *AdminHandler) ConfigClusterNode(w http.ResponseWriter, r *http.Request)
 	if torStatus == "" {
 		torStatus = tr("unavailable")
 	} else {
-		torStatus = template.HTMLEscapeString(torStatus)
+		torStatus = template.HTMLEscapeString(jsonutil.SanitizeText(torStatus, ""))
 	}
-	torAddress := value(telemetry.Tor.OnionAddress)
+	torAddress := template.HTMLEscapeString(jsonutil.SanitizeText(telemetry.Tor.OnionAddress, "url"))
 	uptime := template.HTMLEscapeString(commonformat.Duration(i18n.LangFromContext(r.Context()), time.Duration(max(node.UptimeSeconds, 0))*time.Second))
 	content := fmt.Sprintf(`<p><a href="%s/nodes">%s</a></p>
 <h1 class="page-title">%s: %s</h1>

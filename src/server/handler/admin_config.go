@@ -31,6 +31,7 @@ import (
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	appmetrics "github.com/webappsgo/caslink/src/metrics"
 	"github.com/webappsgo/caslink/src/scheduler"
@@ -1891,12 +1892,12 @@ func (h *AdminHandler) ConfigLogsAudit(w http.ResponseWriter, r *http.Request) {
 				_, _ = fmt.Fprintf(&rowsHTML,
 					"<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>",
 					template.HTMLEscapeString(requestTimestamp(r, e.CreatedAt)),
-					template.HTMLEscapeString(e.Source),
-					template.HTMLEscapeString(actor),
-					template.HTMLEscapeString(e.Action),
-					template.HTMLEscapeString(e.Resource),
-					template.HTMLEscapeString(e.IPAddress),
-					template.HTMLEscapeString(e.Details),
+					template.HTMLEscapeString(jsonutil.SanitizeText(e.Source, "")),
+					template.HTMLEscapeString(jsonutil.SanitizeText(actor, "")),
+					template.HTMLEscapeString(jsonutil.SanitizeText(e.Action, "")),
+					template.HTMLEscapeString(jsonutil.SanitizeText(e.Resource, "")),
+					template.HTMLEscapeString(jsonutil.SanitizeText(e.IPAddress, "")),
+					template.HTMLEscapeString(jsonutil.SanitizeText(e.Details, "message")),
 				)
 			}
 		}

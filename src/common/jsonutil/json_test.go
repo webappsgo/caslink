@@ -240,4 +240,12 @@ func TestSanitizeTextRedactsSensitiveValues(t *testing.T) {
 	if strings.Contains(got, "%20") || !strings.Contains(got, "https://example.test/") {
 		t.Fatalf("sanitizing embedded URL changed surrounding text: %q", got)
 	}
+	withSafeParam := SanitizeText(`details {"callback":"https://example.test/?token=private&keep=yes"}`, "message")
+	if strings.Contains(withSafeParam, "private") || !strings.Contains(withSafeParam, "keep=yes") {
+		t.Fatalf("embedded URL redaction did not preserve unrelated query parameters: %q", withSafeParam)
+	}
+	withOtherRedactions := SanitizeText(`{"callback":"https://example.test/?token=private&keep=yes","path":"/etc/caslink 10.0.0.6"}`, "message")
+	if !strings.Contains(withOtherRedactions, "keep=yes") {
+		t.Fatalf("other string redactions removed unrelated URL parameters: %q", withOtherRedactions)
+	}
 }

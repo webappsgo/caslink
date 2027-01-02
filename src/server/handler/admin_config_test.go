@@ -664,6 +664,20 @@ func TestConfigNetworkBlocklistsPageUsesCanonicalSettingsAndNoJSForms(t *testing
 	}
 }
 
+func TestConfigNetworkBlocklistsPageSanitizesPersistedText(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	h.cfg.Server.Security.Blocklists.RejectMessage = "blocked from 10.23.4.5 at /srv/private/rules"
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/network/blocklists", nil)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ConfigNetworkBlocklists(w, r)
+	body := w.Body.String()
+	if w.Code != http.StatusOK || strings.Contains(body, "10.23.4.5") || strings.Contains(body, "/srv/private/rules") || !strings.Contains(body, "[redacted]") {
+		t.Fatalf("blocklist page status=%d body=%s", w.Code, body)
+	}
+}
+
 func TestBlocklistSizeUsesSharedHumanReadableFormatter(t *testing.T) {
 	if got := blocklistSize("en", 1536); got != "1.5 kilobytes" {
 		t.Fatalf("blocklistSize(en, 1536) = %q, want %q", got, "1.5 kilobytes")
@@ -1563,7 +1577,7 @@ func TestConfigLogsAuditRendersSeededEvents(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 
-	if err := h.auditService.RecordEvent(t.Context(), nil, "admin", "test.event", "resource", "details here", "127.0.0.1", "test-agent"); err != nil {
+	if err := h.auditService.RecordEvent(t.Context(), nil, "admin", "test.event", "resource", "details https://example.test/?token=qzaudit123&keep=yes /etc/caslink", "10.0.0.8", "test-agent"); err != nil {
 		t.Fatalf("RecordEvent failed: %v", err)
 	}
 
@@ -1577,6 +1591,11 @@ func TestConfigLogsAuditRendersSeededEvents(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "test.event") {
 		t.Fatalf("expected seeded audit event in body, got %q", w.Body.String())
+	}
+	for _, forbidden := range []string{"qzaudit123", "10.0.0.8", "/etc/caslink"} {
+		if strings.Contains(w.Body.String(), forbidden) {
+			t.Errorf("audit page exposed %q", forbidden)
+		}
 	}
 }
 

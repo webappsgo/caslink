@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -32,7 +33,7 @@ func (h *AdminHandler) AdminPagesHelp(w http.ResponseWriter, r *http.Request) {
 		template.HTMLEscapeString(h.basePath()),
 		template.HTMLEscapeString(csrfTokenFromRequest(r)),
 		template.HTMLEscapeString(i18n.T(lang, "admin.pages_help.content_label")),
-		template.HTMLEscapeString(h.cfg.Server.Pages.Help.Content),
+		template.HTMLEscapeString(jsonutil.SanitizeText(h.cfg.Server.Pages.Help.Content, "")),
 		template.HTMLEscapeString(i18n.T(lang, "admin.pages_help.markdown_hint")),
 		template.HTMLEscapeString(i18n.T(lang, "common.save")),
 		template.HTMLEscapeString(h.basePath()),
@@ -56,9 +57,14 @@ func (h *AdminHandler) AdminPagesHelpSave(w http.ResponseWriter, r *http.Request
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.help"), "/pages/help", "", "", i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	if err := h.saveHelpContent(r.FormValue("content")); err != nil {
+	contentValue := r.FormValue("content")
+	stored := h.cfg.Server.Pages.Help.Content
+	if contentValue != stored && contentValue == jsonutil.SanitizeText(stored, "") {
+		contentValue = stored
+	}
+	if err := h.saveHelpContent(contentValue); err != nil {
 		key := "admin.operator_pages.save_failed"
-		if len(r.FormValue("content")) > maxHelpContentBytes {
+		if len(contentValue) > maxHelpContentBytes {
 			key = "admin.operator_pages.invalid_content"
 		}
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.help"), "/pages/help", "", "", i18n.Tr(r, key))
@@ -71,7 +77,7 @@ func (h *AdminHandler) AdminPagesHelpSave(w http.ResponseWriter, r *http.Request
 // APIAdminPagesHelp serves the machine-readable help page settings endpoint.
 func (h *AdminHandler) APIAdminPagesHelp(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		jsonAdminOK(w, map[string]any{"content": h.cfg.Server.Pages.Help.Content, "format": "markdown"})
+		jsonAdminOK(w, map[string]any{"content": jsonutil.SanitizeText(h.cfg.Server.Pages.Help.Content, ""), "format": "markdown"})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxHelpContentBytes)
@@ -87,6 +93,9 @@ func (h *AdminHandler) APIAdminPagesHelp(w http.ResponseWriter, r *http.Request)
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "errors.bad_request"))
 		return
+	}
+	if body.Content != h.cfg.Server.Pages.Help.Content && body.Content == jsonutil.SanitizeText(h.cfg.Server.Pages.Help.Content, "") {
+		body.Content = h.cfg.Server.Pages.Help.Content
 	}
 	if err := h.saveHelpContent(body.Content); err != nil {
 		if len(body.Content) > maxHelpContentBytes {

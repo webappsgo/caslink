@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/notify"
 )
@@ -197,6 +198,16 @@ func (h *AdminHandler) saveAdminContactSettings(w http.ResponseWriter, r *http.R
 		return
 	}
 	settings := adminContactSettingsFromForm(r)
+	previous := h.contactSettings()
+	for _, role := range adminContactRoles {
+		for _, transport := range contactWebhookTransports {
+			posted := r.PostFormValue("contact." + role + ".webhooks_" + transport.key)
+			stored := previous.Webhooks[role][transport.key]
+			if stored != posted && jsonutil.SanitizeText(stored, "url") == posted {
+				settings.Webhooks[role][transport.key] = stored
+			}
+		}
+	}
 	if !validAdminContactSettings(settings) {
 		h.renderAdminContactSettingsError(w, r, "admin.contact.invalid")
 		return
@@ -383,6 +394,9 @@ func (h *AdminHandler) APIAdminContactSettings(w http.ResponseWriter, r *http.Re
 			if string(raw) == "null" || json.Unmarshal(raw, &value) != nil {
 				jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "Invalid contact setting value")
 				return
+			}
+			if strings.Contains(key, ".webhooks.") && values[key] != value && jsonutil.SanitizeText(values[key], "url") == value {
+				continue
 			}
 			values[key] = value
 		}

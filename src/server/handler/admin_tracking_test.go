@@ -11,7 +11,7 @@ import (
 
 func TestAdminTrackingPageRendersLocalizedNoJSSettingsAndPreview(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
-	h.cfg.Server.Tracking = config.TrackingConfig{Type: "matomo", ID: "1", URL: "https://stats.example.test"}
+	h.cfg.Server.Tracking = config.TrackingConfig{Type: "matomo", ID: "1", URL: "https://stats.example.test/?token=qztracking123&keep=yes"}
 	cookie := seedAdminSession(t, h, auth)
 	request := httptest.NewRequest(http.MethodGet, "/server/admin/tracking", nil)
 	request.AddCookie(cookie)
@@ -25,6 +25,12 @@ func TestAdminTrackingPageRendersLocalizedNoJSSettingsAndPreview(t *testing.T) {
 		if !strings.Contains(body, fragment) {
 			t.Errorf("tracking settings page missing %q", fragment)
 		}
+	}
+	if strings.Contains(body, "qztracking123") {
+		t.Fatal("tracking settings page exposed a sensitive URL query")
+	}
+	if !strings.Contains(body, "keep=yes") {
+		t.Fatal("tracking settings page removed an unrelated URL query")
 	}
 }
 

@@ -14,6 +14,10 @@ import (
 
 func TestConfigClusterSettingsRendersNoJavaScriptIdentityForm(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
+	identity := h.clusterService.LocalIdentity()
+	identity.DisplayName = "Node 10.0.0.5 /etc/caslink"
+	identity.PublicURL = "https://node.example.test/?token=qzidentity123&keep=yes"
+	h.clusterService.SetLocalIdentity(identity)
 	cookie := seedAdminSession(t, h, auth)
 	request := httptest.NewRequest(http.MethodGet, "/server/admin/nodes/settings", nil)
 	request.AddCookie(cookie)
@@ -27,6 +31,9 @@ func TestConfigClusterSettingsRendersNoJavaScriptIdentityForm(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("settings page missing %q", want)
 		}
+	}
+	if strings.Contains(response.Body.String(), "10.0.0.5") || strings.Contains(response.Body.String(), "/etc/caslink") || strings.Contains(response.Body.String(), "qzidentity123") || !strings.Contains(response.Body.String(), "keep=yes") {
+		t.Fatal("cluster identity page did not sanitize configured public values")
 	}
 }
 

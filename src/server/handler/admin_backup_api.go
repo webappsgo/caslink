@@ -20,6 +20,7 @@ import (
 	"github.com/webappsgo/caslink/src/backup"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -588,11 +589,11 @@ func (h *AdminHandler) ConfigBackupManagement(w http.ResponseWriter, r *http.Req
 		if infoErr != nil {
 			continue
 		}
-		name := filepath.Base(path)
+		name := jsonutil.SanitizeText(filepath.Base(path), "")
 		escapedName := template.HTMLEscapeString(name)
 		size := commonformat.Size(i18n.LangFromContext(r.Context()), uint64(info.Size()))
 		_, _ = fmt.Fprintf(&options, `<option value="%s">%s (%s)</option>`, escapedName, escapedName, template.HTMLEscapeString(size))
-		deletePath := template.HTMLEscapeString(h.basePath() + "/backup/" + url.PathEscape(name) + "/delete")
+		deletePath := template.HTMLEscapeString(jsonutil.SanitizeText(h.basePath()+"/backup/"+url.PathEscape(name)+"/delete", "url"))
 		_, _ = fmt.Fprintf(&rows, `<tr><td class="break-anywhere">%s</td><td>%s</td><td><form method="post" action="%s"><input type="hidden" name="csrf_token" value="%s"><label for="backup-delete-%d">Type the backup file name to delete</label><input id="backup-delete-%d" name="confirm" required autocomplete="off" placeholder="%s"><button class="btn btn-danger" type="submit">Delete</button></form></td></tr>`, escapedName, template.HTMLEscapeString(size), deletePath, csrf, len(rows.String()), len(rows.String()), escapedName)
 	}
 	if options.Len() == 0 {
@@ -651,7 +652,7 @@ func (h *AdminHandler) ConfigBackupManagement(w http.ResponseWriter, r *http.Req
 <form method="post" action="%s/backup/test"><input type="hidden" name="csrf_token" value="%s"><label for="backup-test-file">Backup file to verify</label><select id="backup-test-file" name="backup_file" required>%s</select><label for="backup-test-password">Archive password (encrypted backups)</label><input id="backup-test-password" name="password" type="password" autocomplete="current-password"><button class="btn btn-secondary" type="submit">Test Backup</button></form></section>
 <section class="section-card" aria-labelledby="restore-backup-title"><h2 id="restore-backup-title">Restore</h2><p class="warn">Restoring replaces the current configuration and data.</p><form method="post" action="%s/backup/restore"><input type="hidden" name="csrf_token" value="%s"><label for="backup-restore-file">Backup file</label><select id="backup-restore-file" name="backup_file" required>%s</select><label for="backup-restore-password">Archive password (encrypted backups)</label><input id="backup-restore-password" name="password" type="password" autocomplete="current-password"><label for="backup-scheduled-password">New scheduled-backup password (encrypted archives)</label><input id="backup-scheduled-password" name="scheduled_backup_password" type="password" autocomplete="new-password"><label for="backup-restore-confirm">Type RESTORE to confirm</label><input id="backup-restore-confirm" name="confirm" required autocomplete="off"><button class="btn btn-danger" type="submit">Restore Backup</button></form></section>`,
 		template.HTMLEscapeString(i18n.Tr(r, "admin.backup.title")), template.HTMLEscapeString(encryptionStatus), h.basePath(), csrf, removePasswordForm,
-		h.basePath(), csrf, settings.MaxBackups, settings.KeepWeekly, settings.KeepMonthly, settings.KeepYearly, template.HTMLEscapeString(settings.MaxTotalSize), map[bool]string{true: " checked", false: ""}[settings.HourlyEnabled],
+		h.basePath(), csrf, settings.MaxBackups, settings.KeepWeekly, settings.KeepMonthly, settings.KeepYearly, template.HTMLEscapeString(jsonutil.SanitizeText(settings.MaxTotalSize, "message")), map[bool]string{true: " checked", false: ""}[settings.HourlyEnabled],
 		h.basePath(), csrf, rows.String(), h.basePath(), csrf, options.String(), h.basePath(), csrf, options.String())
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", template.HTML(localizeAdminHeadings(r, content)), flash, pageError)
 }

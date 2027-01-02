@@ -12,6 +12,7 @@ import (
 
 	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	servertracking "github.com/webappsgo/caslink/src/server/tracking"
 )
@@ -45,14 +46,14 @@ func (h *AdminHandler) AdminTracking(w http.ResponseWriter, r *http.Request) {
 	preview, _ := servertracking.Build(cfg, "/server/tracking.js")
 	urlField := ""
 	if cfg.Type == "matomo" || cfg.Type == "piwik" || cfg.Type == "owa" || cfg.Type == "umami" || cfg.Type == "fathom" || cfg.Type == "plausible" {
-		urlField = fmt.Sprintf(`<label for="tracking_url">%s</label><input id="tracking_url" name="url" type="url" value="%s">`, t("url"), template.HTMLEscapeString(cfg.URL))
+		urlField = fmt.Sprintf(`<label for="tracking_url">%s</label><input id="tracking_url" name="url" type="url" value="%s">`, t("url"), template.HTMLEscapeString(jsonutil.SanitizeText(cfg.URL, "url")))
 	}
 	testButton := ""
 	if cfg.URL != "" {
 		testButton = fmt.Sprintf(`<button class="btn btn-secondary" type="submit" formaction="%s/tracking/test">%s</button>`, template.HTMLEscapeString(h.basePath()), t("test_connection"))
 	}
 	content := fmt.Sprintf(`<h1 class="page-title">%s</h1><p>%s</p><section class="section-card"><form class="stack" method="post" action="%s/tracking"><input type="hidden" name="csrf_token" value="%s"><div class="form-group"><label for="tracking_type">%s</label><select id="tracking_type" name="type">%s</select></div><div class="form-actions"><button class="btn btn-secondary" type="submit" name="action" value="select">%s</button></div><div class="form-group"><label for="tracking_id">%s</label><input id="tracking_id" name="id" value="%s"></div>%s<div class="form-actions"><button class="btn btn-primary" type="submit" name="action" value="save">%s</button>%s</div></form></section><section class="section-card"><h2>%s</h2><pre tabindex="0"><code>%s</code></pre></section>`,
-		t("title"), t("description"), template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(csrfTokenFromRequest(r)), t("provider"), options.String(), t("select_provider"), t("site_id"), template.HTMLEscapeString(cfg.ID), urlField, i18n.T(lang, "common.save"), testButton, t("preview"), template.HTMLEscapeString(preview.Tags+preview.Body))
+		t("title"), t("description"), template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(csrfTokenFromRequest(r)), t("provider"), options.String(), t("select_provider"), t("site_id"), template.HTMLEscapeString(cfg.ID), urlField, i18n.T(lang, "common.save"), testButton, t("preview"), template.HTMLEscapeString(jsonutil.SanitizeText(preview.Tags+preview.Body, "")))
 	flash := ""
 	if r.URL.Query().Get("saved") == "1" {
 		flash = t("saved")

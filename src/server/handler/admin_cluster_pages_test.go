@@ -12,10 +12,10 @@ func TestConfigClusterNodeRendersDetailsAndEscapesDynamicValues(t *testing.T) {
 	h, authService, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 	lastSeen := time.Now().UTC().Truncate(time.Second)
-	systemInfo := `{"cpu_usage_percent":12.5,"memory_total_bytes":2048,"memory_used_bytes":1024,"disk_total_bytes":4096,"disk_used_bytes":2048,"database_status":"connected","database_latency_ms":2,"tor":{"enabled":true,"running":true,"status":"healthy","onion_address":"example.onion"}}`
+	systemInfo := `{"cpu_usage_percent":12.5,"memory_total_bytes":2048,"memory_used_bytes":1024,"disk_total_bytes":4096,"disk_used_bytes":2048,"database_status":"connected","database_latency_ms":2,"tor":{"enabled":true,"running":true,"status":"healthy","onion_address":"https://example.onion/?token=qzcluster123"}}`
 	_, err := st.ServerDB.Exec(`INSERT INTO srv_nodes
 		(id,hostname,ip_address,version,commit_hash,status,joined_at,last_heartbeat,uptime_seconds,system_info)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`, "node-detail", `<script>alert(1)</script>`, "2001:db8::1", "1.2.3", "abc", "healthy", lastSeen, lastSeen, 3600, systemInfo)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, "node-detail", `<script>alert(1)</script> 10.0.0.4 /etc/caslink`, "2001:db8::1", "1.2.3", "abc", "healthy", lastSeen, lastSeen, 3600, systemInfo)
 	if err != nil {
 		t.Fatalf("insert node: %v", err)
 	}
@@ -37,6 +37,9 @@ func TestConfigClusterNodeRendersDetailsAndEscapesDynamicValues(t *testing.T) {
 	}
 	if strings.Contains(body, `<script>alert(1)</script>`) || !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
 		t.Errorf("hostname was not safely escaped: %s", body)
+	}
+	if strings.Contains(body, "10.0.0.4") || strings.Contains(body, "/etc/caslink") || strings.Contains(body, "qzcluster123") {
+		t.Error("cluster page exposed unsanitized node telemetry")
 	}
 }
 

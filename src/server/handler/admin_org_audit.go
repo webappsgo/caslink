@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 )
 
 // AdminOrgAudit shows an organization audit stream to an authenticated server admin.
@@ -44,7 +45,10 @@ func (h *AdminHandler) AdminOrgAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body strings.Builder
-	body.WriteString(`<h1 class="page-title">` + i18n.Tr(r, "admin_org_audit.title") + `: ` + template.HTMLEscapeString(slug) + `</h1><form method="get"><label for="from">` + i18n.Tr(r, "admin_org_audit.from") + `</label><input id="from" type="date" name="from" value="` + template.HTMLEscapeString(r.FormValue("from")) + `"><label for="to">` + i18n.Tr(r, "admin_org_audit.to") + `</label><input id="to" type="date" name="to" value="` + template.HTMLEscapeString(r.FormValue("to")) + `"><label for="event_type">` + i18n.Tr(r, "admin_org_audit.event_type") + `</label><input id="event_type" name="event_type" value="` + template.HTMLEscapeString(filter.Action) + `"><label for="actor">` + i18n.Tr(r, "admin_org_audit.actor_id") + `</label><input id="actor" name="actor" value="` + template.HTMLEscapeString(r.FormValue("actor")) + `"><label for="target">` + i18n.Tr(r, "admin_org_audit.target") + `</label><input id="target" name="target" value="` + template.HTMLEscapeString(filter.Target) + `"><label for="search">` + i18n.Tr(r, "admin_org_audit.search") + `</label><input id="search" name="search" value="` + template.HTMLEscapeString(filter.Search) + `"><button type="submit">` + i18n.Tr(r, "admin_org_audit.filter") + `</button></form>`)
+	safe := func(value, field string) string {
+		return template.HTMLEscapeString(jsonutil.SanitizeText(value, field))
+	}
+	body.WriteString(`<h1 class="page-title">` + i18n.Tr(r, "admin_org_audit.title") + `: ` + safe(slug, "target") + `</h1><form method="get"><label for="from">` + i18n.Tr(r, "admin_org_audit.from") + `</label><input id="from" type="date" name="from" value="` + safe(r.FormValue("from"), "") + `"><label for="to">` + i18n.Tr(r, "admin_org_audit.to") + `</label><input id="to" type="date" name="to" value="` + safe(r.FormValue("to"), "") + `"><label for="event_type">` + i18n.Tr(r, "admin_org_audit.event_type") + `</label><input id="event_type" name="event_type" value="` + safe(filter.Action, "") + `"><label for="actor">` + i18n.Tr(r, "admin_org_audit.actor_id") + `</label><input id="actor" name="actor" value="` + safe(r.FormValue("actor"), "") + `"><label for="target">` + i18n.Tr(r, "admin_org_audit.target") + `</label><input id="target" name="target" value="` + safe(filter.Target, "target") + `"><label for="search">` + i18n.Tr(r, "admin_org_audit.search") + `</label><input id="search" name="search" value="` + safe(filter.Search, "message") + `"><button type="submit">` + i18n.Tr(r, "admin_org_audit.filter") + `</button></form>`)
 	if len(entries) == 0 {
 		body.WriteString(`<p>` + i18n.Tr(r, "admin_org_audit.empty") + `</p>`)
 	} else {
@@ -54,7 +58,7 @@ func (h *AdminHandler) AdminOrgAudit(w http.ResponseWriter, r *http.Request) {
 			if event.ActorID != nil {
 				actor = strconv.FormatInt(*event.ActorID, 10)
 			}
-			fmt.Fprintf(&body, `<tr><td><time datetime="%s">%s</time></td><td><code>%s</code></td><td>%s</td><td class="break-all">%s</td><td class="break-all">%s</td></tr>`, event.CreatedAt.UTC().Format(time.RFC3339), requestTimestamp(r, event.CreatedAt), template.HTMLEscapeString(event.Action), template.HTMLEscapeString(actor), template.HTMLEscapeString(event.Target), template.HTMLEscapeString(event.Details))
+			fmt.Fprintf(&body, `<tr><td><time datetime="%s">%s</time></td><td><code>%s</code></td><td>%s</td><td class="break-all">%s</td><td class="break-all">%s</td></tr>`, event.CreatedAt.UTC().Format(time.RFC3339), requestTimestamp(r, event.CreatedAt), safe(event.Action, ""), safe(actor, ""), safe(event.Target, "target"), safe(event.Details, "message"))
 		}
 		body.WriteString(`</tbody></table></div>`)
 	}

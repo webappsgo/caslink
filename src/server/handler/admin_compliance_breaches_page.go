@@ -10,14 +10,15 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
 type breachPageView struct {
 	Title, CSRF, Action, ID, Status, Severity, Type, Summary, Description, Occurred, Discovered, DetectionMethod, AffectedData, AffectedCount, Containment string
 	Breaches                                                                                                                                               []breachPageRow
-	Breach                                                                                                                                                 service.Breach
-	Events                                                                                                                                                 []service.BreachEvent
+	Breach                                                                                                                                                 breachDetailView
+	Events                                                                                                                                                 []breachEventView
 	Actions                                                                                                                                                map[string]string
 	AffectedCountValue                                                                                                                                     int
 	NotificationCounts                                                                                                                                     service.BreachNotificationCounts
@@ -28,6 +29,14 @@ type breachPageView struct {
 
 type breachPageRow struct {
 	ID, Status, Severity, Discovered string
+}
+
+type breachDetailView struct {
+	Summary, Description, Status, AffectedData, Containment, RootCause, Remediation string
+}
+
+type breachEventView struct {
+	CreatedAt, Event, OldStatus, NewStatus string
 }
 
 const complianceBreachesTemplate = `
@@ -51,7 +60,7 @@ const complianceBreachesTemplate = `
 
 const complianceBreachDetailTemplate = `
 <div class="admin-page"><header class="page-header"><h1 class="page-title">{{.Title}}</h1></header>
-<section class="section-card"><h2>{{.Breach.Summary}}</h2><p>{{index .Text "status"}}: {{.Status}} · {{index .Text "severity"}}: {{.Severity}}</p><p>{{.Breach.Description}}</p><p>{{index .Text "occurred"}}: {{.Occurred}} · {{index .Text "discovered"}}: {{.Discovered}}</p><p>{{index .Text "affected_estimate"}}: {{.AffectedCountValue}} · {{index .Text "categories"}}: {{range $i,$c:=.Breach.AffectedData}}{{if $i}}, {{end}}{{$c}}{{end}}</p><p>{{index .Text "notifications_queued"}}: {{.NotificationCounts.Queued}}; {{index .Text "notifications_sent"}}: {{.NotificationCounts.Sent}}; {{index .Text "notifications_failed"}}: {{.NotificationCounts.Failed}}</p>
+<section class="section-card"><h2>{{.Breach.Summary}}</h2><p>{{index .Text "status"}}: {{.Status}} · {{index .Text "severity"}}: {{.Severity}}</p><p>{{.Breach.Description}}</p><p>{{index .Text "occurred"}}: {{.Occurred}} · {{index .Text "discovered"}}: {{.Discovered}}</p><p>{{index .Text "affected_estimate"}}: {{.AffectedCountValue}} · {{index .Text "categories"}}: {{.Breach.AffectedData}}</p><p>{{index .Text "notifications_queued"}}: {{.NotificationCounts.Queued}}; {{index .Text "notifications_sent"}}: {{.NotificationCounts.Sent}}; {{index .Text "notifications_failed"}}: {{.NotificationCounts.Failed}}</p>
 <form method="post" action="{{.Action}}"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>{{index .Text "containment_notes"}}<textarea name="containment" maxlength="4000">{{.Breach.Containment}}</textarea></label><label>{{index .Text "root_cause"}}<textarea name="root_cause" maxlength="4000">{{.Breach.RootCause}}</textarea></label><label>{{index .Text "remediation"}}<textarea name="remediation" maxlength="4000">{{.Breach.Remediation}}</textarea></label><label>{{index .Text "status"}}<select name="status"><option value="{{.Breach.Status}}">{{.Status}}</option><option value="investigating">{{index .Text "investigating"}}</option><option value="contained">{{index .Text "contained"}}</option><option value="notifying">{{index .Text "notifying"}}</option><option value="remediated">{{index .Text "remediated"}}</option><option value="resolved">{{index .Text "resolved"}}</option></select></label><button class="btn btn-primary" type="submit">{{.Save}}</button></form>
 <nav aria-label="{{index .Text "breach_actions"}}">{{range $action,$label:=.Actions}}<form method="post" action="{{$.Action}}/{{$action}}"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn btn-secondary" type="submit">{{$label}}</button></form>{{end}}</nav></section>
 <section class="section-card"><h2>{{index .Text "timeline"}}</h2><ol>{{range .Events}}<li>{{.CreatedAt}} — {{.Event}} {{.OldStatus}} → {{.NewStatus}}</li>{{end}}</ol></section></div>`
@@ -155,7 +164,16 @@ func (h *AdminHandler) renderAdminComplianceBreach(w http.ResponseWriter, r *htt
 	}
 	action := h.basePath() + "/compliance/breaches/" + id
 	text := complianceBreachText(r)
-	view := breachPageView{Title: text["detail_title"], Status: text["status_"+string(item.Status)], Severity: text["severity_"+item.Severity], Occurred: requestTimestamp(r, item.OccurredAt), Discovered: requestTimestamp(r, item.DiscoveredAt), CSRF: csrfTokenFromRequest(r), Action: action, Breach: item, Events: item.Timeline, AffectedCountValue: count, NotificationCounts: notifications, Save: text["save_changes"], Text: text, Actions: map[string]string{"investigate": text["action_investigate"], "contain": text["action_contain"], "notify": text["action_notify"], "resolve": text["action_resolve"]}}
+	safe := func(value string) string { return jsonutil.SanitizeText(value, "") }
+	affectedData := make([]string, 0, len(item.AffectedData))
+	for _, value := range item.AffectedData {
+		affectedData = append(affectedData, safe(value))
+	}
+	events := make([]breachEventView, 0, len(item.Timeline))
+	for _, event := range item.Timeline {
+		events = append(events, breachEventView{CreatedAt: requestTimestamp(r, event.CreatedAt), Event: safe(event.Event), OldStatus: safe(string(event.OldStatus)), NewStatus: safe(string(event.NewStatus))})
+	}
+	view := breachPageView{Title: text["detail_title"], Status: text["status_"+string(item.Status)], Severity: text["severity_"+item.Severity], Occurred: requestTimestamp(r, item.OccurredAt), Discovered: requestTimestamp(r, item.DiscoveredAt), CSRF: csrfTokenFromRequest(r), Action: action, Breach: breachDetailView{Summary: safe(item.Summary), Description: safe(item.Description), Status: safe(string(item.Status)), AffectedData: strings.Join(affectedData, ", "), Containment: safe(item.Containment), RootCause: safe(item.RootCause), Remediation: safe(item.Remediation)}, Events: events, AffectedCountValue: count, NotificationCounts: notifications, Save: text["save_changes"], Text: text, Actions: map[string]string{"investigate": text["action_investigate"], "contain": text["action_contain"], "notify": text["action_notify"], "resolve": text["action_resolve"]}}
 	if investigate {
 		view.Title = text["investigate_title"]
 	}

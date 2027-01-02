@@ -98,6 +98,36 @@ func TestAdminComplianceBreachPagesLocalizeFormsAndStates(t *testing.T) {
 	}
 }
 
+func TestAdminComplianceBreachDetailSanitizesPublicViewValues(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	now := time.Now().UTC()
+	breach, err := h.breachService.Create(t.Context(), service.BreachCreate{
+		Severity: "high", Type: "data exposure", Summary: "Report https://example.test/?token=qzsecret123&keep=yes from 10.0.0.8",
+		Description: "Stored at /etc/caslink and accessed from 192.168.1.5", OccurredAt: now.Add(-time.Hour),
+		DiscoveredAt: now, DetectionMethod: "manual", AffectedData: []string{"email https://example.test/?api_key=qzkey123&keep=yes"},
+	}, nil, "system", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := withChiParam(httptest.NewRequest(http.MethodGet, "/server/admin/compliance/breaches/"+breach.ID, nil), "breach_id", breach.ID)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.AdminComplianceBreach(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("breach detail status = %d: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, secret := range []string{"qzsecret123", "qzkey123", "10.0.0.8", "192.168.1.5", "/etc/caslink"} {
+		if strings.Contains(body, secret) {
+			t.Errorf("breach detail exposed %q: %s", secret, body)
+		}
+	}
+	if !strings.Contains(body, "https://example.test/?") || !strings.Contains(body, "keep=yes") || !strings.Contains(body, "[redacted]") {
+		t.Fatalf("breach detail omitted safe context or sanitizer markers: %s", body)
+	}
+}
+
 func TestAPIComplianceBreachNotifyPersistsDeliveryFailureWithoutIdentity(t *testing.T) {
 	h, _, st := newAdminTestHandler(t)
 	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO users (username,email,password_hash,email_verified,use_account_email) VALUES (?,?,?,?,?)`,

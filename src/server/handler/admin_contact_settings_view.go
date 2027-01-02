@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 )
 
 var contactWebhookTransports = []struct {
@@ -31,6 +32,9 @@ var contactRoles = []struct {
 
 func contactSettingsContent(lang string, settings adminContactSettings, csrfToken string) template.HTML {
 	var content strings.Builder
+	sanitize := func(value, field string) string {
+		return template.HTMLEscapeString(jsonutil.SanitizeText(value, field))
+	}
 	fmt.Fprintf(&content, `<h1 class="page-title">%s</h1>
 <nav aria-label="%s"><ul class="cluster nav-links">`,
 		contactText(lang, "title"), contactText(lang, "sections"))
@@ -60,7 +64,7 @@ func contactSettingsContent(lang string, settings adminContactSettings, csrfToke
 			template.HTMLEscapeString(role.key), template.HTMLEscapeString(role.key), template.HTMLEscapeString(role.key),
 			roleLabel, template.HTMLEscapeString(role.key), contactText(lang, "email"),
 			template.HTMLEscapeString(role.key), template.HTMLEscapeString(role.key),
-			template.HTMLEscapeString(role.email(settings)))
+			sanitize(role.email(settings), "email"))
 
 		for _, transport := range contactWebhookTransports {
 			id := "contact-" + role.key + "-webhook-" + transport.key
@@ -72,14 +76,14 @@ func contactSettingsContent(lang string, settings adminContactSettings, csrfToke
 <input class="input long-string" id="%s" name="contact.%s.webhooks_%s" type="url" inputmode="url" value="%s"></div>`,
 				template.HTMLEscapeString(id), contactText(lang, "webhook_"+transport.labelKey),
 				template.HTMLEscapeString(id), template.HTMLEscapeString(role.key), template.HTMLEscapeString(transport.key),
-				template.HTMLEscapeString(value))
+				sanitize(value, "url"))
 		}
 		fmt.Fprintf(&content, `<div class="form-actions"><button class="btn btn-secondary" type="submit" form="contact-test-%s">%s</button></div>`,
 			template.HTMLEscapeString(role.key), contactText(lang, "test_webhooks"))
 		if role.key == "admin" {
 			fmt.Fprintf(&content, `<div class="form-group"><label for="contact-postmaster-email">%s</label>
 <input class="input" id="contact-postmaster-email" name="contact.postmaster.email" type="email" autocomplete="email" value="%s"></div>`,
-				contactText(lang, "postmaster_email"), template.HTMLEscapeString(settings.PostmasterEmail))
+				contactText(lang, "postmaster_email"), sanitize(settings.PostmasterEmail, "email"))
 		}
 		if role.key == "general" {
 			fmt.Fprintf(&content, `<h3>%s</h3>
@@ -87,7 +91,7 @@ func contactSettingsContent(lang string, settings adminContactSettings, csrfToke
 <div class="form-group"><label for="contact-dpo-name">%s</label><input class="input" id="contact-dpo-name" name="contact.dpo.name" type="text" autocomplete="name" value="%s"></div>
 <div class="form-group"><label for="contact-dpo-email">%s</label><input class="input" id="contact-dpo-email" name="contact.dpo.email" type="email" autocomplete="email" value="%s"></div>
 			</div>`, contactText(lang, "dpo_title"), contactText(lang, "dpo_name"),
-				template.HTMLEscapeString(settings.DPOName), contactText(lang, "dpo_email"), template.HTMLEscapeString(settings.DPOEmail))
+				sanitize(settings.DPOName, ""), contactText(lang, "dpo_email"), sanitize(settings.DPOEmail, "email"))
 		}
 		content.WriteString(`</section>`)
 	}

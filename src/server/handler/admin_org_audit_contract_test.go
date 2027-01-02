@@ -37,14 +37,23 @@ func TestAdminOrganizationAuditPageAuthorizationFiltersAndEntries(t *testing.T) 
 	if err := h.orgAuditService.Record(t.Context(), org.ID, &user.ID, "org.member.added", "user:42", "role=member"); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.orgAuditService.Record(t.Context(), org.ID, &user.ID, "org.member.updated", "https://example.test/?token=private&keep=yes 10.0.0.8 /etc/passwd", "details https://example.test/?api_key=private&keep=yes 192.168.1.2 /home/operator"); err != nil {
+		t.Fatal(err)
+	}
 	invalid := httptest.NewRecorder()
 	h.AdminOrgAudit(invalid, request("audit-page", "?actor=not-a-number"))
 	if invalid.Code != http.StatusBadRequest {
 		t.Fatalf("invalid-filter status = %d, want 400", invalid.Code)
 	}
 	valid := httptest.NewRecorder()
-	h.AdminOrgAudit(valid, request("audit-page", "?event_type=org.member.added"))
+	h.AdminOrgAudit(valid, request("audit-page", ""))
 	if valid.Code != http.StatusOK || !strings.Contains(valid.Body.String(), "org.member.added") || !strings.Contains(valid.Body.String(), "Organization Audit") {
 		t.Fatalf("audit page status/content invalid: %d %s", valid.Code, valid.Body.String())
+	}
+	if strings.Contains(valid.Body.String(), "private") || strings.Contains(valid.Body.String(), "10.0.0.8") || strings.Contains(valid.Body.String(), "192.168.1.2") || strings.Contains(valid.Body.String(), "/etc/passwd") || strings.Contains(valid.Body.String(), "/home/operator") {
+		t.Fatalf("audit page exposed unsanitized event data: %s", valid.Body.String())
+	}
+	if !strings.Contains(valid.Body.String(), "https://example.test/?") || !strings.Contains(valid.Body.String(), "keep=yes") || !strings.Contains(valid.Body.String(), "[redacted]") {
+		t.Fatalf("audit page did not retain safe context and redaction markers: %s", valid.Body.String())
 	}
 }

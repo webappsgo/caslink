@@ -17,6 +17,7 @@ import (
 
 	"github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service/extauth"
 )
@@ -143,6 +144,9 @@ func (h *AdminHandler) upsertOIDC(orig string, p config.OIDCProvider) error {
 	if p.Name != orig && sec.Index(p.Name) != -1 {
 		return errAuthDuplicate
 	}
+	if p.Issuer != sec.Providers[idx].Issuer && p.Issuer == jsonutil.SanitizeText(sec.Providers[idx].Issuer, "url") {
+		p.Issuer = sec.Providers[idx].Issuer
+	}
 	if p.ClientSecret == "" || p.ClientSecret == maskedSecret {
 		p.ClientSecret = sec.Providers[idx].ClientSecret
 	}
@@ -180,6 +184,9 @@ func (h *AdminHandler) upsertLDAP(orig string, p config.LDAPProvider) error {
 	}
 	if p.Name != orig && sec.Index(p.Name) != -1 {
 		return errAuthDuplicate
+	}
+	if p.Server != sec.Providers[idx].Server && p.Server == jsonutil.SanitizeText(sec.Providers[idx].Server, "url") {
+		p.Server = sec.Providers[idx].Server
 	}
 	if p.BindPassword == "" || p.BindPassword == maskedSecret {
 		p.BindPassword = sec.Providers[idx].BindPassword
@@ -221,6 +228,16 @@ func (h *AdminHandler) upsertSAML(orig string, p config.SAMLProvider) error {
 	}
 	if p.Name != orig && sec.Index(p.Name) != -1 {
 		return errAuthDuplicate
+	}
+	previous := sec.Providers[idx]
+	if p.IDPMetadataURL != previous.IDPMetadataURL && p.IDPMetadataURL == jsonutil.SanitizeText(previous.IDPMetadataURL, "url") {
+		p.IDPMetadataURL = previous.IDPMetadataURL
+	}
+	if p.ACSURL != previous.ACSURL && p.ACSURL == jsonutil.SanitizeText(previous.ACSURL, "url") {
+		p.ACSURL = previous.ACSURL
+	}
+	if p.IDPMetadataXML != previous.IDPMetadataXML && p.IDPMetadataXML == jsonutil.SanitizeText(previous.IDPMetadataXML, "") {
+		p.IDPMetadataXML = previous.IDPMetadataXML
 	}
 	if p.SPPrivateKey == "" || p.SPPrivateKey == maskedSecret {
 		p.SPPrivateKey = sec.Providers[idx].SPPrivateKey
@@ -470,7 +487,7 @@ func (h *AdminHandler) authProviderTable(r *http.Request, typ string) string {
 				`<button type="submit" class="btn btn-danger">%s</button></form>`,
 			providerURL, i18n.Tr(r, "admin_auth_providers.edit"), providerURL, csrf, nextEnabled, enabledLabel, providerURL+"/test", csrf, en, i18n.Tr(r, "admin_auth_providers.test"), providerURL+"/remove", csrf, i18n.Tr(r, "admin_auth_providers.delete"))
 		fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td style="font-family:monospace">%s</td><td style="white-space:nowrap">%s</td></tr>`,
-			en, template.HTMLEscapeString(rw.display), template.HTMLEscapeString(rw.detail), actions)
+			en, template.HTMLEscapeString(jsonutil.SanitizeText(rw.display, "")), template.HTMLEscapeString(jsonutil.SanitizeText(rw.detail, "url")), actions)
 	}
 	b.WriteString(`</tbody></table></div>`)
 	return b.String()
@@ -478,10 +495,15 @@ func (h *AdminHandler) authProviderTable(r *http.Request, typ string) string {
 
 // textRow renders a labelled text input for the provider form.
 func textRow(r *http.Request, label, name, value, placeholder string) string {
+	fieldName := ""
+	switch name {
+	case "issuer", "server", "idp_metadata_url", "acs_url", "sp_entity_id":
+		fieldName = "url"
+	}
 	return fmt.Sprintf(`<div class="form-group"><label for="f_%s">%s</label>`+
 		`<input type="text" id="f_%s" name="%s" value="%s" placeholder="%s"></div>`,
 		name, template.HTMLEscapeString(authProviderLabel(r, label)), name, name,
-		template.HTMLEscapeString(value), template.HTMLEscapeString(authProviderLabel(r, placeholder)))
+		template.HTMLEscapeString(jsonutil.SanitizeText(value, fieldName)), template.HTMLEscapeString(authProviderLabel(r, placeholder)))
 }
 
 // checkRow renders a labelled checkbox for the provider form.

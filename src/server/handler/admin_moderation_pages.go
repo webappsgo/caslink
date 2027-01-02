@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -65,7 +66,7 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.moderation"), "/moderation/users", "", "", i18n.Tr(r, "admin_config.ui.request_failed"))
 		return
 	}
-	avatarURL := avatarURLsForRequest(r, service.AvatarSettings{Type: profile.AvatarType, URL: profile.AvatarURL}, profile.Email, "user", profile.ID)["128"]
+	avatarURL := jsonutil.SanitizeText(avatarURLsForRequest(r, service.AvatarSettings{Type: profile.AvatarType, URL: profile.AvatarURL}, profile.Email, "user", profile.ID)["128"], "url")
 	var sessionRows strings.Builder
 	for _, session := range sessions {
 		_, _ = fmt.Fprintf(&sessionRows, `<tr><td><time datetime="%s">%s</time></td><td><time datetime="%s">%s</time></td></tr>`,
@@ -153,9 +154,9 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 		template.HTMLEscapeString(avatarURL), template.HTMLEscapeString(i18n.Tr(r, "users.profile.avatar")),
 		template.HTMLEscapeString(i18n.Tr(r, "users.profile.title")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.username")), template.HTMLEscapeString(user.Username),
-		template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.email")), template.HTMLEscapeString(user.Email),
-		template.HTMLEscapeString(i18n.Tr(r, "users.profile.name")), template.HTMLEscapeString(moderationValue(profile.DisplayName)),
-		template.HTMLEscapeString(i18n.Tr(r, "users.profile.bio")), template.HTMLEscapeString(moderationValue(profile.Bio)),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.email")), template.HTMLEscapeString(jsonutil.SanitizeText(user.Email, "email")),
+		template.HTMLEscapeString(i18n.Tr(r, "users.profile.name")), template.HTMLEscapeString(jsonutil.SanitizeText(moderationValue(profile.DisplayName), "message")),
+		template.HTMLEscapeString(i18n.Tr(r, "users.profile.bio")), template.HTMLEscapeString(jsonutil.SanitizeText(moderationValue(profile.Bio), "message")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.role")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.regular_user")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.status")), template.HTMLEscapeString(status),
 		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.email_verified")), template.HTMLEscapeString(i18n.Tr(r, map[bool]string{true: "common.yes", false: "common.no"}[user.EmailVerified])),

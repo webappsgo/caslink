@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 )
@@ -32,6 +33,9 @@ func (h *AdminHandler) AdminEmailTemplates(w http.ResponseWriter, r *http.Reques
 		content := r.FormValue("template")
 		if r.Form.Has("subject") || r.Form.Has("body") {
 			content = "Subject: " + strings.TrimSpace(r.FormValue("subject")) + "\n---\n" + r.FormValue("body")
+		}
+		if stored, _, getErr := h.emailTemplates.Get(name); getErr == nil && content == sanitizedEmailTemplate(stored) {
+			content = stored
 		}
 		if strings.HasSuffix(r.URL.Path, "/reset") {
 			if r.FormValue("confirm") != name {
@@ -212,16 +216,18 @@ func (h *AdminHandler) emailTemplateList(w http.ResponseWriter, r *http.Request)
 func (h *AdminHandler) emailTemplatePage(w http.ResponseWriter, r *http.Request, name, value, message string) {
 	var b strings.Builder
 	lang := i18n.LangFromContext(r.Context())
-	pageTitle := i18n.Tf(lang, "admin.email_templates.edit_title", "name", name)
+	pageTitle := i18n.Tf(lang, "admin.email_templates.edit_title", "name", jsonutil.SanitizeText(name, ""))
 	fmt.Fprintf(&b, "<h1 class=\"page-title\">%s</h1>", template.HTMLEscapeString(pageTitle))
 	if message != "" {
-		fmt.Fprintf(&b, "<p role=\"alert\">%s</p>", template.HTMLEscapeString(message))
+		fmt.Fprintf(&b, "<p role=\"alert\">%s</p>", template.HTMLEscapeString(jsonutil.SanitizeText(message, "message")))
 	}
 	subject, body := splitEmailTemplate(value)
+	subject = jsonutil.SanitizeText(subject, "message")
+	body = jsonutil.SanitizeText(body, "message")
 	base := template.HTMLEscapeString(h.basePath() + "/email/templates/" + url.PathEscape(name))
 	adminEmail := ""
 	if admin := h.getAdminFromSession(r); admin != nil {
-		adminEmail = admin.Email
+		adminEmail = jsonutil.SanitizeText(admin.Email, "email")
 	}
 	fmt.Fprintf(&b, "<form method=\"post\" action=\"%s\"><input type=\"hidden\" name=\"csrf_token\" value=\"%s\"><label for=\"email-subject\">%s</label><input id=\"email-subject\" name=\"subject\" value=\"%s\" required maxlength=\"998\"><label for=\"email-body\">%s</label><textarea id=\"email-body\" name=\"body\" rows=\"24\" required spellcheck=\"false\">%s</textarea><div id=\"email-highlight\" aria-hidden=\"true\"></div><div id=\"email-autocomplete\" role=\"listbox\"></div><button formaction=\"%s/preview\" formnovalidate>%s</button><button type=\"submit\">%s</button><label for=\"email-test-to\">%s</label><input id=\"email-test-to\" name=\"to\" type=\"email\" value=\"%s\"><button formaction=\"%s/test\" formnovalidate>%s</button></form><form method=\"post\" action=\"%s/reset\"><input type=\"hidden\" name=\"csrf_token\" value=\"%s\"><p>%s</p><label>%s <input name=\"confirm\" required autocomplete=\"off\"></label><button type=\"submit\">%s</button></form><h2>%s</h2><ul>", base, template.HTMLEscapeString(csrfTokenFromRequest(r)), te(r, "subject"), template.HTMLEscapeString(subject), te(r, "body"), template.HTMLEscapeString(body), base, te(r, "preview"), te(r, "save"), te(r, "test_recipient"), template.HTMLEscapeString(adminEmail), base, te(r, "send_test"), base, template.HTMLEscapeString(csrfTokenFromRequest(r)), te(r, "reset_confirm"), te(r, "template_name"), te(r, "reset"), te(r, "variables"))
 	warnings := service.ValidateEmailTemplateWarnings(name, value)
@@ -240,6 +246,11 @@ func (h *AdminHandler) emailTemplatePage(w http.ResponseWriter, r *http.Request,
 	}
 	b.WriteString("</ul><script>(function(){var body=document.getElementById('email-body');var highlight=document.getElementById('email-highlight');var list=document.getElementById('email-autocomplete');var vars=Array.prototype.map.call(document.querySelectorAll('.email-variable'),function(b){return b.dataset.variable;});function update(){var escaped=body.value.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');highlight.innerHTML=escaped.replace(/\\{[A-Za-z][A-Za-z0-9_]*\\}/g,function(v){return '<mark>'+v+'</mark>';});var before=body.value.slice(0,body.selectionStart);var match=before.match(/\\{([A-Za-z0-9_]*)$/);list.innerHTML='';if(!match){return;}vars.filter(function(v){return v.toLowerCase().indexOf('{'+match[1].toLowerCase())===0;}).slice(0,8).forEach(function(v){var b=document.createElement('button');b.type='button';b.textContent=v;b.setAttribute('role','option');b.addEventListener('click',function(){var start=body.selectionStart;body.setRangeText(v,start,start,'end');body.focus();update();});list.appendChild(b);});}document.querySelectorAll('.email-variable').forEach(function(button){button.addEventListener('click',function(){var start=body.selectionStart,end=body.selectionEnd,value=button.dataset.variable;body.setRangeText(value,start,end,'end');body.focus();update();});});body.addEventListener('input',update);body.addEventListener('keyup',update);update();}());</script><style>#email-highlight{white-space:pre-wrap;overflow-wrap:anywhere;color:#64748b}#email-highlight mark{background:#dbeafe;color:#1d4ed8}#email-autocomplete button{margin:.2rem}</style>")
 	h.adminLayout(w, r, pageTitle, "/email/templates", template.HTML(b.String()), "", "")
+}
+
+func sanitizedEmailTemplate(value string) string {
+	subject, body := splitEmailTemplate(value)
+	return "Subject: " + jsonutil.SanitizeText(subject, "message") + "\n---\n" + jsonutil.SanitizeText(body, "message")
 }
 
 func te(r *http.Request, key string) string { return i18n.Tr(r, "admin.email_templates."+key) }

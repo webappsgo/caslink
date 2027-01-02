@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 )
 
 // admin domain management web pages (AI.md PART 36 — Admin Domain Management).
@@ -95,7 +96,8 @@ func (h *AdminHandler) ConfigDomains(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString(`<div class="table-wrapper"><table class="data-table"><caption>` + template.HTMLEscapeString(adminDomainText(r, "title")) + `</caption><thead><tr><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "domain")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "owner")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "verification")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.T(lang, "users.domains.ssl")) + `</th><th scope="col">` + template.HTMLEscapeString(adminDomainText(r, "status")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.T(lang, "common.actions")) + `</th></tr></thead><tbody>`)
 	for _, d := range domains {
-		detailURL := base + "/domains/" + url.PathEscape(d.Domain)
+		domain := jsonutil.SanitizeText(d.Domain, "url")
+		detailURL := base + "/domains/" + url.PathEscape(domain)
 		ownerKey := "admin.domains.owner_user"
 		if d.OwnerType == "org" {
 			ownerKey = "admin.domains.owner_org"
@@ -103,7 +105,7 @@ func (h *AdminHandler) ConfigDomains(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(&b,
 			`<tr><td><a href="%s">%s</a></td><td>%s:%d</td><td>%s</td><td>%s</td><td>%s</td><td><a class="btn btn-secondary" href="%s">%s</a></td></tr>`,
 			detailURL,
-			template.HTMLEscapeString(d.Domain),
+			template.HTMLEscapeString(domain),
 			template.HTMLEscapeString(i18n.T(lang, ownerKey)), d.OwnerID,
 			domainStatusBadge(lang, "verification", d.VerificationStatus),
 			domainStatusBadge(lang, "ssl", d.SSLStatus),

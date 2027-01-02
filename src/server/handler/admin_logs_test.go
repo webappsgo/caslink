@@ -828,3 +828,19 @@ func TestAdminLogAuditFiltersJSONLAndExportsCSV(t *testing.T) {
 		t.Fatalf("full JSON export status=%d events=%+v body=%s err=%v", w.Code, full, w.Body.String(), err)
 	}
 }
+
+func TestAuditRecordHTMLUsesPublicOutputSanitizer(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/logs/audit", nil)
+	row := auditRecordHTML(request, auditLogRecord{
+		Time: "2026-11-29T10:00:00Z", Event: "admin.test", Actor: auditLogActor{Type: "admin", ID: "operator", IP: "10.0.0.9"},
+		Details: map[string]any{"callback": "https://example.test/?token=qzsecret123&keep=yes", "path": "/etc/caslink"},
+	})
+	for _, forbidden := range []string{"10.0.0.9", "qzsecret123", "/etc/caslink"} {
+		if strings.Contains(row, forbidden) {
+			t.Errorf("audit HTML exposed %q: %s", forbidden, row)
+		}
+	}
+	if !strings.Contains(row, "https://example.test/?") || !strings.Contains(row, "keep=yes") || !strings.Contains(row, "[redacted]") {
+		t.Fatalf("audit HTML omitted safe context or redaction markers: %s", row)
+	}
+}

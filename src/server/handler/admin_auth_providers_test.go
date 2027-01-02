@@ -300,6 +300,10 @@ func TestAuthProviderWebPageRenders(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "kc") {
 		t.Fatalf("web page did not list provider")
 	}
+	field := textRow(r, "Issuer URL", "issuer", "https://idp.caslink.test/10.0.0.1?token=secret&keep=yes", "")
+	if strings.Contains(field, "10.0.0.1") || strings.Contains(field, "token=secret") || !strings.Contains(field, "keep=yes") {
+		t.Fatalf("auth provider URL field was not sanitized: %s", field)
+	}
 	frenchRequest := newAuthReq(http.MethodGet, "/server/admin/security/auth/oidc?lang=fr", map[string]string{"type": "oidc"}, "")
 	frenchRequest.AddCookie(cookie)
 	frenchResponse := httptest.NewRecorder()

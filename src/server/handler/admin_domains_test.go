@@ -94,6 +94,22 @@ func TestConfigDomainsListShowsDomain(t *testing.T) {
 	}
 }
 
+func TestConfigDomainsListSanitizesInternalAddressInDomain(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	seedAdminUserDomain(t, h, authService, "10.0.0.1.test")
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/domains", nil)
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.ConfigDomains(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("domain page status = %d", response.Code)
+	}
+	if strings.Contains(response.Body.String(), "10.0.0.1") || !strings.Contains(response.Body.String(), "[redacted].test") {
+		t.Fatal("domain page did not sanitize the internal address in its public view")
+	}
+}
+
 func TestConfigDomainDetailOffersSSLRenewal(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
