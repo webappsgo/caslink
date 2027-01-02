@@ -11,6 +11,7 @@ import (
 
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/server/service"
 	i2psvc "github.com/webappsgo/caslink/src/server/service/i2p"
 	"github.com/webappsgo/caslink/src/server/store"
 	"github.com/webappsgo/caslink/src/server/tmpl"
@@ -51,6 +52,32 @@ func TestFormatUptime(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := formatUptime(tt.d); got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClusterHealthStatusRequiresRecentLocalHeartbeatAndHealthyPeers(t *testing.T) {
+	now := time.Date(2026, time.December, 30, 12, 0, 0, 0, time.UTC)
+	local := service.ClusterNode{ID: "local", Status: "healthy", LastHeartbeat: now.Add(-time.Minute)}
+	peer := service.ClusterNode{ID: "peer", Status: "healthy", LastHeartbeat: now.Add(-time.Minute)}
+	tests := []struct {
+		name        string
+		nodes       []service.ClusterNode
+		heartbeatOK bool
+		want        string
+	}{
+		{name: "healthy cluster", nodes: []service.ClusterNode{local, peer}, heartbeatOK: true, want: "connected"},
+		{name: "failed local heartbeat write", nodes: []service.ClusterNode{local, peer}, heartbeatOK: false, want: "disconnected"},
+		{name: "missing local node", nodes: []service.ClusterNode{peer}, heartbeatOK: true, want: "disconnected"},
+		{name: "stale local heartbeat", nodes: []service.ClusterNode{{ID: "local", Status: "offline", LastHeartbeat: now.Add(-90 * time.Second)}, peer}, heartbeatOK: true, want: "disconnected"},
+		{name: "degraded peer", nodes: []service.ClusterNode{local, {ID: "peer", Status: "degraded", LastHeartbeat: now}}, heartbeatOK: true, want: "degraded"},
+		{name: "offline peer", nodes: []service.ClusterNode{local, {ID: "peer", Status: "offline", LastHeartbeat: now.Add(-2 * time.Minute)}}, heartbeatOK: true, want: "degraded"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := clusterHealthStatus(test.nodes, "local", test.heartbeatOK, now); got != test.want {
+				t.Fatalf("clusterHealthStatus() = %q, want %q", got, test.want)
 			}
 		})
 	}
@@ -278,6 +305,7 @@ func TestAPIHealthNegotiatesMissingAcceptByClientType(t *testing.T) {
 		contentType string
 	}{
 		{name: "HTTP tool", userAgent: "curl/8.7.1", contentType: "text/plain"},
+		{name: "text browser", userAgent: "Lynx/2.9.0", contentType: "text/plain"},
 		{name: "browser", userAgent: "Mozilla/5.0 ExampleBrowser/1.0", contentType: "application/json"},
 		{name: "project CLI", userAgent: "caslink-cli/1.2.3", contentType: "application/json"},
 	} {
@@ -693,14 +721,14 @@ func TestHealthChecksPreserveRegisteredOrderAndDecodeDataChecks(t *testing.T) {
 func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	newAPI := func() http.HandlerFunc {
 		return APIHealthHandlerWithDegradedReasons("1.0.0", "c", "d", "production", newSchemaTestStore(t), nil, nil, false, true, true, nil, nil, func() []string {
-			return []string{"server_token_invalid", "secrets_unreadable", "config_conflict", "config_migration_failed", "unknown"}
+			return []string{"server_token_invalid", "secrets_unreadable", "config_conflict", "unknown_future_reason", "unknown"}
 		})
 	}
 
 	jsonResponse := httptest.NewRecorder()
 	newAPI().ServeHTTP(jsonResponse, apiHealthRequest("/api/v1/server/healthz"))
 	jsonHealth := decodeHealthResponse(t, jsonResponse.Body.Bytes())
-	if jsonHealth.Status != "degraded" || strings.Join(jsonHealth.DegradedReasons, ",") != "config_conflict,config_migration_failed,secrets_unreadable,server_token_invalid" {
+	if jsonHealth.Status != "degraded" || strings.Join(jsonHealth.DegradedReasons, ",") != "secrets_unreadable,server_token_invalid" {
 		t.Fatalf("JSON degraded health = status %q, reasons %v", jsonHealth.Status, jsonHealth.DegradedReasons)
 	}
 
@@ -710,7 +738,7 @@ func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	newAPI().ServeHTTP(plainResponse, plainRequest)
 	plainBody := plainResponse.Body.String()
 	statusIndex := strings.Index(plainBody, "status: degraded\n")
-	reasonsIndex := strings.Index(plainBody, "degraded_reasons: config_conflict, config_migration_failed, secrets_unreadable, server_token_invalid\n")
+	reasonsIndex := strings.Index(plainBody, "degraded_reasons: secrets_unreadable, server_token_invalid\n")
 	if statusIndex < 0 || reasonsIndex <= statusIndex {
 		t.Fatalf("plain health omitted ordered degraded reasons: %s", plainBody)
 	}
@@ -728,7 +756,7 @@ func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	frontend.ServeHTTP(frontendTextResponse, frontendTextRequest)
 	frontendText := frontendTextResponse.Body.String()
 	statusIndex = strings.Index(frontendText, "Status:")
-	reasonsIndex = strings.Index(frontendText, "degraded_reasons: config_conflict, config_migration_failed, secrets_unreadable, server_token_invalid")
+	reasonsIndex = strings.Index(frontendText, "degraded_reasons: secrets_unreadable, server_token_invalid")
 	if statusIndex < 0 || reasonsIndex <= statusIndex {
 		t.Fatalf("frontend plain health omitted ordered degraded reasons: %s", frontendText)
 	}
@@ -737,7 +765,7 @@ func TestHealthDegradedReasonsAppearInEveryFormat(t *testing.T) {
 	htmlRequest.Header.Set("Accept", "text/html")
 	htmlResponse := httptest.NewRecorder()
 	frontend.ServeHTTP(htmlResponse, htmlRequest)
-	for _, label := range []string{"Degraded reasons", "Operator token is invalid", "Secrets file is unreadable", "Legacy configuration aliases conflict", "A legacy configuration value could not be migrated"} {
+	for _, label := range []string{"Degraded reasons", "Operator token is invalid", "Secrets file is unreadable"} {
 		if !strings.Contains(htmlResponse.Body.String(), label) {
 			t.Errorf("HTML health omitted %q: %s", label, htmlResponse.Body.String())
 		}

@@ -302,10 +302,11 @@ func TestTLSDefaultNegotiatesHybridAndClassicalKeyExchange(t *testing.T) {
 	defer server.Close()
 
 	for _, tc := range []struct {
-		name   string
-		curves []tls.CurveID
+		name      string
+		curves    []tls.CurveID
+		wantCurve tls.CurveID
 	}{
-		{name: "hybrid", curves: []tls.CurveID{tls.X25519MLKEM768}},
+		{name: "hybrid", curves: []tls.CurveID{tls.X25519MLKEM768}, wantCurve: tls.X25519MLKEM768},
 		{name: "classical", curves: []tls.CurveID{tls.X25519}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,6 +323,13 @@ func TestTLSDefaultNegotiatesHybridAndClassicalKeyExchange(t *testing.T) {
 			}()
 			if response.StatusCode != http.StatusNoContent {
 				t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusNoContent)
+			}
+			if response.TLS == nil || (tc.wantCurve != 0 && response.TLS.CurveID != tc.wantCurve) {
+				var got tls.CurveID
+				if response.TLS != nil {
+					got = response.TLS.CurveID
+				}
+				t.Fatalf("negotiated key exchange = %v, want %v", got, tc.wantCurve)
 			}
 		})
 	}

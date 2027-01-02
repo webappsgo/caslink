@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 const (
@@ -175,7 +177,7 @@ func (p *KeyserverPublisher) submit(ctx context.Context, fingerprint, host, publ
 		return p.recordFailure(fingerprint, host, false, err)
 	}
 	req.Header.Set("Content-Type", contentType)
-	resp, err := p.client.Do(req)
+	resp, err := httpretry.DoRequest(p.client, req, 3, time.Second)
 	if err != nil {
 		return p.recordFailure(fingerprint, host, true, err)
 	}

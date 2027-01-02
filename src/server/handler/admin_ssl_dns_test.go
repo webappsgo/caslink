@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -31,6 +34,7 @@ func TestAdminSSLDNSCredentialFormLocalizesValidationFeedback(t *testing.T) {
 	h, _, st := newAdminTestHandler(t)
 	cfg := config.DefaultConfig()
 	cfg.Server.Security.EncryptionKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
+	cfg.Server.SSL.LetsEncrypt.DNS.Provider = "cloudflare"
 	cfg.Server.SSL.LetsEncrypt.DNSProvider = "cloudflare"
 	h.cfg = cfg
 	request := httptest.NewRequest(http.MethodGet, "/server/admin/ssl", nil)
@@ -48,7 +52,7 @@ func TestAdminSSLDNSCredentialFormLocalizesValidationFeedback(t *testing.T) {
 	}
 
 	if err := st.WriteServer(t.Context(), func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(t.Context(), `INSERT INTO app_secrets (name, value) VALUES ('dns_validated_at', '2026-01-02T03:04:05Z')`)
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO app_secrets (name, value, updated_at) VALUES ('dns_validated_at', '2026-01-02T03:04:05Z', '2026-01-02T03:04:05Z')`)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -79,17 +83,57 @@ func TestConfigSSLPageLocalizesSettingsAndCertificateStatus(t *testing.T) {
 			t.Errorf("SSL page contains English text %q", untranslated)
 		}
 	}
+	for _, required := range []string{`name="enabled"`, `value="auto"`, `name="letsencrypt.dns.provider"`} {
+		if !strings.Contains(response.Body.String(), required) {
+			t.Errorf("SSL form is missing canonical field %q", required)
+		}
+	}
+	if strings.Contains(response.Body.String(), `name="letsencrypt.dns_provider"`) {
+		t.Error("SSL form still uses the legacy DNS provider key")
+	}
+}
+
+func TestConfigSSLSavePersistsAutoModeAndCanonicalDNSProviderWithoutJavaScript(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	form := url.Values{
+		"enabled":                  {"auto"},
+		"letsencrypt.enabled":      {"false"},
+		"letsencrypt.email":        {"admin@example.com"},
+		"letsencrypt.challenge":    {"dns-01"},
+		"letsencrypt.dns.provider": {"cloudflare"},
+		"domains":                  {"caslink.example.com"},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/ssl", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.ConfigSSLSave(response, request)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("POST SSL settings status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if h.cfg.Server.SSL.EnabledMode != "auto" || h.cfg.Server.SSL.LetsEncrypt.DNS.Provider != "cloudflare" {
+		t.Fatalf("active SSL settings = %+v", h.cfg.Server.SSL)
+	}
+	stored, err := os.ReadFile(filepath.Join(h.configDir, "server.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stored), "enabled: auto") || !strings.Contains(string(stored), "provider: cloudflare") || strings.Contains(string(stored), "dns_provider:") {
+		t.Fatalf("form did not persist canonical SSL keys: %s", stored)
+	}
 }
 
 func TestAPIAdminSSLDNSCredentialsSavesEncryptedWithoutEcho(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cfg := config.DefaultConfig()
 	cfg.Server.Security.EncryptionKey = base64.StdEncoding.EncodeToString(make([]byte, 32))
+	cfg.Server.SSL.LetsEncrypt.DNS.Provider = "cloudflare"
 	cfg.Server.SSL.LetsEncrypt.DNSProvider = "cloudflare"
 	h.cfg = cfg
 	cookie := seedAdminSessionWithPassword(t, h, auth, "SuperSecret123!")
 	if err := st.WriteServer(t.Context(), func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(t.Context(), `INSERT INTO app_secrets (name, value) VALUES ('dns_validated_at', '2026-01-01T00:00:00Z')`)
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO app_secrets (name, value, updated_at) VALUES ('dns_validated_at', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
 		return err
 	}); err != nil {
 		t.Fatal(err)

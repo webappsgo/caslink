@@ -34,9 +34,8 @@
             <td class="text-muted">{{.LastActive}}</td>
             <td>
               {{if not .IsCurrent}}
-              <form method="POST" action="{{path "/users/security/sessions"}}" data-confirm="{{t $.Lang "pages.revoke_session"}}">
+              <form method="POST" action="{{path $.BaseURL (printf "/users/security/sessions/%s/revoke" .ID)}}" data-confirm="{{t $.Lang "pages.revoke_session"}}">
                 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-                <input type="hidden" name="session_id" value="{{.ID}}">
                 <button type="submit" class="btn btn-danger btn-sm">{{t $.Lang "pages.revoke"}}</button>
               </form>
               {{end}}
@@ -49,16 +48,6 @@
     {{else}}
     <p class="text-muted">{{t .Lang "pages.no_sessions"}}</p>
     {{end}}
-  </section>
-  <section class="section-card" aria-labelledby="revoke-sessions-title">
-    <h2 id="revoke-sessions-title">{{t .Lang "pages.revoke_other_sessions"}}</h2>
-    <p class="text-muted">{{t .Lang "pages.sign_out_devices"}}</p>
-    <form method="POST" action="{{path "/users/security/sessions/revoke-all"}}" data-confirm="{{t .Lang "pages.revoke_all_confirm"}}">
-      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-      <button type="submit" class="btn btn-danger btn-sm">
-        {{t .Lang "pages.revoke_all"}}
-      </button>
-    </form>
   </section>
 </div>
 {{end}}

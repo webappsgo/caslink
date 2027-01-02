@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/webappsgo/caslink/src/common/crypto"
 )
@@ -84,6 +86,155 @@ func TestBillingPrivacyCleanupIsEnqueuedBeforeLocalRowsAreRemoved(t *testing.T) 
 	}
 }
 
+func TestPrivacyCleanupGraceReadReencryptsReference(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	previous := bytes.Repeat([]byte{0x31}, crypto.KeySize)
+	current := bytes.Repeat([]byte{0x72}, crypto.KeySize)
+	wrapped, err := crypto.EncryptGCM(current, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,?),('encryption_key_previous_until',?,1,?)`, "enc:v1:"+wrapped, time.Now().UTC().Format(time.RFC3339Nano), time.Now().UTC().Add(time.Hour).Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WriteUsers(ctx, func(tx *sql.Tx) error {
+		return enqueuePrivacyCleanup(ctx, tx, "request-grace", "subject-grace", "provider", "provider.billing_customer", "provider", previous, privacyCleanupReference{ProviderID: "stripe", Reference: "cus_grace"}, time.Now().Unix())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data := NewUserDataService(st)
+	data.encryptionKey = current
+	var id, ciphertext string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT id,reference_enc FROM privacy_cleanup_outbox WHERE request_id='request-grace'`).Scan(&id, &ciphertext); err != nil {
+		t.Fatal(err)
+	}
+	reference, err := data.decryptPrivacyCleanupReferenceForTask(ctx, id, ciphertext)
+	if err != nil || reference.ProviderID != "stripe" || reference.Reference != "cus_grace" {
+		t.Fatalf("grace cleanup read = %+v, %v", reference, err)
+	}
+	var migrated string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT reference_enc FROM privacy_cleanup_outbox WHERE id=?`, id).Scan(&migrated); err != nil {
+		t.Fatal(err)
+	}
+	if migrated == ciphertext {
+		t.Fatal("cleanup reference was not re-encrypted after grace read")
+	}
+	if _, err := decryptPrivacyCleanupReference(current, migrated); err != nil {
+		t.Fatalf("cleanup reference is not encrypted under the current key: %v", err)
+	}
+}
+
+func TestBillingGraceReadsReencryptEveryCiphertextReader(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	previous := bytes.Repeat([]byte{0x22}, crypto.KeySize)
+	current := bytes.Repeat([]byte{0x66}, crypto.KeySize)
+	wrapped, err := crypto.EncryptGCM(current, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,?),('encryption_key_previous_until',?,1,?)`, "enc:v1:"+wrapped, time.Now().UTC().Format(time.RFC3339Nano), time.Now().UTC().Add(time.Hour).Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewBillingService(st, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type encryptedRow struct{ table, column, keyColumn, id string }
+	rows := []encryptedRow{
+		{table: "billing_providers", column: "credentials_ciphertext", keyColumn: "id", id: "grace-provider"},
+		{table: "billing_tax_provider_credentials", column: "credentials_ciphertext", keyColumn: "provider_id", id: "tax-test"},
+		{table: "billing_payment_methods", column: "provider_reference", keyColumn: "id", id: "method-grace"},
+		{table: "billing_webhook_events", column: "payload_ciphertext", keyColumn: "id", id: "webhook-grace"},
+	}
+	for _, row := range rows {
+		ciphertext, err := crypto.EncryptGCM(previous, []byte(`{"secret":"grace"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch row.table {
+		case "billing_providers":
+			_, err = st.UsersDB.ExecContext(ctx, `INSERT INTO billing_providers(id,category,credentials_ciphertext,created_at,updated_at) VALUES(?,'payment',?,1,1)`, row.id, ciphertext)
+		case "billing_tax_provider_credentials":
+			_, err = st.UsersDB.ExecContext(ctx, `INSERT INTO billing_tax_provider_credentials(provider_id,credentials_ciphertext,updated_at) VALUES(?,?,1)`, row.id, ciphertext)
+		case "billing_payment_methods":
+			_, err = st.UsersDB.ExecContext(ctx, `INSERT INTO billing_payment_methods(id,account_id,provider_id,provider_reference,method_type,created_at) VALUES(?,'account-grace','stripe',?,'card',1)`, row.id, ciphertext)
+		case "billing_webhook_events":
+			_, err = st.UsersDB.ExecContext(ctx, `INSERT INTO billing_webhook_events(id,provider_id,provider_event_id,event_type,payload_ciphertext,received_at) VALUES(?,'stripe',?,'invoice.paid',?,1)`, row.id, row.id, ciphertext)
+		}
+		if err != nil {
+			t.Fatalf("insert %s grace value: %v", row.table, err)
+		}
+		plain, err := service.decryptStoredBillingValue(ctx, row.table, row.column, row.id, ciphertext)
+		if err != nil || string(plain) != `{"secret":"grace"}` {
+			t.Fatalf("grace read %s = %q, %v", row.table, plain, err)
+		}
+		var migrated string
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT `+row.column+` FROM `+row.table+` WHERE `+row.keyColumn+`=?`, row.id).Scan(&migrated); err != nil {
+			t.Fatal(err)
+		}
+		if migrated == ciphertext {
+			t.Errorf("%s was not re-encrypted after grace read", row.table)
+		}
+		decrypted, err := crypto.DecryptGCM(current, migrated)
+		if err != nil || string(decrypted) != `{"secret":"grace"}` {
+			t.Errorf("%s is not encrypted under the current key: %q, %v", row.table, decrypted, err)
+		}
+	}
+}
+
+func TestBillingDeletionGraceReadReencryptsPaymentReferenceBeforeQueue(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	previous := bytes.Repeat([]byte{0x19}, crypto.KeySize)
+	current := bytes.Repeat([]byte{0x48}, crypto.KeySize)
+	wrapped, err := crypto.EncryptGCM(current, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,?),('encryption_key_previous_until',?,1,?)`, "enc:v1:"+wrapped, time.Now().UTC().Format(time.RFC3339Nano), time.Now().UTC().Add(time.Hour).Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	billing, err := NewBillingService(st, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO billing_accounts(id,owner_type,owner_id,created_at,updated_at) VALUES('account-grace-delete','user',73,1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	oldReference, err := crypto.EncryptGCM(previous, []byte("cus_old:pm_old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO billing_payment_methods(id,account_id,provider_id,provider_reference,method_type,created_at) VALUES('method-grace-delete','account-grace-delete','stripe',?,'card',1)`, oldReference); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WriteUsers(ctx, func(tx *sql.Tx) error {
+		return billing.EnqueuePrivacyCleanup(ctx, tx, "request-grace-delete", "subject-grace-delete", 73, time.Now().Unix())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var migrated string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT provider_reference FROM billing_payment_methods WHERE id='method-grace-delete'`).Scan(&migrated); err != nil {
+		t.Fatal(err)
+	}
+	if migrated == oldReference {
+		t.Fatal("payment reference was not upgraded in the deletion transaction")
+	}
+	if _, err := crypto.DecryptGCM(current, migrated); err != nil {
+		t.Fatalf("payment reference is not encrypted under current key: %v", err)
+	}
+	var queued string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT reference_enc FROM privacy_cleanup_outbox WHERE request_id='request-grace-delete' AND target='provider.billing_payment_method'`).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	reference, err := decryptPrivacyCleanupReference(current, queued)
+	if err != nil || reference.Reference != "cus_old:pm_old" {
+		t.Fatalf("queued payment cleanup reference = %+v, %v", reference, err)
+	}
+}
+
 func TestPrivacyCleanupOutboxSchemaUsesOpaqueEncryptedReferences(t *testing.T) {
 	st := newFullSchemaStore(t)
 	rows, err := st.UsersDB.QueryContext(context.Background(), `PRAGMA table_info("privacy_cleanup_outbox")`)
@@ -113,89 +264,6 @@ func TestPrivacyCleanupOutboxSchemaUsesOpaqueEncryptedReferences(t *testing.T) {
 		if columns[column] {
 			t.Errorf("privacy cleanup outbox exposes forbidden identity or legacy column %q", column)
 		}
-	}
-}
-
-func TestPrivacyCleanupOutboxMigrationEncryptsAndScrubsLegacyReferences(t *testing.T) {
-	ctx := context.Background()
-	st := newFullSchemaStore(t)
-	if _, err := st.UsersDB.ExecContext(ctx, `DROP TABLE privacy_cleanup_outbox`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.UsersDB.ExecContext(ctx, `CREATE TABLE privacy_cleanup_outbox (
-		id TEXT PRIMARY KEY, request_id TEXT NOT NULL, subject_ref TEXT NOT NULL, action TEXT NOT NULL,
-		database_name TEXT NOT NULL DEFAULT '', table_name TEXT NOT NULL DEFAULT '', owner_column TEXT NOT NULL DEFAULT '',
-		owner_value TEXT NOT NULL DEFAULT '', resource_path TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
-		run_after INTEGER NOT NULL, error_code TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-	)`); err != nil {
-		t.Fatal(err)
-	}
-	for _, column := range []struct{ name, definition string }{
-		{"target_kind", "TEXT NOT NULL DEFAULT ''"},
-		{"target", "TEXT NOT NULL DEFAULT ''"},
-		{"reference_enc", "TEXT NOT NULL DEFAULT ''"},
-		{"next_attempt_at", "INTEGER NOT NULL DEFAULT 0"},
-		{"last_error_code", "TEXT"},
-	} {
-		if err := st.EnsureColumn(ctx, st.UsersDB, "privacy_cleanup_outbox", column.name, column.definition); err != nil {
-			t.Fatal(err)
-		}
-	}
-	key := make([]byte, crypto.KeySize)
-	providerCiphertext, err := crypto.EncryptGCM(key, []byte("cus_legacy"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, entry := range []struct {
-		id, action, database, table, ownerColumn, ownerValue, resource string
-	}{
-		{"legacy-file", "file", "files", "profile_assets", "filename user_<user_id>_*", "83", "/srv/data/user_83.png"},
-		{"legacy-provider", "provider", "provider", "billing_customer", "provider_id", "stripe", providerCiphertext},
-	} {
-		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO privacy_cleanup_outbox(id,request_id,subject_ref,action,database_name,table_name,owner_column,owner_value,resource_path,attempts,run_after,error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,2,42,'provider_cleanup_failed',1,1)`, entry.id, "request", "opaque-subject", entry.action, entry.database, entry.table, entry.ownerColumn, entry.ownerValue, entry.resource); err != nil {
-			t.Fatal(err)
-		}
-	}
-	data := NewUserDataService(st)
-	data.ConfigureExportStorage(filepath.Join(t.TempDir(), "exports"), key)
-	if err := data.migrateLegacyPrivacyCleanupOutbox(ctx); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := st.UsersDB.QueryContext(ctx, `SELECT id,target_kind,target,action,reference_enc,owner_value,resource_path,database_name,table_name,attempts,next_attempt_at,last_error_code FROM privacy_cleanup_outbox ORDER BY id`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var id, kind, target, action, encrypted, ownerValue, resourcePath, database, table, errorCode string
-		var attempts int
-		var nextAttempt int64
-		if err := rows.Scan(&id, &kind, &target, &action, &encrypted, &ownerValue, &resourcePath, &database, &table, &attempts, &nextAttempt, &errorCode); err != nil {
-			t.Fatal(err)
-		}
-		if ownerValue != "" || resourcePath != "" || database != "" || table != "" {
-			t.Errorf("legacy row %s retained plaintext cleanup data", id)
-		}
-		if attempts != 2 || nextAttempt != 42 || errorCode != "provider_cleanup_failed" {
-			t.Errorf("legacy retry state = %d/%d/%q", attempts, nextAttempt, errorCode)
-		}
-		decrypted, err := decryptPrivacyCleanupReference(key, encrypted)
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch id {
-		case "legacy-file":
-			if kind != "file" || target != "files.profile_assets" || action != "file" || decrypted.OwnerValue != "83" || decrypted.Resource != "/srv/data/user_83.png" {
-				t.Errorf("migrated file cleanup = %q/%q/%q/%+v", kind, target, action, decrypted)
-			}
-		case "legacy-provider":
-			if kind != "provider" || target != "provider.billing_customer" || action != "provider" || decrypted.ProviderID != "stripe" || decrypted.Reference != "cus_legacy" {
-				t.Errorf("migrated provider cleanup = %q/%q/%q/%+v", kind, target, action, decrypted)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
 	}
 }
 

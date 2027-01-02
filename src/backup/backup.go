@@ -21,6 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/paths"
+	"gopkg.in/yaml.v3"
 )
 
 // ErrCompliancePasswordRequired is returned when compliance mode is enabled
@@ -36,6 +39,9 @@ var ErrSkippedDiskFull = errors.New("backup skipped: insufficient disk space")
 
 // Options controls how a backup is created per AI.md PART 22.
 type Options struct {
+	// TempDir is the pre-created application cache temporary directory used to
+	// stage backup snapshots before the final same-filesystem rename.
+	TempDir string
 	// Password encrypts the archive with AES-256-GCM using an Argon2id-derived
 	// key when non-empty. It is never persisted anywhere.
 	Password string
@@ -48,9 +54,10 @@ type Options struct {
 	// DiskThreshold is the maximum disk-usage percentage (0-100) allowed before
 	// a backup is skipped. Zero (or out of range) falls back to the PART 22
 	// default of 90.
-	DiskThreshold int
-	IncludeSSL    bool
-	IncludeData   bool
+	DiskThreshold        int
+	RecordDefaultPrimary bool
+	IncludeSSL           bool
+	IncludeData          bool
 	// AppSecrets carries every app_secrets row, including previous-key grace rows.
 	AppSecrets map[string]AppSecret
 	backupType string
@@ -171,26 +178,51 @@ func mostRecentBackupSize(backupDir string) uint64 {
 // a ".enc" suffix is appended automatically when opts.Password is set. Otherwise
 // the file is named caslink_backup_YYYY-MM-DD.tar.gz[.enc] under backupDir.
 func RunBackup(configDir, dataDir, backupDir, explicitDst string, opts Options) error {
+	_, err := RunBackupWithTarget(configDir, dataDir, backupDir, explicitDst, opts)
+	return err
+}
+
+func RunBackupWithTarget(configDir, dataDir, backupDir, explicitDst string, opts Options) (string, error) {
 	if err := opts.validate(); err != nil {
-		return err
+		return "", err
+	}
+	primaryDir := backupDir
+	if backupDir != "" {
+		resolvedBackupDir, _, err := selectBackupDirectory(primaryDir, dataDir)
+		if err != nil {
+			return "", err
+		}
+		if explicitDst != "" {
+			explicitParent, parentErr := filepath.Abs(filepath.Dir(explicitDst))
+			primaryAbsolute, primaryErr := filepath.Abs(primaryDir)
+			if parentErr == nil && primaryErr == nil && filepath.Clean(explicitParent) == filepath.Clean(primaryAbsolute) {
+				explicitDst = filepath.Join(resolvedBackupDir, filepath.Base(explicitDst))
+			}
+		}
+		backupDir = resolvedBackupDir
 	}
 	checkDir := backupDir
 	if checkDir == "" && explicitDst != "" {
 		checkDir = filepath.Dir(explicitDst)
 	}
 	if err := precheckDiskSpace(checkDir, opts.diskThreshold()); err != nil {
-		return err
+		return "", err
 	}
 	dst, err := createArchive(configDir, dataDir, backupDir, explicitDst, opts)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := Verify(dst, opts.Password); err != nil {
 		_ = os.Remove(dst)
-		return fmt.Errorf("backup verification failed — deleted corrupt file %s: %w", dst, err)
+		return "", fmt.Errorf("backup verification failed — deleted corrupt file %s: %w", dst, err)
+	}
+	if backupDir != "" && filepath.Clean(filepath.Dir(dst)) == filepath.Clean(backupDir) {
+		if err := markBackupDirectoryUsed(dataDir, primaryDir, backupDir, opts.RecordDefaultPrimary); err != nil {
+			return "", fmt.Errorf("record backup directory: %w", err)
+		}
 	}
 	fmt.Printf("Backup written and verified: %s\n", dst)
-	return nil
+	return dst, nil
 }
 
 // RunDailyBackup creates the dated full backup AND the fixed-name daily
@@ -199,6 +231,11 @@ func RunBackup(configDir, dataDir, backupDir, explicitDst string, opts Options) 
 // only the failed file and does not touch the other.
 func RunDailyBackup(configDir, dataDir, backupDir string, opts Options) error {
 	if err := opts.validate(); err != nil {
+		return err
+	}
+	primaryDir := backupDir
+	backupDir, _, err := selectBackupDirectory(primaryDir, dataDir)
+	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {
@@ -242,6 +279,9 @@ func RunDailyBackup(configDir, dataDir, backupDir string, opts Options) error {
 		_ = os.Remove(fullPath)
 		return fmt.Errorf("full backup verification failed: %w", err)
 	}
+	if err := markBackupDirectoryUsed(dataDir, primaryDir, backupDir, opts.RecordDefaultPrimary); err != nil {
+		return fmt.Errorf("record backup directory: %w", err)
+	}
 
 	fmt.Printf("Backup complete: %s (full) + %s (daily)\n", fullPath, dailyPath)
 	return nil
@@ -251,6 +291,11 @@ func RunDailyBackup(configDir, dataDir, backupDir string, opts Options) error {
 // newest full. It skips cleanly until a full exists or when passwords differ.
 func RunHourlyBackup(configDir, dataDir, backupDir string, opts Options) error {
 	if err := opts.validate(); err != nil {
+		return err
+	}
+	primaryDir := backupDir
+	backupDir, _, err := selectBackupDirectory(primaryDir, dataDir)
+	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {
@@ -281,6 +326,9 @@ func RunHourlyBackup(configDir, dataDir, backupDir string, opts Options) error {
 	if err := Verify(archive, opts.Password); err != nil {
 		_ = os.Remove(archive)
 		return fmt.Errorf("hourly incremental verification failed: %w", err)
+	}
+	if err := markBackupDirectoryUsed(dataDir, primaryDir, backupDir, opts.RecordDefaultPrimary); err != nil {
+		return fmt.Errorf("record backup directory: %w", err)
 	}
 	return nil
 }
@@ -792,6 +840,9 @@ func RunRestoreWithLimits(src, configDir, dataDir, password string, limits Resto
 			}
 		}
 	}
+	if err := transaction.prepareNestedAppLinks(); err != nil {
+		return fmt.Errorf("prepare restored app-path symlinks: %w", err)
+	}
 
 	if err := transaction.commit(); err != nil {
 		return fmt.Errorf("commit restored data: %w", err)
@@ -811,6 +862,9 @@ type restoreRoot struct {
 
 type restoreTransaction struct {
 	roots       []*restoreRoot
+	links       []*restoreLinkTarget
+	createdDirs []string
+	preparing   map[string]bool
 	configStage string
 	dataStage   string
 	committed   bool
@@ -822,7 +876,13 @@ func newRestoreTransaction(configDir, dataDir string) (*restoreTransaction, erro
 		if target == "" {
 			continue
 		}
-		abs, err := filepath.Abs(target)
+		isConfig := target == configDir
+		resolved, err := paths.ResolveDirectory(target)
+		if err != nil {
+			tx.cleanup()
+			return nil, fmt.Errorf("resolve restore target %q: %w", target, err)
+		}
+		abs, err := filepath.Abs(resolved)
 		if err != nil {
 			tx.cleanup()
 			return nil, err
@@ -852,7 +912,7 @@ func newRestoreTransaction(configDir, dataDir string) (*restoreTransaction, erro
 		}
 		root := &restoreRoot{target: abs, stage: stage}
 		tx.roots = append(tx.roots, root)
-		if target == configDir {
+		if isConfig {
 			tx.configStage = stage
 		} else {
 			tx.dataStage = stage
@@ -862,6 +922,10 @@ func newRestoreTransaction(configDir, dataDir string) (*restoreTransaction, erro
 }
 
 func (tx *restoreTransaction) commit() error {
+	if err := tx.commitLinkedTargets(); err != nil {
+		tx.rollback()
+		return err
+	}
 	for _, root := range tx.roots {
 		if _, err := os.Lstat(root.target); err == nil {
 			backup, err := os.MkdirTemp(filepath.Dir(root.target), ".caslink-restore-old-*")
@@ -880,6 +944,7 @@ func (tx *restoreTransaction) commit() error {
 				return fmt.Errorf("move existing target %q aside: %w", root.target, err)
 			}
 			root.movedOld = true
+			tx.rebaseLinkedPaths(root.target, root.backup)
 		} else if !os.IsNotExist(err) {
 			tx.rollback()
 			return fmt.Errorf("inspect target %q: %w", root.target, err)
@@ -898,19 +963,39 @@ func (tx *restoreTransaction) commit() error {
 			}
 		}
 	}
+	for _, link := range tx.links {
+		if link.movedOld {
+			if err := os.RemoveAll(link.backup); err != nil {
+				return fmt.Errorf("remove replaced symlink target backup %q: %w", link.backup, err)
+			}
+		}
+	}
 	return nil
 }
 
 func (tx *restoreTransaction) rollback() {
+	for i := len(tx.links) - 1; i >= 0; i-- {
+		link := tx.links[i]
+		if link.installed {
+			_ = os.Rename(link.target, link.temporary)
+			link.installed = false
+		}
+		if link.movedOld {
+			_ = os.Rename(link.backup, link.target)
+			link.movedOld = false
+		}
+	}
 	for i := len(tx.roots) - 1; i >= 0; i-- {
 		root := tx.roots[i]
 		if root.installed {
 			_ = os.Rename(root.target, root.stage)
 			root.installed = false
+			tx.rebaseLinkedPaths(root.target, root.stage)
 		}
 		if root.movedOld {
 			_ = os.Rename(root.backup, root.target)
 			root.movedOld = false
+			tx.rebaseLinkedPaths(root.backup, root.target)
 		}
 	}
 }
@@ -922,9 +1007,20 @@ func (tx *restoreTransaction) cleanup() {
 	tx.rollback()
 	for _, root := range tx.roots {
 		_ = os.RemoveAll(root.stage)
-		if root.backup != "" && root.movedOld {
+		if root.backup != "" && !root.movedOld {
 			_ = os.RemoveAll(root.backup)
 		}
+	}
+	for _, link := range tx.links {
+		if link.temporary != "" {
+			_ = os.RemoveAll(link.temporary)
+		}
+		if link.backup != "" && !link.movedOld {
+			_ = os.RemoveAll(link.backup)
+		}
+	}
+	for i := len(tx.createdDirs) - 1; i >= 0; i-- {
+		_ = os.Remove(tx.createdDirs[i])
 	}
 }
 
@@ -1000,6 +1096,28 @@ func inspectRestoreArchive(plain []byte, limits RestoreLimits) (restoreStats, er
 // A ".enc" suffix is appended automatically when opts.Password is set.
 // Returns the final output path (including any ".enc" suffix applied).
 func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (string, error) {
+	var err error
+	configDir, err = paths.ResolveDirectory(configDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve config directory: %w", err)
+	}
+	dataDir, err = paths.ResolveDirectory(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve data directory: %w", err)
+	}
+	backupDir, err = paths.ResolveDirectory(backupDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve backup directory: %w", err)
+	}
+	if opts.TempDir != "" {
+		info, err := os.Stat(opts.TempDir)
+		if err != nil || !info.IsDir() {
+			if err == nil {
+				err = fmt.Errorf("not a directory")
+			}
+			return "", fmt.Errorf("backup temporary directory %s is unavailable: %w", opts.TempDir, err)
+		}
+	}
 	if err := os.MkdirAll(backupDir, 0o750); err != nil {
 		return "", fmt.Errorf("create backup dir: %w", err)
 	}
@@ -1032,37 +1150,95 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 	}
 	files := make(map[string][]byte)
 	var entries []FileEntry
-	for _, source := range []struct{ prefix, root string }{{"config", configDir}, {"data", dataDir}} {
-		if source.root == "" {
+	var sources []struct{ prefix, root string }
+	for _, name := range []string{"server.yml", "secrets.yml"} {
+		sources = append(sources, struct{ prefix, root string }{"config", filepath.Join(configDir, name)})
+	}
+	for _, name := range []string{"server.d", "template"} {
+		sources = append(sources, struct{ prefix, root string }{"config", filepath.Join(configDir, name)})
+	}
+	if opts.IncludeSSL {
+		sources = append(sources, struct{ prefix, root string }{"config", filepath.Join(configDir, "ssl")})
+	}
+	for _, name := range []string{"assets", filepath.Join("db", "server.db"), filepath.Join("db", "users.db")} {
+		sources = append(sources, struct{ prefix, root string }{"data", filepath.Join(dataDir, name)})
+	}
+	if opts.IncludeData {
+		sources = append(sources, struct{ prefix, root string }{"data", dataDir})
+	}
+	seenSources := make(map[string]bool)
+	for _, source := range sources {
+		if source.root == "" || seenSources[source.root] {
 			continue
 		}
-		if _, err := os.Stat(source.root); os.IsNotExist(err) {
+		seenSources[source.root] = true
+		logicalRoot := source.root
+		resolvedRoot, err := paths.ResolvePath(logicalRoot)
+		if err != nil {
+			return "", fmt.Errorf("resolve archive source %s: %w", logicalRoot, err)
+		}
+		if _, err := os.Lstat(resolvedRoot); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
-			return "", fmt.Errorf("inspect archive source %s: %w", source.prefix, err)
+			return "", fmt.Errorf("inspect archive source %s: %w", logicalRoot, err)
 		}
-		err := filepath.Walk(source.root, func(path string, info os.FileInfo, walkErr error) error {
+		err = filepath.Walk(resolvedRoot, func(path string, info os.FileInfo, walkErr error) error {
 			if walkErr != nil {
-				return walkErr
+				return backupReadError(path, walkErr)
 			}
-			if info.IsDir() || !info.Mode().IsRegular() {
+			if info.IsDir() {
 				return nil
 			}
-			rel, err := filepath.Rel(source.root, path)
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(resolvedRoot, path)
 			if err != nil {
 				return err
 			}
-			if source.prefix == "config" {
-				if !opts.IncludeSSL && strings.HasPrefix(filepath.ToSlash(rel), "ssl/") {
+			dataRel := rel
+			if source.prefix == "data" {
+				logicalRel, relErr := filepath.Rel(dataDir, logicalRoot)
+				if relErr != nil {
+					return relErr
+				}
+				dataRel = filepath.Join(logicalRel, rel)
+				if path == resolvedRoot {
+					dataRel = logicalRel
+				}
+				if dataRel == "." {
+					dataRel = rel
+				}
+				if !includeBackupDataPath(filepath.ToSlash(dataRel), opts.IncludeData) {
 					return nil
 				}
-			} else if !includeBackupDataPath(filepath.ToSlash(rel), opts.IncludeData) {
+			}
+			archiveRel := rel
+			if source.prefix == "data" {
+				archiveRel = dataRel
+			} else if path == resolvedRoot {
+				archiveRel = filepath.Base(logicalRoot)
+			} else if info.IsDir() {
+				return nil
+			} else if logicalRoot != configDir && logicalRoot != dataDir {
+				archiveRel = filepath.Join(filepath.Base(logicalRoot), rel)
+			}
+			if source.prefix == "config" && (logicalRoot == filepath.Join(configDir, "server.yml") || logicalRoot == filepath.Join(configDir, "secrets.yml")) {
+				archiveRel = filepath.Base(logicalRoot)
+			}
+			name := filepath.ToSlash(filepath.Join(source.prefix, archiveRel))
+			if _, exists := files[name]; exists {
 				return nil
 			}
-			name := filepath.ToSlash(filepath.Join(source.prefix, rel))
 			data, err := os.ReadFile(path)
 			if err != nil {
-				return err
+				return backupReadError(path, err)
+			}
+			if name == "config/secrets.yml" {
+				data, err = redactBackupSecrets(data)
+				if err != nil {
+					return fmt.Errorf("sanitize backup secrets %s: %w", path, err)
+				}
 			}
 			digest := sha256.Sum256(data)
 			files[name] = data
@@ -1186,41 +1362,112 @@ func createArchive(configDir, dataDir, backupDir, dst string, opts Options) (str
 		final = enc
 	}
 
+	stageDir := backupDir
+	if opts.TempDir != "" {
+		stageDir = opts.TempDir
+	}
+	stagePattern := "caslink-backup-stage-*"
+	if encrypted {
+		stagePattern += ".enc"
+	}
+	stage, err := os.CreateTemp(stageDir, stagePattern)
+	if err != nil {
+		return "", fmt.Errorf("stage backup in %s: %w", stageDir, err)
+	}
+	stagePath := stage.Name()
+	defer func() { _ = os.Remove(stagePath) }()
+	if err := stage.Chmod(0o600); err != nil {
+		_ = stage.Close()
+		return "", err
+	}
+	if _, err := stage.Write(final); err != nil {
+		_ = stage.Close()
+		return "", fmt.Errorf("write staged backup: %w", err)
+	}
+	if err := stage.Sync(); err != nil {
+		_ = stage.Close()
+		return "", fmt.Errorf("sync staged backup: %w", err)
+	}
+	if err := stage.Close(); err != nil {
+		return "", fmt.Errorf("close staged backup: %w", err)
+	}
+	if err := Verify(stagePath, opts.Password); err != nil {
+		return "", fmt.Errorf("staged backup verification failed: %w", err)
+	}
+	finalFile, err := os.CreateTemp(backupDir, ".caslink-backup-final-*")
+	if err != nil {
+		return "", fmt.Errorf("create final backup beside %s: %w", dst, err)
+	}
+	finalPath := finalFile.Name()
+	defer func() { _ = os.Remove(finalPath) }()
+	if err := finalFile.Chmod(0o600); err != nil {
+		_ = finalFile.Close()
+		return "", err
+	}
+	staged, err := os.Open(stagePath)
+	if err == nil {
+		_, err = io.Copy(finalFile, staged)
+		closeErr := staged.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		_ = finalFile.Close()
+		return "", fmt.Errorf("copy staged backup beside destination: %w", err)
+	}
+	if err := finalFile.Sync(); err != nil {
+		_ = finalFile.Close()
+		return "", fmt.Errorf("sync final backup: %w", err)
+	}
+	if err := finalFile.Close(); err != nil {
+		return "", fmt.Errorf("close final backup: %w", err)
+	}
 	if typeName == "incremental" {
-		suffix := ".tar.gz"
-		if encrypted {
-			suffix += ".enc"
-		}
-		tmp, err := os.CreateTemp(backupDir, ".caslink-incremental-*"+suffix)
-		if err != nil {
-			return "", fmt.Errorf("create temporary incremental: %w", err)
-		}
-		tmpPath := tmp.Name()
-		defer func() { _ = os.Remove(tmpPath) }()
-		if err := tmp.Chmod(0o640); err != nil {
-			_ = tmp.Close()
-			return "", err
-		}
-		if _, err := tmp.Write(final); err != nil {
-			_ = tmp.Close()
-			return "", fmt.Errorf("write temporary incremental: %w", err)
-		}
-		if err := tmp.Sync(); err != nil {
-			_ = tmp.Close()
-			return "", err
-		}
-		if err := tmp.Close(); err != nil {
-			return "", err
-		}
-		if err := Verify(tmpPath, opts.Password); err != nil {
-			return "", fmt.Errorf("temporary incremental verification failed: %w", err)
-		}
-		if err := os.Rename(tmpPath, dst); err != nil {
+		if err := os.Rename(finalPath, dst); err != nil {
 			return "", fmt.Errorf("replace incremental %q: %w", dst, err)
 		}
-	} else if err := os.WriteFile(dst, final, 0o640); err != nil {
-		return "", fmt.Errorf("write %q: %w", dst, err)
+	} else {
+		if err := os.Link(finalPath, dst); err != nil {
+			return "", fmt.Errorf("install backup %q without replacing an existing archive: %w", dst, err)
+		}
+		if err := os.Remove(finalPath); err != nil {
+			return "", fmt.Errorf("remove final backup staging file %s: %w", finalPath, err)
+		}
 	}
 
 	return dst, nil
+}
+
+func backupReadError(path string, cause error) error {
+	uid := backupCurrentUID()
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		return fmt.Errorf("read %s (owner unknown, mode unknown, running as uid %s): %w", path, uid, cause)
+	}
+	owner := backupFileOwner(path, info)
+	return fmt.Errorf("read %s: %w (owner %s, mode %04o, running as uid %s)", path, cause, owner, info.Mode().Perm(), uid)
+}
+
+func redactBackupSecrets(data []byte) ([]byte, error) {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return nil, err
+	}
+	if len(document.Content) == 0 {
+		return data, nil
+	}
+	for _, path := range [][]string{{"server", "token"}, {"backup", "encryption", "password"}} {
+		node := document.Content[0]
+		for _, key := range path {
+			node = backupYAMLChild(node, key)
+			if node == nil {
+				break
+			}
+		}
+		if node != nil && node.Kind == yaml.ScalarNode {
+			node.Value = ""
+		}
+	}
+	return yaml.Marshal(&document)
 }

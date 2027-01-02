@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 // PaddleProvider creates hosted transaction checkouts and verifies notification signatures.
@@ -46,13 +48,17 @@ func (p *PaddleProvider) ValidateCredentials(ctx context.Context, credentials ma
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
-	response, err := p.client.Do(request)
+	err = httpretry.DoRequestWithResponse(p.client, request, 3, time.Second, func(response *http.Response) error {
+		_, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+		if readErr != nil {
+			return readErr
+		}
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return httpretry.StatusError(response)
+		}
+		return nil
+	})
 	if err != nil {
-		return ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return ErrBillingProvider
 	}
 	return nil
@@ -76,7 +82,7 @@ func (p *PaddleProvider) CreateCheckout(ctx context.Context, input BillingChecko
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return BillingCheckout{}, ErrBillingProvider
 	}
@@ -139,7 +145,7 @@ func (p *PaddleProvider) DeleteBillingCustomer(ctx context.Context, reference st
 	}
 	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
 	request.Header.Set("Content-Type", "application/json")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -164,7 +170,7 @@ func (p *PaddleProvider) DeleteBillingPaymentMethod(ctx context.Context, referen
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -190,7 +196,7 @@ func (p *PaddleProvider) postLifecycle(ctx context.Context, path string, payload
 	}
 	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
 	request.Header.Set("Content-Type", "application/json")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -214,34 +220,43 @@ func (p *PaddleProvider) subscriptionStatus(ctx context.Context, reference strin
 		return "", err
 	}
 	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(credentials["api_key"]))
-	response, err := p.client.Do(request)
-	if err != nil {
-		return "", ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode == http.StatusNotFound {
-		return "canceled", nil
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-		return "", ErrBillingProvider
-	}
+	var responseStatus int
 	var result struct {
 		Data struct {
 			Status string `json:"status"`
 		} `json:"data"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) != nil || result.Data.Status == "" {
+	err = httpretry.DoRequestWithResponse(p.client, request, 3, time.Second, func(response *http.Response) error {
+		responseStatus = response.StatusCode
+		if responseStatus < 200 || responseStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		if readErr != nil {
+			return readErr
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &result)
+	})
+	if responseStatus == http.StatusNotFound {
+		return "canceled", nil
+	}
+	if err != nil || responseStatus < 200 || responseStatus >= 300 {
+		return "", ErrBillingProvider
+	}
+	if result.Data.Status == "" {
 		return "", ErrBillingProvider
 	}
 	return strings.ToLower(result.Data.Status), nil
 }
 
-func (p *PaddleProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {
+func (p *PaddleProvider) ValidateWebhook(ctx context.Context, body []byte, headers httpHeader) (BillingWebhook, error) {
 	if p.credentials == nil || headers == nil || len(body) == 0 || len(body) > 1<<20 {
 		return BillingWebhook{}, ErrBillingInvalid
 	}
-	credentials, err := p.credentials(context.Background())
+	credentials, err := p.credentials(ctx)
 	if err != nil {
 		return BillingWebhook{}, err
 	}

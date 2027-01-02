@@ -20,21 +20,57 @@ import (
 )
 
 type dbMetricsObserver struct {
-	metrics atomic.Pointer[appmetrics.Metrics]
-	role    string
+	metrics  atomic.Pointer[appmetrics.Metrics]
+	role     string
+	writeMu  sync.Mutex
+	writeSeq uint64
+	written  map[string]uint64
 }
 
 func (o *dbMetricsObserver) record(query string, started time.Time, err error) {
+	operation, table := classifySQL(query)
+	if err == nil && table != "unknown" && (operation == "insert" || operation == "update" || operation == "delete") {
+		o.writeMu.Lock()
+		if o.written == nil {
+			o.written = make(map[string]uint64)
+		}
+		o.writeSeq++
+		o.written[table] = o.writeSeq
+		o.writeMu.Unlock()
+	}
 	m := o.metrics.Load()
 	if m == nil {
 		return
 	}
-	operation, table := classifySQL(query)
 	m.DBQueriesTotal.WithLabelValues(operation, table).Inc()
 	m.DBQueryDuration.WithLabelValues(operation, table).Observe(time.Since(started).Seconds())
 	if err != nil && !errors.Is(err, driver.ErrSkip) && !errors.Is(err, io.EOF) {
 		m.DBErrorsTotal.WithLabelValues(operation, classifyDBError(err)).Inc()
 	}
+}
+
+func (o *dbMetricsObserver) writeSnapshot() uint64 {
+	if o == nil {
+		return 0
+	}
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
+	return o.writeSeq
+}
+
+func (o *dbMetricsObserver) writtenSince(snapshot uint64) []string {
+	if o == nil {
+		return nil
+	}
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
+	var tables []string
+	for table, sequence := range o.written {
+		if sequence > snapshot {
+			tables = append(tables, table)
+		}
+	}
+	return tables
 }
 
 var sqlTablePattern = regexp.MustCompile(`(?i)\b(?:from|join|into|update|table|references)\s+[\x60"\[]?([a-z_][a-z0-9_]*)`)
@@ -121,6 +157,10 @@ func observedSQLDriver(name string) driver.Driver {
 	switch name {
 	case "sqlite":
 		return &sqlitedriver.Driver{}
+	case "sqlite-srv-rebind":
+		return rebindingDriver{base: &sqlitedriver.Driver{}, style: bindQuestion, prefix: "srv_", dialect: "sqlite"}
+	case "sqlite-usr-rebind":
+		return rebindingDriver{base: &sqlitedriver.Driver{}, style: bindQuestion, prefix: "usr_", dialect: "sqlite"}
 	case "pgx-rebind":
 		return rebindingDriver{base: pgxstdlib.GetDefaultDriver(), style: bindDollarNumbered, dialect: "postgres"}
 	case "pgx-srv-rebind":
@@ -135,6 +175,10 @@ func observedSQLDriver(name string) driver.Driver {
 		return rebindingDriver{base: &mysqldriver.MySQLDriver{}, style: bindQuestion, prefix: "usr_", dialect: "mysql"}
 	case "sqlserver-rebind":
 		return rebindingDriver{base: &mssqldriver.Driver{}, style: bindAtPNumbered, dialect: "sqlserver"}
+	case "sqlserver-srv-rebind":
+		return rebindingDriver{base: &mssqldriver.Driver{}, style: bindAtPNumbered, prefix: "srv_", dialect: "sqlserver"}
+	case "sqlserver-usr-rebind":
+		return rebindingDriver{base: &mssqldriver.Driver{}, style: bindAtPNumbered, prefix: "usr_", dialect: "sqlserver"}
 	default:
 		return nil
 	}

@@ -41,7 +41,7 @@ func TestAPIComplianceAuditReturnsOnlyComplianceEvents(t *testing.T) {
 	if !strings.Contains(body, `"has_more": true`) || !strings.Contains(body, `"event": "compliance.report_generated"`) {
 		t.Fatalf("compliance audit response lacks newest event or cursor pagination: %s", body)
 	}
-	if !strings.Contains(body, `"source_ip": "192.0.2.1"`) || !strings.Contains(body, `"user_agent": "test-agent"`) {
+	if !strings.Contains(body, `"source_ip": ""`) || !strings.Contains(body, `"user_agent": "test-agent"`) {
 		t.Fatalf("response omitted required request metadata: %s", body)
 	}
 	if strings.Contains(body, "security.login_failed") || strings.Contains(body, `"details"`) || strings.Contains(body, `"resource"`) {

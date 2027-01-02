@@ -54,14 +54,18 @@ func TestAutodiscoverHandlerNoTor(t *testing.T) {
 	if len(data["cli_versions"].(map[string]interface{})) != 0 {
 		t.Errorf("unexpected CLI releases: %v", data["cli_versions"])
 	}
-	if _, ok := data["onion"]; !ok {
-		t.Error("missing onion field")
+	for _, key := range []string{"onion", "i2p"} {
+		if _, exists := data[key]; exists {
+			t.Errorf("overlay field %q is present without a published address", key)
+		}
 	}
-	if _, ok := data["i2p"]; !ok {
-		t.Error("missing i2p field")
+	if data["cli_min_version"] != "1.2.0" {
+		t.Errorf("CLI minimum version = %v, want verbatim configured value", data["cli_min_version"])
 	}
-	if data["cli_min_version"] != "1.2.0" || data["agent_min_version"] != "2.3.0" {
-		t.Errorf("minimum client versions = (%v, %v), want verbatim configured values", data["cli_min_version"], data["agent_min_version"])
+	for _, key := range []string{"agent_versions", "agent_min_version"} {
+		if _, exists := data[key]; exists {
+			t.Errorf("Agent field %q is present although IDEA.md does not activate PART 33 Agent", key)
+		}
 	}
 	if _, exists := data["config"]; exists {
 		t.Error("discovery must not expose configuration schemas or options")
@@ -86,8 +90,8 @@ func TestAutodiscoverHandlerTorRunning(t *testing.T) {
 		t.Fatalf("failed to decode response: %v", err)
 	}
 	data := body.Data.(map[string]interface{})
-	if data["onion"] != nil {
-		t.Errorf("unconfigured Tor address must not be exposed: %v", data["onion"])
+	if _, exists := data["onion"]; exists {
+		t.Errorf("unconfigured Tor address field must be omitted: %v", data["onion"])
 	}
 }
 
@@ -142,8 +146,8 @@ func TestAutodiscoverHandlerPublishesPathlessOrigins(t *testing.T) {
 func TestAutodiscoverHandlerPublishesVerifiedCLIVersions(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.Domains = []string{"example.com", "links.example.net"}
-	handler := AutodiscoverHandlerWithCLIVersions("2.0.0", cfg, nil, nil, func() map[string]any {
-		return map[string]any{"linux-amd64": map[string]string{"version": "1.2.3", "sha256": "abc"}}
+	handler := AutodiscoverHandlerWithCLIVersions("2.0.0", cfg, nil, nil, func() map[string]AutodiscoverRelease {
+		return map[string]AutodiscoverRelease{"linux-amd64": {Version: "1.2.3", SHA256: "abc"}}
 	})
 	w := httptest.NewRecorder()
 	handler(w, httptest.NewRequest(http.MethodGet, "/api/autodiscover", nil))
@@ -162,18 +166,67 @@ func TestAutodiscoverHandlerPublishesVerifiedCLIVersions(t *testing.T) {
 	if _, ok := data["cli_versions"].(map[string]interface{})["linux-amd64"]; !ok {
 		t.Fatalf("CLI versions = %v", data["cli_versions"])
 	}
-	for _, key := range []string{"agent_versions", "agent_min_version", "cli_min_version", "onion", "i2p"} {
+	for _, key := range []string{"cli_min_version"} {
 		if _, ok := data[key]; !ok {
 			t.Errorf("missing discovery field %q", key)
 		}
+	}
+	for _, key := range []string{"onion", "i2p"} {
+		if _, exists := data[key]; exists {
+			t.Errorf("overlay field %q is present without a published address", key)
+		}
+	}
+	for _, key := range []string{"agent_versions", "agent_min_version"} {
+		if _, exists := data[key]; exists {
+			t.Errorf("Agent field %q is present although IDEA.md does not activate PART 33 Agent", key)
+		}
+	}
+}
+
+func TestAutodiscoverIncludesOnlyPublishedOverlayAddresses(t *testing.T) {
+	response := AutodiscoverResponse{Name: "caslink"}
+	addPublishedOverlayAddresses(&response, "published.onion", "")
+	if response.Onion != "published.onion" {
+		t.Fatalf("onion = %v, want published address", response.Onion)
+	}
+	if response.I2P != "" {
+		t.Fatal("empty I2P address must be omitted")
+	}
+}
+
+func TestAutodiscoverHandlerIncludesAgentFieldsWhenComponentEnabled(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.Update.AgentMinVersion = "2.3.0"
+	handler := AutodiscoverHandlerWithComponents("1.2.3", cfg, nil, nil, nil, true, func() map[string]AutodiscoverRelease {
+		return map[string]AutodiscoverRelease{"linux-amd64": {Version: "2.3.1", SHA256: "abc"}}
+	})
+	w := httptest.NewRecorder()
+	handler(w, httptest.NewRequest(http.MethodGet, "/api/autodiscover", nil))
+	var body APIResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	data, ok := body.Data.(map[string]interface{})
+	if !ok {
+		t.Fatalf("discovery data = %T, want object", body.Data)
+	}
+	if data["agent_min_version"] != "2.3.0" {
+		t.Errorf("Agent minimum version = %v, want configured value", data["agent_min_version"])
+	}
+	agentVersions, ok := data["agent_versions"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("Agent versions = %T, want object", data["agent_versions"])
+	}
+	if _, ok := agentVersions["linux-amd64"]; !ok {
+		t.Errorf("Agent versions = %v, want linux-amd64 release", agentVersions)
 	}
 }
 
 func TestAutodiscoverOverlayOmitsClearnetOrigins(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.Domains = []string{"example.com"}
-	handler := AutodiscoverHandlerWithCLIVersions("1.2.3", cfg, nil, nil, func() map[string]any {
-		return map[string]any{"linux-amd64": map[string]string{"version": "1.2.3", "sha256": "abc"}}
+	handler := AutodiscoverHandlerWithCLIVersions("1.2.3", cfg, nil, nil, func() map[string]AutodiscoverRelease {
+		return map[string]AutodiscoverRelease{"linux-amd64": {Version: "1.2.3", SHA256: "abc"}}
 	})
 	r := httptest.NewRequest(http.MethodGet, "http://caslinkhidden.onion/api/autodiscover", nil)
 	r.Host = "caslinkhidden.onion"

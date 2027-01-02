@@ -25,6 +25,10 @@ func (s *AuthService) CompleteUserInvite(ctx context.Context, invites *InviteSer
 		return nil, err
 	}
 	username := validate.NormalizeNameCandidate(invite.Username)
+	roleID := strings.TrimSpace(invite.Role)
+	if roleID == "" {
+		roleID = s.defaultUserRoleID
+	}
 	if username == "" || validate.ValidateEmail(email) != nil || len(password) < 8 {
 		return nil, fmt.Errorf("unable to complete invite")
 	}
@@ -43,7 +47,7 @@ func (s *AuthService) CompleteUserInvite(ctx context.Context, invites *InviteSer
 	err = s.store.WriteWithOptions(ctx, store.UsersRole, 10*time.Second, nil, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx,
 			`INSERT INTO users (username, email, password_hash, password_changed_at, email_verified, role_id, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`, username, email, passwordHash, now.Unix(), verified, s.defaultUserRoleID, now)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`, username, email, passwordHash, now.Unix(), verified, roleID, now)
 		if err != nil {
 			return fmt.Errorf("unable to complete invite")
 		}
@@ -55,8 +59,8 @@ func (s *AuthService) CompleteUserInvite(ctx context.Context, invites *InviteSer
 			`UPDATE invites
 			 SET use_count = use_count + 1, used_at = COALESCE(used_at, ?), used_by = ?
 			 WHERE token_hash = ? AND kind = ? AND username = ? AND revoked = 0
-			   AND expires_at > ? AND max_uses = 1 AND use_count = 0`,
-			now.Unix(), userID, tokenHash, InviteKindUserRegistration, username, now.Unix())
+			   AND expires_at > ? AND max_uses = 1 AND use_count = 0 AND (role = ? OR role = '')`,
+			now.Unix(), userID, tokenHash, InviteKindUserRegistration, username, now.Unix(), roleID)
 		if err != nil {
 			return fmt.Errorf("failed to consume user invite: %w", err)
 		}
@@ -98,7 +102,7 @@ func (s *AuthService) CreateUserEmailVerificationFor(ctx context.Context, userID
 		return "", time.Time{}, fmt.Errorf("generate email verification token: %w", err)
 	}
 	expires := time.Now().Add(ttl)
-	_, err = s.store.UsersDB.ExecContext(ctx,
+	_, err = execContextWithTimeout(ctx, s.store.UsersDB,
 		`INSERT INTO email_verifications (token_hash, user_type, user_id, email, purpose, expires_at)
 		 VALUES (?, 'user', ?, ?, ?, ?)`, hashAPIToken(token), userID, strings.ToLower(strings.TrimSpace(email)), purpose, expires.Unix())
 	if err != nil {
@@ -157,7 +161,7 @@ func (s *AuthService) VerifyUserEmail(ctx context.Context, token string) (int64,
 // ActivateUserAfterVerificationDeliveryFailure keeps registration available
 // when required verification cannot be delivered through the configured SMTP.
 func (s *AuthService) ActivateUserAfterVerificationDeliveryFailure(ctx context.Context, userID int64) error {
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE users SET email_verified = 1 WHERE id = ? AND email_verified = 0`, userID)
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE users SET email_verified = 1 WHERE id = ? AND email_verified = 0`, userID)
 	if err != nil {
 		return fmt.Errorf("activate user after verification delivery failure: %w", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
 )
@@ -88,12 +89,18 @@ func TestConfigModerationUserDetailMasksEmailAndShowsSessions(t *testing.T) {
 	if _, err := auth.CreateUserSession(t.Context(), user.ID, false); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO user_activity(user_id,event_type,result,created_at) VALUES(?,'login','failure',?)`, user.ID, time.Now().UTC().Unix()-60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.store.UsersDB.ExecContext(t.Context(), `INSERT INTO user_api_daily_counts(user_id,day,requests) VALUES(?,?,?)`, user.ID, time.Now().UTC().Format("2006-01-02"), 3); err != nil {
+		t.Fatal(err)
+	}
 	request := withChiParam(httptest.NewRequest(http.MethodGet, "/server/admin/moderation/users/"+strconv.FormatInt(user.ID, 10), nil), "id", strconv.FormatInt(user.ID, 10))
 	request.AddCookie(adminCookie)
 	response := httptest.NewRecorder()
 	h.ConfigModerationUserDetail(response, request)
 	body := response.Body.String()
-	if response.Code != http.StatusOK || !strings.Contains(body, "d***l@e***.test") || strings.Contains(body, "detail@example.test") || !strings.Contains(body, "Active sessions") || !strings.Contains(body, `alt="Avatar"`) || !strings.Contains(body, "/password-reset") || !strings.Contains(body, `name="reason"`) {
+	if response.Code != http.StatusOK || !strings.Contains(body, "d***l@e***.test") || strings.Contains(body, "detail@example.test") || !strings.Contains(body, "Active sessions") || !strings.Contains(body, "Login history") || !strings.Contains(body, "Daily API requests") || !strings.Contains(body, "Successful") || !strings.Contains(body, "Failed") || !strings.Contains(body, ">3</td>") || !strings.Contains(body, `alt="Avatar"`) || !strings.Contains(body, "/password-reset") || !strings.Contains(body, `name="reason"`) {
 		t.Fatalf("moderation detail status=%d body=%s", response.Code, body)
 	}
 	frenchRequest := withChiParam(httptest.NewRequest(http.MethodGet, "/server/admin/moderation/users/"+strconv.FormatInt(user.ID, 10)+"?lang=fr", nil), "id", strconv.FormatInt(user.ID, 10))
@@ -274,7 +281,7 @@ func TestModerationUserSessionRevokeAndRoleActions(t *testing.T) {
 		t.Fatalf("role assignment status=%d location=%q body=%s", roleResponse.Code, roleResponse.Header().Get("Location"), roleResponse.Body.String())
 	}
 	var assigned string
-	if err := h.store.UsersDB.QueryRowContext(t.Context(), `SELECT role FROM users WHERE id=?`, user.ID).Scan(&assigned); err != nil || assigned != "reviewer" {
+	if err := h.store.UsersDB.QueryRowContext(t.Context(), `SELECT r.name FROM users u JOIN server_roles r ON r.id=u.role_id WHERE u.id=?`, user.ID).Scan(&assigned); err != nil || assigned != "reviewer" {
 		t.Fatalf("assigned role=%q err=%v", assigned, err)
 	}
 	events, _, err := h.auditService.ListEvents(t.Context(), 1, 250)

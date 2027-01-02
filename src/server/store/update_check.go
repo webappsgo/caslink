@@ -39,7 +39,9 @@ func (s *Store) ReadUpdateCheck(ctx context.Context) (UpdateCheckResult, error) 
 	}
 	var result UpdateCheckResult
 	var checkedAt int64
-	err := s.ServerDB.QueryRowContext(ctx, `SELECT channel,current_version,latest_version,available,checked_at FROM update_check_state WHERE id='server'`).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	err := s.ServerDB.QueryRowContext(queryCtx, `SELECT channel,current_version,latest_version,available,checked_at FROM update_check_state WHERE id='server'`).Scan(
 		&result.Channel, &result.Current, &result.Latest, &result.Available, &checkedAt,
 	)
 	if err != nil {
@@ -55,7 +57,9 @@ func (s *Store) LatestUpdateCheckAttempt(ctx context.Context) (string, error) {
 		return "", errors.New("update status store is unavailable")
 	}
 	var status string
-	err := s.ServerDB.QueryRowContext(ctx, `SELECT status FROM scheduler_history WHERE task_id='update_check' ORDER BY started_at DESC,id DESC LIMIT 1`).Scan(&status)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	err := s.ServerDB.QueryRowContext(queryCtx, `SELECT status FROM scheduler_history WHERE task_id='update_check' ORDER BY started_at DESC,id DESC LIMIT 1`).Scan(&status)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", fmt.Errorf("read latest update check task status: %w", err)
 	}

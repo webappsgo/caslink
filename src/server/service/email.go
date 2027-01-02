@@ -304,8 +304,7 @@ func (s *EmailService) fromEmail() string {
 }
 
 // fqdn resolves the public host name for background email links using the
-// configured DOMAIN and validated runtime fallbacks. server.fqdn is a
-// reference field and is never a URL source.
+// configured DOMAIN and validated runtime fallbacks.
 func (s *EmailService) fqdn() string {
 	if s == nil || s.config == nil {
 		return ""
@@ -875,6 +874,72 @@ func (s *EmailService) SendTestEmail(to, appVersion string, requestTimestamp ...
 	subject = "[TEST] " + subject
 
 	return s.sendEmail(to, subject, body)
+}
+
+func (s *EmailService) SendDiskLow(email, path string, usedPercent float64, free uint64, threshold int) error {
+	if s == nil || !s.SMTPConfigured() || strings.TrimSpace(email) == "" {
+		return nil
+	}
+	fallback, _ := emailtmpl.Email("disk_low")
+	vars := map[string]string{
+		"app_name": s.appName(), "app_url": s.baseURL(), "fqdn": s.fqdn(),
+		"recipient_email": email, "timestamp": s.formatTimestamp(time.Now(), nil),
+		"path": path, "used_percent": fmt.Sprintf("%.1f", usedPercent),
+		"free": commonformat.Size("en", free), "threshold_percent": strconv.Itoa(threshold),
+	}
+	subject, body := s.renderEmailTemplate("disk_low", fallback, vars)
+	return s.sendEmail(email, subject, body)
+}
+
+func (s *EmailService) SendDatabaseError(email string, since time.Time, probeError string) error {
+	if s == nil || !s.SMTPConfigured() || strings.TrimSpace(email) == "" {
+		return nil
+	}
+	fallback, _ := emailtmpl.Email("database_error")
+	vars := map[string]string{
+		"app_name": s.appName(), "app_url": s.baseURL(), "fqdn": s.fqdn(),
+		"recipient_email": email, "timestamp": s.formatTimestamp(time.Now(), nil),
+		"since": s.formatTimestamp(since, nil), "error": probeError,
+	}
+	subject, body := s.renderEmailTemplate("database_error", fallback, vars)
+	return s.sendEmail(email, subject, body)
+}
+
+func (s *EmailService) SendDatabaseRecovered(email string, outage time.Duration, replayed, conflicts int) error {
+	if s == nil || !s.SMTPConfigured() || strings.TrimSpace(email) == "" {
+		return nil
+	}
+	fallback, _ := emailtmpl.Email("database_recovered")
+	vars := map[string]string{
+		"app_name": s.appName(), "app_url": s.baseURL(), "fqdn": s.fqdn(),
+		"recipient_email": email, "timestamp": s.formatTimestamp(time.Now(), nil),
+		"outage_duration": outage.Round(time.Second).String(),
+		"replayed_writes": strconv.Itoa(replayed), "conflicts": strconv.Itoa(conflicts),
+	}
+	subject, body := s.renderEmailTemplate("database_recovered", fallback, vars)
+	return s.sendEmail(email, subject, body)
+}
+
+// SendScheduledTaskFailure sends a configured scheduled-task failure email.
+func (s *EmailService) SendScheduledTaskFailure(email, event, taskName, taskError string, nextRun time.Time) error {
+	if event != "scheduler_error" && event != "backup_failed" && event != "ssl_renewal_failed" {
+		return fmt.Errorf("unsupported scheduled failure event %q", event)
+	}
+	if s == nil || !s.SMTPConfigured() || strings.TrimSpace(email) == "" || !s.notificationEmailEnabled(event) {
+		return nil
+	}
+	fallback, _ := emailtmpl.Email(event)
+	vars := map[string]string{
+		"app_name": s.appName(), "app_url": s.baseURL(), "fqdn": s.fqdn(),
+		"recipient_email": email, "timestamp": s.formatTimestamp(time.Now(), nil),
+		"task_name": taskName, "error": taskError,
+		"next_run": s.formatTimestamp(nextRun, nil),
+		"filename": "not available", "size": "not available",
+		"expires_in": "unknown", "expiry_date": "unknown",
+		"next_retry": s.formatTimestamp(nextRun, nil),
+	}
+	subject, body := s.renderEmailTemplate(event, fallback, vars)
+	return s.sendEmail(email, subject, body)
 }
 
 // SendMaintenanceRecovered notifies the configured admin when maintenance

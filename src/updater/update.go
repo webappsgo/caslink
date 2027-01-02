@@ -16,6 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
+	"github.com/webappsgo/caslink/src/paths"
 )
 
 const (
@@ -94,24 +97,25 @@ func CheckForScheduledUpdateWithBuildEpoch(ctx context.Context, currentVersion, 
 
 func fetchReleases(ctx context.Context) ([]Release, error) {
 	apiURL := fmt.Sprintf("%s/repos/%s/%s/releases", apiBaseURL, githubOrg, githubRepo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-	resp, err := (&http.Client{Timeout: httpClientTimeout}).Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API error: %d", resp.StatusCode)
-	}
 	var releases []Release
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
+	err := httpretry.DoWithResponse(ctx, &http.Client{Timeout: httpClientTimeout}, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github.v3+json")
+		return req, nil
+	}, func(resp *http.Response) error {
+		releases = nil
+		if resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		return json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&releases)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return releases, nil
@@ -249,31 +253,47 @@ func DoUpdateFor(ctx context.Context, release *Release, assetName string) error 
 		return fmt.Errorf("no checksum asset found for %s - refusing unverified update", assetName)
 	}
 
-	tmpFile, err := os.CreateTemp(os.TempDir(), "caslink-update-*")
+	tempRoot, err := paths.GetProjectTempRoot()
+	if err != nil {
+		return fmt.Errorf("failed to resolve update temp root: %w", err)
+	}
+	runsDir := filepath.Join(tempRoot, "runs")
+	if err := os.MkdirAll(runsDir, 0o700); err != nil {
+		return fmt.Errorf("failed to create update run directory: %w", err)
+	}
+	tmpDir, err := os.MkdirTemp(runsDir, "caslink-")
+	if err != nil {
+		return fmt.Errorf("failed to create update run directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpPath := filepath.Join(tmpDir, "update.bin")
+	tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
 	if err != nil {
 		return fmt.Errorf("failed to create temp file: %w", err)
 	}
-	tmpPath := tmpFile.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
 
 	client := &http.Client{Timeout: 5 * time.Minute}
-	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
-	if err != nil {
+	err = httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, downloadURL, nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err := tmpFile.Truncate(0); err != nil {
+			return err
+		}
+		_, err := io.Copy(tmpFile, resp.Body)
 		return err
-	}
-
-	resp, err := client.Do(req)
+	})
 	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download failed: unexpected status %s", resp.Status)
-	}
-
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
 		_ = tmpFile.Close()
+		var statusError *httpretry.HTTPStatusError
+		if errors.As(err, &statusError) {
+			return fmt.Errorf("download failed: unexpected status HTTP %d", statusError.Status)
+		}
 		return fmt.Errorf("failed to download: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
@@ -288,40 +308,102 @@ func DoUpdateFor(ctx context.Context, release *Release, assetName string) error 
 	return installUpdatedBinary(tmpPath)
 }
 
-type stagedRelease struct {
-	Tag string `json:"tag"`
-}
-
 // StagedBinaryPath returns the server candidate path inside the update area.
 func StagedBinaryPath(dataDir string) string {
 	return filepath.Join(dataDir, "update", "caslink.new")
 }
 
-// StagedUpdateMetadataPath returns the file containing only the validated
-// release tag for a staged server candidate.
+// StagedDigestPath returns the informational SHA-256 file for a staged server candidate.
+func StagedDigestPath(dataDir string) string {
+	return StagedBinaryPath(dataDir) + ".sha256"
+}
+
+// StagedUpdateMetadataPath returns the version selector for a staged server candidate.
 func StagedUpdateMetadataPath(dataDir string) string {
-	return filepath.Join(dataDir, "update", "release.json")
+	return StagedBinaryPath(dataDir) + ".version"
+}
+
+// ReadStagedVersionSelector reads the service-owned version selector without
+// following a link and rejects values that cannot safely identify a release.
+func ReadStagedVersionSelector(dataDir string, expectedUID uint32) (string, error) {
+	file, err := openStagedFile(filepath.Join(dataDir, "update"), filepath.Base(StagedUpdateMetadataPath(dataDir)))
+	if err != nil {
+		return "", err
+	}
+	if err := validateStagedFileOwner(file, expectedUID); err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	info, err := file.Stat()
+	if err != nil || info.Size() > 64 {
+		_ = file.Close()
+		if err != nil {
+			return "", err
+		}
+		return "", errors.New("staged version selector exceeds 64 bytes")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 65))
+	closeErr := file.Close()
+	if err != nil {
+		return "", err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	version := strings.TrimSuffix(string(data), "\n")
+	if len(data) > 64 || strings.ContainsAny(version, "\r\n") || !validReleaseTag(version) {
+		return "", errors.New("staged version selector is invalid")
+	}
+	return version, nil
 }
 
 // StageUpdate downloads and verifies the current server binary into the
 // service-writable update area. Caller-provided release assets are ignored;
 // only the validated tag is used to fetch trusted official release metadata.
-func StageUpdate(ctx context.Context, release *Release, dataDir string) error {
+func StageUpdate(ctx context.Context, release *Release, dataDir string) (resultErr error) {
 	if release == nil || !validReleaseTag(release.TagName) {
 		return errors.New("release has an invalid tag")
 	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve installed binary before staging: %w", err)
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(executable); resolveErr == nil {
+		executable = resolved
+	} else {
+		return fmt.Errorf("resolve installed binary before staging: %w", resolveErr)
+	}
+	if _, err := os.Lstat(PendingUpdatePath(executable)); err == nil {
+		return errors.New("a server update is already pending")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("inspect pending update before staging: %w", err)
+	}
+	if failed, err := ReadStagedUpdateFailure(dataDir); err == nil {
+		if failed.Version == release.TagName {
+			return fmt.Errorf("release %s already failed startup verification; waiting for a newer release", release.TagName)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read failed staged update state: %w", err)
+	}
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		cleanupErr := removeStagedFiles(dataDir)
+		failureErr := WriteStagedUpdateFailure(dataDir, StagedUpdateFailure{
+			Version: release.TagName, FailureStage: "staging", Reason: "staged update download or checksum failed",
+		})
+		resultErr = errors.Join(resultErr, cleanupErr, failureErr)
+	}()
 	updateDir, err := ensureStagedUpdateDir(dataDir)
 	if err != nil {
 		return err
 	}
 	stagedPath := StagedBinaryPath(dataDir)
 	metadataPath := StagedUpdateMetadataPath(dataDir)
-	for _, path := range []string{stagedPath, metadataPath} {
-		if _, err := os.Lstat(path); err == nil {
-			return errors.New("a staged server update already exists")
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("inspect staged update path: %w", err)
-		}
+	digestPath := StagedDigestPath(dataDir)
+	if err := removeStagedFiles(dataDir); err != nil {
+		return fmt.Errorf("remove stale staged update before staging a new release: %w", err)
 	}
 	official, err := fetchReleaseByTag(ctx, release.TagName)
 	if err != nil {
@@ -356,6 +438,10 @@ func StageUpdate(ctx context.Context, release *Release, dataDir string) error {
 	if err := verifyReleaseAssetChecksum(ctx, client, tmpPath, assetName, checksumAsset.BrowserDownloadURL); err != nil {
 		return fmt.Errorf("verify staged server update: %w", err)
 	}
+	digest, err := fileSHA256(tmpPath)
+	if err != nil {
+		return fmt.Errorf("calculate staged server update digest: %w", err)
+	}
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(tmpPath, 0o755); err != nil {
 			return fmt.Errorf("make staged server update executable: %w", err)
@@ -368,65 +454,130 @@ func StageUpdate(ctx context.Context, release *Release, dataDir string) error {
 		_ = os.Remove(stagedPath)
 		return fmt.Errorf("finalize staged server binary: %w", err)
 	}
-	metadata, err := json.Marshal(stagedRelease{Tag: official.TagName})
-	if err != nil {
-		return fmt.Errorf("encode staged release metadata: %w", err)
-	}
-	if err := writePrivateAtomic(metadataPath, metadata); err != nil {
+	if err := writePrivateAtomic(digestPath, []byte(digest+"\n")); err != nil {
 		_ = os.Remove(stagedPath)
-		return fmt.Errorf("persist staged release tag: %w", err)
+		return fmt.Errorf("persist informational staged digest: %w", err)
+	}
+	if err := writePrivateAtomic(metadataPath, []byte(official.TagName+"\n")); err != nil {
+		_ = os.Remove(stagedPath)
+		_ = os.Remove(digestPath)
+		return fmt.Errorf("persist staged version selector: %w", err)
+	}
+	if failed, failureErr := ReadStagedUpdateFailure(dataDir); failureErr == nil && failed.AuditRecorded && failed.NotificationSent {
+		if err := os.Remove(StagedUpdateFailurePath(dataDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("clear reported staged update failure state: %w", err)
+		}
+	} else if failureErr != nil && !errors.Is(failureErr, os.ErrNotExist) {
+		return fmt.Errorf("read previous staged update failure state: %w", failureErr)
 	}
 	return nil
 }
 
-// LoadAndVerifyStagedUpdate validates tag-only metadata, refetches the exact
-// official release, verifies the candidate against its checksum asset, then
-// returns the official release record.
-func LoadAndVerifyStagedUpdate(ctx context.Context, dataDir string) (*Release, error) {
-	_, err := ensureStagedUpdateDir(dataDir)
-	if err != nil {
-		return nil, err
-	}
-	metadataPath := StagedUpdateMetadataPath(dataDir)
-	metadataFile, err := os.Open(metadataPath)
-	if err != nil {
-		return nil, fmt.Errorf("open staged release metadata: %w", err)
-	}
-	var metadata stagedRelease
-	decoder := json.NewDecoder(io.LimitReader(metadataFile, 4097))
-	decoder.DisallowUnknownFields()
-	decodeErr := decoder.Decode(&metadata)
-	if decodeErr == nil {
-		if err := decoder.Decode(new(any)); err != io.EOF {
-			decodeErr = errors.New("staged release metadata must contain exactly one object")
+func removeStagedFiles(dataDir string) error {
+	for _, path := range []string{StagedBinaryPath(dataDir), StagedDigestPath(dataDir), StagedUpdateMetadataPath(dataDir)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", filepath.Base(path), err)
 		}
 	}
-	closeErr := metadataFile.Close()
-	if decodeErr != nil {
-		return nil, fmt.Errorf("decode staged release metadata: %w", decodeErr)
+	return nil
+}
+
+// PrepareStagedUpdate validates untrusted staged files, copies the binary from
+// its opened descriptor to protected install storage, and verifies that copy.
+func PrepareStagedUpdate(ctx context.Context, dataDir, protectedDir, branch string, expectedUID uint32) (*Release, string, error) {
+	if _, err := ensureStagedUpdateDir(dataDir); err != nil {
+		return nil, "", err
 	}
-	if closeErr != nil {
-		return nil, fmt.Errorf("close staged release metadata: %w", closeErr)
-	}
-	if !validReleaseTag(metadata.Tag) {
-		return nil, errors.New("staged release metadata has an invalid tag")
-	}
-	official, err := fetchReleaseByTag(ctx, metadata.Tag)
+	version, err := ReadStagedVersionSelector(dataDir, expectedUID)
 	if err != nil {
-		return nil, fmt.Errorf("refetch official staged release metadata: %w", err)
+		return nil, "", fmt.Errorf("read staged version selector: %w", err)
 	}
-	if official.TagName != metadata.Tag {
-		return nil, errors.New("official staged release tag does not match metadata")
+	if !validVersionForBranch(version, branch) {
+		return nil, "", errors.New("staged version selector is invalid for the active update channel")
+	}
+	stagedFile, err := openStagedFile(filepath.Join(dataDir, "update"), filepath.Base(StagedBinaryPath(dataDir)))
+	if err != nil {
+		return nil, "", fmt.Errorf("open staged server binary: %w", err)
+	}
+	if err := validateStagedFileOwner(stagedFile, expectedUID); err != nil {
+		_ = stagedFile.Close()
+		return nil, "", fmt.Errorf("validate staged server binary owner: %w", err)
+	}
+	stagedInfo, err := stagedFile.Stat()
+	if err != nil || !stagedInfo.Mode().IsRegular() {
+		_ = stagedFile.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("inspect staged server binary: %w", err)
+		}
+		return nil, "", errors.New("staged server binary is not a regular file")
+	}
+	if err := os.MkdirAll(protectedDir, 0o700); err != nil {
+		_ = stagedFile.Close()
+		return nil, "", fmt.Errorf("create protected update directory: %w", err)
+	}
+	protected, err := os.CreateTemp(protectedDir, ".caslink-verified-update-*")
+	if err != nil {
+		_ = stagedFile.Close()
+		return nil, "", fmt.Errorf("create protected update copy: %w", err)
+	}
+	protectedPath := protected.Name()
+	keepProtected := false
+	defer func() {
+		if !keepProtected {
+			_ = os.Remove(protectedPath)
+		}
+	}()
+	if err := protected.Chmod(0o600); err != nil {
+		_ = stagedFile.Close()
+		_ = protected.Close()
+		return nil, "", fmt.Errorf("secure protected update copy: %w", err)
+	}
+	if _, err := io.Copy(protected, stagedFile); err != nil {
+		_ = stagedFile.Close()
+		_ = protected.Close()
+		return nil, "", fmt.Errorf("copy staged server binary from open file: %w", err)
+	}
+	if err := stagedFile.Close(); err != nil {
+		_ = protected.Close()
+		return nil, "", fmt.Errorf("close staged server binary: %w", err)
+	}
+	if err := protected.Sync(); err != nil {
+		_ = protected.Close()
+		return nil, "", fmt.Errorf("sync protected update copy: %w", err)
+	}
+	if err := protected.Close(); err != nil {
+		return nil, "", fmt.Errorf("close protected update copy: %w", err)
+	}
+	official, err := fetchReleaseByTag(ctx, version)
+	if err != nil {
+		return nil, "", fmt.Errorf("fetch official staged release: %w", err)
+	}
+	if official.TagName != version {
+		return nil, "", errors.New("official staged release tag does not match version selector")
 	}
 	assetName := GetBinaryName()
 	_, checksumAsset, err := releaseUpdateAssets(official, assetName)
 	if err != nil {
+		return nil, "", err
+	}
+	if err := verifyReleaseAssetChecksum(ctx, releaseHTTPClient(), protectedPath, assetName, checksumAsset.BrowserDownloadURL); err != nil {
+		return nil, "", fmt.Errorf("verify protected update copy: %w", err)
+	}
+	keepProtected = true
+	return official, protectedPath, nil
+}
+
+// LoadAndVerifyStagedUpdate validates and verifies a staged update without
+// returning a path that could later be reopened from untrusted staging storage.
+func LoadAndVerifyStagedUpdate(ctx context.Context, dataDir string) (*Release, error) {
+	release, protectedPath, err := PrepareStagedUpdate(ctx, dataDir, filepath.Join(dataDir, "update"), "devel", uint32(os.Getuid()))
+	if err != nil {
 		return nil, err
 	}
-	if err := verifyReleaseAssetChecksum(ctx, releaseHTTPClient(), StagedBinaryPath(dataDir), assetName, checksumAsset.BrowserDownloadURL); err != nil {
-		return nil, err
+	if err := os.Remove(protectedPath); err != nil {
+		return nil, fmt.Errorf("remove protected verification copy: %w", err)
 	}
-	return official, nil
+	return release, nil
 }
 
 // VerifyStagedUpdate is the error-only compatibility wrapper for
@@ -448,6 +599,37 @@ func validReleaseTag(tag string) bool {
 	return true
 }
 
+func validVersionForBranch(version, branch string) bool {
+	canonical, ok := CanonicalBranch(branch)
+	if !ok {
+		return false
+	}
+	tag := parseReleaseTag(version)
+	switch canonical {
+	case "stable":
+		return tag.kind == releaseTagStable
+	case "beta":
+		return tag.kind == releaseTagStable || tag.kind == releaseTagSemverBeta || tag.kind == releaseTagTimestampBeta
+	case "devel":
+		return tag.kind != releaseTagInvalid
+	default:
+		return false
+	}
+}
+
+func fileSHA256(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
 func fetchReleaseByTag(ctx context.Context, tag string) (*Release, error) {
 	if !validReleaseTag(tag) {
 		return nil, errors.New("invalid release tag")
@@ -457,21 +639,28 @@ func fetchReleaseByTag(ctx context.Context, tag string) (*Release, error) {
 		return nil, errors.New("GitHub API base URL is invalid")
 	}
 	apiURL := strings.TrimRight(apiBaseURL, "/") + "/repos/" + githubOrg + "/" + githubRepo + "/releases/tags/" + url.PathEscape(tag)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/vnd.github.v3+json")
-	resp, err := releaseAPIHTTPClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub release API returned %s", resp.Status)
-	}
 	var release Release
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&release); err != nil {
+	err = httpretry.DoWithResponse(ctx, releaseAPIHTTPClient(), 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github.v3+json")
+		return req, nil
+	}, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > 2<<20 {
+			return errors.New("GitHub release metadata exceeds size limit")
+		}
+		return json.Unmarshal(data, &release)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("decode GitHub release metadata: %w", err)
 	}
 	return &release, nil
@@ -569,41 +758,47 @@ func downloadReleaseAsset(ctx context.Context, client *http.Client, destination 
 	if err := validReleaseAssetURL(assetURL); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("release asset download returned %s", resp.Status)
-	}
-	if _, err := io.Copy(destination, io.LimitReader(resp.Body, 512<<20)); err != nil {
-		return err
-	}
-	return nil
+	return httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, assetURL, nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		if _, err := destination.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err := destination.Truncate(0); err != nil {
+			return err
+		}
+		written, err := io.Copy(destination, io.LimitReader(resp.Body, (512<<20)+1))
+		if err != nil {
+			return err
+		}
+		if written > 512<<20 {
+			return errors.New("release asset exceeds size limit")
+		}
+		return nil
+	})
 }
 
 func verifyReleaseAssetChecksum(ctx context.Context, client *http.Client, filePath, assetName, checksumURL string) error {
 	if err := validReleaseAssetURL(checksumURL); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumURL, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("checksum asset download returned %s", resp.Status)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var data []byte
+	err := httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, checksumURL, nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		var readErr error
+		data, readErr = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if readErr == nil && len(data) > 1<<20 {
+			return errors.New("release checksum manifest exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
 		return err
 	}
@@ -776,17 +971,20 @@ func CanonicalBranch(branch string) (string, bool) {
 }
 
 func verifyChecksumFromURL(ctx context.Context, client *http.Client, filePath, assetName, checksumURL string) error {
-	req, err := http.NewRequestWithContext(ctx, "GET", checksumURL, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	data, err := io.ReadAll(resp.Body)
+	var data []byte
+	err := httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, checksumURL, nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		var readErr error
+		data, readErr = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if readErr == nil && len(data) > 1<<20 {
+			return errors.New("checksum manifest exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
 		return err
 	}

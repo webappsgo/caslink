@@ -174,7 +174,7 @@ func TestSecurityContactFormAPIExposesSecurityDescriptorsWithoutEchoingID(t *tes
 func TestGuestPreferenceAPIsHonorConsentAndExportOnlyPreferences(t *testing.T) {
 	h := newPagesTestHandler(t)
 	h.cfg.Server.Domains = []string{"caslink.casapps.us"}
-	h.cfg.Web.UI.Theme = "dark"
+	h.cfg.Server.Branding.DefaultTheme = "dark"
 	get := httptest.NewRecorder()
 	h.APIPreferences(get, httptest.NewRequest(http.MethodGet, "/api/v1/server/preferences", nil))
 	if get.Code != http.StatusOK {

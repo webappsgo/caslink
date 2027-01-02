@@ -100,7 +100,11 @@ func (h *UserHandler) UserDataDeletionPageAction(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataAccountDeletion)
+	if err := h.endDeletionRequestSession(w, r, user.ID); err != nil {
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
+	}
+	setClearSiteDataHeader(w, clearSiteDataAccountDeletion)
 	h.renderUserDataRequestsWithCapability(w, r, user, capability)
 }
 

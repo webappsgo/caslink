@@ -80,10 +80,10 @@ func TestAPICreateAdminInviteReturnsSingleShareURL(t *testing.T) {
 	var envelope struct {
 		OK   bool `json:"ok"`
 		Data struct {
-			ID        string    `json:"id"`
-			URL       string    `json:"url"`
-			ExpiresAt time.Time `json:"expires_at"`
-			MaxUses   int       `json:"max_uses"`
+			ID        string     `json:"id"`
+			URL       string     `json:"url"`
+			ExpiresAt *time.Time `json:"expires_at"`
+			MaxUses   int        `json:"max_uses"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
@@ -98,11 +98,8 @@ func TestAPICreateAdminInviteReturnsSingleShareURL(t *testing.T) {
 		t.Fatalf("unexpected invite creation fields: ok=%t id_present=%t host=%q token_present=%t max_uses=%d", envelope.OK, envelope.Data.ID != "", parsed.Host, token != "", envelope.Data.MaxUses)
 	}
 	invite, err := h.inviteService.ValidateInvite(t.Context(), token, service.InviteKindAdminRegistration)
-	if err != nil || invite.MaxUses != 0 {
+	if err != nil || invite.MaxUses != 0 || invite.HasExpiry || envelope.Data.ExpiresAt != nil {
 		t.Fatalf("unlimited admin invite = %+v, err %v", invite, err)
-	}
-	if remaining := time.Until(invite.ExpiresAt); remaining < 59*time.Minute || remaining > time.Hour {
-		t.Errorf("configured admin invite lifetime remaining = %s, want at most 1h and close to it", remaining)
 	}
 }
 
@@ -123,29 +120,36 @@ func TestAPICreateAdminInviteRejectsInvalidMaxUses(t *testing.T) {
 func TestAPICreateUserInviteBindsUsernameAndReturnsCodeOnce(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Server.Users.Registration.InviteExpiration = "1h"
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/users/invites", strings.NewReader(`{"username":"apiuser","expires_at":null}`))
+	if err := h.userRoleService.Seed(t.Context(), []service.UserRoleSeed{{Name: "user", Permissions: []string{"read"}}, {Name: "reviewer", Permissions: []string{"read", "moderate"}}}); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/users/invites", strings.NewReader(`{"username":"apiuser","expires_at":null,"role":"reviewer"}`))
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	h.APICreateUserInvite(response, request)
 	if response.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, body=%s", response.Code, response.Body.String())
 	}
+	if response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("one-time invite response cache policy = %q", response.Header().Get("Cache-Control"))
+	}
 	var envelope struct {
 		OK   bool `json:"ok"`
 		Data struct {
 			Code     string `json:"code"`
 			Username string `json:"username"`
+			Role     string `json:"role"`
 			MaxUses  int    `json:"max_uses"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
-	if !envelope.OK || envelope.Data.Code == "" || envelope.Data.Username != "apiuser" || envelope.Data.MaxUses != 1 {
+	if !envelope.OK || envelope.Data.Code == "" || envelope.Data.Username != "apiuser" || envelope.Data.Role != "reviewer" || envelope.Data.MaxUses != 1 {
 		t.Fatalf("unexpected create response: %+v", envelope)
 	}
 	invite, err := h.inviteService.ValidateInvite(t.Context(), envelope.Data.Code, service.InviteKindUserRegistration)
-	if err != nil || invite.Username != "apiuser" || invite.MaxUses != 1 {
+	if err != nil || invite.Username != "apiuser" || invite.Role != "reviewer" || invite.MaxUses != 1 {
 		t.Fatalf("persisted invite = %+v, err %v", invite, err)
 	}
 	if remaining := time.Until(invite.ExpiresAt); remaining < 59*time.Minute || remaining > time.Hour {
@@ -154,15 +158,38 @@ func TestAPICreateUserInviteBindsUsernameAndReturnsCodeOnce(t *testing.T) {
 }
 
 func TestAPIUserInvitesListGetAndRevoke(t *testing.T) {
-	h, _, _ := newAdminTestHandler(t)
+	h, _, st := newAdminTestHandler(t)
 	_, active, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{
-		Kind:  service.InviteKindUserRegistration,
-		Email: "user@example.test",
+		Kind:     service.InviteKindUserRegistration,
+		Username: "invite-list-user",
+		Role:     "user",
 	})
 	if err != nil {
 		t.Fatalf("create user invite: %v", err)
 	}
-	_, _, err = h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindAdminRegistration})
+	_, revoked, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "revoked-user", Role: "user"})
+	if err != nil {
+		t.Fatalf("create revoked user invite: %v", err)
+	}
+	if err := h.inviteService.RevokeInvite(t.Context(), revoked.ID); err != nil {
+		t.Fatalf("revoke user invite: %v", err)
+	}
+	expiredAt := time.Now().Add(-time.Hour)
+	_, expired, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "expired-user", Role: "user"})
+	if err != nil {
+		t.Fatalf("create expired user invite: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `UPDATE invites SET expires_at=? WHERE id=?`, expiredAt.Unix(), expired.ID); err != nil {
+		t.Fatalf("expire user invite: %v", err)
+	}
+	_, used, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "used-user", Role: "user"})
+	if err != nil {
+		t.Fatalf("create used user invite: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `UPDATE invites SET use_count=1, used_at=? WHERE id=?`, time.Now().Unix(), used.ID); err != nil {
+		t.Fatalf("mark user invite used: %v", err)
+	}
+	_, adminInvite, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindAdminRegistration})
 	if err != nil {
 		t.Fatalf("create admin invite: %v", err)
 	}
@@ -175,15 +202,26 @@ func TestAPIUserInvitesListGetAndRevoke(t *testing.T) {
 	var listed struct {
 		OK   bool `json:"ok"`
 		Data []struct {
-			ID    int64  `json:"id"`
-			Email string `json:"email"`
+			ID       int64  `json:"id"`
+			Status   string `json:"status"`
+			Username string `json:"username"`
+			Role     string `json:"role"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(listResponse.Body.Bytes(), &listed); err != nil {
 		t.Fatalf("decode list response: %v", err)
 	}
-	if !listed.OK || len(listed.Data) != 1 || listed.Data[0].ID != active.ID || listed.Data[0].Email != active.Email {
+	statuses := make(map[int64]string, len(listed.Data))
+	for _, item := range listed.Data {
+		statuses[item.ID] = item.Status
+	}
+	if !listed.OK || len(listed.Data) != 4 || statuses[active.ID] != "active" || statuses[revoked.ID] != "revoked" || statuses[expired.ID] != "expired" || statuses[used.ID] != "used" {
 		t.Fatalf("unexpected list response: %+v", listed)
+	}
+	for _, item := range listed.Data {
+		if item.ID == active.ID && (item.Username != active.Username || item.Role != active.Role) {
+			t.Fatalf("listed invite = %+v, want username %q and role %q", item, active.Username, active.Role)
+		}
 	}
 
 	get := func(id string) *httptest.ResponseRecorder {
@@ -192,11 +230,21 @@ func TestAPIUserInvitesListGetAndRevoke(t *testing.T) {
 		h.APIGetUserInvite(response, request)
 		return response
 	}
-	getResponse := get("1")
+	activeID := strconv.FormatInt(active.ID, 10)
+	getResponse := get(activeID)
 	if getResponse.Code != http.StatusOK {
 		t.Fatalf("get status = %d, body=%s", getResponse.Code, getResponse.Body.String())
 	}
-	wrongKindResponse := get("2")
+	var details struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Username string `json:"username"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(getResponse.Body.Bytes(), &details); err != nil || !details.OK || details.Data.Username != active.Username {
+		t.Fatalf("get user invite details = %+v, decode error %v", details, err)
+	}
+	wrongKindResponse := get(strconv.FormatInt(adminInvite.ID, 10))
 	if wrongKindResponse.Code != http.StatusNotFound {
 		t.Fatalf("other invite kind status = %d, want 404", wrongKindResponse.Code)
 	}
@@ -205,20 +253,21 @@ func TestAPIUserInvitesListGetAndRevoke(t *testing.T) {
 		t.Fatalf("invalid ID status = %d, want 400", invalidResponse.Code)
 	}
 
-	deleteRequest := withChiParam(httptest.NewRequest(http.MethodDelete, "/api/v1/server/admin/users/invites/1", nil), "id", "1")
+	deleteRequest := withChiParam(httptest.NewRequest(http.MethodDelete, "/api/v1/server/admin/users/invites/"+activeID, nil), "id", activeID)
 	deleteResponse := httptest.NewRecorder()
 	h.APIRevokeUserInvite(deleteResponse, deleteRequest)
 	if deleteResponse.Code != http.StatusOK {
 		t.Fatalf("delete status = %d, body=%s", deleteResponse.Code, deleteResponse.Body.String())
 	}
-	deletedResponse := get("1")
+	deletedResponse := get(activeID)
 	var deleted struct {
 		OK   bool `json:"ok"`
 		Data struct {
-			Revoked bool `json:"revoked"`
+			Status  string `json:"status"`
+			Revoked bool   `json:"revoked"`
 		} `json:"data"`
 	}
-	if deletedResponse.Code != http.StatusOK || json.Unmarshal(deletedResponse.Body.Bytes(), &deleted) != nil || !deleted.OK || !deleted.Data.Revoked {
+	if deletedResponse.Code != http.StatusOK || json.Unmarshal(deletedResponse.Body.Bytes(), &deleted) != nil || !deleted.OK || !deleted.Data.Revoked || deleted.Data.Status != "revoked" {
 		t.Fatalf("get revoked invite status = %d, body=%s", deletedResponse.Code, deletedResponse.Body.String())
 	}
 }

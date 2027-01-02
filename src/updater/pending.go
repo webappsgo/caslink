@@ -16,10 +16,21 @@ import (
 type PendingUpdateRecord struct {
 	PreviousVersion  string `json:"previous_version"`
 	AttemptedVersion string `json:"attempted_version"`
+	Attempt          string `json:"attempt,omitempty"`
 	InstallPath      string `json:"install_path"`
 	OriginalMode     uint32 `json:"original_mode"`
 	OriginalUID      uint32 `json:"original_uid,omitempty"`
 	OriginalGID      uint32 `json:"original_gid,omitempty"`
+}
+
+// StagedUpdateFailure records a failed attempt so the same release is not
+// staged repeatedly before a newer release is published.
+type StagedUpdateFailure struct {
+	Version          string `json:"version"`
+	FailureStage     string `json:"failure_stage"`
+	Reason           string `json:"reason"`
+	AuditRecorded    bool   `json:"audit_recorded,omitempty"`
+	NotificationSent bool   `json:"notification_sent,omitempty"`
 }
 
 // RollbackUpdateResult records only version and failure information needed for
@@ -29,6 +40,18 @@ type RollbackUpdateResult struct {
 	AttemptedVersion string `json:"attempted_version"`
 	FailureStage     string `json:"failure_stage"`
 	Reason           string `json:"reason"`
+}
+
+// RollbackRestoreFailure holds retry-safe audit and notification state when a
+// failed candidate cannot be replaced by its preserved previous binary.
+type RollbackRestoreFailure struct {
+	PreviousVersion      string `json:"previous_version"`
+	AttemptedVersion     string `json:"attempted_version"`
+	FailureStage         string `json:"failure_stage"`
+	Reason               string `json:"reason"`
+	RollbackStartedAudit bool   `json:"rollback_started_audit,omitempty"`
+	RollbackFailedAudit  bool   `json:"rollback_failed_audit,omitempty"`
+	NotificationSent     bool   `json:"notification_sent,omitempty"`
 }
 
 // PendingUpdatePath returns the sibling record path required by PART23.
@@ -78,6 +101,154 @@ func WindowsRollbackMarkerPath(dataDir, version string) (string, error) {
 // RollbackUpdateResultPath returns the private post-recovery event record path.
 func RollbackUpdateResultPath(dataDir string) string {
 	return filepath.Join(dataDir, "update", "rollback-result.json")
+}
+
+// RollbackRestoreFailurePath returns the durable failed-restore handoff path.
+func RollbackRestoreFailurePath(dataDir string) string {
+	return filepath.Join(dataDir, "update", "rollback-failed.json")
+}
+
+// WriteRollbackRestoreFailure atomically records a failed restore while
+// preserving the pending update transaction and its backup.
+func WriteRollbackRestoreFailure(dataDir string, failure RollbackRestoreFailure) error {
+	if !validUpdateVersion(failure.PreviousVersion) || !validUpdateVersion(failure.AttemptedVersion) || !validUpdateVersion(failure.FailureStage) || strings.TrimSpace(failure.Reason) == "" || len(failure.Reason) > 256 {
+		return errors.New("rollback restore failure is incomplete")
+	}
+	path := RollbackRestoreFailurePath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create rollback failure directory: %w", err)
+	}
+	data, err := json.Marshal(failure)
+	if err != nil {
+		return fmt.Errorf("encode rollback restore failure: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".rollback-failed-*")
+	if err != nil {
+		return fmt.Errorf("create rollback restore failure record: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("secure rollback restore failure record: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write rollback restore failure record: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync rollback restore failure record: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close rollback restore failure record: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("install rollback restore failure record: %w", err)
+	}
+	return nil
+}
+
+// ReadRollbackRestoreFailure reads and validates a failed-restore handoff.
+func ReadRollbackRestoreFailure(dataDir string) (RollbackRestoreFailure, error) {
+	var failure RollbackRestoreFailure
+	data, err := os.ReadFile(RollbackRestoreFailurePath(dataDir))
+	if err != nil {
+		return failure, err
+	}
+	if err := json.Unmarshal(data, &failure); err != nil {
+		return failure, fmt.Errorf("decode rollback restore failure: %w", err)
+	}
+	if !validUpdateVersion(failure.PreviousVersion) || !validUpdateVersion(failure.AttemptedVersion) || !validUpdateVersion(failure.FailureStage) || strings.TrimSpace(failure.Reason) == "" || len(failure.Reason) > 256 {
+		return failure, errors.New("rollback restore failure is incomplete")
+	}
+	return failure, nil
+}
+
+// UpdateRollbackRestoreFailureDelivery persists completed reporting phases.
+func UpdateRollbackRestoreFailureDelivery(dataDir string, startedAudit, failedAudit, notification bool) error {
+	failure, err := ReadRollbackRestoreFailure(dataDir)
+	if err != nil {
+		return fmt.Errorf("read rollback restore failure before delivery update: %w", err)
+	}
+	failure.RollbackStartedAudit = failure.RollbackStartedAudit || startedAudit
+	failure.RollbackFailedAudit = failure.RollbackFailedAudit || failedAudit
+	failure.NotificationSent = failure.NotificationSent || notification
+	return WriteRollbackRestoreFailure(dataDir, failure)
+}
+
+// StagedUpdateFailurePath returns the durable failed-version state path.
+func StagedUpdateFailurePath(dataDir string) string {
+	return filepath.Join(dataDir, "update", "failed-version.json")
+}
+
+// WriteStagedUpdateFailure atomically records a release that failed startup
+// verification or replacement.
+func WriteStagedUpdateFailure(dataDir string, failure StagedUpdateFailure) error {
+	if !validUpdateVersion(failure.Version) || strings.TrimSpace(failure.FailureStage) == "" || strings.TrimSpace(failure.Reason) == "" || len(failure.Reason) > 256 {
+		return errors.New("staged update failure is incomplete")
+	}
+	path := StagedUpdateFailurePath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create staged update state directory: %w", err)
+	}
+	data, err := json.Marshal(failure)
+	if err != nil {
+		return fmt.Errorf("encode staged update failure: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".failed-version-*")
+	if err != nil {
+		return fmt.Errorf("create staged update failure record: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("secure staged update failure record: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write staged update failure record: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync staged update failure record: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close staged update failure record: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("install staged update failure record: %w", err)
+	}
+	return nil
+}
+
+// ReadStagedUpdateFailure reads and validates a pending failed-version record.
+func ReadStagedUpdateFailure(dataDir string) (StagedUpdateFailure, error) {
+	var failure StagedUpdateFailure
+	data, err := os.ReadFile(StagedUpdateFailurePath(dataDir))
+	if err != nil {
+		return failure, err
+	}
+	if err := json.Unmarshal(data, &failure); err != nil {
+		return failure, fmt.Errorf("decode staged update failure: %w", err)
+	}
+	if !validUpdateVersion(failure.Version) || strings.TrimSpace(failure.FailureStage) == "" || strings.TrimSpace(failure.Reason) == "" || len(failure.Reason) > 256 {
+		return failure, errors.New("staged update failure is incomplete")
+	}
+	return failure, nil
+}
+
+// UpdateStagedUpdateFailureDelivery persists each completed reporting step so
+// startup can retry only work that did not finish before the process stopped.
+func UpdateStagedUpdateFailureDelivery(dataDir string, auditRecorded, notificationSent bool) error {
+	failure, err := ReadStagedUpdateFailure(dataDir)
+	if err != nil {
+		return fmt.Errorf("read staged update failure before delivery update: %w", err)
+	}
+	failure.AuditRecorded = failure.AuditRecorded || auditRecorded
+	failure.NotificationSent = failure.NotificationSent || notificationSent
+	return WriteStagedUpdateFailure(dataDir, failure)
 }
 
 // WriteRollbackUpdateResult atomically persists a non-sensitive rollback event.
@@ -161,6 +332,12 @@ func WritePendingUpdate(path string, record PendingUpdateRecord) error {
 	if record.PreviousVersion == "" || !validUpdateVersion(record.AttemptedVersion) || !filepath.IsAbs(record.InstallPath) {
 		return errors.New("pending update record is incomplete")
 	}
+	if record.Attempt == "" {
+		record.Attempt = record.AttemptedVersion
+	}
+	if record.Attempt != record.AttemptedVersion {
+		return errors.New("pending update attempt does not match attempted version")
+	}
 	if filepath.Clean(record.InstallPath) == "." {
 		return errors.New("pending update install path is invalid")
 	}
@@ -216,7 +393,7 @@ func ReadPendingUpdate(path string) (PendingUpdateRecord, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return record, fmt.Errorf("decode pending update record: %w", err)
 	}
-	if record.PreviousVersion == "" || !validUpdateVersion(record.AttemptedVersion) || !filepath.IsAbs(record.InstallPath) || filepath.Clean(record.InstallPath) == "." {
+	if record.PreviousVersion == "" || !validUpdateVersion(record.AttemptedVersion) || record.Attempt != record.AttemptedVersion || !filepath.IsAbs(record.InstallPath) || filepath.Clean(record.InstallPath) == "." {
 		return record, errors.New("pending update record is incomplete")
 	}
 	return record, nil
@@ -290,7 +467,7 @@ func ApplyStagedUpdate(binaryPath, stagedPath, dataDir, previousVersion, attempt
 	if err := candidate.Close(); err != nil {
 		return fmt.Errorf("close update candidate: %w", err)
 	}
-	record := PendingUpdateRecord{PreviousVersion: previousVersion, AttemptedVersion: attemptedVersion, InstallPath: binaryPath, OriginalMode: uint32(currentInfo.Mode().Perm())}
+	record := PendingUpdateRecord{PreviousVersion: previousVersion, AttemptedVersion: attemptedVersion, Attempt: attemptedVersion, InstallPath: binaryPath, OriginalMode: uint32(currentInfo.Mode().Perm())}
 	if err := WritePendingUpdate(recordPath, record); err != nil {
 		return err
 	}
@@ -431,27 +608,38 @@ func RollbackPendingUpdate(binaryPath, dataDir string) (PendingUpdateRecord, err
 	if ready {
 		return record, errors.New("refusing rollback after matching readiness marker")
 	}
+	failed := func(stage, reason string, cause error) (PendingUpdateRecord, error) {
+		if validUpdateVersion(record.PreviousVersion) && validUpdateVersion(record.AttemptedVersion) {
+			if err := WriteRollbackRestoreFailure(dataDir, RollbackRestoreFailure{
+				PreviousVersion: record.PreviousVersion, AttemptedVersion: record.AttemptedVersion,
+				FailureStage: stage, Reason: reason,
+			}); err != nil {
+				return record, errors.Join(cause, fmt.Errorf("persist failed rollback report: %w", err))
+			}
+		}
+		return record, cause
+	}
 	previousPath := PreviousBinaryPath(binaryPath)
 	if _, err := os.Stat(previousPath); err != nil {
-		return record, fmt.Errorf("previous binary is unavailable; retaining pending state: %w", err)
+		return failed("backup_missing", "previous binary could not be restored", fmt.Errorf("previous binary is unavailable; retaining pending state: %w", err))
 	}
 	failedPath := binaryPath + ".failed"
 	if err := os.Remove(failedPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return record, fmt.Errorf("remove stale failed candidate: %w", err)
+		return failed("candidate_cleanup", "previous binary could not be restored", fmt.Errorf("remove stale failed candidate: %w", err))
 	}
 	if err := os.Rename(binaryPath, failedPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return record, fmt.Errorf("move unhealthy candidate aside: %w", err)
+		return failed("candidate_rename", "previous binary could not be restored", fmt.Errorf("move unhealthy candidate aside: %w", err))
 	}
 	if err := os.Rename(previousPath, binaryPath); err != nil {
 		if _, statErr := os.Stat(failedPath); statErr == nil {
 			if restoreErr := os.Rename(failedPath, binaryPath); restoreErr != nil {
-				return record, fmt.Errorf("restore previous binary failed (%v), and candidate could not be put back (%v); pending state retained", err, restoreErr)
+				return failed("restore_rename", "previous binary could not be restored", fmt.Errorf("restore previous binary failed (%v), and candidate could not be put back (%v); pending state retained", err, restoreErr))
 			}
 		}
-		return record, fmt.Errorf("restore previous binary failed; pending state retained: %w", err)
+		return failed("restore_rename", "previous binary could not be restored", fmt.Errorf("restore previous binary failed; pending state retained: %w", err))
 	}
 	if err := os.Remove(failedPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return record, fmt.Errorf("remove unhealthy candidate after rollback: %w", err)
+		return failed("candidate_cleanup", "previous binary was restored but failed candidate remains", fmt.Errorf("remove unhealthy candidate after rollback: %w", err))
 	}
 	if err := WriteRollbackUpdateResult(dataDir, RollbackUpdateResult{
 		PreviousVersion:  record.PreviousVersion,

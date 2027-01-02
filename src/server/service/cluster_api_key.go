@@ -9,11 +9,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
 
 const clusterAPIKeyStateName = "cluster.api_key_hash"
+const clusterAPIKeyInitializedStateName = "cluster.api_key_initialized"
 
 var ErrInvalidClusterAPIKey = errors.New("invalid cluster API key")
 
@@ -40,6 +42,9 @@ func (s *ClusterService) SetClusterAPIKey(ctx context.Context, value string) err
 	encoded := hex.EncodeToString(hash[:])
 	now := time.Now().UTC()
 	var err error
+	if err := s.markClusterAPIKeyInitialized(ctx, now); err != nil {
+		return fmt.Errorf("mark cluster API key initialized: %w", err)
+	}
 	if s.store.DriverName() == "mysql" || s.store.DriverName() == "mariadb" {
 		_, err = s.store.ServerDB.ExecContext(ctx, `INSERT INTO srv_cluster_state(key,node_id,value,updated_at) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value),updated_at=VALUES(updated_at)`, clusterAPIKeyStateName, "", encoded, now)
 	} else {
@@ -65,6 +70,9 @@ func (s *ClusterService) InitializeClusterAPIKey(ctx context.Context, value stri
 	hash := sha256.Sum256([]byte(value))
 	encoded := hex.EncodeToString(hash[:])
 	now := time.Now().UTC()
+	if err := s.markClusterAPIKeyInitialized(ctx, now); err != nil {
+		return false, fmt.Errorf("mark cluster API key initialized: %w", err)
+	}
 	var result sql.Result
 	var err error
 	if s.store.DriverName() == "mysql" || s.store.DriverName() == "mariadb" {
@@ -80,6 +88,15 @@ func (s *ClusterService) InitializeClusterAPIKey(ctx context.Context, value stri
 		return false, fmt.Errorf("check cluster API key initialization: %w", err)
 	}
 	return created == 1, nil
+}
+
+func (s *ClusterService) markClusterAPIKeyInitialized(ctx context.Context, now time.Time) error {
+	query := `INSERT INTO srv_cluster_state(key,node_id,value,updated_at) VALUES(?,?,?,?) ON CONFLICT(key,node_id) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`
+	if s.store.DriverName() == "mysql" || s.store.DriverName() == "mariadb" {
+		query = `INSERT INTO srv_cluster_state(key,node_id,value,updated_at) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE value=VALUES(value),updated_at=VALUES(updated_at)`
+	}
+	_, err := s.store.ServerDB.ExecContext(ctx, query, clusterAPIKeyInitializedStateName, "", "true", now)
+	return err
 }
 
 // ClusterAPIKeyConfigured reports whether the shared cluster key has a hash.
@@ -110,6 +127,9 @@ func (s *ClusterService) RemoveClusterAPIKey(ctx context.Context) error {
 	if _, err := s.store.ServerDB.ExecContext(ctx, `DELETE FROM srv_cluster_state WHERE key=? AND node_id=?`, clusterAPIKeyStateName, ""); err != nil {
 		return fmt.Errorf("remove cluster API key: %w", err)
 	}
+	if err := s.markClusterAPIKeyInitialized(ctx, time.Now().UTC()); err != nil {
+		return fmt.Errorf("retain cluster API key initialization state: %w", err)
+	}
 	return nil
 }
 
@@ -130,6 +150,28 @@ func (s *ClusterService) ValidateClusterAPIKey(ctx context.Context, value string
 	return len(stored) == len(encoded) && subtle.ConstantTimeCompare([]byte(stored), []byte(encoded)) == 1
 }
 
+// ValidateConfiguredClusterAPIKeyForIdentity permits only the pre-initialized
+// identity handshake to use the joining process's environment key. Once any
+// cluster state exists, authentication requires the stored global key hash.
+func (s *ClusterService) ValidateConfiguredClusterAPIKeyForIdentity(ctx context.Context, value string) bool {
+	if s == nil || s.store == nil || s.store.ServerDB == nil || !validClusterAPIKey(value) || strings.TrimSpace(os.Getenv("CLUSTER_API_SERVER")) == "" {
+		return false
+	}
+	configured := os.Getenv("CLUSTER_API_KEY")
+	if !validClusterAPIKey(configured) || subtle.ConstantTimeCompare([]byte(value), []byte(configured)) != 1 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var present int
+	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT 1 FROM srv_cluster_state LIMIT 1`).Scan(&present)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	err = s.store.ServerDB.QueryRowContext(ctx, `SELECT 1 FROM srv_cluster_state WHERE key=? AND node_id=?`, clusterAPIKeyInitializedStateName, "").Scan(&present)
+	return errors.Is(err, sql.ErrNoRows)
+}
+
 // AutomatedIdentity returns this process identity for the cluster bootstrap
 // handshake without creating or mutating cluster state.
 func (s *ClusterService) AutomatedIdentity(ctx context.Context, apiBasePath, adminPath string) (AutomatedClusterIdentity, error) {
@@ -148,7 +190,10 @@ func (s *ClusterService) AutomatedIdentity(ctx context.Context, apiBasePath, adm
 	result.NodeID = identity.ID
 	result.Role = "standalone"
 	var clusterID string
-	err = s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, "cluster_id").Scan(&clusterID)
+	err = s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, "cluster.id").Scan(&clusterID)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, "cluster_id").Scan(&clusterID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, nil
 	}
@@ -156,10 +201,9 @@ func (s *ClusterService) AutomatedIdentity(ctx context.Context, apiBasePath, adm
 		return result, fmt.Errorf("read cluster identity: %w", err)
 	}
 	result.ClusterID = &clusterID
-	var primaryID string
-	err = s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, "primary_node_id").Scan(&primaryID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return result, err
+	primaryID, err := s.PrimaryNodeID(ctx)
+	if err != nil {
+		return result, fmt.Errorf("read primary node identity: %w", err)
 	}
 	if primaryID == "" {
 		primaryID = identity.ID
@@ -194,6 +238,10 @@ func (s *ClusterService) instanceID() (string, error) {
 	}
 	return s.instanceIDValue, nil
 }
+
+// ProcessInstanceID returns the random identifier shared by all cluster API
+// responses produced by this ClusterService during the current process.
+func (s *ClusterService) ProcessInstanceID() (string, error) { return s.instanceID() }
 
 func validClusterAPIKey(value string) bool {
 	if len(value) < 64 || len(value) > 512 {

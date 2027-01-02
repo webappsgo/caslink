@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/webappsgo/caslink/src/common/langreg"
 )
 
 func TestLocaleKeysAndPlaceholdersMatchEnglish(t *testing.T) {
@@ -75,6 +77,53 @@ func TestLocaleKeysAndPlaceholdersMatchEnglish(t *testing.T) {
 		}
 		if got := pluralMessageKeys(translations[lang], "plurals"); !sameStringSet(got, pluralMessageKeys(translations["en"], "plurals")) {
 			t.Errorf("locale %s plural message keys = %v, want English messages", lang, got)
+		}
+	}
+}
+
+func TestRegistryMatchesEmbeddedLocales(t *testing.T) {
+	entries := langreg.All()
+	files, err := localeFS.ReadDir("locales")
+	if err != nil {
+		t.Fatalf("read embedded locale directory: %v", err)
+	}
+	if len(entries) != len(files) || len(entries) != len(translations) {
+		t.Fatalf("registry has %d languages, embedded locales have %d files and %d parsed entries", len(entries), len(files), len(translations))
+	}
+	registered := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		registered[entry.Code+".json"] = struct{}{}
+		locale, ok := translations[entry.Code]
+		if !ok {
+			t.Errorf("registry language %q has no embedded locale", entry.Code)
+			continue
+		}
+		meta, ok := locale["meta"].(map[string]any)
+		if !ok {
+			t.Errorf("locale %q has no metadata", entry.Code)
+			continue
+		}
+		for key, want := range map[string]string{
+			"language":    entry.Code,
+			"name":        entry.Name,
+			"native_name": entry.NativeName,
+			"direction":   entry.Direction,
+		} {
+			if got, _ := meta[key].(string); got != want {
+				t.Errorf("locale %q metadata %s = %q, want registry value %q", entry.Code, key, got, want)
+			}
+		}
+		if got := mapKeys(pluralMessage(translations[entry.Code], "plurals.duration.seconds")); !sameStringSet(got, entry.PluralCategories) {
+			t.Errorf("locale %q plural categories = %v, want registry categories %v", entry.Code, got, entry.PluralCategories)
+		}
+	}
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+			t.Errorf("unexpected embedded locale entry %q; the registry covers JSON locale files only", file.Name())
+			continue
+		}
+		if _, ok := registered[file.Name()]; !ok {
+			t.Errorf("embedded locale %q is missing from the supported-language registry", file.Name())
 		}
 	}
 }
@@ -425,8 +474,8 @@ func TestSetDefaultLanguageRoundTrip(t *testing.T) {
 
 	// Invalid code must be silently ignored, leaving the prior value intact.
 	SetDefaultLanguage("not-a-real-lang")
-	if got := DefaultLanguage(); got != "de" {
-		t.Fatalf("DefaultLanguage() after invalid SetDefaultLanguage = %q, want unchanged de", got)
+	if got := DefaultLanguage(); got != "en" {
+		t.Fatalf("DefaultLanguage() after invalid SetDefaultLanguage = %q, want en", got)
 	}
 
 	// Mixed case / whitespace must normalize.
@@ -465,6 +514,33 @@ func TestLanguageMiddlewareQueryParamWins(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("expected LanguageMiddleware to set a persistent lang cookie for the query-param selection")
+	}
+}
+
+func TestLanguageMiddlewareHeadDoesNotWritePreferenceCookie(t *testing.T) {
+	handler := LanguageMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := LangFromContext(r.Context()); got != "fr" {
+			t.Errorf("resolved language = %q, want fr", got)
+		}
+	}))
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/?lang=fr", nil)
+		req.AddCookie(&http.Cookie{Name: "cookie_consent", Value: `%7B%22preferences%22%3Atrue%7D`})
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		cookies := rec.Result().Cookies()
+		foundLanguageCookie := false
+		for _, cookie := range cookies {
+			if cookie.Name == "lang" && cookie.Value == "fr" {
+				foundLanguageCookie = true
+			}
+		}
+		if method == http.MethodGet && !foundLanguageCookie {
+			t.Error("GET with accepted preference consent did not set the language cookie")
+		}
+		if method == http.MethodHead && len(cookies) != 0 {
+			t.Errorf("HEAD set preference cookies: %q", rec.Header().Values("Set-Cookie"))
+		}
 	}
 }
 
@@ -509,24 +585,46 @@ func TestLanguageMiddlewareAcceptLanguageHeader(t *testing.T) {
 	}
 }
 
-// TestLanguageMiddlewareUnsupportedFallsBackToDefault covers the error path:
-// an unsupported query param, cookie, and header value must all fall through
-// to the default language rather than crash or select garbage.
-func TestLanguageMiddlewareUnsupportedFallsBackToDefault(t *testing.T) {
+// TestLanguageMiddlewareUnsupportedQueryFallsBackToEnglish verifies that an
+// explicit unsupported query value overrides cookies and browser preferences.
+func TestLanguageMiddlewareUnsupportedQueryFallsBackToEnglish(t *testing.T) {
 	var gotLang string
 	handler := LanguageMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotLang = LangFromContext(r.Context())
 	}))
 
 	req := httptest.NewRequest(http.MethodGet, "/?lang=xx", nil)
-	req.Header.Set("Accept-Language", "xx-XX")
-	req.AddCookie(&http.Cookie{Name: "lang", Value: "yy"})
+	req.Header.Set("Accept-Language", "de-DE,de;q=0.9")
+	req.AddCookie(&http.Cookie{Name: "lang", Value: "es"})
+	req.AddCookie(&http.Cookie{Name: "cookie_consent", Value: `%7B%22preferences%22%3Atrue%7D`})
 	rec := httptest.NewRecorder()
 
 	handler.ServeHTTP(rec, req)
 
-	if gotLang != DefaultLanguage() {
-		t.Fatalf("resolved language = %q, want default %q", gotLang, DefaultLanguage())
+	if gotLang != "en" {
+		t.Fatalf("resolved language = %q, want en for unsupported explicit query", gotLang)
+	}
+	for _, cookie := range rec.Result().Cookies() {
+		if cookie.Name == "lang" {
+			t.Fatal("unsupported query parameter must not write a language cookie")
+		}
+	}
+}
+
+// TestLanguageMiddlewareUnsupportedCookieFallsBackToEnglish verifies that an
+// invalid consented preference cookie does not fall through to the header.
+func TestLanguageMiddlewareUnsupportedCookieFallsBackToEnglish(t *testing.T) {
+	var gotLang string
+	handler := LanguageMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotLang = LangFromContext(r.Context())
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("Accept-Language", "de-DE,de;q=0.9")
+	req.AddCookie(&http.Cookie{Name: "lang", Value: "yy"})
+	req.AddCookie(&http.Cookie{Name: "cookie_consent", Value: `%7B%22preferences%22%3Atrue%7D`})
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if gotLang != "en" {
+		t.Fatalf("resolved language = %q, want en for unsupported preference cookie", gotLang)
 	}
 }
 
@@ -590,35 +688,5 @@ func TestLanguagesReturnsMetadataForAllSupported(t *testing.T) {
 	}
 	if en.Direction != "ltr" {
 		t.Fatalf("en direction = %q, want ltr", en.Direction)
-	}
-}
-
-// TestLocaleJSONReturnsParsableData verifies the raw JSON endpoint returns
-// valid, non-empty data for every supported language.
-func TestLocaleJSONReturnsParsableData(t *testing.T) {
-	for _, lang := range SupportedLanguages() {
-		data, err := LocaleJSON(lang)
-		if err != nil {
-			t.Fatalf("LocaleJSON(%s): unexpected error: %v", lang, err)
-		}
-		if len(data) == 0 {
-			t.Fatalf("LocaleJSON(%s) returned empty data", lang)
-		}
-	}
-}
-
-// TestLocaleJSONRejectsUnsupportedLanguage covers the error path for a
-// language code that isn't embedded in the binary.
-func TestLocaleJSONRejectsUnsupportedLanguage(t *testing.T) {
-	if _, err := LocaleJSON("xx"); err == nil {
-		t.Fatal("expected error for unsupported language code")
-	}
-}
-
-// TestLocaleJSONNormalizesCase verifies case/whitespace normalization applies
-// to the lookup, matching isSupported's behavior.
-func TestLocaleJSONNormalizesCase(t *testing.T) {
-	if _, err := LocaleJSON("  EN  "); err != nil {
-		t.Fatalf("LocaleJSON('  EN  ') unexpected error: %v", err)
 	}
 }

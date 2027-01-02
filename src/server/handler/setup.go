@@ -180,9 +180,12 @@ type setupPageData struct {
 	AcknowledgementID string
 	SetupToken        string
 	TokenAckRequired  bool
-	Complete          bool
-	AdminURL          string
-	FQDN              string
+	HTTPSConfigured   bool
+	LetsEncrypt       bool
+	CertificateEmail  string
+	Challenge         string
+	Staging           bool
+	PublicOrigin      string
 }
 
 // SetConfigDir sets the directory containing the one-time setup token hash.
@@ -209,12 +212,18 @@ func (h *SetupHandler) SetupPage(w http.ResponseWriter, r *http.Request) {
 		adminPath = "administration"
 	}
 	data := setupPageData{
-		Data:         newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
-		APISetupPath: h.cfg.Server.APIBasePath() + "/server/" + adminPath + "/setup",
-		AdminPath:    "/server/" + adminPath,
-		PasswordHint: h.passwordHint(i18n.LangFromContext(r.Context())),
-		PasswordMin:  config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
-		Username:     "steward",
+		Data:             newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
+		APISetupPath:     h.cfg.Server.APIBasePath() + "/server/" + adminPath + "/setup",
+		AdminPath:        "/server/" + adminPath,
+		PasswordHint:     h.passwordHint(i18n.LangFromContext(r.Context())),
+		PasswordMin:      config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
+		Username:         "steward",
+		PublicOrigin:     h.cfg.Server.PublicOrigin,
+		HTTPSConfigured:  h.cfg.Server.SSL.Enabled,
+		LetsEncrypt:      h.cfg.Server.SSL.LetsEncrypt.Enabled,
+		CertificateEmail: h.cfg.Server.SSL.LetsEncrypt.Email,
+		Challenge:        h.cfg.Server.SSL.LetsEncrypt.Challenge,
+		Staging:          h.cfg.Server.SSL.LetsEncrypt.Staging,
 	}
 	data.Version = h.version
 	if h.setupAPI != nil && (isTextBrowser(r) || r.URL.Query().Get("nojs") == "1") {
@@ -222,7 +231,7 @@ func (h *SetupHandler) SetupPage(w http.ResponseWriter, r *http.Request) {
 		if data.Step == "" || data.Step == "token" {
 			data.Step = h.setupPageStep(r)
 		}
-		data.FQDN = h.cfg.Server.FQDN
+		data.PublicOrigin = h.cfg.Server.PublicOrigin
 		if state := h.noJSState(r); state != nil {
 			data.SetupToken = r.FormValue("setup_token")
 		}
@@ -399,28 +408,30 @@ func (h *SetupHandler) renderNoJSSetup(w http.ResponseWriter, r *http.Request, d
 	}
 	data.DisableScripts = true
 	data.Version = h.version
-	data.FQDN = h.cfg.Server.FQDN
+	data.PublicOrigin = h.cfg.Server.PublicOrigin
 	h.renderer.Render(w, "template/page/server/setup_nojs.tmpl", data)
 }
 
 func (h *SetupHandler) noJSFormData(r *http.Request, step, stage, errorMessage string) setupPageData {
 	data := setupPageData{
-		Data:            newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
-		APISetupPath:    h.cfg.Server.APIBasePath() + "/server/" + h.adminPath() + "/setup",
-		AdminPath:       "/server/" + h.adminPath(),
-		PasswordHint:    h.passwordHint(i18n.LangFromContext(r.Context())),
-		PasswordMin:     config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
-		Step:            step,
-		Stage:           stage,
-		Error:           errorMessage,
-		FQDN:            h.cfg.Server.FQDN,
-		Password:        r.FormValue("password"),
-		ConfirmPassword: r.FormValue("password_confirm"),
-		Email:           r.FormValue("email"),
-		Username:        strings.TrimSpace(r.FormValue("username")),
-	}
-	if data.ConfirmPassword == "" {
-		data.ConfirmPassword = r.FormValue("confirm_password")
+		Data:             newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.title"), nil),
+		APISetupPath:     h.cfg.Server.APIBasePath() + "/server/" + h.adminPath() + "/setup",
+		AdminPath:        "/server/" + h.adminPath(),
+		PasswordHint:     h.passwordHint(i18n.LangFromContext(r.Context())),
+		PasswordMin:      config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
+		Step:             step,
+		Stage:            stage,
+		Error:            errorMessage,
+		PublicOrigin:     h.cfg.Server.PublicOrigin,
+		HTTPSConfigured:  h.cfg.Server.SSL.Enabled,
+		LetsEncrypt:      h.cfg.Server.SSL.LetsEncrypt.Enabled,
+		CertificateEmail: h.cfg.Server.SSL.LetsEncrypt.Email,
+		Challenge:        h.cfg.Server.SSL.LetsEncrypt.Challenge,
+		Staging:          h.cfg.Server.SSL.LetsEncrypt.Staging,
+		Password:         r.FormValue("password"),
+		ConfirmPassword:  r.FormValue("confirm_password"),
+		Email:            r.FormValue("email"),
+		Username:         strings.TrimSpace(r.FormValue("username")),
 	}
 	if step == "account" && data.Password == "" {
 		if password, err := generateSetupPassword(data.PasswordMin); err == nil {
@@ -508,8 +519,9 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	call := func(handler http.HandlerFunc, payload any) (json.RawMessage, bool) {
-		_, data, message := h.setupAPIRequest(r, handler, payload)
+		recorder, data, message := h.setupAPIRequest(r, handler, payload)
 		if message != "" {
+			w.WriteHeader(recorder.Code)
 			h.renderNoJSSetup(w, r, h.noJSFormData(r, step, stage, message))
 			return nil, false
 		}
@@ -553,13 +565,16 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 		showStep("account")
 	case "recovery":
 		password, confirm := r.FormValue("password"), r.FormValue("confirm_password")
-		if password == "" || password != confirm {
+		if _, present := r.Form["confirm_password"]; !present || password == "" || password != confirm {
+			w.WriteHeader(http.StatusUnprocessableEntity)
 			page := h.noJSFormData(r, "recovery", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch"))
 			page.SetupToken = r.FormValue("setup_token")
 			h.renderNoJSSetup(w, r, page)
 			return
 		}
-		data, ok := call(h.setupAPI.Recover, map[string]string{"password": password})
+		payload := map[string]any{"password": password}
+		payload["confirm_password"] = confirm
+		data, ok := call(h.setupAPI.Recover, payload)
 		if !ok {
 			return
 		}
@@ -572,11 +587,7 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		h.renderNoJSSetup(w, r, page)
 	case "account":
-		confirmation := r.FormValue("password_confirm")
-		if confirmation == "" {
-			confirmation = r.FormValue("confirm_password")
-		}
-		payload := map[string]string{"username": r.FormValue("username"), "email": r.FormValue("email"), "password": r.FormValue("password"), "confirm_password": confirmation}
+		payload := map[string]string{"username": r.FormValue("username"), "email": r.FormValue("email"), "password": r.FormValue("password"), "confirm_password": r.FormValue("confirm_password")}
 		if _, ok := call(h.setupAPI.Account, payload); !ok {
 			return
 		}
@@ -609,7 +620,7 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 			h.renderNoJSSetup(w, r, page)
 			return
 		}
-		payload := map[string]string{"app_name": r.FormValue("app_name"), "domain": r.FormValue("domain"), "mode": r.FormValue("mode")}
+		payload := map[string]string{"app_name": r.FormValue("app_name"), "public_origin": r.FormValue("public_origin"), "mode": r.FormValue("mode")}
 		if _, ok := call(h.setupAPI.SaveConfig, payload); !ok {
 			return
 		}
@@ -667,67 +678,61 @@ func (h *SetupHandler) setupNoJSPost(w http.ResponseWriter, r *http.Request) {
 				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.recovery_keys_acknowledged")))
 				return
 			}
+			if strings.TrimSpace(r.FormValue("backup_password")) != "" && (r.Form["confirm_password"] == nil || r.FormValue("backup_password") != r.FormValue("confirm_password")) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch")))
+				return
+			}
 			if _, _, message := h.setupAPIAdminTOTP(r, "recovery-keys/ack", map[string]any{"acknowledged": true, "acknowledgement_id": acknowledgementID}); message != "" {
 				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", message))
 				return
 			}
-			if r.FormValue("backup_encryption_password") != r.FormValue("backup_encryption_password_confirm") {
-				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "recovery", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch")))
-				return
-			}
-			if _, ok := call(h.setupAPI.Security, map[string]any{"backup_encryption_password": r.FormValue("backup_encryption_password"), "enable_2fa": true}); !ok {
+			if _, ok := call(h.setupAPI.Security, map[string]any{"backup_password": r.FormValue("backup_password"), "confirm_password": r.FormValue("confirm_password"), "two_factor": true}); !ok {
 				return
 			}
 			showStep("services")
 		default:
-			if r.FormValue("backup_encryption_password") != r.FormValue("backup_encryption_password_confirm") {
+			if strings.TrimSpace(r.FormValue("backup_password")) != "" && (r.Form["confirm_password"] == nil || r.FormValue("backup_password") != r.FormValue("confirm_password")) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
 				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch")))
 				return
 			}
-			enable2FA := r.FormValue("two_factor") == "true" || r.FormValue("enable_2fa") == "true"
+			enable2FA := r.FormValue("two_factor") == "true"
 			if enable2FA {
 				h.renderNoJSSetup(w, r, h.noJSFormData(r, "security", "start_totp", ""))
 				return
 			}
-			if _, ok := call(h.setupAPI.Security, map[string]any{"backup_encryption_password": r.FormValue("backup_encryption_password"), "enable_2fa": false}); !ok {
+			if _, ok := call(h.setupAPI.Security, map[string]any{"backup_password": r.FormValue("backup_password"), "confirm_password": r.FormValue("confirm_password"), "two_factor": false}); !ok {
 				return
 			}
 			showStep("services")
 		}
 	case "services":
 		payload := map[string]any{
-			"multi_user":            r.FormValue("multi_user") == "true" || r.FormValue("multi_user") == "on",
 			"https_enabled":         r.FormValue("https_enabled") == "true",
-			"certificate_source":    r.FormValue("certificate_source"),
-			"certificate_email":     r.FormValue("certificate_email"),
-			"certificate_challenge": r.FormValue("certificate_challenge"),
-			"certificate_staging":   r.FormValue("certificate_staging") == "true" || r.FormValue("certificate_staging") == "on",
-			"certificate_path":      r.FormValue("certificate_path"),
-			"private_key_path":      r.FormValue("private_key_path"),
+			"letsencrypt_enabled":   r.FormValue("letsencrypt_enabled") == "true",
+			"letsencrypt_email":     r.FormValue("letsencrypt_email"),
+			"letsencrypt_challenge": r.FormValue("letsencrypt_challenge"),
+			"letsencrypt_staging":   r.FormValue("letsencrypt_staging") == "true" || r.FormValue("letsencrypt_staging") == "on",
 		}
 		if _, ok := call(h.setupAPI.Services, payload); !ok {
 			return
 		}
 		showStep("complete")
 	case "complete":
-		recorder, data, message := h.setupAPIRequest(r, h.setupAPI.Complete, map[string]string{})
+		_, data, message := h.setupAPIRequest(r, h.setupAPI.Complete, map[string]string{})
 		if message != "" {
 			h.renderNoJSSetup(w, r, h.noJSFormData(r, "complete", "", message))
 			return
 		}
-		for _, cookie := range recorder.Result().Cookies() {
-			http.SetCookie(w, cookie)
-		}
 		var result struct {
-			AdminPath string `json:"admin_path"`
+			LoginPath string `json:"login_path"`
 		}
-		if json.Unmarshal(data, &result) != nil || result.AdminPath == "" {
+		if json.Unmarshal(data, &result) != nil || result.LoginPath == "" {
 			h.renderNoJSSetup(w, r, h.noJSFormData(r, "complete", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.request_failed")))
 			return
 		}
-		page := h.noJSFormData(r, "complete", "", "")
-		page.Complete, page.AdminURL = true, result.AdminPath
-		h.renderNoJSSetup(w, r, page)
+		http.Redirect(w, r, result.LoginPath, http.StatusSeeOther)
 	default:
 		h.renderNoJSSetup(w, r, h.noJSFormData(r, "verify", "", i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_invalid_step")))
 	}
@@ -752,6 +757,7 @@ func (h *SetupHandler) Setup(w http.ResponseWriter, r *http.Request) {
 	password := r.FormValue("password")
 	confirmPassword := r.FormValue("confirm_password")
 	email := r.FormValue("email")
+	email = strings.TrimSpace(email)
 
 	// Required fields
 	if username == "" || password == "" || email == "" {
@@ -771,13 +777,29 @@ func (h *SetupHandler) Setup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if password != confirmPassword {
+		w.WriteHeader(http.StatusUnprocessableEntity)
 		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_password_mismatch"))
+		return
+	}
+
+	persistContactEmail := func(value string) error {
+		return config.SetConfigValues(h.configDir, map[string]any{"contact.admin.email": value})
+	}
+	previousContactEmail, contactEmailSeeded, seedErr := seedFirstAdminContactEmail(h.cfg, email, persistContactEmail)
+	if seedErr != nil {
+		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_finalization_failed"))
 		return
 	}
 
 	// Create primary admin
 	err := h.authService.CreatePrimaryAdmin(r.Context(), username, password, email)
 	if err != nil {
+		if contactEmailSeeded {
+			if restoreErr := restoreFirstAdminContactEmail(h.cfg, previousContactEmail, persistContactEmail); restoreErr != nil {
+				h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_finalization_failed"))
+				return
+			}
+		}
 		h.renderSetupForm(w, r, username, i18n.T(i18n.LangFromContext(r.Context()), "admin.setup.error_admin_create_failed"))
 		return
 	}
@@ -900,6 +922,7 @@ func (h *SetupHandler) renderSetupForm(w http.ResponseWriter, r *http.Request, p
 			PasswordHint: h.passwordHint(i18n.LangFromContext(r.Context())),
 			PasswordMin:  config.EffectivePasswordPolicy(h.cfg.Server.Security.Password, h.cfg.Server.Compliance).MinLength,
 			Username:     prefillUsername,
+			PublicOrigin: h.cfg.Server.PublicOrigin,
 			Error:        errorMsg,
 		}
 		data.Version = h.version

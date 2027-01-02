@@ -79,6 +79,8 @@ type ClusterService struct {
 	driftMu         sync.Mutex
 	lastDrift       map[string]int64
 	secretSyncMu    sync.Mutex
+	leaveMu         sync.Mutex
+	leaveActive     bool
 	secretHash      string
 	secretVersion   int64
 	secretSynced    bool
@@ -162,8 +164,8 @@ func (s *ClusterService) SetConfigDir(configDir string) {
 		}
 		if needsSave {
 			if err := config.SetServerValues(configDir, map[string]any{
-				"server.cluster.node_id": identity.ID, "server.cluster.display_name": identity.DisplayName,
-				"server.cluster.public_url": identity.PublicURL,
+				"cluster.node_id": identity.ID, "cluster.display_name": identity.DisplayName,
+				"cluster.public_url": identity.PublicURL,
 			}); err != nil {
 				return
 			}
@@ -239,7 +241,10 @@ func (s *ClusterService) heartbeatVersions(ctx context.Context) (int64, int64, i
 		"cookie_signing_key":  &cookieVersion,
 		"csrf_token_secret":   &csrfVersion,
 	} {
-		if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM app_secrets WHERE name=?`, name).Scan(dest); err != nil {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT COALESCE(MAX(version),0) FROM app_secrets WHERE name=?`, name).Scan(dest)
+		cancelQuery()
+		if err != nil {
 			return 0, 0, 0, 0, "", fmt.Errorf("read cluster secret version %s: %w", name, err)
 		}
 	}
@@ -263,7 +268,10 @@ func (s *ClusterService) heartbeatVersions(ctx context.Context) (int64, int64, i
 		encryptionVersion = version
 	}
 	var originsVersion string
-	if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT COALESCE(MAX(observed_at),'') FROM learned_origins`).Scan(&originsVersion); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT COALESCE(MAX(observed_at),'') FROM learned_origins`).Scan(&originsVersion)
+	cancelQuery()
+	if err != nil {
 		return 0, 0, 0, 0, "", fmt.Errorf("read learned origin version: %w", err)
 	}
 	return installationVersion, encryptionVersion, cookieVersion, csrfVersion, originsVersion, nil
@@ -282,7 +290,9 @@ func (s *ClusterService) CheckSecretRotationHealth(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows, err := s.store.ServerDB.QueryContext(ctx, `SELECT id,status,installation_secret_version,cookie_signing_key_version,csrf_token_secret_version FROM srv_nodes ORDER BY id`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.ServerDB.QueryContext(queryCtx, `SELECT id,status,installation_secret_version,cookie_signing_key_version,csrf_token_secret_version FROM srv_nodes ORDER BY id`)
 	if err != nil {
 		return fmt.Errorf("read cluster node health: %w", err)
 	}
@@ -434,7 +444,10 @@ func (s *ClusterService) RecordHeartbeat(ctx context.Context, nodeID, version, c
 	if err != nil {
 		return fmt.Errorf("record cluster heartbeat: %w", err)
 	}
-	return s.RefreshNodeStates(ctx)
+	if err := s.RefreshNodeStates(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 // RecordJoinedHeartbeat updates only an existing node row; a missing row means
@@ -466,13 +479,19 @@ func (s *ClusterService) RecordJoinedHeartbeat(ctx context.Context, nodeID, vers
 	}
 	if count == 0 {
 		var exists int
-		if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT 1 FROM srv_nodes WHERE id=?`, nodeID).Scan(&exists); err == sql.ErrNoRows {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT 1 FROM srv_nodes WHERE id=?`, nodeID).Scan(&exists)
+		cancelQuery()
+		if err == sql.ErrNoRows {
 			return ErrClusterNodeRemoved
 		} else if err != nil {
 			return fmt.Errorf("verify cluster node after heartbeat: %w", err)
 		}
 	}
-	return s.RefreshNodeStates(ctx)
+	if err := s.RefreshNodeStates(ctx); err != nil {
+		return err
+	}
+	return nil
 }
 
 func nodeUptimeSeconds(startedAt, now time.Time) int64 {
@@ -493,7 +512,9 @@ func (s *ClusterService) RefreshNodeStates(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows, err := s.store.ServerDB.QueryContext(ctx, `SELECT id,last_heartbeat,installation_secret_version,cookie_signing_key_version,csrf_token_secret_version FROM srv_nodes`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.ServerDB.QueryContext(queryCtx, `SELECT id,last_heartbeat,installation_secret_version,cookie_signing_key_version,csrf_token_secret_version FROM srv_nodes`)
 	if err != nil {
 		return fmt.Errorf("list cluster heartbeats: %w", err)
 	}
@@ -554,7 +575,9 @@ func (s *ClusterService) RefreshNodeStates(ctx context.Context) error {
 }
 
 func (s *ClusterService) sharedSecretVersions(ctx context.Context) (map[string]clusterSecretVersion, error) {
-	rows, err := s.store.ServerDB.QueryContext(ctx, `SELECT name,version,updated_at FROM app_secrets WHERE name IN (?,?,?)`, "installation_secret", "cookie_signing_key", "csrf_token_secret")
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.ServerDB.QueryContext(queryCtx, `SELECT name,version,updated_at FROM app_secrets WHERE name IN (?,?,?)`, "installation_secret", "cookie_signing_key", "csrf_token_secret")
 	if err != nil {
 		return nil, fmt.Errorf("read shared cluster secret versions: %w", err)
 	}
@@ -682,7 +705,9 @@ func (s *ClusterService) PruneStaleNodes(ctx context.Context, threshold time.Dur
 		return []PrunedClusterNode{}, nil
 	}
 	cutoff := time.Now().UTC().Add(-threshold)
-	rows, err := s.store.ServerDB.QueryContext(ctx, `SELECT id,last_heartbeat FROM srv_nodes WHERE last_heartbeat < ? ORDER BY id`, cutoff)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.ServerDB.QueryContext(queryCtx, `SELECT id,last_heartbeat FROM srv_nodes WHERE last_heartbeat < ? ORDER BY id`, cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("list stale cluster nodes: %w", err)
 	}
@@ -708,11 +733,15 @@ func (s *ClusterService) PruneStaleNodes(ctx context.Context, threshold time.Dur
 	for _, item := range candidates {
 		pruned := false
 		err := s.store.WriteServer(ctx, func(tx *sql.Tx) error {
-			var currentPrimary string
-			if err := tx.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key='primary_node_id' AND node_id=''`).Scan(&currentPrimary); err != nil {
+			var primaryValue string
+			if err := tx.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, clusterPrimaryStateKey).Scan(&primaryValue); err != nil {
 				return fmt.Errorf("recheck cluster primary before pruning: %w", err)
 			}
-			if currentPrimary != localID || item.id == currentPrimary {
+			primary, err := parseClusterPrimary(primaryValue)
+			if err != nil {
+				return fmt.Errorf("parse cluster primary before pruning: %w", err)
+			}
+			if primary.NodeID != localID || item.id == primary.NodeID {
 				return nil
 			}
 			versions, err := readNodeAppSecretVersions(ctx, tx, item.id)
@@ -735,6 +764,9 @@ func (s *ClusterService) PruneStaleNodes(ctx context.Context, threshold time.Dur
 			}
 			if err := recordNodeAppSecretRevocations(ctx, tx, item.id, versions); err != nil {
 				return fmt.Errorf("record pruned node secret versions: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM srv_replica_acks WHERE node_id=?`, item.id); err != nil {
+				return fmt.Errorf("remove pruned node replica acknowledgements: %w", err)
 			}
 			entry := PrunedClusterNode{ID: item.id, LastHeartbeat: item.lastHeartbeat.UTC(), Threshold: threshold.String()}
 			details, err := json.Marshal(entry)
@@ -779,62 +811,43 @@ func (s *ClusterService) IsPrimary(ctx context.Context, nodeID string) (bool, er
 	if err := s.RefreshNodeStates(ctx); err != nil {
 		return false, err
 	}
-	primaryID, err := s.primaryNodeID(ctx)
-	if err != nil {
-		return false, err
-	}
-	return primaryID != "" && primaryID == nodeID, nil
-}
-
-func (s *ClusterService) primaryNodeID(ctx context.Context) (string, error) {
-	var current string
-	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key='primary_node_id' AND node_id=''`).Scan(&current)
-	if err != nil && err != sql.ErrNoRows {
-		return "", fmt.Errorf("read cluster primary: %w", err)
-	}
-	if current != "" {
-		var status string
-		lookupErr := s.store.ServerDB.QueryRowContext(ctx, `SELECT status FROM srv_nodes WHERE id=?`, current).Scan(&status)
-		if lookupErr == nil && status == "healthy" {
-			return current, nil
+	for attempt := 0; attempt < 5; attempt++ {
+		current, oldValue, exists, err := s.loadClusterPrimary(ctx)
+		if err != nil {
+			return false, err
 		}
-		if lookupErr != nil && lookupErr != sql.ErrNoRows {
-			return "", fmt.Errorf("check cluster primary health: %w", lookupErr)
-		}
-	}
-	var primaryID string
-	err = s.store.ServerDB.QueryRowContext(ctx, `SELECT id FROM srv_nodes WHERE status='healthy' ORDER BY id LIMIT 1`).Scan(&primaryID)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("elect cluster primary: %w", err)
-	}
-	now := time.Now().UTC()
-	if current == "" {
-		if s.store.DriverName() == "mysql" || s.store.DriverName() == "mariadb" {
-			_, err = s.store.ServerDB.ExecContext(ctx, `INSERT INTO srv_cluster_state(key,node_id,value,updated_at) VALUES('primary_node_id','',?,?) ON DUPLICATE KEY UPDATE key=key`, primaryID, now)
-		} else {
-			_, err = s.store.ServerDB.ExecContext(ctx, `INSERT INTO srv_cluster_state(key,node_id,value,updated_at) VALUES('primary_node_id','',?,?) ON CONFLICT(key,node_id) DO NOTHING`, primaryID, now)
-		}
-	} else {
-		result, updateErr := s.store.ServerDB.ExecContext(ctx, `UPDATE srv_cluster_state SET value=?,updated_at=? WHERE key='primary_node_id' AND node_id='' AND value=?`, primaryID, now, current)
-		err = updateErr
-		if err == nil {
-			changed, rowsErr := result.RowsAffected()
-			if rowsErr == nil && changed == 1 {
-				return primaryID, nil
+		if exists {
+			var status string
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT status FROM srv_nodes WHERE id=?`, current.NodeID).Scan(&status)
+			cancelQuery()
+			if err == nil && status == "healthy" {
+				return current.NodeID == nodeID, nil
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return false, fmt.Errorf("check cluster primary health: %w", err)
 			}
 		}
+		candidate, err := s.lowestHealthyNodeID(ctx)
+		if err != nil {
+			return false, err
+		}
+		if candidate == "" || candidate != nodeID {
+			return false, nil
+		}
+		epoch := int64(1)
+		if exists {
+			epoch = current.Epoch + 1
+		}
+		changed, err := s.compareAndSetClusterPrimary(ctx, oldValue, exists, clusterPrimaryRecord{NodeID: nodeID, Epoch: epoch})
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			return true, nil
+		}
 	}
-	if err != nil {
-		return "", fmt.Errorf("save cluster primary: %w", err)
-	}
-	err = s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key='primary_node_id' AND node_id=''`).Scan(&current)
-	if err != nil {
-		return "", fmt.Errorf("read elected cluster primary: %w", err)
-	}
-	return current, nil
+	return false, nil
 }
 
 // NewClusterService creates a new cluster service.

@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,8 +41,13 @@ func newTestDomainStore(t *testing.T) *store.Store {
 		owner_type TEXT NOT NULL,
 		owner_id INTEGER NOT NULL,
 		domain TEXT NOT NULL UNIQUE,
+		target_type TEXT NOT NULL DEFAULT '',
+		target_id TEXT,
 		is_apex BOOLEAN DEFAULT 0,
 		is_wildcard BOOLEAN DEFAULT 0,
+		web_enabled BOOLEAN NOT NULL DEFAULT 1,
+		cover_subdomains BOOLEAN NOT NULL DEFAULT 1,
+		parent_id INTEGER,
 		verification_status TEXT NOT NULL DEFAULT 'pending',
 		verification_token TEXT NOT NULL DEFAULT '',
 		verified_at DATETIME,
@@ -68,7 +75,8 @@ func newTestDomainStore(t *testing.T) *store.Store {
 
 	auditSchema := `CREATE TABLE IF NOT EXISTS custom_domain_audit (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		domain_id INTEGER NOT NULL,
+		domain_id INTEGER REFERENCES custom_domains(id) ON DELETE NO ACTION,
+		domain_name TEXT NOT NULL DEFAULT '',
 		action TEXT NOT NULL,
 		actor_type TEXT NOT NULL,
 		actor_id INTEGER,
@@ -80,6 +88,181 @@ func newTestDomainStore(t *testing.T) *store.Store {
 	}
 
 	return &store.Store{ServerDB: db, UsersDB: db}
+}
+
+func TestSetDomainTargetReturnsToMainNamespaceAndAudits(t *testing.T) {
+	st := newTestDomainStore(t)
+	ctx := context.Background()
+	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO custom_domains(owner_type,owner_id,domain,target_type,target_id) VALUES('user',7,'target.example.test','profile',42)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDomainService(st, config.CustomDomainsConfig{})
+	svc.resolveCacheSet("target.example.test", &CustomDomain{ID: domainID})
+	if _, ok := svc.resolveCacheGet("target.example.test"); !ok {
+		t.Fatal("expected preloaded resolver cache entry")
+	}
+	domain, err := svc.SetDomainTarget(ctx, "user", 7, "target.example.test", nil)
+	if err != nil {
+		t.Fatalf("SetDomainTarget: %v", err)
+	}
+	if domain.TargetType != "" || domain.TargetID != nil || domain.Target != nil {
+		t.Fatalf("target after reset = %#v, type=%q id=%v", domain.Target, domain.TargetType, domain.TargetID)
+	}
+	if _, ok := svc.resolveCacheGet("target.example.test"); ok {
+		t.Fatal("target change did not invalidate resolver cache")
+	}
+	var domainName, action, actorType, details string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT domain_name,action,actor_type,details FROM custom_domain_audit WHERE domain_id=?`, domainID).Scan(&domainName, &action, &actorType, &details); err != nil {
+		t.Fatal(err)
+	}
+	if domainName != "target.example.test" || action != "target_changed" || actorType != "user" || details != `{"target":null}` {
+		t.Fatalf("audit = (%q,%q,%q,%q)", domainName, action, actorType, details)
+	}
+	if _, err := svc.SetDomainTarget(ctx, "user", 8, "target.example.test", nil); !errors.Is(err, model.ErrDomainNotFound) {
+		t.Fatalf("wrong-owner target error = %v, want not found", err)
+	}
+}
+
+func TestDomainTargetIDPreservesOpaqueTextAndSerializesAsString(t *testing.T) {
+	st := newTestDomainStore(t)
+	_, err := st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,target_type,target_id) VALUES('user',7,'opaque.example.test','profile','user/01HX9')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var domain CustomDomain
+	if err := scanCustomDomain(st.UsersDB.QueryRow(`SELECT `+standardDomainColumns+` FROM custom_domains WHERE domain='opaque.example.test'`), &domain); err != nil {
+		t.Fatal(err)
+	}
+	if domain.Target == nil || domain.Target.ID != "user/01HX9" {
+		t.Fatalf("target = %#v, want opaque string ID", domain.Target)
+	}
+	encoded, err := json.Marshal(domain.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"type":"profile","id":"user/01HX9"}` {
+		t.Fatalf("target JSON = %s", encoded)
+	}
+}
+
+func TestSetDomainWebAndSubdomainUsesPersistsAndAudits(t *testing.T) {
+	st := newTestDomainStore(t)
+	ctx := context.Background()
+	parentResult, err := st.UsersDB.ExecContext(ctx,
+		`INSERT INTO custom_domains(owner_type,owner_id,domain,verification_status,status) VALUES('user',7,'example.test','verified','active')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentID, err := parentResult.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	childResult, err := st.UsersDB.ExecContext(ctx,
+		`INSERT INTO custom_domains(owner_type,owner_id,domain,parent_id,target_type,target_id,verification_status,status,verification_token) VALUES('user',7,'repo.example.test',?,'profile',42,'verified','active','')`, parentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID, err := childResult.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDomainService(st, config.CustomDomainsConfig{})
+
+	parent, err := svc.SetDomainCoverSubdomains(ctx, "user", 7, "example.test", false)
+	if err != nil {
+		t.Fatalf("disable covered subdomains: %v", err)
+	}
+	if parent.CoverSubdomains {
+		t.Fatal("cover_subdomains remained enabled in returned domain")
+	}
+	var childStatus, suspendedReason, targetType string
+	var retainedParentID, targetID int64
+	if err := st.UsersDB.QueryRowContext(ctx,
+		`SELECT status,suspended_reason,parent_id,target_type,target_id FROM custom_domains WHERE id=?`, childID).
+		Scan(&childStatus, &suspendedReason, &retainedParentID, &targetType, &targetID); err != nil {
+		t.Fatal(err)
+	}
+	if childStatus != "suspended" || suspendedReason != "covering_off" || retainedParentID != parentID || targetType != "profile" || targetID != 42 {
+		t.Fatalf("covered child after disable = status %q, reason %q, parent %d, target %s/%d", childStatus, suspendedReason, retainedParentID, targetType, targetID)
+	}
+
+	parent, err = svc.SetDomainCoverSubdomains(ctx, "user", 7, "example.test", true)
+	if err != nil {
+		t.Fatalf("enable covered subdomains: %v", err)
+	}
+	if !parent.CoverSubdomains {
+		t.Fatal("cover_subdomains remained disabled in returned domain")
+	}
+	if err := st.UsersDB.QueryRowContext(ctx,
+		`SELECT status,COALESCE(suspended_reason,'') FROM custom_domains WHERE id=?`, childID).
+		Scan(&childStatus, &suspendedReason); err != nil {
+		t.Fatal(err)
+	}
+	if childStatus != "active" || suspendedReason != "" {
+		t.Fatalf("covered child after enable = status %q, reason %q", childStatus, suspendedReason)
+	}
+
+	parent, err = svc.SetDomainWebEnabled(ctx, "user", 7, "example.test", false)
+	if err != nil {
+		t.Fatalf("disable web use: %v", err)
+	}
+	if parent.WebEnabled {
+		t.Fatal("web_enabled remained enabled in returned domain")
+	}
+	if eligible, err := svc.IsDomainVerifiedActive(ctx, "example.test"); err != nil || eligible {
+		t.Fatalf("web-disabled domain SSL eligibility = %t, err=%v", eligible, err)
+	}
+
+	var actions int
+	if err := st.UsersDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM custom_domain_audit WHERE domain_id=? AND action IN ('subdomains_changed','web_changed')`, parentID).Scan(&actions); err != nil {
+		t.Fatal(err)
+	}
+	if actions != 3 {
+		t.Fatalf("domain-use audit event count = %d, want 3", actions)
+	}
+	if _, err := svc.SetDomainWebEnabled(ctx, "user", 8, "example.test", true); !errors.Is(err, model.ErrDomainNotFound) {
+		t.Fatalf("wrong-owner web change error = %v, want not found", err)
+	}
+}
+
+func TestDeleteOwnedDomainPreservesAuditHistory(t *testing.T) {
+	st := newTestDomainStore(t)
+	ctx := context.Background()
+	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO custom_domains(owner_type,owner_id,domain) VALUES('user',7,'audit.example.test')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domainID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO custom_domain_audit(domain_id,action,actor_type) VALUES(?,'created','user')`, domainID); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDomainService(st, config.CustomDomainsConfig{})
+	if err := svc.DeleteOwnedDomain(ctx, "user", 8, domainID); !errors.Is(err, model.ErrDomainNotFound) {
+		t.Fatalf("wrong-owner deletion error = %v, want not found", err)
+	}
+	var auditDomainID sql.NullInt64
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT domain_id FROM custom_domain_audit WHERE domain_id=?`, domainID).Scan(&auditDomainID); err != nil || !auditDomainID.Valid {
+		t.Fatalf("wrong-owner request changed audit history: domain_id=%+v err=%v", auditDomainID, err)
+	}
+	if err := svc.DeleteOwnedDomain(ctx, "user", 7, domainID); err != nil {
+		t.Fatalf("DeleteOwnedDomain: %v", err)
+	}
+	var count int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM custom_domain_audit WHERE domain_id IS NULL`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("audit rows detached after deletion = %d, want 1", count)
+	}
 }
 
 // domainAuditActions returns the ordered action strings recorded in
@@ -190,6 +373,32 @@ func TestAddDomainEnforcement(t *testing.T) {
 	})
 }
 
+func TestAddCoveredDomainSkipsVerificationAndOwnerQuota(t *testing.T) {
+	st := newTestDomainStore(t)
+	svc := NewDomainService(st, config.CustomDomainsConfig{MaxDomainsPerUser: 1})
+	ctx := context.Background()
+
+	parent, err := svc.AddDomain(ctx, "user", 9, "example.com")
+	if err != nil {
+		t.Fatalf("add parent domain: %v", err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx,
+		`UPDATE custom_domains SET verification_status='verified', status='active' WHERE id=?`, parent.ID); err != nil {
+		t.Fatalf("verify parent domain: %v", err)
+	}
+
+	child, err := svc.AddDomain(ctx, "user", 9, "repo.example.com")
+	if err != nil {
+		t.Fatalf("add covered domain: %v", err)
+	}
+	if child.ParentID == nil || *child.ParentID != parent.ID || child.VerificationStatus != "verified" || child.Status != "active" || child.VerificationToken != "" {
+		t.Fatalf("covered domain state = parent %v, verification %q, status %q, token %q", child.ParentID, child.VerificationStatus, child.Status, child.VerificationToken)
+	}
+	if _, err := svc.AddDomain(ctx, "user", 9, "other.com"); !errors.Is(err, model.ErrDomainLimitReached) {
+		t.Fatalf("second independent domain error = %v, want domain limit", err)
+	}
+}
+
 func TestIsDomainVerifiedActive(t *testing.T) {
 	st := newTestDomainStore(t)
 	s := NewDomainService(st, config.CustomDomainsConfig{})
@@ -275,6 +484,33 @@ func countDomains(t *testing.T, st *store.Store) int {
 		t.Fatalf("count domains: %v", err)
 	}
 	return n
+}
+
+func TestVerifyDomainBoundsTXTLookupAndRecordsFailure(t *testing.T) {
+	st := newTestDomainStore(t)
+	s := NewDomainService(st, config.CustomDomainsConfig{})
+	id := insertDomainRow(t, st, "bounded-lookup.invalid", "pending", "pending", time.Now())
+	s.lookupTXT = func(ctx context.Context, _ string) ([]string, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	started := time.Now()
+	err := s.VerifyDomain(context.Background(), id)
+	if err == nil || !strings.Contains(err.Error(), "DNS_LOOKUP_FAILED") {
+		t.Fatalf("VerifyDomain error = %v, want DNS_LOOKUP_FAILED", err)
+	}
+	if elapsed := time.Since(started); elapsed < domainTXTLookupTimeout || elapsed > domainTXTLookupTimeout+time.Second {
+		t.Fatalf("VerifyDomain took %s, want bounded lookup near %s", elapsed, domainTXTLookupTimeout)
+	}
+	var status string
+	var checks int
+	if err := st.UsersDB.QueryRow(`SELECT verification_status, check_count FROM custom_domains WHERE id = ?`, id).Scan(&status, &checks); err != nil {
+		t.Fatalf("read failed verification state: %v", err)
+	}
+	if status != "failed" || checks != 1 {
+		t.Fatalf("verification state = %q with %d checks, want failed with one check", status, checks)
+	}
 }
 
 func TestCleanupExpiredPendingVerifications(t *testing.T) {
@@ -409,15 +645,15 @@ func TestResolve(t *testing.T) {
 		}
 	})
 
-	t.Run("pending is not found", func(t *testing.T) {
-		if _, err := s.Resolve(ctx, "pending.acme.com"); err != ErrDomainNotFound {
-			t.Errorf("Resolve(pending) err = %v, want ErrDomainNotFound", err)
+	t.Run("pending is known inactive", func(t *testing.T) {
+		if domain, err := s.Resolve(ctx, "pending.acme.com"); !errors.Is(err, ErrDomainInactive) || domain == nil {
+			t.Errorf("Resolve(pending) = (%+v, %v), want known inactive domain", domain, err)
 		}
 	})
 
-	t.Run("suspended is not found", func(t *testing.T) {
-		if _, err := s.Resolve(ctx, "suspended.acme.com"); err != ErrDomainNotFound {
-			t.Errorf("Resolve(suspended) err = %v, want ErrDomainNotFound", err)
+	t.Run("suspended is known inactive", func(t *testing.T) {
+		if domain, err := s.Resolve(ctx, "suspended.acme.com"); !errors.Is(err, ErrDomainInactive) || domain == nil {
+			t.Errorf("Resolve(suspended) = (%+v, %v), want known inactive domain", domain, err)
 		}
 	})
 
@@ -428,6 +664,112 @@ func TestResolve(t *testing.T) {
 	})
 }
 
+func TestResolveCoveredRowRequiresMostSpecificParentToBeActive(t *testing.T) {
+	st := newTestDomainStore(t)
+	ctx := context.Background()
+	parentResult, err := st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,verification_status,status,cover_subdomains) VALUES('user',7,'example.test','verified','active',1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentID, _ := parentResult.LastInsertId()
+	_, err = st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,parent_id,verification_status,status,verification_token) VALUES('user',7,'repo.example.test',?,'verified','active','')`, parentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDomainService(st, config.CustomDomainsConfig{})
+	if domain, err := svc.Resolve(ctx, "repo.example.test"); err != nil || domain == nil {
+		t.Fatalf("active covered resolution = (%v, %v)", domain, err)
+	}
+	if _, err := st.UsersDB.Exec(`UPDATE custom_domains SET status='suspended' WHERE id=?`, parentID); err != nil {
+		t.Fatal(err)
+	}
+	svc.invalidateResolveCache()
+	domain, err := svc.Resolve(ctx, "repo.example.test")
+	if !errors.Is(err, ErrDomainInactive) || domain == nil {
+		t.Fatalf("inactive parent resolution = (%v, %v), want known inactive domain", domain, err)
+	}
+}
+
+func TestSuspendParentSuspendsCoveredRowsAndUnsuspendRestoresOnlyParentSuspensions(t *testing.T) {
+	st := newTestDomainStore(t)
+	ctx := context.Background()
+	parentResult, err := st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,verification_status,status,cover_subdomains) VALUES('user',7,'example.test','verified','active',1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentID, _ := parentResult.LastInsertId()
+	_, err = st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,parent_id,verification_status,status) VALUES('user',7,'one.example.test',?,'verified','active')`, parentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,parent_id,verification_status,status,suspended_reason) VALUES('user',7,'off.example.test',?,'verified','suspended','covering_off')`, parentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewDomainService(st, config.CustomDomainsConfig{})
+	if err := svc.SuspendDomain(ctx, parentID, nil); err != nil {
+		t.Fatal(err)
+	}
+	var status, reason string
+	if err := st.UsersDB.QueryRow(`SELECT status,COALESCE(suspended_reason,'') FROM custom_domains WHERE domain='one.example.test'`).Scan(&status, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if status != "suspended" || reason != "parent_suspended" {
+		t.Fatalf("child suspension = %q/%q", status, reason)
+	}
+	if err := svc.UnsuspendDomain(ctx, parentID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UsersDB.QueryRow(`SELECT status,COALESCE(suspended_reason,'') FROM custom_domains WHERE domain='one.example.test'`).Scan(&status, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if status != "active" || reason != "" {
+		t.Fatalf("child restoration = %q/%q", status, reason)
+	}
+	if err := st.UsersDB.QueryRow(`SELECT status,COALESCE(suspended_reason,'') FROM custom_domains WHERE domain='off.example.test'`).Scan(&status, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if status != "suspended" || reason != "covering_off" {
+		t.Fatalf("covering-off child changed = %q/%q", status, reason)
+	}
+}
+
+func TestDeleteParentDeletesCoveredRowsAndPreservesAuditSnapshots(t *testing.T) {
+	st := newTestDomainStore(t)
+	ctx := context.Background()
+	parentResult, err := st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,verification_status,status) VALUES('user',7,'example.test','verified','active')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentID, _ := parentResult.LastInsertId()
+	childResult, err := st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,parent_id,verification_status,status) VALUES('user',7,'child.example.test',?,'verified','active')`, parentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childID, _ := childResult.LastInsertId()
+	_, err = st.UsersDB.Exec(`INSERT INTO custom_domain_audit(domain_id,domain_name,action,actor_type) VALUES(?,'child.example.test','created','user')`, childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := NewDomainService(st, config.CustomDomainsConfig{}).DeleteOwnedDomain(ctx, "user", 7, parentID); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM custom_domains WHERE id IN (?,?)`, parentID, childID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("parent/child rows remaining = %d", count)
+	}
+	var detached int
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM custom_domain_audit WHERE domain_id IS NULL AND domain_name='child.example.test'`).Scan(&detached); err != nil {
+		t.Fatal(err)
+	}
+	if detached != 1 {
+		t.Fatalf("detached child audit snapshots = %d", detached)
+	}
+}
+
 func TestResolveCacheInvalidation(t *testing.T) {
 	st := newTestDomainStore(t)
 	s := NewDomainService(st, config.CustomDomainsConfig{})
@@ -436,25 +778,33 @@ func TestResolveCacheInvalidation(t *testing.T) {
 
 	id := insertDomainRow(t, st, "fresh.acme.com", "pending", "pending", now)
 
-	// Negative result is cached.
-	if _, err := s.Resolve(ctx, "fresh.acme.com"); err != ErrDomainNotFound {
-		t.Fatalf("Resolve(pending) err = %v, want ErrDomainNotFound", err)
+	// A known pending domain is distinguished from an unknown host so the
+	// server can render its status page.
+	if domain, err := s.Resolve(ctx, "fresh.acme.com"); err != ErrDomainInactive || domain == nil || domain.Status != "pending" {
+		t.Fatalf("Resolve(pending) = (%+v, %v), want known inactive domain", domain, err)
 	}
 
-	// Promote to verified+active directly; the cached negative must persist.
+	// Inactive results are not cached, so a successful verification is visible
+	// immediately after its transaction commits.
 	if _, err := st.UsersDB.ExecContext(ctx,
 		`UPDATE custom_domains SET verification_status = 'verified', status = 'active' WHERE id = ?`, id); err != nil {
 		t.Fatalf("promote domain: %v", err)
 	}
-	if _, err := s.Resolve(ctx, "fresh.acme.com"); err != ErrDomainNotFound {
-		t.Errorf("Resolve after promote (still cached) err = %v, want ErrDomainNotFound", err)
+	if domain, err := s.Resolve(ctx, "fresh.acme.com"); err != nil || domain == nil || domain.Status != "active" {
+		t.Fatalf("Resolve after promote = (%+v, %v), want active domain", domain, err)
 	}
 
-	// After invalidation the fresh state is visible.
+	// Active results are cached until the lifecycle operation invalidates them.
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE custom_domains SET status='suspended' WHERE id=?`, id); err != nil {
+		t.Fatalf("suspend domain: %v", err)
+	}
+	if domain, err := s.Resolve(ctx, "fresh.acme.com"); err != nil || domain == nil || domain.Status != "active" {
+		t.Errorf("Resolve before invalidation = (%+v, %v), want cached active domain", domain, err)
+	}
 	s.invalidateResolveCache()
 	cd, err := s.Resolve(ctx, "fresh.acme.com")
-	if err != nil || cd == nil || cd.Domain != "fresh.acme.com" {
-		t.Errorf("Resolve after invalidate = (%+v, %v), want fresh.acme.com", cd, err)
+	if err != ErrDomainInactive || cd == nil || cd.Domain != "fresh.acme.com" || cd.Status != "suspended" {
+		t.Errorf("Resolve after invalidate = (%+v, %v), want suspended domain", cd, err)
 	}
 }
 
@@ -559,6 +909,45 @@ func TestDiscoverPublicIPsUsesLocalIPv6OnlyAsFallback(t *testing.T) {
 	}
 }
 
+func TestDiscoverPublicIPsSkipsNonPublicLookupAndFallbackAddresses(t *testing.T) {
+	var calls int
+	ips, err := discoverPublicIPsWith(context.Background(), func(_ context.Context, _ string, network string) net.IP {
+		calls++
+		if network == "tcp4" {
+			if calls == 1 {
+				return net.ParseIP("10.0.0.8")
+			}
+			return net.ParseIP("198.51.100.8")
+		}
+		if calls == 3 {
+			return net.ParseIP("fd00::8")
+		}
+		return net.ParseIP("2001:db8::8")
+	}, func() net.IP {
+		t.Fatal("local IPv6 fallback used despite a public external IPv6 result")
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("discoverPublicIPsWith: %v", err)
+	}
+	if calls != 4 || len(ips) != 2 || !ips[0].Equal(net.ParseIP("198.51.100.8")) || !ips[1].Equal(net.ParseIP("2001:db8::8")) {
+		t.Fatalf("discovered IPs = %v after %d lookups, want only public-family results", ips, calls)
+	}
+
+	ips, err = discoverPublicIPsWith(context.Background(), func(_ context.Context, _ string, network string) net.IP {
+		if network == "tcp4" {
+			return net.ParseIP("203.0.113.8")
+		}
+		return nil
+	}, func() net.IP { return net.ParseIP("fd00::9") })
+	if err != nil {
+		t.Fatalf("discoverPublicIPsWith local fallback: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(net.ParseIP("203.0.113.8")) {
+		t.Fatalf("discovered IPs with private IPv6 fallback = %v, want only IPv4", ips)
+	}
+}
+
 func TestFetchIPRequiresHTTP200AndBareAddress(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -569,6 +958,12 @@ func TestFetchIPRequiresHTTP200AndBareAddress(t *testing.T) {
 			_, _ = w.Write([]byte("Your IP is 203.0.113.8"))
 		case "/redirect":
 			http.Redirect(w, r, "/valid", http.StatusFound)
+		case "/private":
+			_, _ = w.Write([]byte("10.0.0.8\n"))
+		case "/loopback":
+			_, _ = w.Write([]byte("127.0.0.1\n"))
+		case "/link-local":
+			_, _ = w.Write([]byte("169.254.1.8\n"))
 		default:
 			_, _ = w.Write([]byte("203.0.113.8\n"))
 		}
@@ -576,15 +971,108 @@ func TestFetchIPRequiresHTTP200AndBareAddress(t *testing.T) {
 	defer server.Close()
 
 	for path, want := range map[string]net.IP{
-		"/forbidden": nil,
-		"/not-bare":  nil,
-		"/redirect":  nil,
-		"/valid":     net.ParseIP("203.0.113.8"),
+		"/forbidden":  nil,
+		"/not-bare":   nil,
+		"/redirect":   nil,
+		"/private":    nil,
+		"/loopback":   nil,
+		"/link-local": nil,
+		"/valid":      net.ParseIP("203.0.113.8"),
 	} {
 		got := fetchIP(context.Background(), server.URL+path, "tcp4")
 		if (got == nil) != (want == nil) || (got != nil && !got.Equal(want)) {
 			t.Errorf("fetchIP(%s) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+func TestBuildDNSInstructionsUsesResolvedTargetAndDeduplicatedPublicIPs(t *testing.T) {
+	service := NewDomainService(nil, config.CustomDomainsConfig{})
+	service.resolveDNSRoutingTarget = func() string { return "links.example.test" }
+	service.lookupDNSRoutingTarget = func(_ context.Context, target string) ([]net.IP, error) {
+		if target != "links.example.test" {
+			t.Fatalf("DNS lookup target = %q, want resolved server FQDN", target)
+		}
+		return []net.IP{
+			net.ParseIP("8.8.8.8"),
+			net.ParseIP("2001:4860:4860::8888"),
+			net.ParseIP("203.0.113.50"),
+			net.ParseIP("10.0.0.8"),
+			net.ParseIP("8.8.8.8"),
+		}, nil
+	}
+	if err := service.refreshPublicIPsWith(context.Background(), func(context.Context) ([]net.IP, error) {
+		return []net.IP{
+			net.ParseIP("8.8.8.8"),
+			net.ParseIP("1.1.1.1"),
+			net.ParseIP("2001:db8::1"),
+		}, nil
+	}); err != nil {
+		t.Fatalf("seed cached public IPs: %v", err)
+	}
+
+	got := service.BuildDNSInstructions(context.Background(), &CustomDomain{Domain: "app.example.test", VerificationToken: "verify_token"})
+	if got.Routing.Target != "links.example.test" {
+		t.Fatalf("routing target = %q, want resolved FQDN", got.Routing.Target)
+	}
+	wantIPs := []string{"8.8.8.8", "2001:4860:4860::8888", "1.1.1.1"}
+	if len(got.Routing.TargetIPs) != len(wantIPs) {
+		t.Fatalf("routing target IPs = %v, want %v", got.Routing.TargetIPs, wantIPs)
+	}
+	for i := range wantIPs {
+		if got.Routing.TargetIPs[i] != wantIPs[i] {
+			t.Errorf("routing target IP %d = %q, want %q", i, got.Routing.TargetIPs[i], wantIPs[i])
+		}
+	}
+	if !strings.Contains(got.Routing.Instructions, "links.example.test") {
+		t.Fatalf("routing instructions do not name the target: %q", got.Routing.Instructions)
+	}
+}
+
+func TestBuildDNSInstructionsOmitsUnavailableRoutingValues(t *testing.T) {
+	service := NewDomainService(nil, config.CustomDomainsConfig{})
+	service.resolveDNSRoutingTarget = func() string { return "" }
+	service.lookupDNSRoutingTarget = func(context.Context, string) ([]net.IP, error) {
+		t.Fatal("DNS lookup ran without a resolved target")
+		return nil, nil
+	}
+	got := service.BuildDNSInstructions(context.Background(), &CustomDomain{Domain: "app.example.test", VerificationToken: "verify_token"})
+	if got.Routing.Target != "" || len(got.Routing.TargetIPs) != 0 {
+		t.Fatalf("unavailable routing values = target %q, IPs %v", got.Routing.Target, got.Routing.TargetIPs)
+	}
+	if !strings.Contains(got.Routing.Instructions, "cannot be shown yet") {
+		t.Fatalf("unavailable routing instructions = %q", got.Routing.Instructions)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal DNS instructions: %v", err)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatalf("decode DNS instructions: %v", err)
+	}
+	var routing map[string]json.RawMessage
+	if err := json.Unmarshal(payload["routing"], &routing); err != nil {
+		t.Fatalf("decode routing instructions: %v", err)
+	}
+	if _, ok := routing["target"]; ok {
+		t.Fatalf("unavailable target was serialized: %s", encoded)
+	}
+	if _, ok := routing["target_ips"]; ok {
+		t.Fatalf("unavailable target IPs were serialized: %s", encoded)
+	}
+}
+
+func TestBuildDNSInstructionsDoesNotExposeReservedResolvedIP(t *testing.T) {
+	service := NewDomainService(nil, config.CustomDomainsConfig{})
+	service.resolveDNSRoutingTarget = func() string { return "203.0.113.50" }
+	service.lookupDNSRoutingTarget = func(context.Context, string) ([]net.IP, error) {
+		t.Fatal("DNS lookup ran for a reserved resolved IP")
+		return nil, nil
+	}
+	got := service.BuildDNSInstructions(context.Background(), &CustomDomain{Domain: "app.example.test"})
+	if got.Routing.Target != "" || len(got.Routing.TargetIPs) != 0 {
+		t.Fatalf("reserved resolved IP appeared in routing: %+v", got.Routing)
 	}
 }
 

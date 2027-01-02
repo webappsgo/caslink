@@ -29,14 +29,3 @@ func TestValidateBlocklistsBoundsRejectMessage(t *testing.T) {
 		t.Fatal("oversized reject message was retained")
 	}
 }
-
-func TestMigrateLegacyBlocklistsSkipsAmbiguousMixedSources(t *testing.T) {
-	legacy := BlocklistConfig{Sources: []BlocklistSource{
-		{Name: "trusted-feed", Type: "ip", URL: "https://example.com/ip.txt", Enabled: true},
-		{Name: "mixed-feed", Type: "mixed", URL: "https://example.com/mixed.txt", Enabled: true},
-	}}
-	migrated := migrateLegacyBlocklists(legacy)
-	if len(migrated) != 1 || migrated[0].ID != "trusted-feed" || migrated[0].Type != "ip" || !migrated[0].IsEnabled() {
-		t.Fatalf("migrated sources = %#v", migrated)
-	}
-}

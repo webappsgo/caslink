@@ -27,6 +27,8 @@ const backupRequestLimit = 16 << 10
 
 type backupRestoreCallbackKey struct{}
 
+type backupPageErrorKey struct{}
+
 // BackupRestoreCallback starts the server's coordinated online restore flow.
 type BackupRestoreCallback func(context.Context, string, string, string) error
 
@@ -78,15 +80,7 @@ func (h *AdminHandler) backupPath(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, name)
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", os.ErrNotExist
-	}
-	return path, nil
+	return backup.FindArchive(dir, h.cfg.Paths.Data, name)
 }
 
 func backupItem(path string, verify bool) (backupAPIItem, error) {
@@ -128,17 +122,14 @@ func (h *AdminHandler) APIBackupList(w http.ResponseWriter, r *http.Request) {
 		jsonAdminErr(w, http.StatusServiceUnavailable, "BACKUP_UNAVAILABLE", "Backup directory is unavailable")
 		return
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil && !os.IsNotExist(err) {
+	archives, err := backup.ArchivePaths(dir, h.cfg.Paths.Data)
+	if err != nil {
 		jsonAdminErr(w, http.StatusInternalServerError, "BACKUP_LIST_FAILED", "Could not list backups")
 		return
 	}
-	items := make([]backupAPIItem, 0, len(entries))
-	for _, entry := range entries {
-		if !validBackupName(entry.Name()) || !entry.Type().IsRegular() {
-			continue
-		}
-		item, itemErr := backupItem(filepath.Join(dir, entry.Name()), false)
+	items := make([]backupAPIItem, 0, len(archives))
+	for _, path := range archives {
+		item, itemErr := backupItem(path, false)
 		if itemErr == nil {
 			items = append(items, item)
 		}
@@ -205,23 +196,14 @@ func (h *AdminHandler) APIBackupCreate(w http.ResponseWriter, r *http.Request) {
 		jsonAdminErr(w, http.StatusServiceUnavailable, "BACKUP_SECRETS_UNAVAILABLE", "Application secrets are unavailable")
 		return
 	}
-	if err := backup.RunBackup(h.configDir, h.cfg.Paths.Data, dir, filepath.Join(dir, name), backup.Options{Password: body.Password, ComplianceRequired: h.cfg.Server.Compliance.IsEnabled(), CreatedBy: createdBy, AppVersion: h.version, DiskThreshold: h.cfg.Server.Maintenance.Cleanup.DiskThreshold, AppSecrets: secrets}); err != nil {
+	createdPath, err := backup.RunBackupWithTarget(h.configDir, h.cfg.Paths.Data, dir, filepath.Join(dir, name), backup.Options{TempDir: h.cfg.Paths.TemporaryDirectory(), Password: body.Password, ComplianceRequired: h.cfg.Server.Compliance.IsEnabled(), CreatedBy: createdBy, AppVersion: h.version, DiskThreshold: h.cfg.Server.Maintenance.Cleanup.DiskThreshold, RecordDefaultPrimary: h.cfg.Paths.BackupSource == "default", AppSecrets: secrets})
+	if err != nil {
 		h.recordBackupFailure(r, err)
 		jsonAdminErr(w, http.StatusInternalServerError, "BACKUP_CREATE_FAILED", "Backup creation failed")
 		return
 	}
-	entries, _ := os.ReadDir(dir)
-	var newest string
-	for _, e := range entries {
-		if validBackupName(e.Name()) && e.Type().IsRegular() && strings.HasPrefix(e.Name(), strings.TrimSuffix(name, ".tar.gz")) {
-			newest = e.Name()
-		}
-	}
-	if newest == "" {
-		jsonAdminErr(w, http.StatusInternalServerError, "BACKUP_CREATE_FAILED", "Created backup could not be located")
-		return
-	}
-	item, err := backupItem(filepath.Join(dir, newest), false)
+	newest := filepath.Base(createdPath)
+	item, err := backupItem(createdPath, false)
 	if err != nil {
 		h.recordBackupFailure(r, err)
 		jsonAdminErr(w, http.StatusInternalServerError, "BACKUP_READ_FAILED", "Could not read created backup")
@@ -308,36 +290,43 @@ func (h *AdminHandler) verifyBackupRestoreSet(password string, limits backup.Res
 	if err != nil {
 		return []backupVerificationResult{}, false
 	}
-	entries, err := os.ReadDir(dir)
+	directories, err := backup.ArchiveDirectories(dir, h.cfg.Paths.Data)
 	if err != nil {
 		return []backupVerificationResult{}, false
 	}
-	var newest string
+	var newestPath string
 	var newestDate time.Time
 	var newestMod time.Time
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, "caslink_backup_") {
+	for _, directory := range directories {
+		entries, readErr := os.ReadDir(directory)
+		if readErr != nil {
 			continue
 		}
-		datePart := strings.TrimPrefix(name, "caslink_backup_")
-		datePart = strings.TrimSuffix(strings.TrimSuffix(datePart, ".enc"), ".tar.gz")
-		date, parseErr := time.Parse("2006-01-02", datePart)
-		if parseErr != nil || !validBackupName(name) {
-			continue
-		}
-		info, statErr := entry.Info()
-		if statErr != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if newest == "" || date.After(newestDate) || (date.Equal(newestDate) && info.ModTime().After(newestMod)) {
-			newest, newestDate, newestMod = name, date, info.ModTime()
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasPrefix(name, "caslink_backup_") {
+				continue
+			}
+			datePart := strings.TrimPrefix(name, "caslink_backup_")
+			datePart = strings.TrimSuffix(strings.TrimSuffix(datePart, ".enc"), ".tar.gz")
+			date, parseErr := time.Parse("2006-01-02", datePart)
+			if parseErr != nil || !validBackupName(name) {
+				continue
+			}
+			info, statErr := entry.Info()
+			if statErr != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if newestPath == "" || date.After(newestDate) || (date.Equal(newestDate) && info.ModTime().After(newestMod)) {
+				newestPath, newestDate, newestMod = filepath.Join(directory, name), date, info.ModTime()
+			}
 		}
 	}
-	if newest == "" {
+	if newestPath == "" {
 		return []backupVerificationResult{}, false
 	}
-	names := []string{newest}
+	dir = filepath.Dir(newestPath)
+	names := []string{filepath.Base(newestPath)}
 	for _, prefix := range []string{"caslink-daily.tar.gz", "caslink-hourly.tar.gz"} {
 		plain, encrypted := filepath.Join(dir, prefix), filepath.Join(dir, prefix+".enc")
 		if info, statErr := os.Lstat(encrypted); statErr == nil && info.Mode().IsRegular() {
@@ -420,7 +409,7 @@ type backupSettings struct {
 func (h *AdminHandler) readBackupSettings() (backupSettings, error) {
 	s := h.cfg.Server.Backup.Retention
 	h.schedulerConfigMu.RLock()
-	hourlyEnabled := h.cfg.Server.Scheduler.BackupHourlyEnabled
+	hourlyEnabled := h.cfg.Server.Scheduler.Tasks["backup_hourly"].Enabled
 	h.schedulerConfigMu.RUnlock()
 	out := backupSettings{MaxBackups: s.MaxBackups, KeepWeekly: s.KeepWeekly, KeepMonthly: s.KeepMonthly, KeepYearly: s.KeepYearly, MaxTotalSize: s.MaxTotalSize, HourlyEnabled: hourlyEnabled}
 	if out.MaxBackups < 1 {
@@ -583,27 +572,23 @@ func (h *AdminHandler) ConfigBackupManagement(w http.ResponseWriter, r *http.Req
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.load_settings_failed"))
 		return
 	}
-	entries := []os.DirEntry{}
+	archives := []string{}
 	if dir, dirErr := h.backupDirectory(); dirErr == nil {
-		entries, err = os.ReadDir(dir)
-		if err != nil && !os.IsNotExist(err) {
+		archives, err = backup.ArchivePaths(dir, h.cfg.Paths.Data)
+		if err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.list_failed"))
 			return
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() > entries[j].Name() })
 	csrf := template.HTMLEscapeString(csrfToken(r))
 	var rows strings.Builder
 	var options strings.Builder
-	for _, entry := range entries {
-		if !validBackupName(entry.Name()) || !entry.Type().IsRegular() {
-			continue
-		}
-		info, infoErr := entry.Info()
+	for _, path := range archives {
+		info, infoErr := os.Stat(path)
 		if infoErr != nil {
 			continue
 		}
-		name := entry.Name()
+		name := filepath.Base(path)
 		escapedName := template.HTMLEscapeString(name)
 		size := commonformat.Size(i18n.LangFromContext(r.Context()), uint64(info.Size()))
 		_, _ = fmt.Fprintf(&options, `<option value="%s">%s (%s)</option>`, escapedName, escapedName, template.HTMLEscapeString(size))
@@ -633,6 +618,10 @@ func (h *AdminHandler) ConfigBackupManagement(w http.ResponseWriter, r *http.Req
 	case "test-failed":
 		flash = i18n.Tr(r, "admin.backup.result_test_failed")
 	}
+	pageError := ""
+	if key, ok := r.Context().Value(backupPageErrorKey{}).(string); ok && key != "" {
+		pageError = i18n.Tr(r, key)
+	}
 	encryptionStatus := i18n.Tr(r, "admin.backup.encryption_status_new")
 	removePasswordForm := ""
 	if h.cfg.Server.Backup.Encryption.Enabled {
@@ -649,7 +638,7 @@ func (h *AdminHandler) ConfigBackupManagement(w http.ResponseWriter, r *http.Req
 <label for="backup-password">New backup password</label><input id="backup-password" name="password" type="password" autocomplete="new-password" required>
 <label for="backup-confirm-password">Confirm new backup password</label><input id="backup-confirm-password" name="confirm_password" type="password" autocomplete="new-password" required>
 <button class="btn btn-secondary" type="submit">Save Encryption Password</button></form>%s</section>
-<section class="section-card" aria-labelledby="backup-retention-title"><h2 id="backup-retention-title">Backup retention and hourly schedule</h2><form method="post" action="%s/backup/settings">
+<section class="section-card" aria-labelledby="backup-retention-title"><h2 id="backup-retention-title">Backup retention and hourly schedule</h2><form method="post" action="%s/backup">
 <input type="hidden" name="csrf_token" value="%s"><label for="backup-max">Daily full backups to keep</label><input id="backup-max" name="max_backups" type="number" min="1" max="365" value="%d" required>
 <label for="backup-weekly">Weekly backups to keep</label><input id="backup-weekly" name="keep_weekly" type="number" min="0" max="52" value="%d" required>
 <label for="backup-monthly">Monthly backups to keep</label><input id="backup-monthly" name="keep_monthly" type="number" min="0" max="12" value="%d" required>
@@ -664,44 +653,51 @@ func (h *AdminHandler) ConfigBackupManagement(w http.ResponseWriter, r *http.Req
 		template.HTMLEscapeString(i18n.Tr(r, "admin.backup.title")), template.HTMLEscapeString(encryptionStatus), h.basePath(), csrf, removePasswordForm,
 		h.basePath(), csrf, settings.MaxBackups, settings.KeepWeekly, settings.KeepMonthly, settings.KeepYearly, template.HTMLEscapeString(settings.MaxTotalSize), map[bool]string{true: " checked", false: ""}[settings.HourlyEnabled],
 		h.basePath(), csrf, rows.String(), h.basePath(), csrf, options.String(), h.basePath(), csrf, options.String())
-	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", template.HTML(localizeAdminHeadings(r, content)), flash, "")
+	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", template.HTML(localizeAdminHeadings(r, content)), flash, pageError)
+}
+
+func (h *AdminHandler) renderBackupPageError(w http.ResponseWriter, r *http.Request, status int, messageKey string) {
+	w.WriteHeader(status)
+	r = r.WithContext(context.WithValue(r.Context(), backupPageErrorKey{}, messageKey))
+	h.ConfigBackupManagement(w, r)
 }
 
 func (h *AdminHandler) ConfigBackupPassword(w http.ResponseWriter, r *http.Request) {
 	admin := h.getAdminFromSession(r)
 	if admin == nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "")
+		h.renderBackupPageError(w, r, http.StatusForbidden, "errors.forbidden")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, backupRequestLimit)
 	if err := r.ParseForm(); err != nil || !backupFormHasOnly(r.PostForm, "csrf_token", "current_password", "password", "confirm_password") {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.invalid_request"))
+		h.renderBackupPageError(w, r, http.StatusUnprocessableEntity, "admin.backup.invalid_request")
 		return
 	}
 	password := r.FormValue("password")
-	if h.authService.VerifyAdminPassword(r.Context(), admin.ID, r.FormValue("current_password")) != nil || password == "" || password != r.FormValue("confirm_password") {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.password_confirmation_invalid"))
+	if h.authService.VerifyAdminPassword(r.Context(), admin.ID, r.FormValue("current_password")) != nil {
+		h.renderBackupPageError(w, r, http.StatusForbidden, "admin.backup.admin_password_invalid")
+		return
+	}
+	if password == "" || password != r.FormValue("confirm_password") {
+		h.renderBackupPageError(w, r, http.StatusUnprocessableEntity, "admin.backup.password_confirmation_invalid")
 		return
 	}
 	key, err := h.authKey()
 	if err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.encryption_unavailable_save"))
+		h.renderBackupPageError(w, r, http.StatusInternalServerError, "admin.backup.encryption_unavailable_save")
 		return
 	}
 	encrypted, err := config.EncryptSecretValue(key, password)
 	if err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.encrypt_password_failed"))
+		h.renderBackupPageError(w, r, http.StatusInternalServerError, "admin.backup.encrypt_password_failed")
 		return
 	}
 	if err := config.SetSecretValue(h.configDir, "backup.encryption.password", encrypted); err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.save_password_failed"))
+		h.renderBackupPageError(w, r, http.StatusInternalServerError, "admin.backup.save_password_failed")
 		return
 	}
 	h.cfg.Server.Backup.Encryption.Enabled = true
-	if err := config.SetConfigValues(h.configDir, map[string]any{"server.backup.encryption.enabled": true}); err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.save_settings_failed"))
-		return
-	}
+	h.cfg.Backup = h.cfg.Server.Backup
 	h.recordAudit(r, &admin.ID, "admin.backup.password_changed", "backup encryption", "backup password updated")
 	http.Redirect(w, r, h.basePath()+"/backup?result=password", http.StatusSeeOther)
 }
@@ -711,43 +707,55 @@ func (h *AdminHandler) ConfigBackupPassword(w http.ResponseWriter, r *http.Reque
 func (h *AdminHandler) ConfigBackupPasswordRemove(w http.ResponseWriter, r *http.Request) {
 	admin := h.getAdminFromSession(r)
 	if admin == nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "")
+		h.renderBackupPageError(w, r, http.StatusForbidden, "errors.forbidden")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, backupRequestLimit)
 	if err := r.ParseForm(); err != nil || !backupFormHasOnly(r.PostForm, "csrf_token", "current_password") {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.invalid_request"))
+		h.renderBackupPageError(w, r, http.StatusUnprocessableEntity, "admin.backup.invalid_request")
 		return
 	}
 	if h.cfg.Server.Compliance.IsEnabled() {
-		respondErrorCode(w, http.StatusConflict, "COMPLIANCE_REQUIRES_ENCRYPTION", i18n.Tr(r, "errors.conflict"))
+		h.renderBackupPageError(w, r, http.StatusConflict, "admin.backup.compliance_remove")
 		return
 	}
 	if h.authService.VerifyAdminPassword(r.Context(), admin.ID, r.FormValue("current_password")) != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.admin_password_invalid"))
+		h.renderBackupPageError(w, r, http.StatusForbidden, "admin.backup.admin_password_invalid")
 		return
 	}
-	stored, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
+	_, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password")
 	if err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.read_encryption_failed"))
+		h.renderBackupPageError(w, r, http.StatusInternalServerError, "admin.backup.read_encryption_failed")
 		return
 	}
 	if found {
 		if err := config.RemoveSecretValue(h.configDir, "backup.encryption.password"); err != nil {
-			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.remove_password_failed"))
+			h.renderBackupPageError(w, r, http.StatusInternalServerError, "admin.backup.remove_password_failed")
 			return
 		}
 	}
 	h.cfg.Server.Backup.Encryption.Enabled = false
-	if err := config.SetConfigValues(h.configDir, map[string]any{"server.backup.encryption.enabled": false}); err != nil {
-		if found {
-			_ = config.SetSecretValue(h.configDir, "backup.encryption.password", stored)
-		}
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.save_settings_failed"))
-		return
-	}
+	h.cfg.Backup = h.cfg.Server.Backup
 	h.recordAudit(r, &admin.ID, "admin.backup.password_removed", "backup encryption", "backup password removed")
 	http.Redirect(w, r, h.basePath()+"/backup?result=password-removed", http.StatusSeeOther)
+}
+
+// ConfigBackupPost distinguishes backup creation from settings updates by the password field.
+func (h *AdminHandler) ConfigBackupPost(w http.ResponseWriter, r *http.Request) {
+	if h.getAdminFromSession(r) == nil {
+		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, backupRequestLimit)
+	if err := r.ParseForm(); err != nil {
+		h.ConfigBackupSettings(w, r)
+		return
+	}
+	if _, hasPasswordField := r.PostForm["password"]; hasPasswordField {
+		h.ConfigBackupCreate(w, r)
+		return
+	}
+	h.ConfigBackupSettings(w, r)
 }
 
 func (h *AdminHandler) ConfigBackupCreate(w http.ResponseWriter, r *http.Request) {
@@ -796,7 +804,7 @@ func (h *AdminHandler) ConfigBackupCreate(w http.ResponseWriter, r *http.Request
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.secrets_unavailable"))
 		return
 	}
-	if err := backup.RunBackup(h.configDir, h.cfg.Paths.Data, backupDir, backupPath, backup.Options{Password: password, ComplianceRequired: h.cfg.Server.Compliance.IsEnabled(), CreatedBy: admin.Username, AppVersion: h.version, DiskThreshold: h.cfg.Server.Maintenance.Cleanup.DiskThreshold, AppSecrets: secrets}); err != nil {
+	if err := backup.RunBackup(h.configDir, h.cfg.Paths.Data, backupDir, backupPath, backup.Options{TempDir: h.cfg.Paths.TemporaryDirectory(), Password: password, ComplianceRequired: h.cfg.Server.Compliance.IsEnabled(), CreatedBy: admin.Username, AppVersion: h.version, DiskThreshold: h.cfg.Server.Maintenance.Cleanup.DiskThreshold, AppSecrets: secrets}); err != nil {
 		h.recordBackupFailure(r, err)
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", i18n.Tr(r, "admin.backup.create_failed"))
 		return

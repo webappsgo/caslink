@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/color"
 	"image/png"
+	"time"
 
 	"github.com/skip2/go-qrcode"
 
@@ -120,7 +121,9 @@ func (s *QRService) getFromCache(ctx context.Context, urlID int64, opts *QRCodeO
 	var data []byte
 	var format string
 
-	err := s.store.UsersDB.QueryRowContext(ctx, query, urlID, opts.Format, opts.Size, opts.Style).Scan(&data, &format)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, urlID, opts.Format, opts.Size, opts.Style).Scan(&data, &format)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil, "", fmt.Errorf("not cached")
 	}
@@ -143,14 +146,18 @@ func (s *QRService) getFromCache(ctx context.Context, urlID int64, opts *QRCodeO
 // saveToCache saves a generated QR code to cache
 func (s *QRService) saveToCache(ctx context.Context, urlID int64, format string, size int, style string, data []byte) error {
 	query := `INSERT INTO qr_codes (url_id, format, size, style, data) VALUES (?, ?, ?, ?, ?)`
-	_, err := s.store.UsersDB.ExecContext(ctx, query, urlID, format, size, style, data)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWrite()
+	_, err := s.store.UsersDB.ExecContext(writeCtx, query, urlID, format, size, style, data)
 	return err
 }
 
 // ClearCache clears cached QR codes for a URL
 func (s *QRService) ClearCache(ctx context.Context, urlID int64) error {
 	query := `DELETE FROM qr_codes WHERE url_id = ?`
-	res, err := s.store.UsersDB.ExecContext(ctx, query, urlID)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWrite()
+	res, err := s.store.UsersDB.ExecContext(writeCtx, query, urlID)
 	if err != nil {
 		return err
 	}

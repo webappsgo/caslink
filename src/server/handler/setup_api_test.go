@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -28,6 +29,11 @@ func newSetupAPITestHandler(t *testing.T) (*SetupAPIHandler, *service.AuthServic
 	cfg.Server.AdminPath = "admin"
 	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	configDir := securityFeatureTempDir(t)
+	if err := config.SetSecretConfigValues(configDir, map[string]any{
+		"security.encryption_key": cfg.Server.Security.EncryptionKey,
+	}); err != nil {
+		t.Fatalf("persist setup encryption key fixture: %v", err)
+	}
 	h := NewSetupAPIHandler(auth, tokens, cfg, configDir)
 	h.SetStore(st)
 	h.createAdminSession = func(w http.ResponseWriter, _ *http.Request, _ *service.Admin) error {
@@ -82,6 +88,25 @@ func setupAPIData(t *testing.T, w *httptest.ResponseRecorder) map[string]json.Ra
 	return data
 }
 
+func assertSetupSteps(t *testing.T, data map[string]json.RawMessage, want map[string]string) {
+	t.Helper()
+	if len(data) != 1 {
+		t.Fatalf("setup status data fields = %v, want only steps", data)
+	}
+	var steps map[string]string
+	if err := json.Unmarshal(data["steps"], &steps); err != nil {
+		t.Fatalf("decode setup steps: %v", err)
+	}
+	if len(steps) != len(want) {
+		t.Fatalf("setup steps = %#v, want exactly %#v", steps, want)
+	}
+	for name, state := range want {
+		if steps[name] != state {
+			t.Errorf("setup step %q = %q, want %q", name, steps[name], state)
+		}
+	}
+}
+
 func TestSetupCredentialsRecoveryAPIReplacesCredentialsAndAudits(t *testing.T) {
 	ctx := context.Background()
 	h, auth, tokens, _, configDir := newSetupAPITestHandler(t)
@@ -96,7 +121,7 @@ func TestSetupCredentialsRecoveryAPIReplacesCredentialsAndAudits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.store.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,admin_id,expires_at) VALUES('recovery-session',?,?)`, adminID, time.Now().Add(time.Hour).Unix()); err != nil {
+	if _, err := h.store.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,token_hash,admin_id,expires_at) VALUES('recovery-session',?,?,?)`, fmt.Sprintf("%064x", 1), adminID, time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	setupToken, err := config.CreateSetupRecoveryTokenForScope(configDir, "credentials")
@@ -110,6 +135,10 @@ func TestSetupCredentialsRecoveryAPIReplacesCredentialsAndAudits(t *testing.T) {
 	}
 	defer appLogger.Close()
 	h.store.SetAuditLogger(appLogger)
+	mismatch := setupAPIRequest(t, h.Recover, http.MethodPost, "/api/v1/server/admin/setup/recovery", map[string]string{"password": "Replacement-Password-456!", "confirm_password": "different-password"}, &http.Cookie{Value: setupToken}, false)
+	if mismatch.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("recovery confirmation mismatch = %d, want 422: %s", mismatch.Code, mismatch.Body.String())
+	}
 	response := setupAPIRequest(t, h.Recover, http.MethodPost, "/api/v1/server/admin/setup/recovery", map[string]string{"password": "Replacement-Password-456!"}, &http.Cookie{Value: setupToken}, false)
 	if response.Code != http.StatusOK || response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("credentials recovery = %d, cache=%q, body=%s", response.Code, response.Header().Get("Cache-Control"), response.Body.String())
@@ -147,25 +176,10 @@ func TestSetupAPIRejectsUnverifiedOrOutOfOrderSteps(t *testing.T) {
 	if status.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", status.Code, status.Body.String())
 	}
-	var statusData struct {
-		Required    bool              `json:"required"`
-		IsComplete  bool              `json:"is_complete"`
-		CurrentStep string            `json:"current_step"`
-		Steps       map[string]string `json:"steps"`
-	}
 	statusPayload := setupAPIData(t, status)
-	if err := json.Unmarshal(statusPayload["required"], &statusData.Required); err != nil || !statusData.Required {
-		t.Fatalf("setup required = %v, err=%v; want true", statusData.Required, err)
-	}
-	if err := json.Unmarshal(statusPayload["is_complete"], &statusData.IsComplete); err != nil || statusData.IsComplete {
-		t.Fatalf("setup complete = %v, err=%v; want false", statusData.IsComplete, err)
-	}
-	if err := json.Unmarshal(statusPayload["current_step"], &statusData.CurrentStep); err != nil || statusData.CurrentStep != "verify" {
-		t.Fatalf("current setup step = %q, err=%v; want verify", statusData.CurrentStep, err)
-	}
-	if err := json.Unmarshal(statusPayload["steps"], &statusData.Steps); err != nil || statusData.Steps["verify"] != "pending" || statusData.Steps["account"] != "pending" {
-		t.Fatalf("initial setup steps = %#v, err=%v", statusData.Steps, err)
-	}
+	assertSetupSteps(t, statusPayload, map[string]string{
+		"account": "pending", "token": "pending", "config": "pending", "security": "pending", "services": "pending",
+	})
 
 	invalid := setupAPIRequest(t, h.Verify, http.MethodPost, "/api/v1/server/admin/setup/verify", nil, &http.Cookie{Value: "not-a-token"}, false)
 	if invalid.Code != http.StatusUnauthorized {
@@ -196,10 +210,9 @@ func TestSetupAPIRejectsUnverifiedOrOutOfOrderSteps(t *testing.T) {
 		}
 	}
 	progress := setupAPIRequest(t, h.Status, http.MethodGet, "/api/v1/server/admin/setup", nil, &http.Cookie{Value: setupToken}, false)
-	var currentStep string
-	if err := json.Unmarshal(setupAPIData(t, progress)["current_step"], &currentStep); err != nil || currentStep != "account" {
-		t.Fatalf("current step after token verification = %q, err=%v; want account", currentStep, err)
-	}
+	assertSetupSteps(t, setupAPIData(t, progress), map[string]string{
+		"account": "pending", "token": "pending", "config": "pending", "security": "pending", "services": "pending",
+	})
 
 	for name, handler := range map[string]http.HandlerFunc{
 		"token": h.Token, "config": h.SaveConfig,
@@ -341,17 +354,22 @@ func TestSetupAPICompletesOrderedSetupAndConsumesCredentials(t *testing.T) {
 	if invalidAccount.Code != http.StatusBadRequest {
 		t.Fatalf("invalid account = %d, want 400", invalidAccount.Code)
 	}
+	mismatchAccount := setupAPIRequest(t, h.Account, http.MethodPost, "/api/v1/server/admin/setup/account", map[string]string{
+		"username": "steward", "password": "SecurePassword123!", "confirm_password": "different-password", "email": "steward@example.test",
+	}, cookie, false)
+	if mismatchAccount.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("account confirmation mismatch = %d, want 422", mismatchAccount.Code)
+	}
 	account := setupAPIRequest(t, h.Account, http.MethodPost, "/api/v1/server/admin/setup/account", map[string]string{
-		"username": "steward", "password": "SecurePassword123!", "confirm_password": "SecurePassword123!", "email": "steward@example.test",
+		"username": "steward", "password": "SecurePassword123!", "email": "steward@example.test",
 	}, cookie, false)
 	if account.Code != http.StatusCreated {
 		t.Fatalf("create account = %d, want 201: %s", account.Code, account.Body.String())
 	}
 	progress := setupAPIRequest(t, h.Status, http.MethodGet, "/api/v1/server/admin/setup", nil, cookie, false)
-	var currentStep string
-	if err := json.Unmarshal(setupAPIData(t, progress)["current_step"], &currentStep); err != nil || currentStep != "token" {
-		t.Fatalf("current step after account creation = %q, err=%v; want token", currentStep, err)
-	}
+	assertSetupSteps(t, setupAPIData(t, progress), map[string]string{
+		"account": "done", "token": "pending", "config": "pending", "security": "pending", "services": "pending",
+	})
 
 	resumed := NewSetupAPIHandler(auth, tokens, cfg, configDir)
 	resumed.SetStore(h.store)
@@ -360,9 +378,9 @@ func TestSetupAPICompletesOrderedSetupAndConsumesCredentials(t *testing.T) {
 		t.Fatalf("verify after handler restart = %d, want 200: %s", resumeVerify.Code, resumeVerify.Body.String())
 	}
 	resumeStatus := setupAPIRequest(t, resumed.Status, http.MethodGet, "/api/v1/server/admin/setup", nil, cookie, false)
-	if err := json.Unmarshal(setupAPIData(t, resumeStatus)["current_step"], &currentStep); err != nil || currentStep != "token" {
-		t.Fatalf("current step after handler restart = %q, err=%v; want token", currentStep, err)
-	}
+	assertSetupSteps(t, setupAPIData(t, resumeStatus), map[string]string{
+		"account": "done", "token": "pending", "config": "pending", "security": "pending", "services": "pending",
+	})
 
 	status := setupAPIRequest(t, h.Status, http.MethodGet, "/api/v1/server/admin/setup", nil, nil, false)
 	if status.Code != http.StatusUnauthorized {
@@ -401,28 +419,35 @@ func TestSetupAPICompletesOrderedSetupAndConsumesCredentials(t *testing.T) {
 		t.Fatalf("replacement API token is not valid: %v", err)
 	}
 
-	invalidConfig := setupAPIRequest(t, h.SaveConfig, http.MethodPost, "/api/v1/server/admin/setup/config", map[string]string{
+	readOnlyTimezone := setupAPIRequest(t, h.SaveConfig, http.MethodPost, "/api/v1/server/admin/setup/config", map[string]string{
 		"timezone": "Not/A_Timezone",
 	}, cookie, false)
-	if invalidConfig.Code != http.StatusBadRequest {
-		t.Fatalf("invalid timezone = %d, want 400", invalidConfig.Code)
+	if readOnlyTimezone.Code != http.StatusBadRequest {
+		t.Fatalf("read-only timezone field = %d, want 400", readOnlyTimezone.Code)
 	}
 	initialTimezone := cfg.Server.Scheduler.Timezone
 	savedConfig := setupAPIRequest(t, h.SaveConfig, http.MethodPost, "/api/v1/server/admin/setup/config", map[string]string{
-		"app_name": "Caslink Test", "domain": "links.example.test", "mode": "production",
+		"app_name": "Caslink Test", "public_origin": "https://links.example.com", "mode": "production",
 	}, cookie, false)
 	if savedConfig.Code != http.StatusOK {
 		t.Fatalf("save server config = %d, want 200: %s", savedConfig.Code, savedConfig.Body.String())
 	}
-	if cfg.Server.Branding.Title != "Caslink Test" || cfg.Server.FQDN != "links.example.test" || cfg.Server.Mode != "production" || cfg.Server.Scheduler.Timezone != initialTimezone {
-		t.Fatalf("server config was not applied: branding=%q fqdn=%q mode=%q timezone=%q", cfg.Server.Branding.Title, cfg.Server.FQDN, cfg.Server.Mode, cfg.Server.Scheduler.Timezone)
+	if cfg.Server.Branding.Title != "Caslink Test" || cfg.Server.PublicOrigin != "https://links.example.com" || cfg.Server.Mode != "production" || cfg.Server.Scheduler.Timezone != initialTimezone {
+		t.Fatalf("server config was not applied: branding=%q public_origin=%q mode=%q timezone=%q", cfg.Server.Branding.Title, cfg.Server.PublicOrigin, cfg.Server.Mode, cfg.Server.Scheduler.Timezone)
 	}
 	if _, err := os.Stat(filepath.Join(configDir, "server.yml")); err != nil {
 		t.Fatalf("saved server config file: %v", err)
 	}
 
+	securityMismatch := setupAPIRequest(t, h.Security, http.MethodPost, "/api/v1/server/admin/setup/security", map[string]any{
+		"backup_password":  "test-backup-passphrase",
+		"confirm_password": "different-password",
+	}, cookie, false)
+	if securityMismatch.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("security confirmation mismatch = %d, want 422: %s", securityMismatch.Code, securityMismatch.Body.String())
+	}
 	security := setupAPIRequest(t, h.Security, http.MethodPost, "/api/v1/server/admin/setup/security", map[string]any{
-		"backup_encryption_password": "test-backup-passphrase",
+		"backup_password": "test-backup-passphrase",
 	}, cookie, false)
 	if security.Code != http.StatusOK {
 		t.Fatalf("save security settings = %d, want 200: %s", security.Code, security.Body.String())
@@ -446,29 +471,30 @@ func TestSetupAPICompletesOrderedSetupAndConsumesCredentials(t *testing.T) {
 			t.Errorf("decrypted backup password = %q, key error=%v, decrypt error=%v", plaintext, keyErr, decryptErr)
 		}
 	}
-	unenrolled2FA := setupAPIRequest(t, h.Security, http.MethodPost, "/api/v1/server/admin/setup/security", map[string]any{"enable_2fa": true}, cookie, false)
+	unenrolled2FA := setupAPIRequest(t, h.Security, http.MethodPost, "/api/v1/server/admin/setup/security", map[string]any{"two_factor": true}, cookie, false)
 	if unenrolled2FA.Code != http.StatusConflict {
 		t.Errorf("setup accepted unverified TOTP = %d, want 409: %s", unenrolled2FA.Code, unenrolled2FA.Body.String())
 	}
-
-	invalidHTTPS := setupAPIRequest(t, h.Services, http.MethodPost, "/api/v1/server/admin/setup/services", map[string]any{
-		"https_enabled": true, "certificate_source": "letsencrypt", "certificate_email": "invalid-email", "certificate_challenge": "http-01",
-	}, cookie, false)
-	if invalidHTTPS.Code != http.StatusBadRequest {
-		t.Fatalf("invalid HTTPS configuration = %d, want 400: %s", invalidHTTPS.Code, invalidHTTPS.Body.String())
-	}
-	services := setupAPIRequest(t, h.Services, http.MethodPost, "/api/v1/server/admin/setup/services", map[string]any{
-		"multi_user": true, "https_enabled": true, "certificate_source": "letsencrypt", "certificate_email": "admin@example.test",
-		"certificate_challenge": "http-01", "certificate_staging": true,
-	}, cookie, false)
+	cfg.Server.SSL = config.SSLConfig{Enabled: true, LetsEncrypt: config.LetsEncryptConfig{Enabled: true, Email: "admin@example.test", Challenge: "http-01", Staging: true}}
+	services := setupAPIRequest(t, h.Services, http.MethodPost, "/api/v1/server/admin/setup/services", map[string]any{}, cookie, false)
 	if services.Code != http.StatusOK {
 		t.Fatalf("save optional services = %d, want 200: %s", services.Code, services.Body.String())
 	}
-	if !cfg.Server.Users.Enabled {
-		t.Error("multi-user service setting was not applied")
-	}
 	if !cfg.Server.SSL.Enabled || !cfg.Server.SSL.LetsEncrypt.Enabled || cfg.Server.SSL.LetsEncrypt.Email != "admin@example.test" || !cfg.Server.SSL.LetsEncrypt.Staging {
-		t.Errorf("HTTPS setup settings were not applied: %+v", cfg.Server.SSL)
+		t.Errorf("setup services changed existing HTTPS configuration: %+v", cfg.Server.SSL)
+	}
+	updatedServices := setupAPIRequest(t, h.Services, http.MethodPost, "/api/v1/server/admin/setup/services", map[string]any{
+		"https_enabled": false, "letsencrypt_staging": false,
+	}, cookie, false)
+	if updatedServices.Code != http.StatusOK {
+		t.Fatalf("update existing TLS settings = %d, want 200: %s", updatedServices.Code, updatedServices.Body.String())
+	}
+	if cfg.Server.SSL.Enabled || !cfg.Server.SSL.LetsEncrypt.Enabled || cfg.Server.SSL.LetsEncrypt.Staging {
+		t.Errorf("setup did not apply only submitted TLS keys: %+v", cfg.Server.SSL)
+	}
+	unsupportedServiceSetting := setupAPIRequest(t, h.Services, http.MethodPost, "/api/v1/server/admin/setup/services", map[string]any{"multi_user": true}, cookie, false)
+	if unsupportedServiceSetting.Code != http.StatusBadRequest {
+		t.Errorf("setup services accepted an unsupported setting = %d, want 400", unsupportedServiceSetting.Code)
 	}
 
 	complete := setupAPIRequest(t, h.Complete, http.MethodPost, "/api/v1/server/admin/setup/complete", map[string]string{}, cookie, false)
@@ -477,26 +503,23 @@ func TestSetupAPICompletesOrderedSetupAndConsumesCredentials(t *testing.T) {
 	}
 	var completion struct {
 		Complete  bool   `json:"complete"`
-		AdminPath string `json:"admin_path"`
+		LoginPath string `json:"login_path"`
 	}
 	if err := json.Unmarshal(setupAPIData(t, complete)["complete"], &completion.Complete); err != nil || !completion.Complete {
 		t.Fatalf("completion flag = %v, err=%v; want true", completion.Complete, err)
 	}
-	if err := json.Unmarshal(setupAPIData(t, complete)["admin_path"], &completion.AdminPath); err != nil || completion.AdminPath != "/server/admin" {
-		t.Fatalf("admin path = %q, err=%v; want /server/admin", completion.AdminPath, err)
+	if err := json.Unmarshal(setupAPIData(t, complete)["login_path"], &completion.LoginPath); err != nil || completion.LoginPath != "/server/auth/login" {
+		t.Fatalf("login path = %q, err=%v; want /server/auth/login", completion.LoginPath, err)
 	}
 	cleared := complete.Result().Cookies()
-	var adminSession, setupExpired bool
+	var adminSession bool
 	for _, cookie := range cleared {
 		if cookie.Name == "admin_session" && cookie.Value == "test-admin-session" {
 			adminSession = true
 		}
-		if cookie.Name == "setup_session" && cookie.MaxAge < 0 {
-			setupExpired = true
-		}
 	}
-	if !adminSession || setupExpired {
-		t.Errorf("complete cookies must include only the admin session, got: %+v", cleared)
+	if adminSession || len(cleared) != 0 {
+		t.Errorf("setup completion must not create a browser session or cookies, got: %+v", cleared)
 	}
 	if config.ValidateSetupToken(configDir, setupToken) {
 		t.Error("setup token remains valid after completion")

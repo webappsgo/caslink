@@ -15,12 +15,43 @@ import (
 )
 
 type apiAdminInvite struct {
-	ID        int64     `json:"id"`
-	Status    string    `json:"status"`
-	UseCount  int       `json:"use_count"`
-	MaxUses   int       `json:"max_uses"`
-	ExpiresAt time.Time `json:"expires_at"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        int64      `json:"id"`
+	Status    string     `json:"status"`
+	UseCount  int        `json:"use_count"`
+	MaxUses   int        `json:"max_uses"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// AdminInviteSummary is one caller-owned invite listed by the Server Admin API.
+type AdminInviteSummary = apiAdminInvite
+
+// AdminInviteCreatedResponse contains the one-time URL returned when an admin invite is issued.
+type AdminInviteCreatedResponse struct {
+	ID        string     `json:"id"`
+	URL       string     `json:"url"`
+	ExpiresAt *time.Time `json:"expires_at"`
+	MaxUses   int        `json:"max_uses"`
+}
+
+// AdminInviteValidationResponse reports a valid Server Admin invite without consuming it.
+type AdminInviteValidationResponse struct {
+	Valid     bool       `json:"valid"`
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+// AdminInviteAcceptanceResponse reports the account created from a Server Admin invite.
+type AdminInviteAcceptanceResponse struct {
+	Admin struct {
+		Username string `json:"username"`
+		Email    string `json:"email"`
+	} `json:"admin"`
+	Status string `json:"status"`
+}
+
+// InviteRevokedResponse reports that an invitation was revoked.
+type InviteRevokedResponse struct {
+	Status string `json:"status"`
 }
 
 func adminInviteStatus(invite *service.Invite, now time.Time) string {
@@ -29,7 +60,7 @@ func adminInviteStatus(invite *service.Invite, now time.Time) string {
 		return "revoked"
 	case invite.MaxUses > 0 && invite.UseCount >= invite.MaxUses:
 		return "used"
-	case !invite.ExpiresAt.After(now):
+	case invite.HasExpiry && !invite.ExpiresAt.After(now):
 		return "expired"
 	default:
 		return "active"
@@ -37,7 +68,12 @@ func adminInviteStatus(invite *service.Invite, now time.Time) string {
 }
 
 func adminInviteAPIValue(invite *service.Invite, now time.Time) apiAdminInvite {
-	return apiAdminInvite{ID: invite.ID, Status: adminInviteStatus(invite, now), UseCount: invite.UseCount, MaxUses: invite.MaxUses, ExpiresAt: invite.ExpiresAt.UTC(), CreatedAt: invite.CreatedAt.UTC()}
+	var expiresAt *time.Time
+	if invite.HasExpiry {
+		value := invite.ExpiresAt.UTC()
+		expiresAt = &value
+	}
+	return apiAdminInvite{ID: invite.ID, Status: adminInviteStatus(invite, now), UseCount: invite.UseCount, MaxUses: invite.MaxUses, ExpiresAt: expiresAt, CreatedAt: invite.CreatedAt.UTC()}
 }
 
 // APICreateAdminInvite issues a shareable Server Admin invite URL once.
@@ -58,7 +94,7 @@ func (h *AdminHandler) APICreateAdminInvite(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	ttl := h.cfg.Server.Users.Registration.InviteExpirationDuration()
+	ttl := time.Duration(0)
 	if request.ExpiresAt != nil {
 		_, offset := request.ExpiresAt.Zone()
 		if offset != 0 || !request.ExpiresAt.After(time.Now()) {
@@ -96,12 +132,11 @@ func (h *AdminHandler) APICreateAdminInvite(w http.ResponseWriter, r *http.Reque
 	}
 	h.recordAudit(r, actor, "audit.admin_invite_token_issued", "invite:"+strconv.FormatInt(invite.ID, 10), "max_uses="+strconv.Itoa(maxUses))
 	inviteURL := requestBaseURL(r, h.cfg) + "/server/auth/invite/server/" + code
-	response := map[string]any{
-		"id": strconv.FormatInt(invite.ID, 10), "url": inviteURL,
-		"expires_at": invite.ExpiresAt.UTC(), "max_uses": invite.MaxUses,
-	}
 	w.Header().Set("Cache-Control", "no-store")
-	respondJSON(w, http.StatusCreated, response)
+	respondJSON(w, http.StatusCreated, AdminInviteCreatedResponse{
+		ID: strconv.FormatInt(invite.ID, 10), URL: inviteURL,
+		ExpiresAt: adminInviteAPIValue(invite, time.Now().UTC()).ExpiresAt, MaxUses: invite.MaxUses,
+	})
 }
 
 // APIAdminInvites lists only the authenticated administrator's own invites.
@@ -154,5 +189,5 @@ func (h *AdminHandler) APIRevokeAdminInvite(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	h.recordAudit(r, actor, "admin_invite_revoked", "invite:"+strconv.FormatInt(id, 10), "")
-	respondJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	respondJSON(w, http.StatusOK, InviteRevokedResponse{Status: "revoked"})
 }

@@ -41,7 +41,9 @@ type billingPaymentEvent struct {
 // ProcessWebhookEvents retries durable verified events. Each state mutation is
 // idempotent and shares a transaction with the event's processed marker.
 func (s *BillingService) ProcessWebhookEvents(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,provider_id,provider_event_id,event_type,payload_ciphertext,attempts FROM billing_webhook_events WHERE state IN ('RECEIVED','RETRY') AND attempts<10 ORDER BY received_at,id LIMIT 100`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT id,provider_id,provider_event_id,event_type,payload_ciphertext,attempts FROM billing_webhook_events WHERE state IN ('RECEIVED','RETRY') AND attempts<10 ORDER BY received_at,id LIMIT 100`)
 	if err != nil {
 		return err
 	}
@@ -61,7 +63,7 @@ func (s *BillingService) ProcessWebhookEvents(ctx context.Context) error {
 	}
 	var failures []error
 	for _, item := range items {
-		plain, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), item.ciphertext)
+		plain, err := s.decryptStoredBillingValue(ctx, "billing_webhook_events", "payload_ciphertext", item.id, item.ciphertext)
 		if err == nil {
 			err = s.applyWebhookEvent(ctx, item, plain)
 		}
@@ -70,7 +72,7 @@ func (s *BillingService) ProcessWebhookEvents(ctx context.Context) error {
 			if item.attempts+1 >= 10 {
 				state = "FAILED"
 			}
-			if _, updateErr := s.db.ExecContext(ctx, `UPDATE billing_webhook_events SET state=?,attempts=attempts+1,last_error_code='PROCESSING_FAILED' WHERE id=? AND state IN ('RECEIVED','RETRY')`, state, item.id); updateErr != nil {
+			if _, updateErr := s.writeExecContext(ctx, `UPDATE billing_webhook_events SET state=?,attempts=attempts+1,last_error_code='PROCESSING_FAILED' WHERE id=? AND state IN ('RECEIVED','RETRY')`, state, item.id); updateErr != nil {
 				failures = append(failures, updateErr)
 			}
 			failures = append(failures, fmt.Errorf("process billing event %s: %w", item.eventID, err))

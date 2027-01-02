@@ -122,6 +122,7 @@ func TestValidPublicOrigin(t *testing.T) {
 		{"https://example.com", true},
 		{"http://localhost:8080", true},
 		{"http://example.test", false},
+		{"https://example.test/", false},
 		{"https://example.test/path", false},
 		{"https://user@example.test", false},
 	} {

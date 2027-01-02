@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.security_keypair.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_keypair.intro"}}</p></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{t .Lang "admin.security_keypair.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_keypair.intro"}}</p></header>
 <section class="section-card" aria-labelledby="keypair-management-title">
 <h2 id="keypair-management-title">{{t .Lang "admin.security_keypair.management_title"}}</h2>
 {{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}

@@ -35,8 +35,10 @@ func (s *ClusterService) SetupRecoveryMarker(ctx context.Context) (config.SetupR
 		return config.SetupRecoveryMarker{}, false, errors.New("cluster store is unavailable")
 	}
 	var raw string
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	err := s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		return q.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, setupRecoveryMarkerKey).Scan(&raw)
+		return q.QueryRowContext(queryCtx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, setupRecoveryMarkerKey).Scan(&raw)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return config.SetupRecoveryMarker{}, false, nil
@@ -195,7 +197,10 @@ func (s *ClusterService) ClaimSetupRecovery(ctx context.Context) (string, bool, 
 		return "", false, err
 	}
 	var current string
-	if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, setupRecoveryClaimKey).Scan(&current); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, setupRecoveryClaimKey).Scan(&current)
+	cancelQuery()
+	if err != nil {
 		return "", false, err
 	}
 	var currentClaim clusterSetupRecoveryClaim

@@ -92,8 +92,8 @@ func TestConfigSchedulerActionEnableDisable(t *testing.T) {
 		t.Fatalf("enable: expected saved=enabled redirect, got %q", w.Header().Get("Location"))
 	}
 	w = post("enable", "backup_hourly")
-	if loc := w.Header().Get("Location"); !strings.Contains(loc, "saved=enabled") || !h.cfg.Server.Scheduler.BackupHourlyEnabled {
-		t.Fatalf("hourly backup enablement was not reflected in runtime config: redirect=%q enabled=%t", loc, h.cfg.Server.Scheduler.BackupHourlyEnabled)
+	if loc := w.Header().Get("Location"); !strings.Contains(loc, "saved=enabled") || !h.cfg.Server.Scheduler.Tasks["backup_hourly"].Enabled {
+		t.Fatalf("hourly backup enablement was not reflected in runtime config: redirect=%q enabled=%t", loc, h.cfg.Server.Scheduler.Tasks["backup_hourly"].Enabled)
 	}
 
 	// Attempting to disable a non-skippable critical task is refused.

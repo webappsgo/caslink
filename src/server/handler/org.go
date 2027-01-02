@@ -30,6 +30,17 @@ type OrgSummary struct {
 	Role        string
 }
 
+type orgAPIListItem struct {
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	Slug        string    `json:"slug"`
+	OwnerID     int64     `json:"owner_id"`
+	Role        string    `json:"role"`
+	MemberCount int       `json:"member_count"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
 // OrgView is the view model for a single organization.
 type OrgView struct {
 	Name        string
@@ -96,6 +107,14 @@ func (h *OrgHandler) SetNotificationService(notifications *service.NotificationS
 }
 
 func (h *OrgHandler) SetEmailService(email organizationInviteEmailer) { h.emailService = email }
+
+func (h *OrgHandler) emailVerificationIsRequired() bool {
+	if h.config == nil || !h.config.Server.Users.Registration.RequireEmailVerification {
+		return false
+	}
+	mailer, ok := h.emailService.(interface{ SMTPConfigured() bool })
+	return ok && mailer.SMTPConfigured()
+}
 
 func (h *OrgHandler) pageData(r *http.Request, title string, user *service.User) tmpl.Data {
 	return notificationPageData(h.config, r, title, user, h.notificationService)
@@ -1455,7 +1474,7 @@ func (h *OrgHandler) OrgMembersAction(w http.ResponseWriter, r *http.Request) {
 		case role == "admin" && userRole != "owner":
 			flash = &tmpl.Flash{Type: "danger", Message: i18n.T(i18n.LangFromContext(r.Context()), "pages.only_owner_add_admin")}
 		default:
-			_, addErr := h.orgService.AddActiveMember(ctx, org.ID, targetID, role, h.config.Server.Users.Registration.RequireEmailVerification)
+			_, addErr := h.orgService.AddActiveMember(ctx, org.ID, targetID, role, h.emailVerificationIsRequired())
 			if errors.Is(addErr, service.ErrMemberAccountUnavailable) {
 				flash = &tmpl.Flash{Type: "danger", Message: i18n.T(i18n.LangFromContext(r.Context()), "pages.active_user_not_found")}
 			} else if errors.Is(addErr, service.ErrAlreadyMember) {
@@ -1886,13 +1905,20 @@ func (h *OrgHandler) APIListOrgs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	orgs, err := h.orgService.GetUserOrganizations(ctx, user.ID)
+	orgs, err := h.orgService.GetUserOrganizationsWithSummary(ctx, user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "Failed to load organizations")
 		return
 	}
 
-	respondJSON(w, http.StatusOK, map[string]interface{}{"organizations": orgs})
+	items := make([]orgAPIListItem, 0, len(orgs))
+	for _, org := range orgs {
+		items = append(items, orgAPIListItem{
+			ID: org.ID, Name: org.Name, Slug: org.Slug, OwnerID: org.OwnerID,
+			Role: org.Role, MemberCount: org.MemberCount, CreatedAt: org.CreatedAt, UpdatedAt: org.UpdatedAt,
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"organizations": items})
 }
 
 // APICreateOrg creates an organization and returns JSON.
@@ -1953,7 +1979,13 @@ func (h *OrgHandler) APICreateOrg(w http.ResponseWriter, r *http.Request) {
 		_, _ = h.inviteService.ConsumeInvite(ctx, inviteToken, service.InviteKindOrgCreation, org.OwnerID)
 	}
 
-	respondJSON(w, http.StatusCreated, map[string]interface{}{"success": true, "organization": org})
+	respondJSON(w, http.StatusCreated, map[string]interface{}{
+		"success": true,
+		"organization": model.Organization{
+			ID: org.ID, Name: org.Name, Slug: org.Slug, OwnerID: org.OwnerID,
+			CreatedAt: org.CreatedAt, UpdatedAt: org.UpdatedAt,
+		},
+	})
 }
 
 // APIGetOrg returns a single organization as JSON.
@@ -2119,7 +2151,7 @@ func (h *OrgHandler) APIRevokeOrgSession(w http.ResponseWriter, r *http.Request)
 	case err != nil:
 		respondError(w, http.StatusInternalServerError, "Failed to end organization session")
 	default:
-		setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+		setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -2230,7 +2262,7 @@ func (h *OrgHandler) OrgRevokeSessionAction(w http.ResponseWriter, r *http.Reque
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
-	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	http.Redirect(w, r, "/orgs/"+org.Slug+"/security/sessions", http.StatusSeeOther)
 }
 
@@ -2321,7 +2353,7 @@ func (h *OrgHandler) APIAddOrgMember(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, "Only the organization owner may add an admin")
 		return
 	}
-	member, err := h.orgService.AddActiveMember(ctx, org.ID, request.UserID, request.Role, h.config.Server.Users.Registration.RequireEmailVerification)
+	member, err := h.orgService.AddActiveMember(ctx, org.ID, request.UserID, request.Role, h.emailVerificationIsRequired())
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrMemberAccountUnavailable):
@@ -2377,7 +2409,14 @@ func (h *OrgHandler) APIGetMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respondJSON(w, http.StatusOK, map[string]interface{}{"members": members})
+	items := make([]model.OrgMember, 0, len(members))
+	for _, member := range members {
+		items = append(items, model.OrgMember{
+			ID: member.ID, OrgID: member.OrgID, UserID: member.UserID,
+			Role: member.Role, JoinedAt: member.JoinedAt,
+		})
+	}
+	respondJSON(w, http.StatusOK, map[string]interface{}{"members": items})
 }
 
 // APIGetOrgMember returns the public, organization-scoped fields for one

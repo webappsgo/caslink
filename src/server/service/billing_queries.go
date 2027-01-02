@@ -133,6 +133,8 @@ type BillingAccountSummary struct {
 }
 
 func (s *BillingService) ListAccounts(ctx context.Context, limit int) ([]BillingAccountSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
@@ -203,7 +205,10 @@ func (s *BillingService) SaveTaxProviderCredentials(ctx context.Context, provide
 func (s *BillingService) TaxProviderCredentials(ctx context.Context, provider, actorType, actorID, ip string) (map[string]string, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	var encrypted string
-	if err := s.db.QueryRowContext(ctx, `SELECT credentials_ciphertext FROM billing_tax_provider_credentials WHERE provider_id=?`, provider).Scan(&encrypted); err == sql.ErrNoRows {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT credentials_ciphertext FROM billing_tax_provider_credentials WHERE provider_id=?`, provider).Scan(&encrypted)
+	cancelQuery()
+	if err == sql.ErrNoRows {
 		return nil, ErrBillingNotFound
 	} else if err != nil {
 		return nil, err
@@ -211,7 +216,7 @@ func (s *BillingService) TaxProviderCredentials(ctx context.Context, provider, a
 	if err := s.audit(ctx, actorType, actorID, "tax_provider.credentials_accessed", "tax_provider", provider, "", "success", "", ip, ""); err != nil {
 		return nil, err
 	}
-	plain, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), encrypted)
+	plain, err := s.decryptStoredBillingValue(ctx, "billing_tax_provider_credentials", "credentials_ciphertext", provider, encrypted)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +228,8 @@ func (s *BillingService) TaxProviderCredentials(ctx context.Context, provider, a
 }
 
 func (s *BillingService) ListWebhookEvents(ctx context.Context, limit int) ([]BillingWebhookSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
@@ -249,6 +256,8 @@ func (s *BillingService) ListWebhookEvents(ctx context.Context, limit int) ([]Bi
 
 // ListAccountUsage returns aggregates for usage that has already been recorded.
 func (s *BillingService) ListAccountUsage(ctx context.Context, accountID string) ([]BillingUsageSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `SELECT m.id,m.name,m.meter_type,COALESCE(SUM(u.value_micros),0),COALESCE(MIN(u.period_start),0),COALESCE(MAX(u.period_end),0) FROM billing_usage_meters m LEFT JOIN billing_usage_records u ON u.meter_id=m.id AND u.account_id=? WHERE m.active=1 GROUP BY m.id,m.name,m.meter_type ORDER BY m.name,m.id`, accountID)
 	if err != nil {
 		return nil, err
@@ -288,7 +297,7 @@ func (s *BillingService) UpdatePlan(ctx context.Context, p BillingPlan) error {
 	if json.Unmarshal(p.Limits, &limits) != nil {
 		return ErrBillingInvalid
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_plans SET name=?,description=?,currency=?,monthly_minor=?,yearly_minor=?,trial_days=?,grace_days=?,visibility=?,limits_json=?,active=?,updated_at=? WHERE id=?`, p.Name, p.Description, p.Currency, p.Monthly, p.Yearly, p.TrialDays, p.GraceDays, p.Visibility, string(p.Limits), p.Active, nowUnix(), p.ID)
+	result, err := s.writeExecContext(ctx, `UPDATE billing_plans SET name=?,description=?,currency=?,monthly_minor=?,yearly_minor=?,trial_days=?,grace_days=?,visibility=?,limits_json=?,active=?,updated_at=? WHERE id=?`, p.Name, p.Description, p.Currency, p.Monthly, p.Yearly, p.TrialDays, p.GraceDays, p.Visibility, string(p.Limits), p.Active, nowUnix(), p.ID)
 	if err != nil {
 		return err
 	}
@@ -304,7 +313,7 @@ func (s *BillingService) UpdatePlan(ctx context.Context, p BillingPlan) error {
 
 // DeactivatePlan hides a plan from future purchases without deleting references.
 func (s *BillingService) DeactivatePlan(ctx context.Context, id string) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_plans SET active=0,visibility='hidden',updated_at=? WHERE id=?`, nowUnix(), strings.TrimSpace(id))
+	result, err := s.writeExecContext(ctx, `UPDATE billing_plans SET active=0,visibility='hidden',updated_at=? WHERE id=?`, nowUnix(), strings.TrimSpace(id))
 	if err != nil {
 		return err
 	}
@@ -320,6 +329,8 @@ func (s *BillingService) DeactivatePlan(ctx context.Context, id string) error {
 
 // GetAccountByID returns one billing profile after the caller has authorized its owner.
 func (s *BillingService) GetAccountByID(ctx context.Context, id string) (BillingAccount, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	account, err := scanBillingAccount(s.db.QueryRowContext(ctx, `SELECT id,owner_type,owner_id,legal_name,email,address_json,currency,locale,tax_id,tax_id_verified,created_at,updated_at FROM billing_accounts WHERE id=?`, strings.TrimSpace(id)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return account, ErrBillingNotFound
@@ -365,7 +376,7 @@ func (s *BillingService) UpdateAccount(ctx context.Context, account BillingAccou
 	if err != nil {
 		return ErrBillingInvalid
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_accounts SET legal_name=?,email=?,address_json=?,currency=?,locale=?,tax_id=?,tax_id_verified=CASE WHEN tax_id<>? THEN 0 ELSE tax_id_verified END,updated_at=? WHERE id=?`, account.Name, account.Email, string(address), account.Currency, account.Locale, account.TaxID, account.TaxID, nowUnix(), account.ID)
+	result, err := s.writeExecContext(ctx, `UPDATE billing_accounts SET legal_name=?,email=?,address_json=?,currency=?,locale=?,tax_id=?,tax_id_verified=CASE WHEN tax_id<>? THEN 0 ELSE tax_id_verified END,updated_at=? WHERE id=?`, account.Name, account.Email, string(address), account.Currency, account.Locale, account.TaxID, account.TaxID, nowUnix(), account.ID)
 	if err != nil {
 		return err
 	}
@@ -381,6 +392,8 @@ func (s *BillingService) UpdateAccount(ctx context.Context, account BillingAccou
 
 // ListAccountInvoices returns newest invoices for one authorized account.
 func (s *BillingService) ListAccountInvoices(ctx context.Context, accountID string, limit int) ([]BillingInvoiceSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
@@ -407,6 +420,8 @@ func (s *BillingService) ListAccountInvoices(ctx context.Context, accountID stri
 
 // ListInvoices returns invoice metadata to an authenticated billing admin.
 func (s *BillingService) ListInvoices(ctx context.Context, limit int) ([]BillingInvoiceSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
@@ -437,7 +452,10 @@ func (s *BillingService) CreatePaymentMethodSetup(ctx context.Context, accountID
 		return BillingCheckout{}, ErrBillingInvalid
 	}
 	var email string
-	if err := s.db.QueryRowContext(ctx, `SELECT email FROM billing_accounts WHERE id=?`, accountID).Scan(&email); errors.Is(err, sql.ErrNoRows) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT email FROM billing_accounts WHERE id=?`, accountID).Scan(&email)
+	cancelQuery()
+	if errors.Is(err, sql.ErrNoRows) {
 		return BillingCheckout{}, ErrBillingNotFound
 	} else if err != nil {
 		return BillingCheckout{}, err
@@ -447,7 +465,9 @@ func (s *BillingService) CreatePaymentMethodSetup(ctx context.Context, accountID
 	}
 	var existingID, state, checkoutRef, checkoutURL, customerRef string
 	var existingAccount string
-	err := s.db.QueryRowContext(ctx, `SELECT id,account_id,state,checkout_reference,checkout_url,customer_reference FROM billing_payment_method_setups WHERE idempotency_key=?`, idempotencyKey).Scan(&existingID, &existingAccount, &state, &checkoutRef, &checkoutURL, &customerRef)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.db.QueryRowContext(queryCtx, `SELECT id,account_id,state,checkout_reference,checkout_url,customer_reference FROM billing_payment_method_setups WHERE idempotency_key=?`, idempotencyKey).Scan(&existingID, &existingAccount, &state, &checkoutRef, &checkoutURL, &customerRef)
+	cancelQuery()
 	setupID := existingID
 	if err == nil {
 		if existingAccount != accountID {
@@ -473,7 +493,10 @@ func (s *BillingService) CreatePaymentMethodSetup(ctx context.Context, accountID
 		return BillingCheckout{}, ErrBillingUnsupported
 	}
 	var enabled, testMode bool
-	if err = s.db.QueryRowContext(ctx, `SELECT enabled,test_mode FROM billing_providers WHERE id='stripe' AND state='ACTIVE'`).Scan(&enabled, &testMode); errors.Is(err, sql.ErrNoRows) {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.db.QueryRowContext(queryCtx, `SELECT enabled,test_mode FROM billing_providers WHERE id='stripe' AND state='ACTIVE'`).Scan(&enabled, &testMode)
+	cancelQuery()
+	if errors.Is(err, sql.ErrNoRows) {
 		return BillingCheckout{}, ErrBillingUnsupported
 	} else if err != nil {
 		return BillingCheckout{}, err
@@ -494,20 +517,20 @@ func (s *BillingService) CreatePaymentMethodSetup(ctx context.Context, accountID
 			return BillingCheckout{}, txErr
 		}
 	} else {
-		if _, err = s.db.ExecContext(ctx, `UPDATE billing_payment_method_setups SET state='CREATING',updated_at=? WHERE id=? AND state IN ('CREATING','UNKNOWN')`, nowUnix(), setupID); err != nil {
+		if _, err = s.writeExecContext(ctx, `UPDATE billing_payment_method_setups SET state='CREATING',updated_at=? WHERE id=? AND state IN ('CREATING','UNKNOWN')`, nowUnix(), setupID); err != nil {
 			return BillingCheckout{}, err
 		}
 	}
 	checkout, err := setupProvider.CreatePaymentMethodSetup(ctx, BillingPaymentMethodSetupRequest{AccountID: accountID, AccountEmail: email, SetupID: setupID, ReturnURL: returnURL, IdempotencyKey: providerIdempotencyKey("stripe", idempotencyKey)}, credentials, testMode)
 	if err != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE billing_payment_method_setups SET state='UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), setupID)
+		_, _ = s.writeExecContext(ctx, `UPDATE billing_payment_method_setups SET state='UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), setupID)
 		return BillingCheckout{}, err
 	}
 	if !validCheckoutRedirect("stripe", testMode, credentials, checkout.RedirectURL) {
-		_, _ = s.db.ExecContext(ctx, `UPDATE billing_payment_method_setups SET state='UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), setupID)
+		_, _ = s.writeExecContext(ctx, `UPDATE billing_payment_method_setups SET state='UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), setupID)
 		return BillingCheckout{}, ErrBillingProvider
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_payment_method_setups SET customer_reference=?,checkout_reference=?,checkout_url=?,state='PENDING',updated_at=? WHERE id=? AND state='CREATING'`, checkout.CustomerReference, checkout.ProviderReference, checkout.RedirectURL, nowUnix(), setupID)
+	result, err := s.writeExecContext(ctx, `UPDATE billing_payment_method_setups SET customer_reference=?,checkout_reference=?,checkout_url=?,state='PENDING',updated_at=? WHERE id=? AND state='CREATING'`, checkout.CustomerReference, checkout.ProviderReference, checkout.RedirectURL, nowUnix(), setupID)
 	if err != nil {
 		return BillingCheckout{}, err
 	}
@@ -532,7 +555,10 @@ func (s *BillingService) AddPaymentMethod(ctx context.Context, accountID, provid
 		}
 	}
 	var enabled bool
-	if err := s.db.QueryRowContext(ctx, `SELECT enabled FROM billing_providers WHERE id=?`, providerID).Scan(&enabled); errors.Is(err, sql.ErrNoRows) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT enabled FROM billing_providers WHERE id=?`, providerID).Scan(&enabled)
+	cancelQuery()
+	if errors.Is(err, sql.ErrNoRows) {
 		return BillingPaymentMethod{}, ErrBillingNotFound
 	} else if err != nil {
 		return BillingPaymentMethod{}, err
@@ -550,7 +576,7 @@ func (s *BillingService) AddPaymentMethod(ctx context.Context, accountID, provid
 		return BillingPaymentMethod{}, err
 	}
 	now := nowUnix()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_payment_methods(id,account_id,provider_id,provider_reference,method_type,display_label,is_default,created_at) VALUES(?,?,?,?,?,?,0,?)`, id, accountID, providerID, encrypted, methodType, label, now)
+	_, err = s.writeExecContext(ctx, `INSERT INTO billing_payment_methods(id,account_id,provider_id,provider_reference,method_type,display_label,is_default,created_at) VALUES(?,?,?,?,?,?,0,?)`, id, accountID, providerID, encrypted, methodType, label, now)
 	if err != nil {
 		return BillingPaymentMethod{}, err
 	}
@@ -559,6 +585,8 @@ func (s *BillingService) AddPaymentMethod(ctx context.Context, accountID, provid
 
 // ListPaymentMethods returns token-free method metadata.
 func (s *BillingService) ListPaymentMethods(ctx context.Context, accountID string) ([]BillingPaymentMethod, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `SELECT id,provider_id,method_type,display_label,is_default,created_at FROM billing_payment_methods WHERE account_id=? ORDER BY created_at DESC`, accountID)
 	if err != nil {
 		return nil, err
@@ -582,7 +610,7 @@ func (s *BillingService) ListPaymentMethods(ctx context.Context, accountID strin
 
 // DeletePaymentMethod removes a token belonging to one authorized account.
 func (s *BillingService) DeletePaymentMethod(ctx context.Context, accountID, id string) error {
-	result, err := s.db.ExecContext(ctx, `DELETE FROM billing_payment_methods WHERE account_id=? AND id=?`, accountID, id)
+	result, err := s.writeExecContext(ctx, `DELETE FROM billing_payment_methods WHERE account_id=? AND id=?`, accountID, id)
 	if err != nil {
 		return err
 	}
@@ -598,6 +626,8 @@ func (s *BillingService) DeletePaymentMethod(ctx context.Context, accountID, id 
 
 // GetAccountInvoice returns an immutable issued invoice and its item snapshot.
 func (s *BillingService) GetAccountInvoice(ctx context.Context, accountID, invoiceID string) (BillingInvoice, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var invoice BillingInvoice
 	var snapshot string
 	err := s.db.QueryRowContext(ctx, `SELECT id,account_id,subscription_id,invoice_number,state,currency,subtotal_minor,tax_minor,total_minor,paid_minor,credited_minor,due_at,issued_at,needs_tax_review,snapshot_json FROM billing_invoices WHERE account_id=? AND id=?`, accountID, invoiceID).Scan(&invoice.ID, &invoice.AccountID, &invoice.SubscriptionID, &invoice.Number, &invoice.State, &invoice.Currency, &invoice.SubtotalMinor, &invoice.TaxMinor, &invoice.TotalMinor, &invoice.PaidMinor, &invoice.CreditedMinor, &invoice.DueAt, &invoice.IssuedAt, &invoice.NeedsTaxReview, &snapshot)
@@ -637,6 +667,8 @@ func (s *BillingService) GetAccountInvoice(ctx context.Context, accountID, invoi
 }
 
 func (s *BillingService) SubscriptionInvoiceID(ctx context.Context, accountID, subscriptionID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var id string
 	err := s.db.QueryRowContext(ctx, `SELECT id FROM billing_invoices WHERE account_id=? AND subscription_id=? ORDER BY issued_at DESC,id DESC LIMIT 1`, accountID, subscriptionID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -646,6 +678,8 @@ func (s *BillingService) SubscriptionInvoiceID(ctx context.Context, accountID, s
 }
 
 func (s *BillingService) SubscriptionPlanChangeInvoiceID(ctx context.Context, accountID, subscriptionID, planID, cycle string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var id string
 	err := s.db.QueryRowContext(ctx, `SELECT i.id FROM billing_invoices i JOIN billing_invoice_items ii ON ii.invoice_id=i.id WHERE i.account_id=? AND i.subscription_id=? AND ii.description=(SELECT name||' plan change subscription ('||?||')' FROM billing_plans WHERE id=?) ORDER BY i.issued_at DESC,i.id DESC LIMIT 1`, accountID, subscriptionID, cycle, planID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -655,6 +689,8 @@ func (s *BillingService) SubscriptionPlanChangeInvoiceID(ctx context.Context, ac
 }
 
 func (s *BillingService) SubscriptionAccountID(ctx context.Context, subscriptionID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var accountID string
 	err := s.db.QueryRowContext(ctx, `SELECT account_id FROM billing_subscriptions WHERE id=?`, strings.TrimSpace(subscriptionID)).Scan(&accountID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -664,6 +700,8 @@ func (s *BillingService) SubscriptionAccountID(ctx context.Context, subscription
 }
 
 func (s *BillingService) InvoiceAccountID(ctx context.Context, invoiceID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var accountID string
 	err := s.db.QueryRowContext(ctx, `SELECT account_id FROM billing_invoices WHERE id=?`, strings.TrimSpace(invoiceID)).Scan(&accountID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -673,6 +711,8 @@ func (s *BillingService) InvoiceAccountID(ctx context.Context, invoiceID string)
 }
 
 func (s *BillingService) PaymentMethodAccountID(ctx context.Context, methodID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var accountID string
 	err := s.db.QueryRowContext(ctx, `SELECT account_id FROM billing_payment_methods WHERE id=?`, strings.TrimSpace(methodID)).Scan(&accountID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -691,7 +731,9 @@ func (s *BillingService) CreateCheckout(ctx context.Context, accountID, invoiceI
 	var planID, currency, subscriptionID string
 	var amount int64
 	var state string
-	err := s.db.QueryRowContext(ctx, `SELECT i.state,i.currency,i.total_minor-i.paid_minor-i.credited_minor,COALESCE(i.subscription_id,''),COALESCE(s.plan_id,'') FROM billing_invoices i LEFT JOIN billing_subscriptions s ON s.id=i.subscription_id WHERE i.id=? AND i.account_id=?`, invoiceID, accountID).Scan(&state, &currency, &amount, &subscriptionID, &planID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT i.state,i.currency,i.total_minor-i.paid_minor-i.credited_minor,COALESCE(i.subscription_id,''),COALESCE(s.plan_id,'') FROM billing_invoices i LEFT JOIN billing_subscriptions s ON s.id=i.subscription_id WHERE i.id=? AND i.account_id=?`, invoiceID, accountID).Scan(&state, &currency, &amount, &subscriptionID, &planID)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return BillingCheckout{}, "", ErrBillingNotFound
 	}
@@ -716,7 +758,10 @@ func (s *BillingService) CreateCheckout(ctx context.Context, accountID, invoiceI
 			return BillingCheckout{}, "", err
 		}
 		var testMode bool
-		if err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id=? AND enabled=? AND state='ACTIVE'`, providerID, true).Scan(&testMode); err != nil {
+		queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+		err = s.db.QueryRowContext(queryCtx, `SELECT test_mode FROM billing_providers WHERE id=? AND enabled=? AND state='ACTIVE'`, providerID, true).Scan(&testMode)
+		cancelQuery()
+		if err != nil {
 			return BillingCheckout{}, "", err
 		}
 		attemptID, err := billingID()
@@ -748,7 +793,7 @@ func (s *BillingService) CreateCheckout(ctx context.Context, accountID, invoiceI
 			s.markCheckoutUnknown(ctx, attemptID, providerID, invoiceID, actorType, actorID, ip, key)
 			return BillingCheckout{}, "", ErrBillingProvider
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET provider_reference=?,state='PENDING',updated_at=? WHERE id=? AND state='CREATING'`, checkout.ProviderReference, nowUnix(), attemptID); err != nil {
+		if _, err := s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET provider_reference=?,state='PENDING',updated_at=? WHERE id=? AND state='CREATING'`, checkout.ProviderReference, nowUnix(), attemptID); err != nil {
 			return BillingCheckout{}, "", err
 		}
 		if err := s.audit(ctx, actorType, actorID, "checkout.created", "invoice", invoiceID, providerID, "success", "", ip, key); err != nil {
@@ -760,7 +805,7 @@ func (s *BillingService) CreateCheckout(ctx context.Context, accountID, invoiceI
 }
 
 func (s *BillingService) markCheckoutUnknown(ctx context.Context, attemptID, providerID, invoiceID, actorType, actorID, ip, key string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='UNKNOWN',error_code='PROVIDER_OUTCOME_UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), attemptID)
+	_, _ = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='UNKNOWN',error_code='PROVIDER_OUTCOME_UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), attemptID)
 	_ = s.audit(ctx, actorType, actorID, "checkout.outcome_unknown", "invoice", invoiceID, providerID, "failure", "PROVIDER_OUTCOME_UNKNOWN", ip, key)
 }
 
@@ -795,6 +840,8 @@ func validCheckoutRedirect(providerID string, testMode bool, credentials map[str
 
 // ListAccountSubscriptions returns subscriptions for the authorized billing account.
 func (s *BillingService) ListAccountSubscriptions(ctx context.Context, accountID string) ([]BillingSubscription, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	rows, err := s.db.QueryContext(ctx, `SELECT id,account_id,plan_id,state,cycle,currency,period_start,period_end,trial_end,cancel_at_period_end,pending_plan_id,pending_change_at FROM billing_subscriptions WHERE account_id=? ORDER BY created_at DESC`, accountID)
 	if err != nil {
 		return nil, err
@@ -818,6 +865,8 @@ func (s *BillingService) ListAccountSubscriptions(ctx context.Context, accountID
 
 // GetAccountSubscription returns a subscription only when it belongs to the given account.
 func (s *BillingService) GetAccountSubscription(ctx context.Context, accountID, id string) (BillingSubscription, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var item BillingSubscription
 	err := s.db.QueryRowContext(ctx, `SELECT id,account_id,plan_id,state,cycle,currency,period_start,period_end,trial_end,cancel_at_period_end,pending_plan_id,pending_change_at FROM billing_subscriptions WHERE account_id=? AND id=?`, accountID, id).Scan(&item.ID, &item.AccountID, &item.PlanID, &item.State, &item.Cycle, &item.Currency, &item.PeriodStart, &item.PeriodEnd, &item.TrialEnd, &item.CancelAtPeriodEnd, &item.PendingPlanID, &item.PendingChangeAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -934,7 +983,7 @@ func (s *BillingService) StoreWebhookEvent(ctx context.Context, providerID strin
 	if err != nil {
 		return false, err
 	}
-	result, err := s.db.ExecContext(ctx, `INSERT INTO billing_webhook_events(id,provider_id,provider_event_id,event_type,payload_ciphertext,state,received_at) VALUES(?,?,?,?,?,'RECEIVED',?) ON CONFLICT(provider_id,provider_event_id) DO NOTHING`, id, providerID, event.EventID, event.EventType, ciphertext, nowUnix())
+	result, err := s.writeExecContext(ctx, `INSERT INTO billing_webhook_events(id,provider_id,provider_event_id,event_type,payload_ciphertext,state,received_at) VALUES(?,?,?,?,?,'RECEIVED',?) ON CONFLICT(provider_id,provider_event_id) DO NOTHING`, id, providerID, event.EventID, event.EventType, ciphertext, nowUnix())
 	if err != nil {
 		return false, err
 	}
@@ -949,7 +998,7 @@ func (s *BillingService) AcceptWebhook(ctx context.Context, providerID string, b
 	if !ok {
 		return false, ErrBillingUnsupported
 	}
-	event, err := provider.ValidateWebhook(body, headers)
+	event, err := provider.ValidateWebhook(ctx, body, headers)
 	if err != nil {
 		return false, err
 	}
@@ -958,6 +1007,8 @@ func (s *BillingService) AcceptWebhook(ctx context.Context, providerID string, b
 
 // ListInvoiceAudit returns append-only audit rows for authorized administrators.
 func (s *BillingService) ListAudit(ctx context.Context, limit int) ([]map[string]any, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 1000 {
 		limit = 100
 	}

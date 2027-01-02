@@ -165,6 +165,21 @@ func (h *FederationHandler) AdminPeersAPI(w http.ResponseWriter, r *http.Request
 }
 
 func (h *FederationHandler) PurgeReceivedAPI(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var request struct {
+		Confirm string `json:"confirm"`
+	}
+	if err := decoder.Decode(&request); err != nil || request.Confirm != "all imported announcements" {
+		federationError(w, r, http.StatusUnprocessableEntity, "error_body")
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		federationError(w, r, http.StatusUnprocessableEntity, "error_body")
+		return
+	}
 	count, err := h.service.PurgeReceived(r.Context())
 	if err != nil {
 		federationError(w, r, http.StatusInternalServerError, "error_purge")
@@ -180,8 +195,30 @@ func (h *FederationHandler) PurgeReceivedForm(w http.ResponseWriter, r *http.Req
 		http.Redirect(w, r, h.admin.basePath(), http.StatusFound)
 		return
 	}
+	validForm := r.ParseForm() == nil
+	if validForm {
+		for key, values := range r.PostForm {
+			if (key != "confirm" && key != "csrf_token") || len(values) != 1 {
+				validForm = false
+				break
+			}
+		}
+	}
+	confirmations := r.PostForm["confirm"]
+	if !validForm || len(confirmations) != 1 || confirmations[0] != "all imported announcements" {
+		query := r.URL.Query()
+		query.Set("error", "purge-confirm")
+		r.URL.RawQuery = query.Encode()
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		h.AdminPeersPage(w, r)
+		return
+	}
 	if _, err := h.service.PurgeReceived(r.Context()); err != nil {
-		http.Redirect(w, r, h.admin.basePath()+"/federation?error=purge", http.StatusSeeOther)
+		query := r.URL.Query()
+		query.Set("error", "purge")
+		r.URL.RawQuery = query.Encode()
+		w.WriteHeader(http.StatusInternalServerError)
+		h.AdminPeersPage(w, r)
 		return
 	}
 	h.admin.recordAudit(r, &admin.ID, "federation.imported.purge", "imported", "")
@@ -290,6 +327,8 @@ func (h *FederationHandler) AdminPeersPage(w http.ResponseWriter, r *http.Reques
 	switch r.URL.Query().Get("error") {
 	case "purge":
 		errorMessage = i18n.T(lang, "federation.error_purge")
+	case "purge-confirm":
+		errorMessage = i18n.Tr(r, "errors.invalid_format")
 	case "invalid-peer", "peer-update":
 		errorMessage = i18n.T(lang, "federation.error_peer_update")
 	case "save":
@@ -297,12 +336,12 @@ func (h *FederationHandler) AdminPeersPage(w http.ResponseWriter, r *http.Reques
 	}
 	h.renderer.Render(w, "template/admin/federation.tmpl", struct {
 		adminPageData
-		Peers         []service.FederationPeer
-		Enabled       bool
-		Announcements []service.FederationAnnouncement
-		ErrorMessage  string
-		PurgeLabel    string
-		PurgeHelp     string
+		Peers                 []service.FederationPeer
+		Enabled               bool
+		ImportedAnnouncements []service.FederationAnnouncement
+		ErrorMessage          string
+		PurgeLabel            string
+		PurgeHelp             string
 	}{data, peers, h.service.Enabled(), imports, errorMessage, i18n.T(lang, "federation.purge_imported"), i18n.T(lang, "federation.purge_help")})
 }
 

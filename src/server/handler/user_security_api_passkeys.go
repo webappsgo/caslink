@@ -32,7 +32,7 @@ func (h *UserSecurityHandler) APIStartPasskeyRegistration(w http.ResponseWriter,
 		return
 	}
 	var body struct {
-		Password string `json:"password"`
+		Password string `json:"current_password"`
 	}
 	if err := decodePasskeyRequest(w, r, &body, 16<<10); err != nil || strings.TrimSpace(body.Password) == "" {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "user_security.current_password_required"))
@@ -69,7 +69,7 @@ func (h *UserSecurityHandler) APIStartPasskeyRegistration(w http.ResponseWriter,
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "user_security.passkey_operation_failed"))
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"options": options, "challenge_id": challengeID})
+	respondJSON(w, http.StatusOK, map[string]any{"options": options.Response, "challenge_id": challengeID})
 }
 
 // APICompletePasskeyRegistration consumes the one-use ceremony challenge,

@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/paths"
 )
 
 // PrepareSAMLProviderPaths repairs configured operator key permissions before
@@ -63,9 +65,55 @@ func PrepareRuntimePathsWithAuditGroup(configDir, dataDir, cacheDir, logDir, bac
 	if databaseDir == "" {
 		databaseDir = filepath.Join(dataDir, "db")
 	}
+	var err error
+	for name, path := range map[string]*string{"config": &configDir, "data": &dataDir, "cache": &cacheDir, "log": &logDir, "database": &databaseDir} {
+		resolved, resolveErr := resolveRuntimeDirectory(*path)
+		if resolveErr != nil {
+			return false, fmt.Errorf("resolve %s runtime directory: %w", name, resolveErr)
+		}
+		*path = resolved
+	}
+	cacheTempDir, err := resolveRuntimeDirectory(filepath.Join(cacheDir, "tmp"))
+	if err != nil {
+		return false, fmt.Errorf("resolve cache temporary directory: %w", err)
+	}
+	if backupDir != "" {
+		resolved, resolveErr := resolveRuntimeDirectory(backupDir)
+		if resolveErr == nil {
+			backupDir = resolved
+		}
+	}
+	if pidFile != "" {
+		resolved, resolveErr := paths.ResolveRegularFile(pidFile)
+		if resolveErr != nil {
+			return false, fmt.Errorf("resolve PID file %s: %w", pidFile, resolveErr)
+		}
+		pidFile = resolved
+	}
 	if os.Geteuid() != 0 {
-		if err := os.Chmod(logDir, 0700); err != nil {
-			return false, fmt.Errorf("protect user log directory %s: %w", logDir, err)
+		roots := []string{configDir, dataDir, cacheDir, cacheTempDir, logDir}
+		if pidFile != "" {
+			roots = append(roots, filepath.Dir(pidFile))
+		}
+		for _, root := range roots {
+			if root == "" {
+				continue
+			}
+			if err := os.MkdirAll(root, 0700); err != nil {
+				return false, fmt.Errorf("create user runtime directory %s: %w", root, err)
+			}
+			if err := enforcePrivateTree(root, backupDir); err != nil {
+				return false, err
+			}
+		}
+		if backupDir != "" {
+			if backupTarget, resolveErr := resolveRuntimeDirectory(backupDir); resolveErr != nil {
+				fmt.Fprintf(os.Stderr, "WARN: backup directory %s is unavailable; it will use the data directory fallback: %v\n", backupDir, resolveErr)
+			} else if err := os.MkdirAll(backupTarget, 0700); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: cannot prepare backup directory %s: %v\n", backupTarget, err)
+			} else if err := os.Chmod(backupTarget, 0700); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: cannot set backup directory mode %s to 0700: %v\n", backupTarget, err)
+			}
 		}
 		if err := setAuditLogFileMode(logDir, auditFilename, nil, -1, 0600); err != nil {
 			return false, err
@@ -104,7 +152,11 @@ func PrepareRuntimePathsWithAuditGroup(configDir, dataDir, cacheDir, logDir, bac
 		}
 	}
 	privatePaths := runtimePrivatePaths(configDir, dataDir, databaseDir)
-	for _, path := range []string{configDir, dataDir, cacheDir, logDir, filepath.Dir(pidFile)} {
+	pathsToPrepare := []string{configDir, dataDir, cacheDir, cacheTempDir, logDir}
+	if pidFile != "" {
+		pathsToPrepare = append(pathsToPrepare, filepath.Dir(pidFile))
+	}
+	for _, path := range pathsToPrepare {
 		if path == "" {
 			continue
 		}
@@ -169,7 +221,14 @@ func PrepareRuntimePathsWithAuditGroup(configDir, dataDir, cacheDir, logDir, bac
 }
 
 func setAuditLogFileMode(logDir, auditFilename string, owner *pathOwner, gid int, mode os.FileMode) error {
-	path := filepath.Join(logDir, auditFilename)
+	appPath := filepath.Join(logDir, auditFilename)
+	path, err := paths.ResolveRegularFile(appPath)
+	if err != nil {
+		return fmt.Errorf("resolve audit log %s: %w", appPath, err)
+	}
+	if filepath.Clean(appPath) != path {
+		fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", appPath, path)
+	}
 	info, err := os.Lstat(path)
 	if os.IsNotExist(err) {
 		file, createErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, mode)
@@ -202,33 +261,40 @@ func setAuditLogFileMode(logDir, auditFilename string, owner *pathOwner, gid int
 }
 
 func enforcePrivatePaths(configDir, dataDir, databaseDir string, owner *pathOwner) error {
-	databaseParent := filepath.Dir(databaseDir)
+	databaseParent, err := paths.ResolveDirectory(filepath.Dir(databaseDir))
+	if err != nil {
+		return fmt.Errorf("resolve database parent directory: %w", err)
+	}
 	if databaseDir != "" && databaseParent != "." && databaseParent != string(filepath.Separator) {
 		if err := os.MkdirAll(databaseParent, 0755); err != nil {
 			return fmt.Errorf("create database parent directory %s: %w", databaseParent, err)
 		}
-		info, err := os.Lstat(databaseParent)
+		info, err := os.Stat(databaseParent)
 		if err != nil {
 			return fmt.Errorf("inspect database parent directory %s: %w", databaseParent, err)
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("database parent path %s is not a real directory (mode %s)", databaseParent, info.Mode())
+		if !info.IsDir() {
+			return fmt.Errorf("database parent path %s is not a directory (mode %s)", databaseParent, info.Mode())
 		}
 		if err := os.Chmod(databaseParent, info.Mode().Perm()|0111); err != nil {
 			return fmt.Errorf("make database parent directory traversable %s: %w", databaseParent, err)
 		}
 	}
 	privateDirs := runtimePrivateDirs(configDir, dataDir, databaseDir)
-	for _, path := range privateDirs {
+	for _, appPath := range privateDirs {
+		path, err := resolveRuntimeDirectory(appPath)
+		if err != nil {
+			return fmt.Errorf("resolve private runtime directory %s: %w", appPath, err)
+		}
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return fmt.Errorf("create private runtime directory %s: %w", path, err)
 		}
-		info, err := os.Lstat(path)
+		info, err := os.Stat(path)
 		if err != nil {
 			return fmt.Errorf("inspect private runtime directory %s: %w", path, err)
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("private runtime path %s is not a real directory (mode %s)", path, info.Mode())
+		if !info.IsDir() {
+			return fmt.Errorf("private runtime path %s is not a directory (mode %s)", path, info.Mode())
 		}
 		if owner != nil {
 			if err := owner.tree(path, true); err != nil {
@@ -238,15 +304,22 @@ func enforcePrivatePaths(configDir, dataDir, databaseDir string, owner *pathOwne
 			return err
 		}
 	}
-	for _, path := range []string{filepath.Join(configDir, "server.yml"), filepath.Join(configDir, "secrets.yml"), filepath.Join(configDir, "setup_token.txt")} {
-		info, err := os.Lstat(path)
+	for _, appPath := range []string{filepath.Join(configDir, "server.yml"), filepath.Join(configDir, "secrets.yml"), filepath.Join(configDir, "setup_token.txt")} {
+		path, err := paths.ResolveRegularFile(appPath)
+		if err != nil {
+			return fmt.Errorf("resolve private runtime file %s: %w", appPath, err)
+		}
+		if filepath.Clean(appPath) != path {
+			fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", appPath, path)
+		}
+		info, err := os.Stat(path)
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("inspect private runtime file %s: %w", path, err)
 		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() {
 			return fmt.Errorf("private runtime file %s is not a regular file (mode %s)", path, info.Mode())
 		}
 		if owner != nil {
@@ -261,11 +334,22 @@ func enforcePrivatePaths(configDir, dataDir, databaseDir string, owner *pathOwne
 	return nil
 }
 
+func resolveRuntimeDirectory(path string) (string, error) {
+	resolved, err := paths.ResolveDirectory(path)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Clean(path) != resolved {
+		fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", path, resolved)
+	}
+	return resolved, nil
+}
+
 func runtimePrivateDirs(configDir, dataDir, databaseDir string) []string {
 	return []string{
 		filepath.Join(configDir, "ssl"), filepath.Join(configDir, "tor"),
 		filepath.Join(configDir, "server.d"), filepath.Join(configDir, "assets"), filepath.Join(configDir, "i2p"),
-		filepath.Join(dataDir, "security"), filepath.Join(dataDir, "tor"), filepath.Join(dataDir, "tor", "site"), filepath.Join(dataDir, "i2p"), databaseDir,
+		filepath.Join(dataDir, "assets"), filepath.Join(dataDir, "security"), filepath.Join(dataDir, "tor"), filepath.Join(dataDir, "tor", "site"), filepath.Join(dataDir, "i2p"), databaseDir,
 	}
 }
 
@@ -278,15 +362,41 @@ func runtimePrivatePaths(configDir, dataDir, databaseDir string) []string {
 	)
 }
 
-func enforcePrivateTree(root string) error {
+func enforcePrivateTree(root string, excludedPaths ...string) error {
+	resolvedRoot, err := paths.ResolveDirectory(root)
+	if err != nil {
+		return fmt.Errorf("resolve private runtime directory %s: %w", root, err)
+	}
+	if filepath.Clean(root) != resolvedRoot {
+		fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", root, resolvedRoot)
+	}
+	root = resolvedRoot
+	excluded := make(map[string]struct{}, len(excludedPaths))
+	for _, path := range excludedPaths {
+		if path == "" {
+			continue
+		}
+		clean, err := paths.ResolvePath(path)
+		if err != nil {
+			return fmt.Errorf("resolve excluded runtime path %s: %w", path, err)
+		}
+		excluded[clean] = struct{}{}
+	}
 	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("inspect private runtime path %s: %w", path, walkErr)
 		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			if err := validatePrivateSymlink(root, path); err != nil {
-				return err
+		clean, err := filepath.Abs(filepath.Clean(path))
+		if err != nil {
+			return err
+		}
+		if _, skip := excluded[clean]; skip {
+			if entry.IsDir() {
+				return filepath.SkipDir
 			}
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		mode := os.FileMode(0600)
@@ -295,30 +405,18 @@ func enforcePrivateTree(root string) error {
 		} else if !entry.Type().IsRegular() {
 			return fmt.Errorf("private runtime path %s is not a regular file or directory (mode %s)", path, entry.Type())
 		}
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("protect private runtime path %s: %w", path, err)
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("inspect private runtime path %s: %w", path, err)
+		}
+		if info.Mode().Perm() != mode {
+			if err := os.Chmod(path, mode); err != nil {
+				return fmt.Errorf("protect private runtime path %s: %w", path, err)
+			}
+			fmt.Fprintf(os.Stderr, "INFO: repaired runtime path mode %s from %04o to %04o\n", path, info.Mode().Perm(), mode)
 		}
 		return nil
 	})
-}
-
-func validatePrivateSymlink(root, path string) error {
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return fmt.Errorf("resolve private directory %s: %w", root, err)
-	}
-	resolvedPath, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return fmt.Errorf("resolve private symlink %s: %w", path, err)
-	}
-	relative, err := filepath.Rel(resolvedRoot, resolvedPath)
-	if err != nil {
-		return fmt.Errorf("validate private symlink %s: %w", path, err)
-	}
-	if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-		return fmt.Errorf("private symlink %s resolves outside %s", path, root)
-	}
-	return nil
 }
 
 // CheckBackupWritable probes the configured backup directory as the running service identity.
@@ -356,14 +454,22 @@ func (o pathOwner) chown(path string) error {
 }
 
 func (o pathOwner) tree(root string, private bool, excludedPaths ...string) error {
+	resolvedRoot, err := paths.ResolveDirectory(root)
+	if err != nil {
+		return fmt.Errorf("resolve runtime path %s: %w", root, err)
+	}
+	if filepath.Clean(root) != resolvedRoot {
+		fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", root, resolvedRoot)
+	}
+	root = resolvedRoot
 	excluded := make(map[string]struct{}, len(excludedPaths))
 	for _, path := range excludedPaths {
 		if path == "" {
 			continue
 		}
-		clean, err := filepath.Abs(filepath.Clean(path))
+		clean, err := paths.ResolvePath(path)
 		if err != nil {
-			return err
+			return fmt.Errorf("resolve excluded runtime path %s: %w", path, err)
 		}
 		excluded[clean] = struct{}{}
 	}
@@ -381,16 +487,19 @@ func (o pathOwner) tree(root string, private bool, excludedPaths ...string) erro
 			}
 			return nil
 		}
-		if err := o.chown(path); err != nil {
-			return fmt.Errorf("set runtime path ownership %s: %w", path, err)
-		}
 		if entry.Type()&os.ModeSymlink != 0 {
-			if private {
-				if err := validatePrivateSymlink(root, path); err != nil {
-					return err
-				}
-			}
 			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("inspect runtime path %s: %w", path, err)
+		}
+		if uid, gid, ok := runtimePathOwner(info); !ok || uid != uint32(o.uid) || gid != uint32(o.gid) {
+			if err := o.chown(path); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: runtime path ownership could not be repaired for %s: %v\n", path, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "INFO: repaired runtime path ownership %s from %s to %d:%d\n", path, runtimePathOwnerLabel(info), o.uid, o.gid)
+			}
 		}
 		mode := os.FileMode(0644)
 		if entry.IsDir() {
@@ -402,9 +511,32 @@ func (o pathOwner) tree(root string, private bool, excludedPaths ...string) erro
 				mode = 0700
 			}
 		}
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("set runtime path mode %s: %w", path, err)
+		if info.Mode().Perm() != mode {
+			if err := os.Chmod(path, mode); err != nil {
+				if private && info.Mode().Perm()&0077 != 0 {
+					return fmt.Errorf("private runtime path %s has mode %04o and cannot be protected: %w", path, info.Mode().Perm(), err)
+				}
+				fmt.Fprintf(os.Stderr, "WARN: runtime path mode could not be repaired for %s from %04o to %04o: %v\n", path, info.Mode().Perm(), mode, err)
+			} else {
+				fmt.Fprintf(os.Stderr, "INFO: repaired runtime path mode %s from %04o to %04o\n", path, info.Mode().Perm(), mode)
+			}
 		}
 		return nil
 	})
+}
+
+func runtimePathOwner(info os.FileInfo) (uint32, uint32, bool) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return stat.Uid, stat.Gid, true
+}
+
+func runtimePathOwnerLabel(info os.FileInfo) string {
+	uid, gid, ok := runtimePathOwner(info)
+	if !ok {
+		return "unknown"
+	}
+	return fmt.Sprintf("%d:%d", uid, gid)
 }

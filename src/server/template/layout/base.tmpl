@@ -1,7 +1,7 @@
 {{define "base"}}<!DOCTYPE html>
-<html lang="{{if .Lang}}{{.Lang}}{{else}}en{{end}}" dir="{{if .Direction}}{{.Direction}}{{else}}ltr{{end}}" class="theme-{{if .Theme}}{{.Theme}}{{else}}dark{{end}}"{{if ne .Theme "auto"}} data-theme="{{if .Theme}}{{.Theme}}{{else}}dark{{end}}"{{end}}>
+<html lang="{{if .Lang}}{{.Lang}}{{else}}en{{end}}" dir="{{if .Direction}}{{.Direction}}{{else}}ltr{{end}}" class="theme-{{if .Theme}}{{.Theme}}{{else}}dark{{end}}" data-timezone="{{.Timezone}}" data-date-format="{{.DateFormat}}" data-time-format="{{.TimeFormat}}"{{if ne .Theme "auto"}} data-theme="{{if .Theme}}{{.Theme}}{{else}}dark{{end}}"{{end}}>
 {{template "partial/head" .}}
-<body>
+<body{{if .AdminShell}} class="page-admin"{{end}}>
 {{if .MaintenanceShell}}<a class="skip-link" href="#main-content">{{t .Lang "nav.skip_to_content"}}</a>{{else}}{{template "partial/skip_links" .}}{{end}}
 {{if not .MaintenanceShell}}{{template "partial/banner_dock" .}}{{end}}
 {{if and (not .BasePath) (or .User .MultiUserEnabled)}}<input type="checkbox" id="nav-toggle" class="nav-checkbox visually-hidden" aria-label="{{t .Lang "nav.open_menu"}}">{{end}}

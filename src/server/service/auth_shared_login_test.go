@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"testing"
+	"time"
 )
 
 func TestAuthenticateSharedLoginResolvesUsersAndAdministrators(t *testing.T) {
@@ -55,6 +57,78 @@ func TestAuthenticateSharedLoginResolvesUsersAndAdministrators(t *testing.T) {
 	}
 	if _, _, _, _, err := auth.AuthenticateSharedLogin(ctx, "missing@example.test", "wrong-password", "192.0.2.10", "test"); err == nil {
 		t.Fatal("unknown account was accepted")
+	}
+}
+
+func TestAuthenticateSharedLoginRejectsPendingActivation(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	auth := NewAuthService(st)
+	passwordHash, err := hashPasswordArgon2id("pending-shared-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash,account_status) VALUES(?,?,?,'pending_activation')`, "pending-shared-user", "pending-shared@example.test", passwordHash); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := auth.AuthenticateSharedLogin(ctx, "pending-shared-user", "pending-shared-password", "192.0.2.11", "test"); err == nil || err.Error() != "invalid credentials" {
+		t.Fatalf("pending account login error=%v, want generic invalid credentials", err)
+	}
+}
+
+func TestUserLoginActivityWritesWithSessionAndFailureState(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	auth := NewAuthService(st)
+	user, err := auth.RegisterUser(ctx, "login-activity-user", "login-activity@example.test", "correct-horse-battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := auth.AuthenticateSharedLogin(ctx, user.Username, "wrong-password", "192.0.2.12", "test"); err == nil {
+		t.Fatal("wrong password was accepted")
+	}
+	if _, _, _, _, err := auth.AuthenticateSharedLogin(ctx, "missing-login-activity@example.test", "wrong-password", "192.0.2.12", "test"); err == nil {
+		t.Fatal("unknown account was accepted")
+	}
+	var failedEvents, accountFailures int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_activity WHERE user_id=? AND event_type='login' AND result='failure'`, user.ID).Scan(&failedEvents); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_auth_failures WHERE user_type='user' AND user_id=?`, user.ID).Scan(&accountFailures); err != nil {
+		t.Fatal(err)
+	}
+	var unknownEvents int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_activity WHERE event_type='login' AND user_id<>?`, user.ID).Scan(&unknownEvents); err != nil {
+		t.Fatal(err)
+	}
+	if failedEvents != 1 || accountFailures != 1 || unknownEvents != 0 {
+		t.Fatalf("failed login rows: activity=%d account failures=%d unknown activity=%d, want 1/1/0", failedEvents, accountFailures, unknownEvents)
+	}
+	if _, _, err := auth.CreateUserSessionWithMetadata(ctx, user.ID, false, "192.0.2.12", "test"); err != nil {
+		t.Fatal(err)
+	}
+	var successEvents int
+	var lastLogin sql.NullString
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*),MAX(last_login) FROM user_activity JOIN users ON users.id=user_activity.user_id WHERE user_id=? AND event_type='login' AND result='success'`, user.ID).Scan(&successEvents, &lastLogin); err != nil {
+		t.Fatal(err)
+	}
+	if successEvents != 1 || !lastLogin.Valid {
+		t.Fatalf("successful login transaction rows: activity=%d last_login=%v", successEvents, lastLogin)
+	}
+	tokens := NewTokenService(st)
+	if err := tokens.RecordUserAPIRequest(ctx, user.ID, time.Date(2026, 12, 31, 23, 30, 0, 0, time.FixedZone("west", -5*60*60))); err != nil {
+		t.Fatal(err)
+	}
+	if err := tokens.RecordUserAPIRequest(ctx, user.ID, time.Date(2026, 12, 31, 23, 45, 0, 0, time.FixedZone("west", -5*60*60))); err != nil {
+		t.Fatal(err)
+	}
+	var day string
+	var requests int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT day,requests FROM user_api_daily_counts WHERE user_id=?`, user.ID).Scan(&day, &requests); err != nil {
+		t.Fatal(err)
+	}
+	if day != "2027-01-01" || requests != 2 {
+		t.Fatalf("daily API count = %q/%d, want UTC day 2027-01-01/2", day, requests)
 	}
 }
 

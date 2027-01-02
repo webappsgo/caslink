@@ -64,6 +64,77 @@ func TestRegistryRouterMountsAndListsTheSameRouteDefinitions(t *testing.T) {
 	}
 }
 
+func TestConditionForPathUsesCanonicalHealthRootAliasKey(t *testing.T) {
+	if got := ConditionForPath("/healthz"); got != "healthz.root_alias" {
+		t.Fatalf("root health route condition = %q, want healthz.root_alias", got)
+	}
+	if got := ConditionForPath("/server/healthz"); got != "" {
+		t.Fatalf("canonical health route condition = %q, want none", got)
+	}
+}
+
+func TestRegistryRouteLookupRetainsResponseContractMetadata(t *testing.T) {
+	registry := NewRegistry(Options{APIVersion: "v1", AdminPath: "admin"}, nil)
+	router := WrapRouter(chi.NewRouter(), registry)
+	router.Get("/api/v1/items/{item_id}", func(http.ResponseWriter, *http.Request) {})
+	if err := registry.SetResponseContract(http.MethodGet, "/api/v1/items/{item_id}", struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	}{}, "name", "Item retrieved", ""); err != nil {
+		t.Fatalf("SetResponseContract: %v", err)
+	}
+	route, ok := registry.RouteForRequest(http.MethodGet, "/api/v1/items/one")
+	if !ok || route.Path != "/api/v1/items/{item_id}" || route.Primary != "name" || route.Message != "Item retrieved" || route.Response == nil {
+		t.Fatalf("RouteForRequest() = %#v, %v", route, ok)
+	}
+}
+
+func TestRegistryAlwaysMountedRouteTracksLiveConditionForDiscovery(t *testing.T) {
+	registry := NewRegistry(Options{APIVersion: "v1"}, nil)
+	router := WrapRouter(chi.NewRouter(), registry)
+	enabled := false
+	registry.SetConditionResolver(func() map[string]bool { return map[string]bool{"provider.enabled": enabled} })
+	if err := registry.Add(Route{
+		Method:      http.MethodGet,
+		Path:        "/api/v1/server/auth/oidc/{provider}",
+		MountedWhen: "provider.enabled",
+		AlwaysMount: true,
+		Handler:     func(http.ResponseWriter, *http.Request) {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !router.Match(chi.NewRouteContext(), http.MethodGet, "/api/v1/server/auth/oidc/work") {
+		t.Fatal("conditional provider route is not registered in the route superset")
+	}
+	if got := len(registry.MountedRoutes()); got != 0 {
+		t.Fatalf("disabled provider routes = %d, want 0 for discovery", got)
+	}
+	enabled = true
+	if got := len(registry.MountedRoutes()); got != 2 {
+		t.Fatalf("enabled provider routes = %d, want GET and implicit HEAD", got)
+	}
+	enabled = false
+	if got := len(registry.MountedRoutes()); got != 0 {
+		t.Fatalf("disabled provider routes after live change = %d, want 0", got)
+	}
+}
+
+func TestPageRegistryTracksLiveProviderCondition(t *testing.T) {
+	registry := NewPageRegistry()
+	enabled := false
+	registry.SetConditionResolver(func() map[string]bool { return map[string]bool{"provider.enabled": enabled} })
+	if err := registry.Add(PageMetadata{Method: http.MethodGet, Path: "/server/auth/external/username", MountedWhen: "provider.enabled"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := registry.Routes(); len(got) != 0 {
+		t.Fatalf("disabled conditional pages = %d, want 0", len(got))
+	}
+	enabled = true
+	if got := registry.Routes(); len(got) != 1 {
+		t.Fatalf("enabled conditional pages = %d, want 1", len(got))
+	}
+}
+
 func TestRegistryGETHeadMatchesRepresentationWithoutBodyOrCookies(t *testing.T) {
 	registry := NewRegistry(Options{APIVersion: "v1", AdminPath: "admin"}, nil)
 	router := WrapRouter(chi.NewRouter(), registry)

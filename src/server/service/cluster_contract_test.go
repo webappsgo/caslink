@@ -51,7 +51,54 @@ func clusterHealthTestService(t *testing.T) *ClusterService {
 	if _, err := svc.store.ServerDB.Exec(`CREATE TABLE IF NOT EXISTS srv_cluster_state (key TEXT NOT NULL,node_id TEXT NOT NULL DEFAULT '',value TEXT NOT NULL,updated_at DATETIME NOT NULL,PRIMARY KEY(key,node_id))`); err != nil {
 		t.Fatalf("create cluster metadata table: %v", err)
 	}
+	if _, err := svc.store.ServerDB.Exec(`CREATE TABLE IF NOT EXISTS srv_secrets (key TEXT PRIMARY KEY,value_enc TEXT NOT NULL,version INTEGER NOT NULL,updated_at DATETIME NOT NULL,updated_by TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatalf("create cluster secrets table: %v", err)
+	}
+	if _, err := svc.store.ServerDB.Exec(`CREATE TABLE IF NOT EXISTS srv_config_meta (id INTEGER PRIMARY KEY,version INTEGER NOT NULL,updated_at INTEGER NOT NULL)`); err != nil {
+		t.Fatalf("create cluster config metadata table: %v", err)
+	}
+	if _, err := svc.store.ServerDB.Exec(`INSERT INTO srv_config_meta(id,version,updated_at) VALUES(1,1,0)`); err != nil {
+		t.Fatalf("seed cluster config metadata: %v", err)
+	}
 	return svc
+}
+
+func TestClusterEncryptionRotationWaitsForOnlineNodesAndRetiresAfterAcknowledgment(t *testing.T) {
+	svc := clusterHealthTestService(t)
+	if _, err := svc.store.ServerDB.Exec(`INSERT INTO srv_secrets(key,value_enc,version,updated_at) VALUES('security.encryption_key_rotation','enc:v1:test',4,CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	addClusterHealthNode(t, svc, "online", time.Now().UTC(), 0, 4, 0, 0)
+	addClusterHealthNode(t, svc, "lagging", time.Now().UTC(), 0, 3, 0, 0)
+	if err := svc.cleanupEncryptionKeyRotation(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := svc.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM srv_secrets WHERE key='security.encryption_key_rotation'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("rotation envelope count = %d, want retained while an online node lags", count)
+	}
+	if _, err := svc.store.ServerDB.Exec(`UPDATE srv_nodes SET status='offline' WHERE id='lagging'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.cleanupEncryptionKeyRotation(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.store.ServerDB.QueryRow(`SELECT COUNT(*) FROM srv_secrets WHERE key='security.encryption_key_rotation'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("rotation envelope count = %d, want retired after every non-offline node acknowledged", count)
+	}
+	var version int
+	if err := svc.store.ServerDB.QueryRow(`SELECT version FROM srv_config_meta WHERE id=1`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("cluster config version = %d, want 2 after envelope retirement", version)
+	}
 }
 
 func addClusterHealthNode(t *testing.T, svc *ClusterService, id string, heartbeat time.Time, installation, encryption, cookie, csrf int64) {
@@ -136,12 +183,12 @@ func TestRefreshNodeStatesAppliesHeartbeatThresholdsWithoutRemovingNodes(t *test
 func TestRefreshNodeStatesAppliesSecretVersionDriftGraceWindow(t *testing.T) {
 	svc := clusterHealthTestService(t)
 	db := svc.store.ServerDB
-	if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, "installation_secret", "shared", 3, time.Now().UTC().Add(-8*24*time.Hour)); err != nil {
+	if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, "installation_secret", "shared", 3, time.Now().UTC().Add(-8*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
 		t.Fatalf("insert expired shared secret version: %v", err)
 	}
 	now := time.Now().UTC()
 	addClusterHealthNode(t, svc, "expired-drift", now, 2, 0, 0, 0)
-	if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, "cookie_signing_key", "shared", 2, time.Now().UTC().Add(-6*24*time.Hour)); err != nil {
+	if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, "cookie_signing_key", "shared", 2, time.Now().UTC().Add(-6*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
 		t.Fatalf("insert recent shared secret version: %v", err)
 	}
 	addClusterHealthNode(t, svc, "recent-drift", now, 3, 0, 1, 0)
@@ -194,7 +241,7 @@ func TestSecretRotationHealthRequiresCurrentLoadedNodeMajority(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			svc := clusterHealthTestService(t)
 			now := time.Now().UTC()
-			if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, "installation_secret", "current", 2, now.Add(-8*24*time.Hour)); err != nil {
+			if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, "installation_secret", "current", 2, now.Add(-8*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
 				t.Fatal(err)
 			}
 			for index, version := range test.versions {
@@ -223,7 +270,7 @@ func TestSecretRotationHealthExcludesNodesBehindCookieOrCSRFVersions(t *testing.
 		t.Run(secret, func(t *testing.T) {
 			svc := clusterHealthTestService(t)
 			now := time.Now().UTC()
-			if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, secret, "current", 2, now.Add(-8*24*time.Hour)); err != nil {
+			if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, secret, "current", 2, now.Add(-8*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
 				t.Fatal(err)
 			}
 			for i := 0; i < 3; i++ {
@@ -347,5 +394,58 @@ func TestRegisterJoinedNodeBindsConsumedTokenAndOwnIdentityAtomically(t *testing
 	}
 	if nodeID != identity.ID || displayName != identity.DisplayName || publicURL != identity.PublicURL || usedBy != identity.ID {
 		t.Fatalf("registered identity/token = %q/%q/%q/%q", nodeID, displayName, publicURL, usedBy)
+	}
+}
+
+func TestRegisterAutomatedJoinedNodeDoesNotRequireOrCreateJoinToken(t *testing.T) {
+	svc := newClusterTestStore(t)
+	st := svc.store
+	if _, err := st.ServerDB.Exec(`CREATE TABLE srv_nodes (
+		id TEXT PRIMARY KEY, hostname TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+		public_url TEXT NOT NULL DEFAULT '', ip_address TEXT NOT NULL DEFAULT '',
+		version TEXT NOT NULL DEFAULT '', commit_hash TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'healthy', joined_at DATETIME NOT NULL,
+		last_heartbeat DATETIME NOT NULL, uptime_seconds BIGINT NOT NULL DEFAULT 0,
+		system_info TEXT NOT NULL DEFAULT '{}', installation_secret_version INTEGER NOT NULL DEFAULT 0,
+		server_security_encryption_key_version INTEGER NOT NULL DEFAULT 0,
+		cookie_signing_key_version INTEGER NOT NULL DEFAULT 0,
+		csrf_token_secret_version INTEGER NOT NULL DEFAULT 0, learned_origins_version TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.Exec(`CREATE TABLE audit_log (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER NOT NULL, level TEXT NOT NULL,
+		category TEXT NOT NULL, action TEXT NOT NULL, actor_type TEXT, actor_id TEXT,
+		actor_ip TEXT, target_type TEXT, target_id TEXT, details TEXT, success INTEGER NOT NULL
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	identity := NodeIdentity{ID: "joiner-1", DisplayName: "Joiner One", PublicURL: "https://joiner.example.com"}
+	if err := svc.RegisterAutomatedJoinedNode(context.Background(), identity, "joiner.example.com", "192.0.2.15", "v1", "commit", "{}"); err != nil {
+		t.Fatalf("register automated node: %v", err)
+	}
+	if err := svc.RegisterAutomatedJoinedNode(context.Background(), identity, "joiner.example.com", "192.0.2.15", "v1", "commit", "{}"); err != nil {
+		t.Fatalf("retry automated registration: %v", err)
+	}
+	var nodeID string
+	if err := st.ServerDB.QueryRow(`SELECT id FROM srv_nodes WHERE hostname=?`, "joiner.example.com").Scan(&nodeID); err != nil {
+		t.Fatal(err)
+	}
+	var tokenCount int
+	if err := st.ServerDB.QueryRow(`SELECT COUNT(*) FROM srv_cluster_join_tokens`).Scan(&tokenCount); err != nil {
+		t.Fatal(err)
+	}
+	if nodeID != identity.ID || tokenCount != 0 {
+		t.Fatalf("automated registration node=%q token rows=%d; want %q and zero", nodeID, tokenCount, identity.ID)
+	}
+	var nodeCount, auditCount int
+	if err := st.ServerDB.QueryRow(`SELECT COUNT(*) FROM srv_nodes WHERE hostname=?`, "joiner.example.com").Scan(&nodeCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ServerDB.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='cluster.node_joined' AND details LIKE '%via: api_key%'`).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if nodeCount != 1 || auditCount != 1 {
+		t.Fatalf("automated retry rows: nodes=%d audit=%d; want one each", nodeCount, auditCount)
 	}
 }

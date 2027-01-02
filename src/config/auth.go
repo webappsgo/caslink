@@ -24,7 +24,6 @@ type AuthConfig struct {
 // encPrefix marks an already-encrypted secret value so EncryptSecrets never
 // double-encrypts and DecryptSecret knows the payload is ciphertext.
 const encPrefix = "enc:v1:"
-const legacyEncPrefix = "enc:"
 
 // secretMask is returned in place of a stored secret for API/UI output.
 const secretMask = "********"
@@ -406,18 +405,11 @@ func (p SAMLProvider) Validate() error {
 	return validateResolution(p.UsernameResolution)
 }
 
-// encryptOne encrypts a single secret value in place unless it is empty or
-// already carries the enc: marker (idempotent double-encrypt guard).
+// encryptOne encrypts a single secret value unless it is empty or already uses
+// the current ciphertext format (idempotent double-encrypt guard).
 func encryptOne(key []byte, val string) (string, error) {
 	if val == "" || strings.HasPrefix(val, encPrefix) {
 		return val, nil
-	}
-	if strings.HasPrefix(val, legacyEncPrefix) {
-		plain, err := crypto.DecryptGCM(key, strings.TrimPrefix(val, legacyEncPrefix))
-		if err != nil {
-			return "", fmt.Errorf("decrypt legacy provider secret: %w", err)
-		}
-		val = string(plain)
 	}
 	enc, err := crypto.EncryptGCM(key, []byte(val))
 	if err != nil {
@@ -427,7 +419,7 @@ func encryptOne(key []byte, val string) (string, error) {
 }
 
 // EncryptSecrets encrypts every reversible provider secret at rest with the
-// AES-256-GCM key. Already-encrypted (enc:-prefixed) values are left untouched.
+// AES-256-GCM key. Already-encrypted enc:v1 values are left untouched.
 func (c *AuthConfig) EncryptSecrets(key []byte) error {
 	for i := range c.OIDC.Providers {
 		v, err := encryptOne(key, c.OIDC.Providers[i].ClientSecret)
@@ -458,17 +450,13 @@ func (c *AuthConfig) EncryptSecrets(key []byte) error {
 	return nil
 }
 
-// DecryptSecret reverses encryptOne for a single value. A value without the
-// enc: marker is returned unchanged (freshly-entered plaintext).
+// DecryptSecret reverses encryptOne for a single value. Plaintext values are
+// returned unchanged for freshly-entered secrets.
 func DecryptSecret(key []byte, val string) (string, error) {
-	prefix := encPrefix
-	if strings.HasPrefix(val, legacyEncPrefix) && !strings.HasPrefix(val, encPrefix) {
-		prefix = legacyEncPrefix
-	}
-	if !strings.HasPrefix(val, prefix) {
+	if !strings.HasPrefix(val, encPrefix) {
 		return val, nil
 	}
-	plain, err := crypto.DecryptGCM(key, strings.TrimPrefix(val, prefix))
+	plain, err := crypto.DecryptGCM(key, strings.TrimPrefix(val, encPrefix))
 	if err != nil {
 		return "", err
 	}

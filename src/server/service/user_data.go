@@ -221,6 +221,8 @@ func (s *UserDataService) GetRequest(ctx context.Context, userID int64, requestI
 	if s == nil || s.store == nil || userID <= 0 || requestID == "" {
 		return UserDataRequest{}, ErrUserDataRequestNotFound
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var request UserDataRequest
 	err := scanUserDataRequest(s.store.UsersDB.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND user_id=?`, requestID, userID), &request)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -236,6 +238,8 @@ func (s *UserDataService) ListRequests(ctx context.Context, userID int64) ([]Use
 	if s == nil || s.store == nil || userID <= 0 {
 		return nil, errors.New("invalid user data request owner")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE user_id=? ORDER BY created_at DESC,id DESC`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list user data requests: %w", err)
@@ -285,7 +289,9 @@ func (s *UserDataService) GetPublicDeletionStatus(ctx context.Context, requestID
 	}
 	var status PublicDeletionStatus
 	var terminalAt, expiresAt sql.NullInt64
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,status,finished_at,status_expires_at FROM privacy_requests WHERE id=? AND kind='delete' AND user_id IS NULL AND finished_at IS NOT NULL AND status_hash IS NOT NULL AND status_hash<>''`, requestID).Scan(&status.RequestID, &status.Status, &terminalAt, &expiresAt)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id,status,finished_at,status_expires_at FROM privacy_requests WHERE id=? AND kind='delete' AND user_id IS NULL AND finished_at IS NOT NULL AND status_hash IS NOT NULL AND status_hash<>''`, requestID).Scan(&status.RequestID, &status.Status, &terminalAt, &expiresAt)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicDeletionStatus{}, ErrUserDataRequestNotFound
 	}
@@ -377,6 +383,7 @@ func (s *UserDataService) ClaimNextExport(ctx context.Context) (string, error) {
 		return "", errors.New("user data service unavailable")
 	}
 	var requestID string
+	noPending := false
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UTC().Unix()
 		if err := requeueStalePrivacyRequests(ctx, tx, now); err != nil {
@@ -384,7 +391,8 @@ func (s *UserDataService) ClaimNextExport(ctx context.Context) (string, error) {
 		}
 		err := tx.QueryRowContext(ctx, `SELECT id FROM privacy_requests WHERE kind='export' AND status='queued' AND run_after<=? ORDER BY created_at,id LIMIT 1`, now).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNoPendingUserDataRequest
+			noPending = true
+			return nil
 		}
 		if err != nil {
 			return err
@@ -398,7 +406,8 @@ func (s *UserDataService) ClaimNextExport(ctx context.Context) (string, error) {
 			return err
 		}
 		if changed != 1 {
-			return ErrNoPendingUserDataRequest
+			noPending = true
+			return nil
 		}
 		var subjectID string
 		if err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
@@ -406,6 +415,9 @@ func (s *UserDataService) ClaimNextExport(ctx context.Context) (string, error) {
 		}
 		return s.recordRequestAudit(ctx, tx, UserDataRequest{ID: requestID, SubjectID: subjectID, Kind: "export"}, "compliance.data_export_processing", "processing", 0)
 	})
+	if err == nil && noPending {
+		return "", ErrNoPendingUserDataRequest
+	}
 	return requestID, err
 }
 
@@ -414,6 +426,7 @@ func (s *UserDataService) ClaimNextDeletion(ctx context.Context) (string, error)
 		return "", errors.New("user data service unavailable")
 	}
 	var requestID string
+	noPending := false
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UTC().Unix()
 		if err := requeueStalePrivacyRequests(ctx, tx, now); err != nil {
@@ -421,7 +434,8 @@ func (s *UserDataService) ClaimNextDeletion(ctx context.Context) (string, error)
 		}
 		err := tx.QueryRowContext(ctx, `SELECT request.id FROM privacy_requests request JOIN users ON users.id=request.user_id WHERE request.kind='delete' AND request.status='queued' AND users.deleted_at IS NULL AND request.run_after<=? ORDER BY request.created_at,request.id LIMIT 1`, now).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNoPendingUserDataRequest
+			noPending = true
+			return nil
 		}
 		if err != nil {
 			return err
@@ -435,7 +449,8 @@ func (s *UserDataService) ClaimNextDeletion(ctx context.Context) (string, error)
 			return err
 		}
 		if changed != 1 {
-			return ErrNoPendingUserDataRequest
+			noPending = true
+			return nil
 		}
 		var subjectID string
 		if err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
@@ -443,6 +458,9 @@ func (s *UserDataService) ClaimNextDeletion(ctx context.Context) (string, error)
 		}
 		return s.recordRequestAudit(ctx, tx, UserDataRequest{ID: requestID, SubjectID: subjectID, Kind: "deletion"}, "compliance.data_deletion_processing", "processing", 0)
 	})
+	if err == nil && noPending {
+		return "", ErrNoPendingUserDataRequest
+	}
 	return requestID, err
 }
 
@@ -451,6 +469,7 @@ func (s *UserDataService) claimNextModeratorDeletion(ctx context.Context) (strin
 		return "", errors.New("user data service unavailable")
 	}
 	var requestID string
+	noPending := false
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		now := time.Now().UTC().Unix()
 		if err := requeueStalePrivacyRequests(ctx, tx, now); err != nil {
@@ -462,7 +481,8 @@ func (s *UserDataService) claimNextModeratorDeletion(ctx context.Context) (strin
 			AND NOT EXISTS (SELECT 1 FROM organizations WHERE owner_id=request.user_id)
 			ORDER BY users.purge_after,request.created_at,request.id LIMIT 1`, now).Scan(&requestID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNoPendingUserDataRequest
+			noPending = true
+			return nil
 		}
 		if err != nil {
 			return err
@@ -476,7 +496,8 @@ func (s *UserDataService) claimNextModeratorDeletion(ctx context.Context) (strin
 			return err
 		}
 		if changed != 1 {
-			return ErrNoPendingUserDataRequest
+			noPending = true
+			return nil
 		}
 		var subjectID string
 		if err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, requestID).Scan(&subjectID); err != nil {
@@ -484,6 +505,9 @@ func (s *UserDataService) claimNextModeratorDeletion(ctx context.Context) (strin
 		}
 		return s.recordRequestAudit(ctx, tx, UserDataRequest{ID: requestID, SubjectID: subjectID, Kind: "deletion"}, "compliance.data_deletion_processing", "processing", 0)
 	})
+	if err == nil && noPending {
+		return "", ErrNoPendingUserDataRequest
+	}
 	return requestID, err
 }
 

@@ -26,6 +26,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/service/extauth"
@@ -49,18 +50,12 @@ type oidcFlowClient interface {
 // RPLogoutRedirect resolves a session's provider and returns its IdP logout URL
 // when the provider supports and enables RP-Initiated Logout.
 func (h *OIDCHandler) RPLogoutRedirect(ctx context.Context, r *http.Request, accountType, sessionCookie string) string {
-	providerName, encryptedIDToken, accountID, err := h.authService.OIDCLogoutSession(ctx, accountType, sessionCookie)
+	providerName, accountID, err := h.authService.OIDCLogoutSession(ctx, accountType, sessionCookie)
 	if err != nil {
 		return ""
 	}
 	provider, ok := h.provider(providerName)
 	if !ok || !provider.RPInitiatedLogoutEnabled() {
-		h.recordOIDCLogout(r, accountType, accountID, providerName, false)
-		return ""
-	}
-	idToken, err := h.decryptConfiguredSecret(encryptedIDToken)
-	if err != nil {
-		log.Printf("WARN OIDC logout hint unavailable: provider=%s", providerName)
 		h.recordOIDCLogout(r, accountType, accountID, providerName, false)
 		return ""
 	}
@@ -76,7 +71,7 @@ func (h *OIDCHandler) RPLogoutRedirect(ctx context.Context, r *http.Request, acc
 		return ""
 	}
 	redirectURI := baseURL + "/server/auth/login"
-	logoutURL, err := h.client(provider).EndSessionURL(ctx, provider.Issuer, provider.ClientID, idToken, redirectURI, tx.State)
+	logoutURL, err := h.client(provider).EndSessionURL(ctx, provider.Issuer, provider.ClientID, "", redirectURI, tx.State)
 	if err != nil || logoutURL == "" {
 		if err != nil {
 			log.Printf("WARN OIDC end-session endpoint unavailable: provider=%s", providerName)
@@ -238,7 +233,7 @@ func (h *OIDCHandler) persistAuthProviderSecrets(key []byte) error {
 		publicAuth.SAML.Providers[index].SPCertificate = h.config.Server.Auth.SAML.Providers[index].SPCertificate
 		publicAuth.SAML.Providers[index].SPPrivateKey = ""
 	}
-	return config.SetConfigValues(h.configDir, map[string]any{"server.auth": publicAuth})
+	return config.SetConfigValues(h.configDir, map[string]any{"auth": publicAuth})
 }
 
 func (h *OIDCHandler) SetEmailService(email *service.EmailService) {
@@ -333,14 +328,6 @@ func (h *OIDCHandler) decryptConfiguredSecret(value string) (string, error) {
 		return "", err
 	}
 	return config.DecryptSecret(key, value)
-}
-
-func (h *OIDCHandler) encryptSessionIDToken(value string) (string, error) {
-	key, err := appcrypto.DecodeKey(h.config.Server.Security.RuntimeEncryptionKey())
-	if err != nil {
-		return "", err
-	}
-	return config.EncryptSecretValue(key, value)
 }
 
 func (h *OIDCHandler) client(provider config.OIDCProvider) oidcFlowClient {
@@ -481,7 +468,7 @@ func (h *OIDCHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			h.oidcError(w, r, http.StatusInternalServerError, "Unable to update the external account")
 			return
 		}
-		h.finishOIDCLogin(w, r, account.Admin, nil, nativeRequestID, provider.Name, mappedClaim(identity.Claims, "sid"), identity.Subject, identity.IDToken)
+		h.finishOIDCLogin(w, r, account.Admin, nil, nativeRequestID, provider.Name, mappedClaim(identity.Claims, "sid"), identity.Subject)
 		return
 	}
 	if account.Admin != nil && !adminAllowed && account.User == nil {
@@ -495,10 +482,10 @@ func (h *OIDCHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			h.oidcError(w, r, http.StatusInternalServerError, "Unable to update the external account")
 			return
 		}
-		h.finishOIDCLogin(w, r, nil, account.User, nativeRequestID, provider.Name, mappedClaim(identity.Claims, "sid"), identity.Subject, identity.IDToken)
+		h.finishOIDCLogin(w, r, nil, account.User, nativeRequestID, provider.Name, mappedClaim(identity.Claims, "sid"), identity.Subject)
 		return
 	}
-	if account.Admin == nil && account.User == nil && !adminAllowed && (!h.config.Server.Users.Enabled || !provider.AutoRegister) {
+	if account.Admin == nil && account.User == nil && !adminAllowed && !provider.AutoRegister {
 		h.discardNativeOIDCTransaction(nativeRequestID)
 		h.oidcError(w, r, http.StatusForbidden, "This identity is not provisioned for sign-in")
 		return
@@ -601,7 +588,7 @@ func (h *OIDCHandler) BackchannelLogout(w http.ResponseWriter, r *http.Request) 
 			log.Printf("WARN OIDC back-channel logout audit failed: provider=%s", provider.Name)
 		}
 	}
-	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -609,7 +596,7 @@ func (h *OIDCHandler) oidcBackchannelError(w http.ResponseWriter, status int, de
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_request", "error_description": description})
+	_ = jsonutil.Write(w, map[string]string{"error": "invalid_request", "error_description": description})
 }
 
 func (h *OIDCHandler) rejectBackchannelLogout(provider string, err error) {
@@ -627,6 +614,10 @@ func maskOIDCSubject(subject string) string {
 
 // ExternalUsername confirms the local username before creating a new OIDC-backed account.
 func (h *OIDCHandler) ExternalUsername(w http.ResponseWriter, r *http.Request) {
+	if !h.externalAuthEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	var principal oidcPreAuthState
 	cookieErr := h.readEncryptedCookie(r, oidcPreAuthCookie, &principal)
 	requestID := strings.TrimSpace(r.URL.Query().Get("request_id"))
@@ -785,30 +776,58 @@ func (h *OIDCHandler) ExternalUsername(w http.ResponseWriter, r *http.Request) {
 		h.finishExternalLoginWithSAML(w, r, admin, user, principal.RequestID, kind, principal.Provider, principal.SAMLNameID, principal.SAMLSessionIndex)
 	} else {
 		if kind == "oidc" {
-			h.finishOIDCLogin(w, r, admin, user, principal.RequestID, principal.Provider, principal.IDPSID, principal.IDPSub, principal.IDToken)
+			h.finishOIDCLogin(w, r, admin, user, principal.RequestID, principal.Provider, principal.IDPSID, principal.IDPSub)
 		} else {
 			h.finishExternalLogin(w, r, admin, user, principal.RequestID, kind)
 		}
 	}
 }
 
-func (h *OIDCHandler) finishOIDCLogin(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, provider, sid, sub, idToken string) {
-	h.finishExternalLoginWithOIDC(w, r, admin, user, requestID, provider, sid, sub, idToken)
+func (h *OIDCHandler) externalAuthEnabled() bool {
+	if h == nil || h.config == nil {
+		return false
+	}
+	if h.config.Server.Auth.OIDC.Enabled {
+		for _, provider := range h.config.Server.Auth.OIDC.Providers {
+			if provider.IsEnabled() {
+				return true
+			}
+		}
+	}
+	if h.config.Server.Auth.LDAP.Enabled {
+		for _, provider := range h.config.Server.Auth.LDAP.Providers {
+			if provider.IsEnabled() {
+				return true
+			}
+		}
+	}
+	if h.config.Server.Auth.SAML.Enabled {
+		for _, provider := range h.config.Server.Auth.SAML.Providers {
+			if provider.IsEnabled() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (h *OIDCHandler) finishOIDCLogin(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, provider, sid, sub string) {
+	h.finishExternalLoginWithOIDC(w, r, admin, user, requestID, provider, sid, sub)
 }
 
 func (h *OIDCHandler) finishExternalLogin(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, authMethod string) {
 	h.finishExternalLoginWithSAML(w, r, admin, user, requestID, authMethod, "", "", "")
 }
 
-func (h *OIDCHandler) finishExternalLoginWithOIDC(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, provider, sid, sub, idToken string) {
-	h.finishExternalLoginWithSAMLIdentity(w, r, admin, user, requestID, "oidc", provider, sid, sub, idToken, "", "", "")
+func (h *OIDCHandler) finishExternalLoginWithOIDC(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, provider, sid, sub string) {
+	h.finishExternalLoginWithSAMLIdentity(w, r, admin, user, requestID, "oidc", provider, sid, sub, "", "", "")
 }
 
 func (h *OIDCHandler) finishExternalLoginWithSAML(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, authMethod, samlProvider, samlNameID, samlSessionIndex string) {
-	h.finishExternalLoginWithSAMLIdentity(w, r, admin, user, requestID, authMethod, "", "", "", "", samlProvider, samlNameID, samlSessionIndex)
+	h.finishExternalLoginWithSAMLIdentity(w, r, admin, user, requestID, authMethod, "", "", "", samlProvider, samlNameID, samlSessionIndex)
 }
 
-func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, authMethod, oidcProvider, oidcSID, oidcSub, oidcIDToken, samlProvider, samlNameID, samlSessionIndex string) {
+func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter, r *http.Request, admin *service.Admin, user *service.User, requestID, authMethod, oidcProvider, oidcSID, oidcSub, samlProvider, samlNameID, samlSessionIndex string) {
 	userType := "user"
 	var userID int64
 	var username string
@@ -838,13 +857,7 @@ func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter,
 			return
 		}
 		if oidcProvider != "" {
-			encryptedIDToken, encryptErr := h.encryptSessionIDToken(oidcIDToken)
-			if encryptErr != nil {
-				_, _, _ = h.authService.ConsumePartialSession(r.Context(), partialToken)
-				h.oidcError(w, r, http.StatusInternalServerError, "Unable to protect identity-provider session")
-				return
-			}
-			if err := h.authService.SetOIDCPartialSessionIdentity(r.Context(), partialToken, oidcProvider, oidcSID, oidcSub, encryptedIDToken); err != nil {
+			if err := h.authService.SetOIDCPartialSessionIdentity(r.Context(), partialToken, oidcProvider, oidcSID, oidcSub); err != nil {
 				h.discardNativeOIDCTransaction(requestID)
 				h.oidcError(w, r, http.StatusInternalServerError, "Unable to preserve identity-provider session")
 				return
@@ -890,12 +903,7 @@ func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter,
 			}
 		}
 		if oidcProvider != "" && requestID == "" {
-			encryptedIDToken, encryptErr := h.encryptSessionIDToken(oidcIDToken)
-			if encryptErr != nil {
-				h.oidcError(w, r, http.StatusInternalServerError, "Unable to protect identity-provider session")
-				return
-			}
-			if err := h.authService.SetOIDCSessionIdentity(r.Context(), "admin", credential, oidcProvider, oidcSID, oidcSub, encryptedIDToken); err != nil {
+			if err := h.authService.SetOIDCSessionIdentity(r.Context(), "admin", credential, oidcProvider, oidcSID, oidcSub); err != nil {
 				_ = h.authService.DeleteSession(r.Context(), credential)
 				h.oidcError(w, r, http.StatusInternalServerError, "Unable to record identity-provider session")
 				return
@@ -959,13 +967,7 @@ func (h *OIDCHandler) finishExternalLoginWithSAMLIdentity(w http.ResponseWriter,
 		}
 	}
 	if oidcProvider != "" && requestID == "" {
-		encryptedIDToken, encryptErr := h.encryptSessionIDToken(oidcIDToken)
-		if encryptErr != nil {
-			_ = h.authService.RevokeSession(r.Context(), credential)
-			h.oidcError(w, r, http.StatusInternalServerError, "Unable to protect identity-provider session")
-			return
-		}
-		if err := h.authService.SetOIDCSessionIdentity(r.Context(), "user", credential, oidcProvider, oidcSID, oidcSub, encryptedIDToken); err != nil {
+		if err := h.authService.SetOIDCSessionIdentity(r.Context(), "user", credential, oidcProvider, oidcSID, oidcSub); err != nil {
 			_ = h.authService.RevokeSession(r.Context(), credential)
 			h.oidcError(w, r, http.StatusInternalServerError, "Unable to record identity-provider session")
 			return
@@ -1248,7 +1250,7 @@ func (h *OIDCHandler) oidcError(w http.ResponseWriter, r *http.Request, status i
 		OIDCProviders   []oidcProviderLink
 		MustChange      bool
 		PasskeysEnabled bool
-	}{Data: newPageData(h.config, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.login"), nil), Error: message, OIDCProviders: oidcProviderLinks(h.config), PasskeysEnabled: h.passkeysEnabled}
+	}{Data: newPageData(h.config, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.login"), nil), Error: message, OIDCProviders: sharedLoginProviderLinks(h.config), PasskeysEnabled: h.passkeysEnabled}
 	h.renderer.Render(w, "template/auth/login.tmpl", data)
 }
 

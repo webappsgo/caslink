@@ -25,12 +25,7 @@
         <label for="avatar-type">{{t .Lang "users.profile.avatar"}}</label>
         <select class="input" id="avatar-type" name="avatar_type">
           <option value="gravatar"{{if eq .AvatarType "gravatar"}} selected{{end}}>{{t .Lang "users.profile.avatar_gravatar"}}</option>
-          <option value="url"{{if eq .AvatarType "url"}} selected{{end}}>{{t .Lang "users.profile.avatar_https_url"}}</option>
         </select>
-      </div>
-      <div class="form-group">
-        <label for="avatar-url">{{t .Lang "users.profile.avatar_url"}}</label>
-        <input class="input" id="avatar-url" name="avatar_url" type="url" inputmode="url" maxlength="2048" value="{{.AvatarURL}}" placeholder="https://example.com/avatar.png">
       </div>
       <button type="submit" class="btn btn-secondary">{{t .Lang "common.save"}}</button>
     </form>

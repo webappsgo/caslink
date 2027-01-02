@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,63 @@ import (
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/validate"
 )
+
+// ModerationOrganizationListItem is one organization shown in admin moderation.
+type ModerationOrganizationListItem struct {
+	ID          int64     `json:"id"`
+	Slug        string    `json:"slug"`
+	Name        string    `json:"name"`
+	Visibility  string    `json:"visibility"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	MemberCount int       `json:"member_count"`
+}
+
+// ModerationOrganizationListResponse is the cursor-paged moderation list.
+type ModerationOrganizationListResponse struct {
+	Items      []ModerationOrganizationListItem `json:"items"`
+	NextCursor *string                          `json:"next_cursor"`
+}
+
+// ModerationOrganizationStatusResponse reports an organization status change.
+type ModerationOrganizationStatusResponse struct {
+	Slug   string `json:"slug"`
+	Status string `json:"status"`
+}
+
+// ModerationOrganizationDeleteResponse reports a soft-deleted organization.
+type ModerationOrganizationDeleteResponse struct {
+	Slug       string `json:"slug"`
+	Status     string `json:"status"`
+	PurgeAfter string `json:"purge_after"`
+}
+
+// ModerationOrgInviteListItem is one creation code without its secret value.
+type ModerationOrgInviteListItem struct {
+	ID        int64     `json:"id"`
+	Label     string    `json:"label"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Status    string    `json:"status"`
+}
+
+// ModerationOrgInviteListResponse contains the creation-code history.
+type ModerationOrgInviteListResponse struct {
+	Items []ModerationOrgInviteListItem `json:"items"`
+}
+
+// ModerationOrgInviteCreatedResponse carries the one-time organization code.
+type ModerationOrgInviteCreatedResponse struct {
+	ID        int64     `json:"id"`
+	Code      string    `json:"code"`
+	Label     string    `json:"label"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ModerationOrgInviteRevokedResponse identifies the revoked creation code.
+type ModerationOrgInviteRevokedResponse struct {
+	ID int64 `json:"id"`
+}
 
 func (h *AdminHandler) APIModerationOrgCreate(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Server.Orgs.NormalizedCreationMode() == "disabled" {
@@ -39,7 +97,7 @@ func (h *AdminHandler) APIModerationOrgCreate(w http.ResponseWriter, r *http.Req
 	request.Slug = strings.TrimSpace(request.Slug)
 	request.Name = strings.TrimSpace(request.Name)
 	request.Owner = strings.TrimSpace(request.Owner)
-	if len(request.Name) < 3 || len(request.Name) > 40 || validate.ValidateOrgSlug(request.Slug) != nil || validate.ValidateUsername(request.Owner, false) != nil {
+	if len(request.Name) < 3 || len(request.Name) > 40 || validate.ValidateOrgSlug(request.Slug) != nil || validate.ValidateUsernameWithCustomNames(request.Owner, false, h.cfg.Server.Users.ReservedNames) != nil {
 		jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_ORGANIZATION", "slug, name, or owner is invalid")
 		return
 	}
@@ -50,7 +108,9 @@ func (h *AdminHandler) APIModerationOrgCreate(w http.ResponseWriter, r *http.Req
 	}
 	var suspended bool
 	var deletedAt *time.Time
-	if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT suspended, deleted_at FROM users WHERE id=?`, owner.ID).Scan(&suspended, &deletedAt); err != nil || suspended || deletedAt != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := h.store.UsersDB.QueryRowContext(ctx, `SELECT suspended, deleted_at FROM users WHERE id=?`, owner.ID).Scan(&suspended, &deletedAt); err != nil || suspended || deletedAt != nil {
 		jsonAdminErr(w, http.StatusNotFound, "OWNER_NOT_FOUND", "active regular user not found")
 		return
 	}
@@ -81,7 +141,7 @@ func (h *AdminHandler) APIModerationOrgCreate(w http.ResponseWriter, r *http.Req
 		jsonAdminErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "organization was created but could not be loaded")
 		return
 	}
-	_ = writeIndentedJSON(w, http.StatusCreated, created)
+	respondJSON(w, http.StatusCreated, created)
 }
 
 func (h *AdminHandler) APIModerationOrgInvites(w http.ResponseWriter, r *http.Request) {
@@ -94,14 +154,7 @@ func (h *AdminHandler) APIModerationOrgInvites(w http.ResponseWriter, r *http.Re
 		jsonAdminErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "could not list organization creation codes")
 		return
 	}
-	type item struct {
-		ID        int64     `json:"id"`
-		Label     string    `json:"label"`
-		CreatedAt time.Time `json:"created_at"`
-		ExpiresAt time.Time `json:"expires_at"`
-		Status    string    `json:"status"`
-	}
-	items := make([]item, 0, len(invites))
+	items := make([]ModerationOrgInviteListItem, 0, len(invites))
 	for _, invite := range invites {
 		status := "active"
 		switch {
@@ -112,9 +165,9 @@ func (h *AdminHandler) APIModerationOrgInvites(w http.ResponseWriter, r *http.Re
 		case !invite.ExpiresAt.After(time.Now()):
 			status = "expired"
 		}
-		items = append(items, item{invite.ID, invite.Label, invite.CreatedAt, invite.ExpiresAt, status})
+		items = append(items, ModerationOrgInviteListItem{invite.ID, invite.Label, invite.CreatedAt, invite.ExpiresAt, status})
 	}
-	_ = writeIndentedJSON(w, http.StatusOK, map[string]any{"items": items})
+	jsonAdminOK(w, ModerationOrgInviteListResponse{Items: items})
 }
 
 func (h *AdminHandler) apiCreateModerationOrgInvite(w http.ResponseWriter, r *http.Request) {
@@ -160,7 +213,8 @@ func (h *AdminHandler) apiCreateModerationOrgInvite(w http.ResponseWriter, r *ht
 		return
 	}
 	h.recordAudit(r, actor, "org.creation_code_issued", "invite:"+strconv.FormatInt(invite.ID, 10), "organization creation code issued")
-	_ = writeIndentedJSON(w, http.StatusCreated, map[string]any{"ok": true, "data": map[string]any{"id": invite.ID, "code": code, "label": invite.Label, "expires_at": invite.ExpiresAt}})
+	w.Header().Set("Cache-Control", "no-store")
+	respondJSON(w, http.StatusCreated, ModerationOrgInviteCreatedResponse{ID: invite.ID, Code: code, Label: invite.Label, ExpiresAt: invite.ExpiresAt})
 }
 
 func (h *AdminHandler) APIModerationOrgInviteRevoke(w http.ResponseWriter, r *http.Request) {
@@ -175,7 +229,7 @@ func (h *AdminHandler) APIModerationOrgInviteRevoke(w http.ResponseWriter, r *ht
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "org.creation_code_revoked", "invite:"+strconv.FormatInt(id, 10), "organization creation code revoked")
-	jsonAdminOK(w, map[string]int64{"id": id})
+	jsonAdminOK(w, ModerationOrgInviteRevokedResponse{ID: id})
 }
 
 func (h *AdminHandler) APIModerationOrgs(w http.ResponseWriter, r *http.Request) {
@@ -216,11 +270,19 @@ func (h *AdminHandler) APIModerationOrgs(w http.ResponseWriter, r *http.Request)
 		jsonAdminErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to list organizations")
 		return
 	}
-	var next any
+	var next *string
 	if more && len(items) > 0 {
-		next = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(items[len(items)-1].ID, 10)))
+		cursor := base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(items[len(items)-1].ID, 10)))
+		next = &cursor
 	}
-	_ = writeIndentedJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
+	responseItems := make([]ModerationOrganizationListItem, 0, len(items))
+	for _, item := range items {
+		responseItems = append(responseItems, ModerationOrganizationListItem{
+			ID: item.ID, Slug: item.Slug, Name: item.Name, Visibility: item.Visibility,
+			Status: item.Status, CreatedAt: item.CreatedAt, MemberCount: item.MemberCount,
+		})
+	}
+	jsonAdminOK(w, ModerationOrganizationListResponse{Items: responseItems, NextCursor: next})
 }
 
 func (h *AdminHandler) APIModerationOrgDetail(w http.ResponseWriter, r *http.Request) {
@@ -229,7 +291,7 @@ func (h *AdminHandler) APIModerationOrgDetail(w http.ResponseWriter, r *http.Req
 		jsonAdminErr(w, http.StatusNotFound, "NOT_FOUND", "organization not found")
 		return
 	}
-	_ = writeIndentedJSON(w, http.StatusOK, item)
+	jsonAdminOK(w, item)
 }
 
 func (h *AdminHandler) APIModerationOrgDisable(w http.ResponseWriter, r *http.Request) {
@@ -269,7 +331,7 @@ func (h *AdminHandler) apiSetModerationOrgStatus(w http.ResponseWriter, r *http.
 		action = "org.enabled"
 	}
 	h.recordAudit(r, actorID, action, "organization:"+slug, "status="+status)
-	_ = writeIndentedJSON(w, http.StatusOK, map[string]string{"slug": slug, "status": status})
+	jsonAdminOK(w, ModerationOrganizationStatusResponse{Slug: slug, Status: status})
 }
 
 func (h *AdminHandler) APIModerationOrgDelete(w http.ResponseWriter, r *http.Request) {
@@ -307,5 +369,5 @@ func (h *AdminHandler) APIModerationOrgDelete(w http.ResponseWriter, r *http.Req
 	}
 	actorID := apiActorID(r)
 	h.recordAudit(r, actorID, "org.deleted", "organization:"+slug, "reason="+strings.TrimSpace(request.Reason))
-	_ = writeIndentedJSON(w, http.StatusAccepted, map[string]string{"slug": slug, "status": "deleted", "purge_after": purgeAfter.UTC().Format("2006-01-02T15:04:05Z")})
+	respondJSON(w, http.StatusAccepted, ModerationOrganizationDeleteResponse{Slug: slug, Status: "deleted", PurgeAfter: purgeAfter.UTC().Format(time.RFC3339)})
 }

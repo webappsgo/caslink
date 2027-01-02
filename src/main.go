@@ -10,7 +10,7 @@ import (
 )
 
 func main() {
-	cfg, err := config.Load(os.Args[1:])
+	cfg, err := config.LoadCLI(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading process configuration: %v\n", err)
 		os.Exit(2)

@@ -87,6 +87,18 @@ func TestSystemdUnitStartsPrivilegedForRuntimePrivilegeDrop(t *testing.T) {
 	}
 }
 
+func TestServiceTemplatesSetResolvedDataDirectoryAsHome(t *testing.T) {
+	dataDir := `/srv/caslink data/owner's files`
+	systemd := systemdUnitFor(dataDir)
+	if !strings.Contains(systemd, `Environment="HOME=/srv/caslink data/owner's files"`) {
+		t.Fatalf("systemd unit does not set the resolved data directory as HOME: %s", systemd)
+	}
+	openrc := openRCServiceFor(dataDir)
+	if !strings.Contains(openrc, `export HOME='/srv/caslink data/owner'\''s files'`) {
+		t.Fatalf("OpenRC script does not safely set the resolved data directory as HOME: %s", openrc)
+	}
+}
+
 func TestOpenRCServiceBackgroundsWithSeparateSupervisorPID(t *testing.T) {
 	for _, required := range []string{
 		"#!/sbin/openrc-run",
@@ -259,5 +271,24 @@ func TestUninstall_AbortsOnDeclinedConfirmation(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker); statErr != nil {
 		t.Errorf("marker file was removed despite declined confirmation: %v", statErr)
+	}
+}
+
+func TestSystemdUserServiceUsesUserUnitPathAndBinary(t *testing.T) {
+	configHome := filepath.Join(t.TempDir(), "config")
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	unitPath := userSystemdUnitPath("caslink")
+	if want := filepath.Join(configHome, "systemd", "user", "caslink.service"); unitPath != want {
+		t.Fatalf("userSystemdUnitPath() = %q, want %q", unitPath, want)
+	}
+	unit := systemdUserUnitFor(&Manager{BinaryPath: `/home/user/bin/caslink beta`})
+	for _, required := range []string{
+		`ExecStart="/home/user/bin/caslink beta"`,
+		"WantedBy=default.target",
+		"Restart=on-failure",
+	} {
+		if !strings.Contains(unit, required) {
+			t.Errorf("user systemd unit is missing %q", required)
+		}
 	}
 }

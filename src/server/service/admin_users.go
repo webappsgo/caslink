@@ -53,6 +53,7 @@ func NewUserAdminService(st *store.Store) *UserAdminService {
 type AdminUser struct {
 	ID                int64      `json:"id"`
 	Username          string     `json:"username"`
+	Role              string     `json:"role,omitempty"`
 	Email             string     `json:"email"`
 	EmailVerified     bool       `json:"email_verified"`
 	TOTPEnabled       bool       `json:"totp_enabled"`
@@ -62,6 +63,79 @@ type AdminUser struct {
 	SuspendReason     string     `json:"suspend_reason,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	LastLogin         *time.Time `json:"last_login,omitempty"`
+}
+
+// ModerationLoginEvent is the safe subset of a user's recorded login activity.
+type ModerationLoginEvent struct {
+	Result    string
+	CreatedAt time.Time
+}
+
+// ModerationDailyAPIRequests contains one stored UTC daily request aggregate.
+type ModerationDailyAPIRequests struct {
+	Day      string
+	Requests int64
+}
+
+// ModerationUserActivity contains internal moderation detail data from the
+// canonical role, login activity, and daily API aggregate tables.
+type ModerationUserActivity struct {
+	Role        string
+	LoginEvents []ModerationLoginEvent
+	APIRequests []ModerationDailyAPIRequests
+}
+
+// GetModerationUserActivity loads the specified user role, up to 20 recent
+// login outcomes, and stored UTC daily API counts for the current 30 days.
+func (s *UserAdminService) GetModerationUserActivity(ctx context.Context, userID int64, now time.Time) (*ModerationUserActivity, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	activity := &ModerationUserActivity{LoginEvents: []ModerationLoginEvent{}, APIRequests: []ModerationDailyAPIRequests{}}
+	if err := s.store.UsersDB.QueryRowContext(ctx,
+		`SELECT COALESCE(r.name, 'user') FROM users u LEFT JOIN server_roles r ON r.id=u.role_id WHERE u.id=?`, userID,
+	).Scan(&activity.Role); err != nil {
+		return nil, fmt.Errorf("load moderated user role: %w", err)
+	}
+	rows, err := s.store.UsersDB.QueryContext(ctx,
+		`SELECT result,created_at FROM user_activity WHERE user_id=? AND event_type='login' ORDER BY created_at DESC,id DESC LIMIT 20`, userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load moderated user login history: %w", err)
+	}
+	for rows.Next() {
+		var event ModerationLoginEvent
+		var createdAt int64
+		if err := rows.Scan(&event.Result, &createdAt); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan moderated user login history: %w", err)
+		}
+		event.CreatedAt = time.Unix(createdAt, 0).UTC()
+		activity.LoginEvents = append(activity.LoginEvents, event)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("finish moderated user login history: %w", err)
+	}
+	day := now.UTC().Format("2006-01-02")
+	firstDay := now.UTC().AddDate(0, 0, -29).Format("2006-01-02")
+	rows, err = s.store.UsersDB.QueryContext(ctx,
+		`SELECT day,requests FROM user_api_daily_counts WHERE user_id=? AND day>=? AND day<=? ORDER BY day DESC`, userID, firstDay, day,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load moderated user daily API counts: %w", err)
+	}
+	for rows.Next() {
+		var count ModerationDailyAPIRequests
+		if err := rows.Scan(&count.Day, &count.Requests); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan moderated user daily API counts: %w", err)
+		}
+		activity.APIRequests = append(activity.APIRequests, count)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("finish moderated user daily API counts: %w", err)
+	}
+	return activity, nil
 }
 
 // ListUsers returns a paginated (and optionally searched) list of users.
@@ -157,7 +231,18 @@ func (s *UserAdminService) GetUser(ctx context.Context, id int64) (*AdminUser, e
 	if err != nil {
 		return nil, err
 	}
-	return u, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to finish user query: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("failed to close user query: %w", err)
+	}
+	if err := s.store.UsersDB.QueryRowContext(ctx,
+		`SELECT COALESCE(r.name, 'user') FROM users u LEFT JOIN server_roles r ON r.id=u.role_id WHERE u.id=?`, id,
+	).Scan(&u.Role); err != nil {
+		return nil, fmt.Errorf("failed to query user role: %w", err)
+	}
+	return u, nil
 }
 
 func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, reason string) (time.Time, error) {
@@ -166,6 +251,7 @@ func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, r
 	now := time.Now().UTC().Truncate(time.Second)
 	purgeAfter := now.Add(30 * 24 * time.Hour)
 	err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var rowEvents []store.RowEvent
 		var storedName string
 		var deletedAt sql.NullTime
 		if err := tx.QueryRowContext(ctx, `SELECT username, deleted_at FROM users WHERE id=?`, id).Scan(&storedName, &deletedAt); err != nil {
@@ -235,9 +321,6 @@ func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, r
 		if _, err := tx.ExecContext(ctx, `DELETE FROM user_sessions WHERE user_id=?`, id); err != nil {
 			return fmt.Errorf("revoke user sessions: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id=? AND user_type='user'`, id); err != nil {
-			return fmt.Errorf("revoke legacy user sessions: %w", err)
-		}
 		rows, err := tx.QueryContext(ctx, `SELECT token_hash, token_prefix FROM tokens WHERE owner_type='user' AND owner_id=?`, id)
 		if err != nil {
 			return fmt.Errorf("list user tokens: %w", err)
@@ -263,12 +346,24 @@ func (s *UserAdminService) DeleteUser(ctx context.Context, id int64, username, r
 			if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_tokens(token_hash, token_prefix) VALUES(?, ?) ON CONFLICT(token_hash) DO NOTHING`, token.hash, token.prefix); err != nil {
 				return fmt.Errorf("revoke user token: %w", err)
 			}
+			if s.store.MixedModeReplicationEnabled() {
+				event, err := captureRevokedTokenUpsert(ctx, s.store, tx, token.hash)
+				if err != nil {
+					return fmt.Errorf("capture user token revocation: %w", err)
+				}
+				rowEvents = append(rowEvents, event)
+			}
+		}
+		tokenDeletes, err := tokenDeleteEvents(ctx, s.store, tx, `owner_type='user' AND owner_id=?`, id)
+		if err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='user' AND owner_id=?`, id); err != nil {
 			return fmt.Errorf("delete user tokens: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE user_type='user' AND user_id=?`, id); err != nil {
-			return fmt.Errorf("delete legacy user tokens: %w", err)
+		rowEvents = append(rowEvents, tokenDeletes...)
+		if err := s.store.AppendConfiguredRowEvents(ctx, tx, rowEvents); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -470,7 +565,7 @@ func (s *UserAdminService) AssignUserRole(ctx context.Context, userID int64, rol
 		} else if err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE users SET role_id=?, role=? WHERE id=?`, roleID, roleName, userID)
+		_, err := tx.ExecContext(ctx, `UPDATE users SET role_id=? WHERE id=?`, roleID, userID)
 		return err
 	})
 	return previous, err

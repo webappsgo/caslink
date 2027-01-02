@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/server/store"
 )
 
 // ProcessNextPrivacyRequest handles one export and one deletion queue item.
@@ -53,7 +56,10 @@ func (s *UserDataService) ProcessMaturedModeratorDeletions(ctx context.Context) 
 
 func (s *UserDataService) processClaimedDeletion(ctx context.Context, requestID string, moderator bool) error {
 	var request UserDataRequest
-	if err := scanUserDataRequest(s.store.UsersDB.QueryRowContext(ctx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND kind='delete' AND status='processing'`, requestID), &request); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := scanUserDataRequest(s.store.UsersDB.QueryRowContext(queryCtx, `SELECT `+userDataRequestColumns+` FROM privacy_requests WHERE id=? AND kind='delete' AND status='processing'`, requestID), &request)
+	cancelQuery()
+	if err != nil {
 		return s.finishRequestFailure(ctx, requestID, "deletion", "DELETION_FAILED", fmt.Errorf("load claimed account deletion: %w", err))
 	}
 	if err := s.deleteUserRecords(ctx, request, moderator); err != nil {
@@ -72,7 +78,6 @@ func (s *UserDataService) deleteUserRecords(ctx context.Context, request UserDat
 	encryptionKey := s.exportStorageSnapshotKey()
 	now := time.Now().UTC().Unix()
 	userIDText := strconv.FormatInt(request.UserID, 10)
-	optionalSourceTables := make(map[string]bool)
 	cleanupTables := make(map[string]bool)
 	for _, entry := range privacyOwnershipRegistry {
 		if entry.database != "users" || entry.cleanupSQL == "" {
@@ -84,13 +89,6 @@ func (s *UserDataService) deleteUserRecords(ctx context.Context, request UserDat
 			return fmt.Errorf("inspect account-owned table %s: %w", entry.table, err)
 		}
 		cleanupTables[entry.table] = exists
-		if entry.optionalSourceColumn != "" {
-			exists, err := s.store.UsersTableHasColumn(ctx, entry.table, entry.optionalSourceColumn)
-			if err != nil {
-				return fmt.Errorf("inspect optional legacy table %s: %w", entry.table, err)
-			}
-			optionalSourceTables[entry.table] = exists
-		}
 	}
 	billingSchema := map[string]bool{}
 	if s.billing == nil {
@@ -124,13 +122,17 @@ func (s *UserDataService) deleteUserRecords(ctx context.Context, request UserDat
 			}
 			var exists bool
 			query := `SELECT EXISTS(SELECT 1 FROM ` + entry.table + ` WHERE ` + entry.ownerColumn + `=?)`
-			if err := s.store.ServerDB.QueryRowContext(ctx, query, request.UserID).Scan(&exists); err != nil {
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			err := s.store.ServerDB.QueryRowContext(queryCtx, query, request.UserID).Scan(&exists)
+			cancelQuery()
+			if err != nil {
 				return fmt.Errorf("find account-owned rows in server.%s before deletion: %w", entry.table, err)
 			}
 			serverCleanupRows[entry.table] = exists
 		}
 	}
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		var rowEvents []store.RowEvent
 		var requestStatus, subjectRef string
 		if err := tx.QueryRowContext(ctx, `SELECT status,subject_ref FROM privacy_requests WHERE id=? AND kind='delete'`, request.ID).Scan(&requestStatus, &subjectRef); err != nil {
 			return fmt.Errorf("verify account deletion request: %w", err)
@@ -166,18 +168,45 @@ func (s *UserDataService) deleteUserRecords(ctx context.Context, request UserDat
 			}
 		}
 		for _, entry := range privacyOwnershipRegistry {
+			if entry.database != "users" || entry.referenceColumn == "" {
+				continue
+			}
+			query := `SELECT ` + entry.referenceColumn + ` FROM ` + entry.table + ` WHERE ` + entry.ownerColumn + `=?`
+			var encoded string
+			if err := tx.QueryRowContext(ctx, query, request.UserID).Scan(&encoded); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("read registered file references from users.%s: %w", entry.table, err)
+			}
+			if encoded == "" || encoded == "[]" || entry.referenceAction == "" {
+				continue
+			}
+			var references []string
+			if entry.referenceJSON {
+				if err := json.Unmarshal([]byte(encoded), &references); err != nil {
+					return fmt.Errorf("decode registered file references from users.%s: %w", entry.table, err)
+				}
+			} else {
+				references = []string{encoded}
+			}
+			seen := make(map[string]bool, len(references))
+			for _, reference := range references {
+				if reference == "" || seen[reference] {
+					continue
+				}
+				seen[reference] = true
+				if entry.table != "users" || s.profileAssetDir == "" || filepath.Base(reference) != reference || !strings.HasPrefix(reference, "user_"+userIDText+"_") || filepath.Ext(reference) != ".png" {
+					return errors.New("registered profile asset reference is outside the configured account asset set")
+				}
+				if err := enqueuePrivacyCleanup(ctx, tx, request.ID, subjectRef, "file", entry.database+"."+entry.table, entry.referenceAction, encryptionKey, privacyCleanupReference{OwnerColumn: entry.referenceColumn, OwnerValue: userIDText, Resource: filepath.Join(s.profileAssetDir, reference)}, now); err != nil {
+					return fmt.Errorf("enqueue registered profile asset cleanup: %w", err)
+				}
+			}
+		}
+		for _, entry := range privacyOwnershipRegistry {
 			if entry.database != "files" || entry.cleanupAction != "file" {
 				continue
 			}
 			fileTasks := make([]string, 0, 5)
 			switch entry.table {
-			case "profile_assets":
-				if s.profileAssetDir == "" {
-					continue
-				}
-				for _, variant := range []string{"original", "256", "128", "64", "32"} {
-					fileTasks = append(fileTasks, filepath.Join(s.profileAssetDir, "user_"+userIDText+"_"+variant+".png"))
-				}
 			case "privacy_exports":
 				exportDir, _ := s.exportStorageSnapshot()
 				if exportDir == "" {
@@ -214,17 +243,19 @@ func (s *UserDataService) deleteUserRecords(ctx context.Context, request UserDat
 			if !cleanupTables[entry.table] {
 				continue
 			}
-			if entry.optionalSourceColumn != "" {
-				if !optionalSourceTables[entry.table] {
-					continue
+			if entry.table == "custom_domains" {
+				if _, err := tx.ExecContext(ctx, `UPDATE custom_domain_audit SET domain_id=NULL WHERE domain_id IN (SELECT id FROM custom_domains WHERE owner_type='user' AND owner_id=?)`, request.UserID); err != nil {
+					return fmt.Errorf("detach account domain audit history: %w", err)
 				}
 			}
-			var ownerValue any = request.UserID
-			if entry.legacyTextOwner {
-				ownerValue = userIDText
+			if entry.table == "tokens" {
+				events, err := tokenDeleteEvents(ctx, s.store, tx, `owner_type='user' AND owner_id=?`, request.UserID)
+				if err != nil {
+					return err
+				}
+				rowEvents = append(rowEvents, events...)
 			}
-
-			if _, err := tx.ExecContext(ctx, entry.cleanupSQL, ownerValue); err != nil {
+			if _, err := tx.ExecContext(ctx, entry.cleanupSQL, request.UserID); err != nil {
 				return fmt.Errorf("remove registered account-owned records from %s.%s: %w", entry.database, entry.table, err)
 			}
 		}
@@ -264,6 +295,9 @@ func (s *UserDataService) deleteUserRecords(ctx context.Context, request UserDat
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM users WHERE id=?`, request.UserID); err != nil {
 			return fmt.Errorf("delete account: %w", err)
+		}
+		if err := s.store.AppendConfiguredRowEvents(ctx, tx, rowEvents); err != nil {
+			return err
 		}
 		request.Status = "processing"
 		request.UserID = 0
@@ -306,11 +340,10 @@ func (s *UserDataService) ProcessPrivacyCleanupOutbox(ctx context.Context, reque
 	if s == nil || s.store == nil {
 		return errors.New("user data service unavailable")
 	}
-	if err := s.migrateLegacyPrivacyCleanupOutbox(ctx); err != nil {
-		return fmt.Errorf("migrate privacy cleanup outbox: %w", err)
-	}
 	now := time.Now().UTC().Unix()
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,request_id,subject_ref,target_kind,target,action,reference_enc,attempts FROM privacy_cleanup_outbox WHERE next_attempt_at<=? AND (?='' OR request_id=?) ORDER BY CASE target WHEN 'provider.billing_subscription' THEN 0 WHEN 'provider.billing_payment_method' THEN 1 WHEN 'provider.billing_customer' THEN 2 ELSE 3 END,created_at,id LIMIT 100`, now, requestID, requestID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id,request_id,subject_ref,target_kind,target,action,reference_enc,attempts FROM privacy_cleanup_outbox WHERE next_attempt_at<=? AND (?='' OR request_id=?) ORDER BY CASE target WHEN 'provider.billing_subscription' THEN 0 WHEN 'provider.billing_payment_method' THEN 1 WHEN 'provider.billing_customer' THEN 2 ELSE 3 END,created_at,id LIMIT 100`, now, requestID, requestID)
 	if err != nil {
 		return fmt.Errorf("read privacy cleanup outbox: %w", err)
 	}
@@ -353,7 +386,7 @@ func (s *UserDataService) ProcessPrivacyCleanupOutbox(ctx context.Context, reque
 			}
 			if task.action == "provider" {
 				provider := "unknown"
-				if reference, err := decryptPrivacyCleanupReference(s.exportStorageSnapshotKey(), task.referenceEnc); err == nil && reference.ProviderID != "" {
+				if reference, err := s.decryptPrivacyCleanupReferenceForTask(ctx, task.id, task.referenceEnc); err == nil && reference.ProviderID != "" {
 					provider = reference.ProviderID
 				}
 				slog.Error("privacy cleanup failed after bounded attempts; retrying daily", "provider", provider, "target", task.target, "request_id", task.requestID)
@@ -365,7 +398,9 @@ func (s *UserDataService) ProcessPrivacyCleanupOutbox(ctx context.Context, reque
 			return fmt.Errorf("mark privacy request cleanup failure: %w", err)
 		}
 	}
-	completedRows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,subject_ref FROM privacy_requests WHERE kind='delete' AND status='processing' AND (?='' OR id=?) AND NOT EXISTS (SELECT 1 FROM privacy_cleanup_outbox WHERE request_id=privacy_requests.id) ORDER BY created_at,id LIMIT 100`, requestID, requestID)
+	completedCtx, cancelCompleted := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelCompleted()
+	completedRows, err := s.store.UsersDB.QueryContext(completedCtx, `SELECT id,subject_ref FROM privacy_requests WHERE kind='delete' AND status='processing' AND (?='' OR id=?) AND NOT EXISTS (SELECT 1 FROM privacy_cleanup_outbox WHERE request_id=privacy_requests.id) ORDER BY created_at,id LIMIT 100`, requestID, requestID)
 	if err != nil {
 		return fmt.Errorf("find completed privacy cleanup requests: %w", err)
 	}
@@ -428,10 +463,17 @@ func (s *UserDataService) runPrivacyCleanupTask(ctx context.Context, task struct
 		return errors.New("privacy cleanup target is invalid")
 	}
 	entry, ok := privacyOwnershipEntryForTarget(parts[0], parts[1])
-	if !ok || entry.cleanupAction != task.action || task.targetKind != task.action {
+	if !ok || task.targetKind != task.action {
 		return errors.New("privacy cleanup task does not match the ownership registry")
 	}
-	reference, err := decryptPrivacyCleanupReference(s.exportStorageSnapshotKey(), task.referenceEnc)
+	registeredAction := entry.cleanupAction
+	if task.targetKind == "file" && entry.referenceAction != "" {
+		registeredAction = entry.referenceAction
+	}
+	if registeredAction != task.action {
+		return errors.New("privacy cleanup action does not match the ownership registry")
+	}
+	reference, err := s.decryptPrivacyCleanupReferenceForTask(ctx, task.id, task.referenceEnc)
 	if err != nil {
 		return err
 	}
@@ -466,6 +508,20 @@ func (s *UserDataService) runPrivacyCleanupTask(ctx context.Context, task struct
 	}
 	if root == "" {
 		return errors.New("privacy cleanup file store is not configured")
+	}
+	if parts[0] == "users" && parts[1] == "users" {
+		ownerID, parseErr := strconv.ParseInt(reference.OwnerValue, 10, 64)
+		base := filepath.Base(reference.Resource)
+		validName := false
+		for _, variant := range []string{"original", "256", "128", "64", "32"} {
+			if base == fmt.Sprintf("user_%d_%s.png", ownerID, variant) {
+				validName = true
+				break
+			}
+		}
+		if reference.OwnerColumn != entry.referenceColumn || parseErr != nil || ownerID <= 0 || !validName || filepath.Dir(filepath.Clean(reference.Resource)) != filepath.Clean(root) {
+			return errors.New("privacy cleanup profile asset reference does not match its registered owner row")
+		}
 	}
 	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(reference.Resource))
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

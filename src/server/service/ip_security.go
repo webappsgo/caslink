@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/webappsgo/caslink/src/notify"
+	"github.com/webappsgo/caslink/src/server/store"
 )
 
 type IPBlock struct {
@@ -30,8 +31,25 @@ type IPBlock struct {
 
 var ErrIPBlockAlreadyActive = errors.New("IP address or range is already blocked")
 
+func (s *AuthService) execIPSecurityWrite(ctx context.Context, timeout time.Duration, query string, args ...any) (sql.Result, error) {
+	if writer, ok := s.store.UsersDB.(interface {
+		ExecContextWithTimeout(context.Context, time.Duration, string, ...any) (sql.Result, error)
+	}); ok {
+		return writer.ExecContextWithTimeout(ctx, timeout, query, args...)
+	}
+	var result sql.Result
+	writeCtx, cancelWrite := context.WithTimeout(ctx, timeout)
+	defer cancelWrite()
+	err := s.store.WriteWithTimeout(writeCtx, store.UsersRole, timeout, func(tx *sql.Tx) error {
+		var err error
+		result, err = tx.ExecContext(writeCtx, query, args...)
+		return err
+	})
+	return result, err
+}
+
 func (s *AuthService) IPBlocked(ctx context.Context, rawIP string) (bool, error) {
-	allowlisted, err := s.IsAllowlistedIP(rawIP)
+	allowlisted, err := s.IsAllowlistedIP(ctx, rawIP)
 	if err != nil || allowlisted {
 		return false, err
 	}
@@ -40,7 +58,9 @@ func (s *AuthService) IPBlocked(ctx context.Context, rawIP string) (bool, error)
 		return false, nil
 	}
 	addr = addr.Unmap()
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT ip,cidr,expires_at FROM security_ip_blocks WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at>?)`, time.Now().UTC().Unix())
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT ip,cidr,expires_at FROM security_ip_blocks WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at>?)`, time.Now().UTC().Unix())
 	if err != nil {
 		return false, fmt.Errorf("load IP blocks: %w", err)
 	}
@@ -75,7 +95,7 @@ func (s *AuthService) RecordIPAuthenticationFailure(ctx context.Context, rawIP, 
 		return nil
 	}
 	ip := addr.Unmap().String()
-	allowlisted, err := s.IsAllowlistedIP(ip)
+	allowlisted, err := s.IsAllowlistedIP(ctx, ip)
 	if err != nil || allowlisted {
 		return err
 	}
@@ -85,28 +105,37 @@ func (s *AuthService) RecordIPAuthenticationFailure(ctx context.Context, rawIP, 
 		return nil
 	}
 	now := time.Now().UTC()
-	if _, err = s.store.UsersDB.ExecContext(ctx, `INSERT INTO security_ip_auth_failures(ip,failed_at) VALUES(?,?)`, ip, now.Unix()); err != nil {
+	if _, err = s.execIPSecurityWrite(ctx, 10*time.Second, `INSERT INTO security_ip_auth_failures(ip,failed_at) VALUES(?,?)`, ip, now.Unix()); err != nil {
 		return err
 	}
-	if _, err = s.store.UsersDB.ExecContext(ctx, `DELETE FROM security_ip_auth_failures WHERE ip=? AND failed_at<?`, ip, now.Add(-5*time.Minute).Unix()); err != nil {
+	if _, err = s.execIPSecurityWrite(ctx, 10*time.Second, `DELETE FROM security_ip_auth_failures WHERE ip=? AND failed_at<?`, ip, now.Add(-5*time.Minute).Unix()); err != nil {
 		return err
 	}
 	var attempts int
-	if err = s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM security_ip_auth_failures WHERE ip=? AND failed_at>=?`, ip, now.Add(-5*time.Minute).Unix()).Scan(&attempts); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM security_ip_auth_failures WHERE ip=? AND failed_at>=?`, ip, now.Add(-5*time.Minute).Unix()).Scan(&attempts)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	if attempts < 10 {
 		return nil
 	}
 	var active int
-	if err = s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM security_ip_blocks WHERE ip=? AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?)`, ip, now.Unix()).Scan(&active); err != nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM security_ip_blocks WHERE ip=? AND released_at IS NULL AND (expires_at IS NULL OR expires_at>?)`, ip, now.Unix()).Scan(&active)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	if active > 0 {
 		return nil
 	}
 	var offenses int
-	if err = s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM security_ip_blocks WHERE ip=? AND blocked_at>=? AND auto_blocked=1`, ip, now.Add(-7*24*time.Hour).Unix()).Scan(&offenses); err != nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM security_ip_blocks WHERE ip=? AND blocked_at>=? AND auto_blocked=1`, ip, now.Add(-7*24*time.Hour).Unix()).Scan(&offenses)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	offenses++
@@ -146,7 +175,7 @@ func (s *AuthService) RecordIPAuthenticationFailure(ctx context.Context, rawIP, 
 		}
 	}
 	expires := now.Add(duration).Unix()
-	if _, err = s.store.UsersDB.ExecContext(ctx, `INSERT INTO security_ip_blocks(ip,type,reason,blocked_at,expires_at,offense_count,auto_blocked) VALUES(?,?,?,?,?,?,1)`, ip, blockType, "brute_force", now.Unix(), expires, offenses); err != nil {
+	if _, err = s.execIPSecurityWrite(ctx, 10*time.Second, `INSERT INTO security_ip_blocks(ip,type,reason,blocked_at,expires_at,offense_count,auto_blocked) VALUES(?,?,?,?,?,?,1)`, ip, blockType, "brute_force", now.Unix(), expires, offenses); err != nil {
 		return err
 	}
 	if err = NewAuditService(s.store).RecordEvent(ctx, nil, "system", "security.ip_blocked", ip, fmt.Sprintf("reason=brute_force duration=%s offense=%d auto=true", duration, offenses), ip, agent); err != nil {
@@ -170,7 +199,9 @@ func (s *AuthService) RecordIPAuthenticationFailure(ctx context.Context, rawIP, 
 }
 
 func (s *AuthService) ListIPBlocks(ctx context.Context) ([]IPBlock, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,ip,cidr,type,reason,blocked_at,expires_at,released_at,offense_count,auto_blocked,blocked_by FROM security_ip_blocks ORDER BY blocked_at DESC`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id,ip,cidr,type,reason,blocked_at,expires_at,released_at,offense_count,auto_blocked,blocked_by FROM security_ip_blocks ORDER BY blocked_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +246,9 @@ func (s *AuthService) GetIPBlock(ctx context.Context, address string) (IPBlock, 
 	var blocked int64
 	var expires, released sql.NullInt64
 	var auto int
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,ip,cidr,type,reason,blocked_at,expires_at,released_at,offense_count,auto_blocked,blocked_by FROM security_ip_blocks WHERE ip=? OR cidr=? ORDER BY blocked_at DESC LIMIT 1`, address, address).Scan(&b.ID, &b.IP, &b.CIDR, &b.Type, &b.Reason, &blocked, &expires, &released, &b.OffenseCount, &auto, &b.BlockedBy)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id,ip,cidr,type,reason,blocked_at,expires_at,released_at,offense_count,auto_blocked,blocked_by FROM security_ip_blocks WHERE ip=? OR cidr=? ORDER BY blocked_at DESC LIMIT 1`, address, address).Scan(&b.ID, &b.IP, &b.CIDR, &b.Type, &b.Reason, &blocked, &expires, &released, &b.OffenseCount, &auto, &b.BlockedBy)
+	cancelQuery()
 	if err != nil {
 		return b, err
 	}
@@ -233,7 +266,7 @@ func (s *AuthService) GetIPBlock(ctx context.Context, address string) (IPBlock, 
 }
 
 func (s *AuthService) PurgeExpiredIPBlocks(ctx context.Context) (int64, error) {
-	result, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM security_ip_blocks WHERE type='temporary' AND released_at IS NULL AND expires_at IS NOT NULL AND expires_at<=?`, time.Now().UTC().Unix())
+	result, err := s.execIPSecurityWrite(ctx, 60*time.Second, `DELETE FROM security_ip_blocks WHERE type='temporary' AND released_at IS NULL AND expires_at IS NOT NULL AND expires_at<=?`, time.Now().UTC().Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -241,7 +274,7 @@ func (s *AuthService) PurgeExpiredIPBlocks(ctx context.Context) (int64, error) {
 }
 
 func (s *AuthService) ReleaseExpiredIPBlocks(ctx context.Context, now time.Time) (int64, error) {
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE security_ip_blocks SET released_at=expires_at WHERE released_at IS NULL AND expires_at IS NOT NULL AND expires_at<=?`, now.UTC().Unix())
+	result, err := s.execIPSecurityWrite(ctx, 60*time.Second, `UPDATE security_ip_blocks SET released_at=expires_at WHERE released_at IS NULL AND expires_at IS NOT NULL AND expires_at<=?`, now.UTC().Unix())
 	if err != nil {
 		return 0, fmt.Errorf("release expired IP blocks: %w", err)
 	}
@@ -257,7 +290,7 @@ func (s *AuthService) CleanupIPBlockHistory(ctx context.Context, now time.Time, 
 		return 0, fmt.Errorf("IP block history retention must be between 1 and 3650 days")
 	}
 	cutoff := now.UTC().Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
-	result, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM security_ip_blocks WHERE type<>'permanent' AND ((released_at IS NOT NULL AND released_at<=?) OR (released_at IS NULL AND expires_at IS NOT NULL AND expires_at<=?))`, cutoff, cutoff)
+	result, err := s.execIPSecurityWrite(ctx, 60*time.Second, `DELETE FROM security_ip_blocks WHERE type<>'permanent' AND ((released_at IS NOT NULL AND released_at<=?) OR (released_at IS NULL AND expires_at IS NOT NULL AND expires_at<=?))`, cutoff, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("clean up IP block history: %w", err)
 	}
@@ -270,7 +303,10 @@ func (s *AuthService) CleanupIPBlockHistory(ctx context.Context, now time.Time, 
 
 func (s *AuthService) UnblockIPByAddress(ctx context.Context, address string, adminID int64, ip, agent string) error {
 	var id int64
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id FROM security_ip_blocks WHERE released_at IS NULL AND (ip=? OR cidr=?) ORDER BY blocked_at DESC LIMIT 1`, address, address).Scan(&id); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id FROM security_ip_blocks WHERE released_at IS NULL AND (ip=? OR cidr=?) ORDER BY blocked_at DESC LIMIT 1`, address, address).Scan(&id)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	return s.UnblockIP(ctx, id, adminID, ip, agent)
@@ -278,13 +314,16 @@ func (s *AuthService) UnblockIPByAddress(ctx context.Context, address string, ad
 
 func (s *AuthService) UnblockIP(ctx context.Context, id, adminID int64, ip, agent string) error {
 	var address, cidr string
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT ip,cidr FROM security_ip_blocks WHERE id=?`, id).Scan(&address, &cidr); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT ip,cidr FROM security_ip_blocks WHERE id=?`, id).Scan(&address, &cidr)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	if address == "" {
 		address = cidr
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE security_ip_blocks SET released_at=? WHERE id=? AND released_at IS NULL`, time.Now().UTC().Unix(), id)
+	result, err := s.execIPSecurityWrite(ctx, 10*time.Second, `UPDATE security_ip_blocks SET released_at=? WHERE id=? AND released_at IS NULL`, time.Now().UTC().Unix(), id)
 	if err != nil {
 		return err
 	}
@@ -315,7 +354,7 @@ func (s *AuthService) ExtendIPBlock(ctx context.Context, address, duration strin
 		base = *block.ExpiresAt
 	}
 	expires := base.Add(delta)
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE security_ip_blocks SET type='extended',expires_at=? WHERE id=? AND released_at IS NULL`, expires.Unix(), block.ID)
+	result, err := s.execIPSecurityWrite(ctx, 10*time.Second, `UPDATE security_ip_blocks SET type='extended',expires_at=? WHERE id=? AND released_at IS NULL`, expires.Unix(), block.ID)
 	if err != nil {
 		return IPBlock{}, err
 	}
@@ -372,7 +411,7 @@ func (s *AuthService) MakeIPBlockPermanent(ctx context.Context, address string, 
 	if block.ReleasedAt != nil {
 		return IPBlock{}, sql.ErrNoRows
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE security_ip_blocks SET type='permanent',expires_at=NULL WHERE id=? AND released_at IS NULL`, block.ID)
+	result, err := s.execIPSecurityWrite(ctx, 10*time.Second, `UPDATE security_ip_blocks SET type='permanent',expires_at=NULL WHERE id=? AND released_at IS NULL`, block.ID)
 	if err != nil {
 		return IPBlock{}, err
 	}
@@ -452,13 +491,16 @@ func (s *AuthService) BlockIPForDuration(ctx context.Context, ip, cidr, reason, 
 		ip = ""
 	}
 	var active int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM security_ip_blocks WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND ((?<>'' AND ip=?) OR (?<>'' AND cidr=?))`, time.Now().UTC().Unix(), ip, ip, cidr, cidr).Scan(&active); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM security_ip_blocks WHERE released_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND ((?<>'' AND ip=?) OR (?<>'' AND cidr=?))`, time.Now().UTC().Unix(), ip, ip, cidr, cidr).Scan(&active)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	if active > 0 {
 		return ErrIPBlockAlreadyActive
 	}
-	if _, err := s.store.UsersDB.ExecContext(ctx, `INSERT INTO security_ip_blocks(ip,cidr,type,reason,blocked_at,expires_at,offense_count,auto_blocked,blocked_by) VALUES(?,?,?,?,?,?,0,0,?)`, ip, cidr, blockType, reason, time.Now().UTC().Unix(), expires, strconv.FormatInt(adminID, 10)); err != nil {
+	if _, err := s.execIPSecurityWrite(ctx, 10*time.Second, `INSERT INTO security_ip_blocks(ip,cidr,type,reason,blocked_at,expires_at,offense_count,auto_blocked,blocked_by) VALUES(?,?,?,?,?,?,0,0,?)`, ip, cidr, blockType, reason, time.Now().UTC().Unix(), expires, strconv.FormatInt(adminID, 10)); err != nil {
 		return err
 	}
 	target := ip

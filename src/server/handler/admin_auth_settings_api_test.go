@@ -77,6 +77,31 @@ func TestAdminAuthSettingsAPIRequiresAllowedOwnFactorWhenEnablingMFA(t *testing.
 	}
 }
 
+func TestAdminAuthSettingsAPIOperatorTokenCanManageMFAWithoutAccountFactor(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/auth", strings.NewReader(`{"security":{"mfa":{"enabled":true}}}`))
+	request = withBearer(request, &service.TokenRecord{OwnerType: "admin", Name: "server.operator_token", Operator: true})
+	response := httptest.NewRecorder()
+	h.AdminAuthSettingsAPI(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("operator token enabling MFA without an account factor status/body=%d %s", response.Code, response.Body.String())
+	}
+	if !h.cfg.Server.Security.MFA.Enabled {
+		t.Fatal("operator token did not enable MFA")
+	}
+
+	request = httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/auth", strings.NewReader(`{"security":{"mfa":{"methods":["passkey"]}}}`))
+	request = withBearer(request, &service.TokenRecord{OwnerType: "admin", Name: "server.operator_token", Operator: true})
+	response = httptest.NewRecorder()
+	h.AdminAuthSettingsAPI(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("operator token changing methods without an account factor status/body=%d %s", response.Code, response.Body.String())
+	}
+	if len(h.cfg.Server.Security.MFA.Methods) != 1 || h.cfg.Server.Security.MFA.Methods[0] != "passkey" {
+		t.Fatalf("operator token did not apply method update: %v", h.cfg.Server.Security.MFA.Methods)
+	}
+}
+
 func TestAdminAuthSettingsAPIAllowsPasskeyOnlySelfFactor(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)
@@ -96,6 +121,60 @@ func TestAdminAuthSettingsAPIAllowsPasskeyOnlySelfFactor(t *testing.T) {
 	}
 	if !h.cfg.Security.MFA.Enabled || len(h.cfg.Security.MFA.Methods) != 1 || h.cfg.Security.MFA.Methods[0] != "passkey" {
 		t.Fatalf("effective MFA policy = %+v, want enabled passkey-only policy", h.cfg.Security.MFA)
+	}
+}
+
+func TestAdminAuthSettingsAPIMethodChangePreservesOwnAllowedFactor(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	h.SetAdminTOTPServices(service.NewTOTPService(st, make([]byte, appcrypto.KeySize), 1), nil)
+	cookie := seedAdminSession(t, h, auth)
+	admin, err := auth.GetAdminByUsername(t.Context(), "steward")
+	if err != nil {
+		t.Fatalf("GetAdminByUsername: %v", err)
+	}
+	if _, err := h.totpService.EnableTOTPFor("admin", admin.ID, "JBSWY3DPEHPK3PXP"); err != nil {
+		t.Fatalf("EnableTOTPFor: %v", err)
+	}
+	h.cfg.Server.Security.MFA.Enabled = true
+	h.cfg.Server.Security.MFA.Methods = []string{"totp", "passkey"}
+	h.cfg.Security = h.cfg.Server.Security
+
+	allowed := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/auth", strings.NewReader(`{"security":{"mfa":{"methods":["totp"]}}}`))
+	allowed.AddCookie(cookie)
+	allowedResponse := httptest.NewRecorder()
+	h.AdminAuthSettingsAPI(allowedResponse, allowed)
+	if allowedResponse.Code != http.StatusOK {
+		t.Fatalf("restricting methods to the enrolled TOTP factor status/body=%d %s", allowedResponse.Code, allowedResponse.Body.String())
+	}
+
+	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/auth", strings.NewReader(`{"security":{"mfa":{"methods":["passkey"]}}}`))
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.AdminAuthSettingsAPI(response, request)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "OWN_2FA_REQUIRED") {
+		t.Fatalf("excluding the only own factor under an active MFA requirement status/body=%d %s", response.Code, response.Body.String())
+	}
+	if !h.cfg.Server.Security.MFA.Enabled || len(h.cfg.Server.Security.MFA.Methods) != 1 || h.cfg.Server.Security.MFA.Methods[0] != "totp" {
+		t.Fatalf("rejected method change mutated active MFA policy: %+v", h.cfg.Server.Security.MFA)
+	}
+}
+
+func TestAdminAuthSettingsAPICanDisableMFAWithoutEnrolledFactor(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	h.cfg.Server.Security.MFA.Enabled = true
+	h.cfg.Server.Security.MFA.Methods = []string{"totp"}
+	h.cfg.Security = h.cfg.Server.Security
+
+	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/security/auth", strings.NewReader(`{"security":{"mfa":{"enabled":false}}}`))
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.AdminAuthSettingsAPI(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("disabling MFA without an enrolled factor status/body=%d %s", response.Code, response.Body.String())
+	}
+	if h.cfg.Server.Security.MFA.Enabled || h.cfg.Security.MFA.Enabled {
+		t.Fatal("disabling MFA did not apply to both runtime security configuration views")
 	}
 }
 

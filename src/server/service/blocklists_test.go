@@ -3,7 +3,10 @@ package service
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,6 +17,53 @@ import (
 
 	"github.com/webappsgo/caslink/src/config"
 )
+
+type blocklistRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn blocklistRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func TestBlocklistManagerDetectsMissingInitialData(t *testing.T) {
+	manager, err := NewBlocklistManager(t.TempDir(), config.BlocklistsConfig{})
+	if err != nil {
+		t.Fatalf("create blocklist manager: %v", err)
+	}
+	if !manager.NeedsInitialDownload() {
+		t.Fatal("empty built-in blocklist did not require an initial download")
+	}
+	manager.mu.Lock()
+	manager.data[blocklistBuiltinID] = blocklistSnapshot{IPs: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}
+	manager.mu.Unlock()
+	if manager.NeedsInitialDownload() {
+		t.Fatal("available built-in blocklist data still required an initial download")
+	}
+}
+
+func TestBlocklistUpdateCallbackRunsAfterSuccessfulUpdate(t *testing.T) {
+	source := enabledBlocklistSource()
+	source.URL = "https://example.com/list"
+	manager, err := NewBlocklistManager(t.TempDir(), config.BlocklistsConfig{Enabled: true, ExtraSources: []config.BlocklistExtraSource{source}})
+	if err != nil {
+		t.Fatalf("create blocklist manager: %v", err)
+	}
+	manager.client = &http.Client{Transport: blocklistRoundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("8.8.8.8\n")),
+		}, nil
+	})}
+	callbackCalls := 0
+	manager.SetUpdateCallback(func() { callbackCalls++ })
+	result := manager.Update(context.Background(), source.ID, true)
+	if result.Status != "ok" || result.RuleCount != 1 {
+		t.Fatalf("blocklist update result = %+v, want one loaded rule", result)
+	}
+	if callbackCalls != 1 {
+		t.Fatalf("update callback calls = %d, want 1", callbackCalls)
+	}
+}
 
 func TestReadBlocklistPayloadEnforcesTransferredAndDecodedLimits(t *testing.T) {
 	var compressed bytes.Buffer
@@ -129,6 +179,22 @@ func TestBlocklistHealthChecksDegradeWhenNoCopyIsLoaded(t *testing.T) {
 	}
 	if got := manager.HealthChecks()["blocklist_firehol_level1"]; got != "degraded" {
 		t.Fatalf("built-in health status = %q, want degraded", got)
+	}
+}
+
+func TestDisabledBlocklistsAreOmittedFromHealth(t *testing.T) {
+	source := enabledBlocklistSource()
+	manager, err := NewBlocklistManager(blocklistTestDataDir(t), config.BlocklistsConfig{
+		Enabled: false, ExtraSources: []config.BlocklistExtraSource{source},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checks := manager.HealthChecks(); len(checks) != 0 {
+		t.Fatalf("disabled blocklist health checks = %v, want none", checks)
+	}
+	if order := manager.HealthCheckOrder(); len(order) != 0 {
+		t.Fatalf("disabled blocklist health check order = %v, want none", order)
 	}
 }
 

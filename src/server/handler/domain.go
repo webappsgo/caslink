@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -152,7 +154,7 @@ func (h *DomainHandler) ListOrgDomains(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, role, err := h.orgService.IsMember(ctx, org.ID, user.ID)
-	if err != nil || role == "" {
+	if err != nil || role != "owner" && role != "admin" {
 		respondError(w, http.StatusForbidden, i18n.Tr(r, "errors.forbidden"))
 		return
 	}
@@ -394,7 +396,7 @@ func (h *DomainHandler) APIListOrgDomains(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
+	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
 	if !ok {
 		return
 	}
@@ -434,6 +436,175 @@ func (h *DomainHandler) APIAddOrgDomain(w http.ResponseWriter, r *http.Request) 
 		"domain":           domain,
 		"dns_instructions": h.domainService.BuildDNSInstructions(r.Context(), domain),
 	})
+}
+
+func decodeDomainTargetRequest(w http.ResponseWriter, r *http.Request) (*service.DomainTarget, error) {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	decoder.DisallowUnknownFields()
+	var request struct {
+		Target json.RawMessage `json:"target"`
+	}
+	if err := decoder.Decode(&request); err != nil {
+		return nil, err
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("request must contain one JSON object")
+	}
+	if len(request.Target) == 0 {
+		return nil, errors.New("target is required")
+	}
+	if string(bytes.TrimSpace(request.Target)) == "null" {
+		return nil, nil
+	}
+	var target service.DomainTarget
+	targetDecoder := json.NewDecoder(bytes.NewReader(request.Target))
+	targetDecoder.DisallowUnknownFields()
+	if err := targetDecoder.Decode(&target); err != nil {
+		return nil, err
+	}
+	if err := targetDecoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return nil, errors.New("target must contain one JSON object")
+	}
+	return &target, nil
+}
+
+func (h *DomainHandler) APISetUserDomainTarget(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.currentAPIUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	target, err := decodeDomainTargetRequest(w, r)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	domain, err := h.domainService.SetDomainTarget(r.Context(), "user", user.ID, chi.URLParam(r, "domain"), target)
+	if err != nil {
+		respondError(w, domainStatusFromError(err), i18n.Tr(r, "errors.not_found"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"domain": domain})
+}
+
+func (h *DomainHandler) APISetOrgDomainTarget(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.currentAPIUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
+	if !ok {
+		return
+	}
+	target, err := decodeDomainTargetRequest(w, r)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	domain, err := h.domainService.SetDomainTarget(r.Context(), "org", org.ID, chi.URLParam(r, "domain"), target)
+	if err != nil {
+		respondError(w, domainStatusFromError(err), i18n.Tr(r, "errors.not_found"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"domain": domain})
+}
+
+func decodeDomainUseRequest(w http.ResponseWriter, r *http.Request, field string) (bool, error) {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return false, errors.New("request must contain one boolean field")
+	}
+	nameToken, err := decoder.Token()
+	name, ok := nameToken.(string)
+	if err != nil || !ok || name != field {
+		return false, errors.New("request field is missing")
+	}
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return false, err
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') {
+		return false, errors.New("request must contain exactly one field")
+	}
+	var enabled bool
+	if err := json.Unmarshal(raw, &enabled); err != nil {
+		return false, errors.New("request field must be a boolean")
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return false, errors.New("request must contain one JSON object")
+	}
+	return enabled, nil
+}
+
+func (h *DomainHandler) setUserDomainUse(w http.ResponseWriter, r *http.Request, field string) {
+	user, ok := h.currentAPIUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	enabled, err := decodeDomainUseRequest(w, r, field)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	var domain *service.CustomDomain
+	if field == "cover_subdomains" {
+		domain, err = h.domainService.SetDomainCoverSubdomains(r.Context(), "user", user.ID, chi.URLParam(r, "domain"), enabled)
+	} else {
+		domain, err = h.domainService.SetDomainWebEnabled(r.Context(), "user", user.ID, chi.URLParam(r, "domain"), enabled)
+	}
+	if err != nil {
+		respondError(w, domainStatusFromError(err), i18n.Tr(r, "errors.not_found"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"domain": domain})
+}
+
+func (h *DomainHandler) setOrgDomainUse(w http.ResponseWriter, r *http.Request, field string) {
+	user, ok := h.currentAPIUser(r)
+	if !ok {
+		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
+		return
+	}
+	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
+	if !ok {
+		return
+	}
+	enabled, err := decodeDomainUseRequest(w, r, field)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	var domain *service.CustomDomain
+	if field == "cover_subdomains" {
+		domain, err = h.domainService.SetDomainCoverSubdomains(r.Context(), "org", org.ID, chi.URLParam(r, "domain"), enabled)
+	} else {
+		domain, err = h.domainService.SetDomainWebEnabled(r.Context(), "org", org.ID, chi.URLParam(r, "domain"), enabled)
+	}
+	if err != nil {
+		respondError(w, domainStatusFromError(err), i18n.Tr(r, "errors.not_found"))
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"domain": domain})
+}
+
+func (h *DomainHandler) APISetUserDomainSubdomains(w http.ResponseWriter, r *http.Request) {
+	h.setUserDomainUse(w, r, "cover_subdomains")
+}
+
+func (h *DomainHandler) APISetUserDomainWeb(w http.ResponseWriter, r *http.Request) {
+	h.setUserDomainUse(w, r, "web_enabled")
+}
+
+func (h *DomainHandler) APISetOrgDomainSubdomains(w http.ResponseWriter, r *http.Request) {
+	h.setOrgDomainUse(w, r, "cover_subdomains")
+}
+
+func (h *DomainHandler) APISetOrgDomainWeb(w http.ResponseWriter, r *http.Request) {
+	h.setOrgDomainUse(w, r, "web_enabled")
 }
 
 // APIVerifyOrgDomain — POST /api/v1/orgs/{slug}/domains/{domain}/verify
@@ -557,7 +728,7 @@ func (h *DomainHandler) APIGetOrgDomain(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
+	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
 	if !ok {
 		return
 	}
@@ -584,7 +755,7 @@ func (h *DomainHandler) APIOrgDomainDNS(w http.ResponseWriter, r *http.Request) 
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
+	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
 	if !ok {
 		return
 	}
@@ -661,15 +832,14 @@ func (h *DomainHandler) APIUserDomainSSL(w http.ResponseWriter, r *http.Request)
 }
 
 // APIOrgDomainSSL — GET /api/v1/orgs/{slug}/domains/{domain}/ssl
-// Reports the SSL state for an org-owned domain. Membership (any role) is
-// sufficient to read status.
+// Reports SSL state to organization owners and admins.
 func (h *DomainHandler) APIOrgDomainSSL(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return
 	}
-	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), false)
+	org, ok := h.apiOrgForMember(w, r.Context(), user, chi.URLParam(r, "slug"), true)
 	if !ok {
 		return
 	}

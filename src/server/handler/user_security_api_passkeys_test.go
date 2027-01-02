@@ -27,7 +27,7 @@ func TestAPIStartPasskeyRegistrationRejectsMethodExcludedByMFASettings(t *testin
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "passkey-policy", "passkey-policy@caslink.test", "correct-horse-battery-staple")
 	f.handler.config.Security.MFA.Methods = []string{"totp"}
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(`{"current_password":"correct-horse-battery-staple"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request = withSecurityAPIOwner(request, user)
 	response := httptest.NewRecorder()
@@ -40,7 +40,7 @@ func TestAPIStartPasskeyRegistrationRejectsMethodExcludedByMFASettings(t *testin
 func TestAPIStartPasskeyRegistrationReturnsStoredChallenge(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "passkey-start", "passkey-start@caslink.test", "correct-horse-battery-staple")
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(`{"current_password":"correct-horse-battery-staple"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request = withSecurityAPIOwner(request, user)
 	response := httptest.NewRecorder()
@@ -61,6 +61,23 @@ func TestAPIStartPasskeyRegistrationReturnsStoredChallenge(t *testing.T) {
 	if !body.OK || body.Data.ChallengeID == "" || len(body.Data.Options) == 0 {
 		t.Fatalf("start response missing challenge or options: %+v", body)
 	}
+	var options struct {
+		Challenge string          `json:"challenge"`
+		PublicKey json.RawMessage `json:"publicKey"`
+		RP        struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"rp"`
+		User struct {
+			Name string `json:"name"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(body.Data.Options, &options); err != nil || options.Challenge == "" || len(options.PublicKey) != 0 {
+		t.Fatalf("start response options must be the inner WebAuthn creation options: %s", body.Data.Options)
+	}
+	if options.RP.ID != "localhost" || options.RP.Name == "" || options.User.Name != user.Username {
+		t.Fatalf("start response omitted WebAuthn entity fields: rp=%+v user=%+v", options.RP, options.User)
+	}
 	var storedUser int64
 	var expiresAt int64
 	if err := f.store.UsersDB.QueryRow(`SELECT user_id,expires_at FROM webauthn_challenges WHERE id=? AND user_type='user'`, body.Data.ChallengeID).Scan(&storedUser, &expiresAt); err != nil {
@@ -77,7 +94,7 @@ func TestAPIStartPasskeyRegistrationReturnsStoredChallenge(t *testing.T) {
 func TestAPIStartPasskeyRegistrationRejectsInvalidPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "passkey-password", "passkey-password@caslink.test", "correct-horse-battery-staple")
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(`{"password":"wrong-password"}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(`{"current_password":"wrong-password"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request = withSecurityAPIOwner(request, user)
 	response := httptest.NewRecorder()

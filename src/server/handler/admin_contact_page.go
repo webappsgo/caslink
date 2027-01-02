@@ -156,15 +156,20 @@ func validateContactPageSettings(settings adminContactPageSettings) error {
 }
 
 func (h *AdminHandler) saveContactPageSettings(settings adminContactPageSettings) error {
+	if err := config.SetConfigValues(h.configDir, map[string]any{
+		"page.contact.enabled":          settings.Enabled,
+		"page.contact.captcha.provider": settings.Captcha,
+		"page.contact.captcha.site_key": settings.CaptchaSiteKey,
+		"page.contact.success_message":  settings.SuccessMessage,
+		"contact.general.email":         settings.RecipientEmail,
+	}); err != nil {
+		return err
+	}
 	page := h.cfg.Server.Pages.Contact
 	page.Enabled, page.Captcha = settings.Enabled, settings.Captcha
+	page.CaptchaSettings.Provider = settings.Captcha
 	page.CaptchaSiteKey, page.SuccessMessage = settings.CaptchaSiteKey, settings.SuccessMessage
-	if err := config.SetDropInValue(h.configDir, "pages.yml", []string{"server", "pages", "contact"}, page); err != nil {
-		return err
-	}
-	if err := config.SetDropInValue(h.configDir, "contact.yml", []string{"server", "contact", "general", "email"}, settings.RecipientEmail); err != nil {
-		return err
-	}
+	page.CaptchaSettings.SiteKey = settings.CaptchaSiteKey
 	h.cfg.Server.Pages.Contact = page
 	h.cfg.Server.Contact.General.Email = settings.RecipientEmail
 	return nil

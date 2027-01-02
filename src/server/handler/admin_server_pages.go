@@ -122,7 +122,7 @@ func (h *AdminHandler) AdminServerInvitePage(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-	duration := h.cfg.Server.Users.Registration.InviteExpirationDuration()
+	duration := time.Duration(0)
 	expiresAt := strings.TrimSpace(r.PostForm.Get("expires_at"))
 	if expiresAt != "" {
 		parsed, err := time.Parse(time.RFC3339, expiresAt)
@@ -164,6 +164,10 @@ func (h *AdminHandler) AdminServerInvitePage(w http.ResponseWriter, r *http.Requ
 	if invite.MaxUses == 0 {
 		uses = i18n.T(lang, "admin.admins.unlimited_uses")
 	}
+	expires := i18n.T(lang, "admin.admins.invite_never_expires")
+	if invite.HasExpiry {
+		expires = invite.ExpiresAt.UTC().Format(time.RFC3339)
+	}
 	base := template.HTMLEscapeString(h.basePath())
 	content := fmt.Sprintf(`<h1 class="page-title">%s</h1>
 <p role="status">%s</p>
@@ -177,11 +181,11 @@ func (h *AdminHandler) AdminServerInvitePage(w http.ResponseWriter, r *http.Requ
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_url")),
 		template.HTMLEscapeString(inviteURL),
 		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_uses")), template.HTMLEscapeString(uses),
-		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_expires_at")), template.HTMLEscapeString(invite.ExpiresAt.UTC().Format(time.RFC3339)), base,
+		template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_expires_at")), template.HTMLEscapeString(expires), base,
 		template.HTMLEscapeString(i18n.T(lang, "common.done")),
 	)
 	content += h.adminInviteHistoryHTML(r, admin, lang)
-	w.WriteHeader(http.StatusCreated)
+	w.WriteHeader(http.StatusOK)
 	h.adminLayout(w, r, i18n.Tr(r, "admin.admins.invite_title"), "/admins", template.HTML(content), "", "")
 }
 

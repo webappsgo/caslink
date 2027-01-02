@@ -20,10 +20,10 @@ import (
 func adminPasskeyUserID(adminID int64) string { return "admin:" + strconv.FormatInt(adminID, 10) }
 
 func (h *AdminHandler) adminMFAMethods() []string {
-	if h.cfg == nil || len(h.cfg.Security.MFA.Methods) == 0 {
+	if h.cfg == nil || len(h.cfg.Server.Security.MFA.Methods) == 0 {
 		return []string{"totp", "passkey"}
 	}
-	return h.cfg.Security.MFA.Methods
+	return h.cfg.Server.Security.MFA.Methods
 }
 
 func (h *AdminHandler) adminMFAMethodAllowed(method string) bool {
@@ -119,7 +119,7 @@ func (h *AdminHandler) AdminPasskeySetup(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if api {
-		respondJSON(w, http.StatusOK, map[string]any{"options": options, "challenge_id": sessionID})
+		respondJSON(w, http.StatusOK, map[string]any{"options": options.Response, "challenge_id": sessionID})
 		return
 	}
 	configuredBase := ""
@@ -128,7 +128,7 @@ func (h *AdminHandler) AdminPasskeySetup(w http.ResponseWriter, r *http.Request)
 	}
 	path := config.PathWithBaseURL(r, configuredBase, h.basePath()+"/"+admin.Username+"/profile/security/passkey")
 	http.SetCookie(w, &http.Cookie{Name: "admin_wa_register", Value: sessionID, Path: path, MaxAge: service.WebAuthnSessionCookieAge, HttpOnly: true, Secure: config.RequestProto(r) == "https", SameSite: http.SameSiteStrictMode})
-	respondJSON(w, http.StatusOK, map[string]any{"options": options, "challenge_id": sessionID})
+	respondJSON(w, http.StatusOK, map[string]any{"options": options.Response, "challenge_id": sessionID})
 }
 
 func (h *AdminHandler) AdminPasskeyRegister(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +327,7 @@ func (h *AdminHandler) AdminPasskeyRemove(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	requireMFA := h.cfg != nil && h.cfg.Security.MFA.Enabled
+	requireMFA := h.cfg != nil && h.cfg.Server.Security.MFA.Enabled
 	if err := h.webauthnService.DeleteCredentialWithMFA(adminPasskeyUserID(admin.ID), credentialID, requireMFA, h.adminMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
 		h.refuseLastAdminFactorRemoval(w, r)
 		return

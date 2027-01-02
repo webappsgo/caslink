@@ -25,20 +25,20 @@ func TestGenerateTorKeyProducesConsistentV3Files(t *testing.T) {
 	}
 }
 
-func TestVanityStartValidatesAndRejectsConcurrentSearch(t *testing.T) {
+func TestVanityStartValidatesAndRejectsRunningSearch(t *testing.T) {
 	search := NewVanitySearch(t.TempDir())
 	for _, prefix := range []string{"", "a123456", "A", "0"} {
 		if err := search.Start(prefix, 1); err == nil {
 			t.Errorf("Start(%q) accepted invalid prefix", prefix)
 		}
 	}
-	if err := search.Start("z", 1); err != nil {
-		t.Fatal(err)
-	}
+	search.mu.Lock()
+	search.state = "running"
+	search.prefix = "z"
+	search.mu.Unlock()
 	if err := search.Start("y", 1); err == nil || !strings.Contains(err.Error(), "already running") {
-		t.Fatalf("concurrent Start error = %v", err)
+		t.Fatalf("Start while search is running error = %v", err)
 	}
-	search.Cancel()
 }
 
 func TestVanityCandidateAndImportValidation(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	commonformat "github.com/webappsgo/caslink/src/common/format"
@@ -25,15 +26,67 @@ var staticFS embed.FS
 
 var templateFS = servertemplate.TemplateFS()
 
+var compiledTemplates struct {
+	once  sync.Once
+	pages map[string]*template.Template
+	err   error
+}
+
 // Renderer holds one complete compiled template set per page, keyed by its
 // embedded path. Each set contains the base layout, selected page layout,
 // shared partials, and one page; rendering always executes "base".
 type Renderer struct {
-	pages map[string]*template.Template
+	pages            map[string]*template.Template
+	databaseDegraded *databaseDegradedState
 }
 
-// New parses all templates and loads static assets.
+type databaseDegradedState struct {
+	mu      sync.RWMutex
+	check   func() bool
+	message string
+}
+
+func (s *databaseDegradedState) enabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	check := s.check
+	s.mu.RUnlock()
+	return check != nil && check()
+}
+
+func (s *databaseDegradedState) alertMessage() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.message
+}
+
+func (r *Renderer) SetDatabaseDegradedCheck(check func() bool, message string) {
+	if r == nil || r.databaseDegraded == nil {
+		return
+	}
+	r.databaseDegraded.mu.Lock()
+	r.databaseDegraded.check = check
+	r.databaseDegraded.message = message
+	r.databaseDegraded.mu.Unlock()
+}
+
+// New returns a renderer over the process-wide immutable parsed template set.
 func New() (*Renderer, error) {
+	compiledTemplates.once.Do(func() {
+		compiledTemplates.pages, compiledTemplates.err = parseTemplates()
+	})
+	if compiledTemplates.err != nil {
+		return nil, compiledTemplates.err
+	}
+	return &Renderer{pages: compiledTemplates.pages, databaseDegraded: &databaseDegradedState{}}, nil
+}
+
+func parseTemplates() (map[string]*template.Template, error) {
 	baseFuncs := template.FuncMap{
 		// inc returns n+1; used in range loops for 1-based display indices.
 		"inc": func(n int) int { return n + 1 },
@@ -55,8 +108,10 @@ func New() (*Renderer, error) {
 			}
 			return commonformat.FormatTimeWithPreferences(value, lang, location, dateFormat, timeFormat)
 		},
-		"asset": func(parts ...any) string { return TemplateAsset("", "", parts...) },
-		"path":  func(parts ...any) string { return TemplatePath("", parts...) },
+		"asset":                   func(parts ...any) string { return TemplateAsset("", "", parts...) },
+		"path":                    func(parts ...any) string { return TemplatePath("", parts...) },
+		"databaseDegraded":        func() bool { return false },
+		"databaseDegradedMessage": func() string { return "" },
 		"tf": func(lang, key string, args ...string) string {
 			return i18n.Tf(lang, key, args...)
 		},
@@ -101,7 +156,16 @@ func New() (*Renderer, error) {
 		return nil, fmt.Errorf("failed to load templates: %w", err)
 	}
 
-	return &Renderer{pages: pages}, nil
+	return pages, nil
+}
+
+func (r *Renderer) requestFuncs(baseURL, buildStamp string) template.FuncMap {
+	return template.FuncMap{
+		"path":                    func(parts ...any) string { return TemplatePath(baseURL, parts...) },
+		"asset":                   func(parts ...any) string { return TemplateAsset(baseURL, buildStamp, parts...) },
+		"databaseDegraded":        r.databaseDegraded.enabled,
+		"databaseDegradedMessage": r.databaseDegraded.alertMessage,
+	}
 }
 
 // Data is the base template context.
@@ -112,17 +176,19 @@ type Data struct {
 	AppName              string
 	AppDesc              string
 	Version              string
+	ServerStatus         string
 	BuildStamp           string
 	OfflineVariant       string
 	RuntimeCSSURL        string
 	ToastDuration        int
 	ToastWarningDuration int
 	ThemeColor           string
-	MetaRefreshSeconds   int
 	SwaggerThemeURL      string
 	GraphQLThemeURL      string
 	PageStylesheets      []string
+	PageScripts          []string
 	RobotsNoIndex        bool
+	MetaRefresh          bool
 	Title                string
 	CSRFToken            string
 	Theme                string // dark|light|auto
@@ -140,6 +206,7 @@ type Data struct {
 	SignedIn                bool
 	DisableScripts          bool
 	MaintenanceShell        bool
+	AdminShell              bool
 	FederationEnabled       bool
 	ThemeNext               string
 	ActiveLanguageName      string
@@ -162,17 +229,23 @@ type Data struct {
 	// choice so a no-JS visitor is redirected to the page they were on.
 	CurrentPath string
 	// CurrentRoute is the path-only form of CurrentPath, including BaseURL.
-	CurrentRoute  string
-	TorRunning    bool
-	TorExposed    bool
-	OnionAddress  string
-	OnionLocation string
-	OnOverlay     bool
-	GPCNotice     bool
-	DNTNotice     bool
-	I2PRunning    bool
-	I2PAddress    string
-	BuildDateTime string
+	CurrentRoute    string
+	TorRunning      bool
+	TorEnabled      bool
+	TorExposed      bool
+	TorExpose       bool
+	OnionAddress    string
+	OnionLocation   string
+	OnOverlay       bool
+	GPCNotice       bool
+	DNTNotice       bool
+	I2PRunning      bool
+	I2PEnabled      bool
+	I2PExpose       bool
+	I2PAddress      string
+	PlatformRepoURL string
+	DocsURL         string
+	BuildDateTime   string
 	// OperatorContent renders sanitized operator-authored branding fragments.
 	OperatorContent  func(string) template.HTML
 	TrackingTags     template.HTML
@@ -306,10 +379,7 @@ func (r *Renderer) Render(w http.ResponseWriter, name string, data interface{}) 
 	} else if values, ok := data.(map[string]string); ok {
 		buildStamp = values["BuildStamp"]
 	}
-	requestPage.Funcs(template.FuncMap{
-		"path":  func(parts ...any) string { return TemplatePath(baseURL, parts...) },
-		"asset": func(parts ...any) string { return TemplateAsset(baseURL, buildStamp, parts...) },
-	})
+	requestPage.Funcs(r.requestFuncs(baseURL, buildStamp))
 	var output strings.Builder
 	if err := requestPage.ExecuteTemplate(&output, "base", data); err != nil {
 		log.Printf("template render error [%s]: %v", name, err)
@@ -346,10 +416,7 @@ func (r *Renderer) RenderContent(name string, data interface{}) (template.HTML, 
 	} else if values, ok := data.(map[string]string); ok {
 		buildStamp = values["BuildStamp"]
 	}
-	requestPage.Funcs(template.FuncMap{
-		"path":  func(parts ...any) string { return TemplatePath(baseURL, parts...) },
-		"asset": func(parts ...any) string { return TemplateAsset(baseURL, buildStamp, parts...) },
-	})
+	requestPage.Funcs(r.requestFuncs(baseURL, buildStamp))
 	var output strings.Builder
 	if err := requestPage.ExecuteTemplate(&output, "content", data); err != nil {
 		return "", err
@@ -368,10 +435,7 @@ func (r *Renderer) renderError(w http.ResponseWriter) {
 		http.Error(w, i18n.T(i18n.DefaultLanguage(), "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
-	requestPage.Funcs(template.FuncMap{
-		"path":  func(parts ...any) string { return TemplatePath("", parts...) },
-		"asset": func(parts ...any) string { return TemplateAsset("", "", parts...) },
-	})
+	requestPage.Funcs(r.requestFuncs("", ""))
 	lang := i18n.DefaultLanguage()
 	data := struct {
 		Data

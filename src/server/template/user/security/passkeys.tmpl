@@ -30,7 +30,7 @@
     {{end}}
 
     {{if .MFAEnrollmentAllowed}}
-    <div id="register-section" data-confirm-url="{{path .BaseURL "/users/security/recovery-keys/ack"}}" data-csrf-token="{{.CSRFToken}}" data-passkey-default-name="{{t .Lang "pages.passkey_default_name"}}" data-passkey-waiting-label="{{t .Lang "pages.passkey_waiting"}}" data-passkey-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}" data-passkey-success-label="{{t .Lang "pages.passkey_registered"}}" data-passkey-failure-label="{{t .Lang "pages.passkey_register_failed"}}" data-passkey-register-label="{{t .Lang "pages.register_passkey"}}" data-confirm-error-label="{{t .Lang "pages.recovery_confirmation_failed"}}">
+    <div id="register-section" data-start-url="{{path .BaseURL "/users/security/passkeys/registration/start"}}" data-complete-url="{{path .BaseURL "/users/security/passkeys/registration/complete"}}" data-csrf-token="{{.CSRFToken}}" data-passkey-default-name="{{t .Lang "pages.passkey_default_name"}}" data-passkey-waiting-label="{{t .Lang "pages.passkey_waiting"}}" data-passkey-unsupported-label="{{t .Lang "pages.passkey_unsupported_browser"}}" data-passkey-success-label="{{t .Lang "pages.passkey_registered"}}" data-passkey-failure-label="{{t .Lang "pages.passkey_register_failed"}}" data-passkey-register-label="{{t .Lang "pages.register_passkey"}}" data-confirm-error-label="{{t .Lang "pages.recovery_confirmation_failed"}}">
       <h2 id="add-passkey-title">{{t .Lang "pages.add_passkey"}}</h2>
       <p class="text-muted mb-3">
         {{t .Lang "pages.passkey_name_help"}}
@@ -53,10 +53,14 @@
         <pre tabindex="0" class="break-anywhere" id="passkey-recovery-values"></pre>
         <div class="form-actions">
           <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="passkey-recovery-values">{{t .Lang "pages.download_txt"}}</button>
-          <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="passkey-recovery-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+          <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="passkey-recovery-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
         </div>
-        <label class="check"><input type="checkbox" id="passkey-recovery-confirm"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label>
-        <button type="button" class="btn btn-primary" id="passkey-activate" disabled>{{t .Lang "pages.confirm_passkey_activation"}}</button>
+        <form method="POST" action="{{path .BaseURL "/users/security/recovery-keys/ack"}}">
+          <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+          <input type="hidden" name="acknowledgement_id" id="passkey-acknowledgement-id" value="">
+          <label class="check"><input type="checkbox" name="acknowledged" value="true" id="passkey-recovery-confirm" required><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label>
+          <button type="submit" class="btn btn-primary" id="passkey-activate">{{t .Lang "pages.confirm_passkey_activation"}}</button>
+        </form>
       </div>
     </div>
     {{else}}

@@ -10,6 +10,47 @@ import (
 	apktor "github.com/webappsgo/caslink/src/tor"
 )
 
+// AutodiscoverRelease is one verified client release published by the server.
+type AutodiscoverRelease struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
+// AutodiscoverResponse is the data object inside the discovery response envelope.
+type AutodiscoverResponse struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	API     struct {
+		CurrentVersion string `json:"current_version"`
+	} `json:"api"`
+	URLs          []string                       `json:"urls"`
+	Onion         string                         `json:"onion,omitempty"`
+	I2P           string                         `json:"i2p,omitempty"`
+	CLIVersions   map[string]AutodiscoverRelease `json:"cli_versions"`
+	CLIMinVersion string                         `json:"cli_min_version"`
+}
+
+// AutodiscoverSuccessResponse is the standard JSON envelope for discovery.
+type AutodiscoverSuccessResponse struct {
+	OK   bool                 `json:"ok"`
+	Data AutodiscoverResponse `json:"data"`
+}
+
+type autodiscoverAgentResponse struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	API     struct {
+		CurrentVersion string `json:"current_version"`
+	} `json:"api"`
+	URLs            []string                       `json:"urls"`
+	Onion           string                         `json:"onion,omitempty"`
+	I2P             string                         `json:"i2p,omitempty"`
+	CLIVersions     map[string]AutodiscoverRelease `json:"cli_versions"`
+	CLIMinVersion   string                         `json:"cli_min_version"`
+	AgentVersions   map[string]AutodiscoverRelease `json:"agent_versions"`
+	AgentMinVersion string                         `json:"agent_min_version"`
+}
+
 // AutodiscoverHandler returns the /api/autodiscover endpoint per AI.md PART 14.
 // This endpoint is NOT versioned — clients need it BEFORE they know the API version.
 // SECURITY: NEVER include admin_path, tokens, passwords, or internal IPs.
@@ -23,7 +64,13 @@ func AutodiscoverHandlerWithI2P(version string, cfg *config.ServerConfig, getTor
 
 // AutodiscoverHandlerWithCLIVersions returns the canonical discovery document,
 // including the currently verified server-provisioned CLI release catalog.
-func AutodiscoverHandlerWithCLIVersions(version string, cfg *config.ServerConfig, getTorManager func() *apktor.TorManager, getI2PManager func() *i2psvc.Manager, getCLIVersions func() map[string]any) http.HandlerFunc {
+func AutodiscoverHandlerWithCLIVersions(version string, cfg *config.ServerConfig, getTorManager func() *apktor.TorManager, getI2PManager func() *i2psvc.Manager, getCLIVersions func() map[string]AutodiscoverRelease) http.HandlerFunc {
+	return AutodiscoverHandlerWithComponents(version, cfg, getTorManager, getI2PManager, getCLIVersions, false, nil)
+}
+
+// AutodiscoverHandlerWithComponents includes Agent fields only when the
+// project has activated the optional PART 33 Agent component.
+func AutodiscoverHandlerWithComponents(version string, cfg *config.ServerConfig, getTorManager func() *apktor.TorManager, getI2PManager func() *i2psvc.Manager, getCLIVersions func() map[string]AutodiscoverRelease, agentEnabled bool, getAgentVersions func() map[string]AutodiscoverRelease) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Resolve the public server URL from trusted request data and DOMAIN.
 		scheme := config.RequestProto(r)
@@ -95,25 +142,45 @@ func AutodiscoverHandlerWithCLIVersions(version string, cfg *config.ServerConfig
 				}
 			}
 		}
-		cliVersions := map[string]any{}
+		cliVersions := map[string]AutodiscoverRelease{}
 		if getCLIVersions != nil {
 			cliVersions = getCLIVersions()
 		}
-		agentVersions := map[string]any{}
-		resp := map[string]any{
-			"name":              "caslink",
-			"version":           version,
-			"api":               map[string]any{"current_version": cfg.Server.ResolvedAPIVersion()},
-			"urls":              publicOrigins,
-			"onion":             onion,
-			"i2p":               i2pAddress,
-			"cli_versions":      cliVersions,
-			"cli_min_version":   cfg.Server.Update.CLIMinVersion,
-			"agent_versions":    agentVersions,
-			"agent_min_version": cfg.Server.Update.AgentMinVersion,
+		resp := AutodiscoverResponse{
+			Name:          "caslink",
+			Version:       version,
+			URLs:          publicOrigins,
+			CLIVersions:   cliVersions,
+			CLIMinVersion: cfg.Server.Update.CLIMinVersion,
+		}
+		resp.API.CurrentVersion = cfg.Server.ResolvedAPIVersion()
+		addPublishedOverlayAddresses(&resp, onion, i2pAddress)
+		if agentEnabled {
+			agentVersions := map[string]AutodiscoverRelease{}
+			if getAgentVersions != nil {
+				agentVersions = getAgentVersions()
+			}
+			agentResponse := autodiscoverAgentResponse{
+				Name: resp.Name, Version: resp.Version, URLs: resp.URLs, Onion: resp.Onion, I2P: resp.I2P,
+				CLIVersions: resp.CLIVersions, CLIMinVersion: resp.CLIMinVersion,
+				AgentVersions: agentVersions, AgentMinVersion: cfg.Server.Update.AgentMinVersion,
+			}
+			agentResponse.API.CurrentVersion = resp.API.CurrentVersion
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			respondJSON(w, http.StatusOK, agentResponse)
+			return
 		}
 
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		respondJSON(w, http.StatusOK, resp)
+	}
+}
+
+func addPublishedOverlayAddresses(response *AutodiscoverResponse, onion, i2pAddress any) {
+	if address, ok := onion.(string); ok && address != "" {
+		response.Onion = address
+	}
+	if address, ok := i2pAddress.(string); ok && address != "" {
+		response.I2P = address
 	}
 }

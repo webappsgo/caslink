@@ -66,6 +66,22 @@ sudo ./caslink-linux-amd64 --service --install
 
 The installer configures the detected service manager. See [Installation](docs/installation.md#service-installation) for service control and removal commands.
 
+## Existing installations
+
+When a release requires a configuration or database reset, Caslink performs it
+automatically at startup without a confirmation prompt. A stale database has
+its application tables removed from the primary and each configured cluster
+member. Caslink clears app-owned configuration, data, cache, log, and backup
+contents; local SQLite files and journals are kept when their database record
+is current. It keeps the connection settings, config `ssl/`, config and data
+`tor/` and `i2p/`, and the audit log, its `.anchor`, and the `audit/` log
+directory. There is no backup to restore; configure the installation again
+after reset. The required `caslink-cli` also resets its own stale config,
+profiles, token, response cache, and logs before doing work; run it again and
+configure the client. Help, version, and shell-completion commands do not reset
+or create client state. Neither reset has a backup to restore. See the
+[installation guide](docs/installation.md#automatic-reconfiguration-reset).
+
 ## Client
 
 The companion `caslink-cli` binary supports server login and API operations. Download the matching CLI release and install it alongside the server binary, then connect with:

@@ -29,6 +29,7 @@ func GraphQLConsole(renderer *tmpl.Renderer, cfg *config.ServerConfig, version s
 		base.GraphQLThemeURL = tmpl.TemplatePath(base.BaseURL, "/static/css/graphql-theme.css") + "?v=" + themeStamp
 		textBrowser := isTextBrowser(r)
 		if !textBrowser {
+			base.PageScripts = []string{"docs-graphiql"}
 			base.PageStylesheets = []string{
 				tmpl.TemplateAsset(base.BaseURL, base.BuildStamp, "vendor/graphiql/graphiql-3.8.3.min.css"),
 				base.GraphQLThemeURL,

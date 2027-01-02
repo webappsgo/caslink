@@ -69,6 +69,24 @@ func TestRegisterPageRenders(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
+	if !strings.Contains(w.Body.String(), `name="confirm_password"`) {
+		t.Fatal("registration page omitted the required password confirmation control")
+	}
+}
+
+func TestRegisterJSONRejectsUnsupportedPasswordConfirmation(t *testing.T) {
+	h, authService, _ := newAuthUserTestHandler(t)
+	body := `{"username":"confirm-user","email":"confirm@caslink.test","password":"longenoughpw","confirm_password":"different-password"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/register", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	h.Register(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported confirmation status=%d body=%s", response.Code, response.Body.String())
+	}
+	if _, err := authService.GetUserByUsername(context.Background(), "confirm-user"); err == nil {
+		t.Fatal("unsupported request field created an account")
+	}
 }
 
 // TestRegisterJSONInvalidUsername verifies an invalid username is rejected
@@ -233,7 +251,7 @@ func TestRegisterJSONSuccess(t *testing.T) {
 func TestRegisterFormSuccess(t *testing.T) {
 	h, _, st := newAuthUserTestHandler(t)
 
-	form := url.Values{"username": {"erin"}, "email": {"erin@caslink.test"}, "password": {"longenoughpw"}}
+	form := url.Values{"username": {"erin"}, "email": {"erin@caslink.test"}, "password": {"longenoughpw"}, "confirm_password": {"longenoughpw"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/auth/register", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -246,8 +264,28 @@ func TestRegisterFormSuccess(t *testing.T) {
 		t.Errorf("expected redirect to /, got %q", loc)
 	}
 	actorType, actorID, actorIP, details := readAuditEventForTest(t, st, "user.registered")
-	if actorType != "user" || actorID == "" || actorIP == "" || !strings.Contains(details, "registration_method=form") {
+	if actorType != "user" || actorID == "" || actorIP != "" || !strings.Contains(details, "registration_method=form") {
 		t.Fatalf("registration audit event = %q %q %q %q", actorType, actorID, actorIP, details)
+	}
+}
+
+func TestRegisterFormPasswordConfirmationMismatch(t *testing.T) {
+	h, authService, _ := newAuthUserTestHandler(t)
+	form := url.Values{
+		"username":         {"mismatch-user"},
+		"email":            {"mismatch@caslink.test"},
+		"password":         {"longenoughpw"},
+		"confirm_password": {"different-password"},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/server/auth/register", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	h.Register(response, request)
+	if response.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched registration confirmation status=%d body=%s", response.Code, response.Body.String())
+	}
+	if _, err := authService.GetUserByUsername(context.Background(), "mismatch-user"); err == nil {
+		t.Fatal("mismatched registration confirmation created an account")
 	}
 }
 
@@ -257,7 +295,7 @@ func TestRegisterFormSuccess(t *testing.T) {
 func TestRegisterFormValidationError(t *testing.T) {
 	h, _, _ := newAuthUserTestHandler(t)
 
-	form := url.Values{"username": {"a"}, "email": {"frank@caslink.test"}, "password": {"longenoughpw"}}
+	form := url.Values{"username": {"a"}, "email": {"frank@caslink.test"}, "password": {"longenoughpw"}, "confirm_password": {"longenoughpw"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/auth/register", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
@@ -274,6 +312,10 @@ func TestLoginPageRenders(t *testing.T) {
 	h.SetPasskeysEnabled(true)
 	h.cfg.Server.Auth.OIDC.Enabled = true
 	h.cfg.Server.Auth.OIDC.Providers = []config.OIDCProvider{{Name: "work", DisplayName: "Work login", Issuer: "https://idp.caslink.test", ClientID: "caslink"}}
+	h.cfg.Server.Auth.LDAP.Enabled = true
+	h.cfg.Server.Auth.LDAP.Providers = []config.LDAPProvider{{Name: "directory", Server: "ldap.example.test:636", BaseDN: "dc=example,dc=test"}}
+	h.cfg.Server.Auth.SAML.Enabled = true
+	h.cfg.Server.Auth.SAML.Providers = []config.SAMLProvider{{Name: "identity", Enabled: nil}}
 
 	r := httptest.NewRequest(http.MethodGet, "/server/auth/login", nil)
 	w := httptest.NewRecorder()
@@ -285,8 +327,19 @@ func TestLoginPageRenders(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `href="/server/auth/oidc/work"`) || !strings.Contains(w.Body.String(), "Work login") {
 		t.Fatal("configured OIDC provider was not rendered as a login option")
 	}
+	if !strings.Contains(w.Body.String(), `href="/server/auth/ldap"`) || !strings.Contains(w.Body.String(), `href="/server/auth/saml"`) || !strings.Contains(w.Body.String(), `Sign in with LDAP`) || !strings.Contains(w.Body.String(), `Sign in with SAML`) || !strings.Contains(w.Body.String(), `Sign in with Work login`) || !strings.Contains(w.Body.String(), `>or</p>`) {
+		t.Fatal("enabled external auth providers were not rendered with shared localized login links")
+	}
 	if !strings.Contains(w.Body.String(), `data-passkey-login`) {
 		t.Fatal("enabled passkey login option was not rendered")
+	}
+	h.cfg.Server.Auth.OIDC.Enabled = false
+	h.cfg.Server.Auth.LDAP.Enabled = false
+	h.cfg.Server.Auth.SAML.Enabled = false
+	w = httptest.NewRecorder()
+	h.LoginPage(w, r)
+	if strings.Contains(w.Body.String(), `href="/server/auth/oidc/`) || strings.Contains(w.Body.String(), `href="/server/auth/ldap"`) || strings.Contains(w.Body.String(), `href="/server/auth/saml"`) || strings.Contains(w.Body.String(), `>or</p>`) {
+		t.Fatal("disabled external auth providers remained on the shared login page")
 	}
 }
 
@@ -362,7 +415,7 @@ func TestLoginJSONSuccessNo2FA(t *testing.T) {
 		t.Errorf("unexpected login token record: %+v", record)
 	}
 	actorType, actorID, actorIP, details := readAuditEventForTest(t, st, "user.login")
-	if actorType != "user" || actorID == "" || actorIP == "" || !strings.Contains(details, "auth_method=password") {
+	if actorType != "user" || actorID == "" || actorIP != "" || !strings.Contains(details, "auth_method=password") {
 		t.Errorf("user login audit record lacks required identity or auth method: %q %q %q %s", actorType, actorID, actorIP, details)
 	}
 }
@@ -384,7 +437,7 @@ func TestSharedLoginFailureAuditProtectsUserIdentifier(t *testing.T) {
 		t.Fatalf("login status = %d, want 401", w.Code)
 	}
 	actorType, actorID, actorIP, details := readAuditEventForTest(t, st, "user.login_failed")
-	if actorType != "anonymous" || actorID != "" || actorIP != "192.0.2.24" {
+	if actorType != "anonymous" || actorID != "" || actorIP != "" {
 		t.Errorf("failed user login identity = %q %q %q", actorType, actorID, actorIP)
 	}
 	if strings.Contains(details, "private-user") || strings.Contains(details, "@caslink.test") || !strings.Contains(details, "invalid_credentials") {
@@ -524,7 +577,7 @@ func TestSharedLoginAuthenticatesServerAdmin(t *testing.T) {
 		t.Errorf("issued administrator session is invalid: %v", err)
 	}
 	actorType, actorID, actorIP, details := readAuditEventForTest(t, st, "admin.login")
-	if actorType != "admin" || actorID == "" || actorIP == "" || !strings.Contains(details, "admin_username=steward") || !strings.Contains(details, "mfa_used=false") {
+	if actorType != "admin" || actorID == "" || actorIP != "" || !strings.Contains(details, "admin_username=steward") || !strings.Contains(details, "mfa_used=false") {
 		t.Errorf("admin login audit record lacks required identity or MFA state: %q %q %q %s", actorType, actorID, actorIP, details)
 	}
 }
@@ -559,7 +612,7 @@ func TestSharedLoginAuthenticatesOperatorTokenAndTagsSession(t *testing.T) {
 		t.Fatalf("AdminSessionAuthMethod = %q, %v; want server_token", method, err)
 	}
 	actorType, actorID, actorIP, details := readAuditEventForTest(t, st, "admin.login")
-	if actorType != "admin" || actorID == "" || actorIP == "" || !strings.Contains(details, "auth_method=server_token") {
+	if actorType != "admin" || actorID == "" || actorIP != "" || !strings.Contains(details, "auth_method=server_token") {
 		t.Fatalf("operator-token login audit lacks provenance: %q %q %q %s", actorType, actorID, actorIP, details)
 	}
 }
@@ -581,7 +634,7 @@ func TestSharedLoginFailureAuditRecordsAdminAttemptedUsername(t *testing.T) {
 		t.Fatalf("login status = %d, want 401", w.Code)
 	}
 	actorType, actorID, actorIP, details := readAuditEventForTest(t, st, "admin.login_failed")
-	if actorType != "anonymous" || actorID != "" || actorIP != "192.0.2.25" || !strings.Contains(details, "attempted_username=steward") || !strings.Contains(details, "reason=invalid_credentials") {
+	if actorType != "anonymous" || actorID != "" || actorIP != "" || !strings.Contains(details, "attempted_username=steward") || !strings.Contains(details, "reason=invalid_credentials") {
 		t.Errorf("failed admin login audit record is incomplete: %q %q %q %s", actorType, actorID, actorIP, details)
 	}
 }
@@ -684,7 +737,7 @@ func TestLogoutWithoutCookie(t *testing.T) {
 	}
 }
 
-func TestLogoutCanDisableSiteDataHeaderWithoutRetainingSession(t *testing.T) {
+func TestLogoutAlwaysClearsSiteDataAndRevokesSession(t *testing.T) {
 	h, authService, _ := newAuthUserTestHandler(t)
 	user, err := authService.RegisterUser(context.Background(), "site-data-disabled", "site-data-disabled@caslink.test", "correct-horse-battery-staple")
 	if err != nil {
@@ -694,16 +747,15 @@ func TestLogoutCanDisableSiteDataHeaderWithoutRetainingSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	h.cfg.Web.Headers.ClearSiteDataOnLogout = false
 	r := httptest.NewRequest(http.MethodPost, "/server/auth/logout", nil)
 	r.AddCookie(&http.Cookie{Name: "user_session", Value: sessionID})
 	w := httptest.NewRecorder()
 	h.Logout(w, r)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != "" {
-		t.Fatalf("logout response = %d headers=%v, want redirect without Clear-Site-Data", w.Code, w.Header())
+	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("logout response = %d headers=%v, want redirect with Clear-Site-Data", w.Code, w.Header())
 	}
 	if _, err := authService.ValidateUserSession(context.Background(), sessionID); err == nil {
-		t.Fatal("session remained valid after Clear-Site-Data was disabled")
+		t.Fatal("session remained valid after logout")
 	}
 }
 
@@ -763,11 +815,11 @@ func TestLogoutJSONAccept(t *testing.T) {
 }
 
 // TestRegisterFormClosedWithoutInviteForbidden verifies that when public
-// self-registration is closed (invite mode), a form POST with no invite token
+// self-registration is closed (private mode), a form POST with no invite token
 // is rejected with 403 and no account is created (PART 34).
 func TestRegisterFormClosedWithoutInviteForbidden(t *testing.T) {
 	h, _, _ := newAuthUserTestHandler(t)
-	h.cfg.Server.Users.Registration.Mode = "invite"
+	h.cfg.Server.Users.Registration.Mode = "private"
 
 	form := url.Values{"username": {"frank"}, "email": {"frank@caslink.test"}, "password": {"longenoughpw"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/auth/register", strings.NewReader(form.Encode()))
@@ -780,11 +832,52 @@ func TestRegisterFormClosedWithoutInviteForbidden(t *testing.T) {
 	}
 }
 
+func TestRegisterRejectsEmailOutsideConfiguredDomain(t *testing.T) {
+	h, auth, _ := newAuthUserTestHandler(t)
+	h.cfg.Server.Users.Registration.AllowedEmailDomains = []string{"caslink.test"}
+
+	form := url.Values{"username": {"domain-blocked"}, "email": {"person@example.test"}, "password": {"longenoughpw"}}
+	r := httptest.NewRequest(http.MethodPost, "/server/auth/register", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	h.Register(w, r)
+
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("disallowed registration status = %d, want 422", w.Code)
+	}
+	if _, err := auth.GetUserByUsername(context.Background(), "domain-blocked"); err == nil {
+		t.Fatal("disallowed email domain created an account")
+	}
+}
+
+func TestRegistrationEmailDomainRules(t *testing.T) {
+	tests := []struct {
+		name    string
+		email   string
+		allowed []string
+		blocked []string
+		want    bool
+	}{
+		{name: "empty allow list permits any domain", email: "person@example.test", want: true},
+		{name: "allowed domain matches without case sensitivity", email: "person@CASLINK.TEST", allowed: []string{"caslink.test"}, want: true},
+		{name: "non-listed domain is rejected", email: "person@example.test", allowed: []string{"caslink.test"}, want: false},
+		{name: "blocked domain overrides allow list", email: "person@caslink.test", allowed: []string{"caslink.test"}, blocked: []string{"@caslink.test"}, want: false},
+		{name: "a subdomain is a different domain", email: "person@mail.caslink.test", allowed: []string{"caslink.test"}, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := registrationEmailDomainAllowed(test.email, test.allowed, test.blocked); got != test.want {
+				t.Fatalf("registrationEmailDomainAllowed(%q) = %v, want %v", test.email, got, test.want)
+			}
+		})
+	}
+}
+
 // TestRegisterFormInviteCannotBypassPrivateMode verifies invite tokens are
 // accepted only by the dedicated invite URL, never the public registration route.
 func TestRegisterFormInviteCannotBypassPrivateMode(t *testing.T) {
 	h, _, st := newAuthUserTestHandler(t)
-	h.cfg.Server.Users.Registration.Mode = "invite"
+	h.cfg.Server.Users.Registration.Mode = "private"
 
 	inviteSvc := service.NewInviteService(st)
 	plaintext, _, err := inviteSvc.CreateInvite(context.Background(), service.CreateInviteParams{
@@ -814,46 +907,11 @@ func TestRegisterFormInviteCannotBypassPrivateMode(t *testing.T) {
 	}
 }
 
-// TestRegisterFormInviteRejectedWhenDisabled verifies that even an otherwise
-// valid user-registration invite is rejected once the mode is disabled — the
-// account is not created and the invite is left unconsumed (PART 34).
-func TestRegisterFormInviteRejectedWhenDisabled(t *testing.T) {
-	h, _, st := newAuthUserTestHandler(t)
-	h.cfg.Server.Users.Registration.Mode = "disabled"
-
-	inviteSvc := service.NewInviteService(st)
-	plaintext, _, err := inviteSvc.CreateInvite(context.Background(), service.CreateInviteParams{
-		Kind: service.InviteKindUserRegistration,
-	})
-	if err != nil {
-		t.Fatalf("CreateInvite failed: %v", err)
-	}
-
-	form := url.Values{
-		"username": {"mallory"},
-		"email":    {"mallory@caslink.test"},
-		"password": {"longenoughpw"},
-		"invite":   {plaintext},
-	}
-	r := httptest.NewRequest(http.MethodPost, "/server/auth/register", strings.NewReader(form.Encode()))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	w := httptest.NewRecorder()
-	h.Register(w, r)
-
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 when registration is disabled, got %d: %s", w.Code, w.Body.String())
-	}
-	// The invite must remain unconsumed — the account was never created.
-	if _, verr := inviteSvc.ValidateInvite(context.Background(), plaintext, service.InviteKindUserRegistration); verr != nil {
-		t.Fatalf("expected invite to remain valid after a rejected disabled-mode registration, got: %v", verr)
-	}
-}
-
 // TestRegisterPageInviteDoesNotExposeRegistrationForm verifies private mode
 // keeps the public registration route hidden even when an invite is supplied.
 func TestRegisterPageInviteDoesNotExposeRegistrationForm(t *testing.T) {
 	h, _, st := newAuthUserTestHandler(t)
-	h.cfg.Server.Users.Registration.Mode = "invite"
+	h.cfg.Server.Users.Registration.Mode = "private"
 
 	inviteSvc := service.NewInviteService(st)
 	plaintext, _, err := inviteSvc.CreateInvite(context.Background(), service.CreateInviteParams{
@@ -876,7 +934,7 @@ func TestRegisterPageInviteDoesNotExposeRegistrationForm(t *testing.T) {
 // public registration form when no valid invite is present.
 func TestRegisterPageClosedWithoutInviteNotFound(t *testing.T) {
 	h, _, _ := newAuthUserTestHandler(t)
-	h.cfg.Server.Users.Registration.Mode = "admin_only"
+	h.cfg.Server.Users.Registration.Mode = "private"
 
 	r := httptest.NewRequest(http.MethodGet, "/server/auth/register", nil)
 	w := httptest.NewRecorder()

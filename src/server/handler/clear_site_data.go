@@ -2,8 +2,6 @@ package handler
 
 import (
 	"net/http"
-
-	"github.com/webappsgo/caslink/src/config"
 )
 
 type clearSiteDataResponseType uint8
@@ -15,21 +13,26 @@ const (
 	clearSiteDataTokenRevocation
 )
 
-func setClearSiteDataHeader(w http.ResponseWriter, headers config.WebHeadersConfig, responseType clearSiteDataResponseType) {
-	var enabled bool
+const (
+	clearSiteDataLogoutEnabled            = true
+	clearSiteDataAccountDeleteEnabled     = true
+	clearSiteDataConsentWithdrawalEnabled = true
+	clearSiteDataReloadTabsEnabled        = false
+)
+
+func setClearSiteDataHeader(w http.ResponseWriter, responseType clearSiteDataResponseType) {
+	enabled := clearSiteDataLogoutEnabled
 	switch responseType {
 	case clearSiteDataAccountDeletion:
-		enabled = headers.ClearSiteDataOnAccountDelete
+		enabled = clearSiteDataAccountDeleteEnabled
 	case clearSiteDataConsentWithdrawal:
-		enabled = headers.ClearSiteDataOnConsentWithdrawal
-	default:
-		enabled = headers.ClearSiteDataOnLogout
+		enabled = clearSiteDataConsentWithdrawalEnabled
 	}
 	if !enabled {
 		return
 	}
 	value := `"cache", "storage"`
-	if responseType == clearSiteDataTokenRevocation && headers.ClearSiteDataExecutionContexts {
+	if responseType == clearSiteDataTokenRevocation && clearSiteDataReloadTabsEnabled {
 		value += `, "executionContexts"`
 	}
 	w.Header().Set("Clear-Site-Data", value)

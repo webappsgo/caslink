@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -81,7 +82,7 @@ func offlinePublicPage(cfg *config.ServerConfig) func(http.Handler) http.Handler
 			cookiesAllowed := true
 			for _, cookie := range r.Cookies() {
 				switch cookie.Name {
-				case "theme", "lang", "cookie_consent", "ccpa_opt_out", "csrf_token":
+				case "theme", "lang", "cookie_consent", "ccpa_opt_out", "csrf_token", buildStampCookieName:
 				default:
 					cookiesAllowed = false
 				}
@@ -113,11 +114,11 @@ func (s *Server) buildStamp() string {
 func (c serverI2PChecker) IsRunning() bool {
 	return c.manager != nil && c.manager.Status().State == i2psvc.StateRunning
 }
-func (c serverI2PChecker) Restart() error {
+func (c serverI2PChecker) RequestRestart(ctx context.Context) error {
 	if c.manager == nil {
 		return fmt.Errorf("I2P manager unavailable")
 	}
-	return c.manager.UpdateConfig(i2pServiceConfig(c.getConfig()))
+	return c.manager.RequestRestart(ctx)
 }
 func i2pServiceConfig(cfg config.I2PConfig) i2psvc.Config {
 	return i2psvc.NewConfig(cfg.Enabled, cfg.Binary, cfg.SAMAddress)
@@ -136,6 +137,12 @@ type Server struct {
 	pendingRestore                  func() error
 	pendingRestoreName              string
 	clusterRemoved                  atomic.Bool
+	clusterJoinPending              atomic.Bool
+	clusterHeartbeatOK              atomic.Bool
+	webHeaders                      atomic.Pointer[config.WebHeadersConfig]
+	adminHandler                    *handler.AdminHandler
+	authService                     *service.AuthService
+	clusterService                  *service.ClusterService
 	config                          *config.ServerConfig
 	initialConfig                   config.ServerConfig
 	lastReloadConfig                *config.ServerConfig
@@ -166,6 +173,9 @@ type Server struct {
 	pgpManager                      *securitykey.Manager
 	webhookCancel                   context.CancelFunc
 	clusterCancel                   context.CancelFunc
+	clusterConfigSyncMu             sync.Mutex
+	clusterConfigVersion            int64
+	clusterConfigSyncedAt           time.Time
 	webhookWG                       sync.WaitGroup
 	renderer                        *tmpl.Renderer
 	homePage                        http.HandlerFunc
@@ -187,6 +197,10 @@ type Server struct {
 	userDataService                 *service.UserDataService
 	geoip                           *geoip.Service // non-nil when GeoIP is enabled
 	blocklists                      *service.BlocklistManager
+	allowlist                       *AllowlistLookup
+	allowlistWarnings               sync.Map
+	allowlistRefreshMu              sync.Mutex
+	allowlistRefreshedAt            int64
 	torManager                      *apktor.TorManager // non-nil when Tor binary was found at startup
 	torHTTP                         *http.Server
 	i2pManager                      *i2psvc.Manager
@@ -244,6 +258,13 @@ func (s *Server) setOperatorHash(hash []byte) {
 	if s.rateLimiter != nil {
 		s.rateLimiter.SetOperatorHash(hash)
 	}
+}
+
+func (s *Server) gateClusterRemoval() {
+	s.clusterRemoved.Store(true)
+	s.setInstallationSecrets(nil, nil, time.Time{})
+	s.setOperatorHash(nil)
+	s.config.Server.Security.SetRuntimeEncryptionKey("", 0)
 }
 
 func (s *Server) degradedReasonsSnapshot() []string {
@@ -319,14 +340,17 @@ func (s *Server) reloadOperatorSecret() error {
 	digest := sha256.Sum256([]byte(token))
 	previous := s.operatorHashSnapshot()
 	if len(previous) == len(digest) && subtle.ConstantTimeCompare(previous, digest[:]) != 1 && s.store != nil {
-		if _, err := s.store.ServerDB.ExecContext(context.Background(), `DELETE FROM admin_sessions WHERE auth_method='server_token'`); err != nil {
+		revokeCtx, revokeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, err := s.store.ServerDB.ExecContext(revokeCtx, `DELETE FROM admin_sessions WHERE auth_method='server_token'`)
+		revokeCancel()
+		if err != nil {
 			return fmt.Errorf("revoke sessions authenticated with the previous operator token: %w", err)
 		}
 	}
 	s.setOperatorHash(digest[:])
 	s.setDegradedReasons()
 	if generated && s.log != nil {
-		s.log.Audit(logger.AuditEvent{Action: "config.secret_generated", ActorType: "system", Resource: "server.token", Result: "ok"})
+		s.log.Audit(logger.AuditEvent{Event: "config.secret_generated", Actor: logger.AuditActor{Type: "system"}, Target: &logger.AuditTarget{Type: "config", ID: "server.operator_token"}, Result: "success"})
 	}
 	return nil
 }
@@ -341,7 +365,15 @@ func (s *Server) handleWatchedConfigChange(ctx context.Context, changed []string
 	configPath := filepath.Join(s.configDir, "server.yml")
 	configChanged := false
 	secretsChanged := false
+	assetChanges := make([]string, 0, len(changed))
+	assetsRoot := filepath.Join(s.dataDir, "assets")
+	if resolved, err := filepath.EvalSymlinks(assetsRoot); err == nil {
+		assetsRoot = resolved
+	}
 	for _, path := range changed {
+		if relative, err := filepath.Rel(assetsRoot, path); err == nil && relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			assetChanges = append(assetChanges, filepath.ToSlash(relative))
+		}
 		if path == secretsPath {
 			configChanged = true
 			secretsChanged = true
@@ -349,6 +381,11 @@ func (s *Server) handleWatchedConfigChange(ctx context.Context, changed []string
 		serverDropIns := filepath.Join(s.configDir, "server.d")
 		if path == configPath || path == serverDropIns || filepath.Dir(path) == serverDropIns {
 			configChanged = true
+		}
+	}
+	if len(assetChanges) > 0 && s.store != nil && s.store.ClusterEnabled() {
+		if err := s.syncWatchedClusterAssets(ctx, assetChanges); err != nil {
+			return err
 		}
 	}
 	if !configChanged {
@@ -404,6 +441,128 @@ func (s *Server) handleWatchedConfigChange(ctx context.Context, changed []string
 	return nil
 }
 
+func (s *Server) syncClusterSharedSnapshot(ctx context.Context, force bool) error {
+	if s == nil || s.store == nil || !s.store.ClusterEnabled() {
+		return nil
+	}
+	s.clusterConfigSyncMu.Lock()
+	defer s.clusterConfigSyncMu.Unlock()
+	version, err := s.store.GetClusterSecretVersion(ctx)
+	if err != nil {
+		return fmt.Errorf("read cluster configuration version: %w", err)
+	}
+	if !force && version == s.clusterConfigVersion && time.Since(s.clusterConfigSyncedAt) < 5*time.Minute {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	records, err := s.store.ListConfigRecords(ctx)
+	if err != nil {
+		return fmt.Errorf("read cluster configuration snapshot: %w", err)
+	}
+	if len(records) == 0 {
+		s.clusterConfigVersion = version
+		s.clusterConfigSyncedAt = time.Now()
+		return nil
+	}
+	values := make(map[string]string, len(records))
+	for _, record := range records {
+		values[record.Key] = record.Value
+	}
+	if err := config.WriteClusterSharedConfig(s.configDir, values); err != nil {
+		return fmt.Errorf("write cluster configuration snapshot: %w", err)
+	}
+	if err := config.ApplyClusterSharedAssets(s.dataDir, values); err != nil {
+		return fmt.Errorf("write cluster asset snapshot: %w", err)
+	}
+	if err := s.handleWatchedConfigChange(ctx, []string{filepath.Join(s.configDir, "server.d", "cluster.yml")}); err != nil {
+		return fmt.Errorf("reload cluster configuration snapshot: %w", err)
+	}
+	s.clusterConfigVersion = version
+	s.clusterConfigSyncedAt = time.Now()
+	return nil
+}
+
+func (s *Server) syncWatchedClusterAssets(ctx context.Context, names []string) error {
+	if s.clusterService == nil {
+		return fmt.Errorf("cluster identity is unavailable for asset synchronization")
+	}
+	writer := "node:" + s.clusterService.LocalIdentity().ID
+	if writer == "node:" {
+		return fmt.Errorf("cluster identity is unavailable for asset synchronization")
+	}
+	assetsDir := filepath.Join(s.dataDir, "assets")
+	if resolved, err := filepath.EvalSymlinks(assetsDir); err == nil {
+		assetsDir = resolved
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		assetPath, err := config.SafeAssetPath(assetsDir, name)
+		if err != nil {
+			return err
+		}
+		var value string
+		content, readErr := os.ReadFile(assetPath)
+		if readErr == nil {
+			if len(content) > 256<<10 {
+				return fmt.Errorf("cluster asset %q exceeds the 256 KiB limit", name)
+			}
+			contentType := map[string]string{".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".ico": "image/x-icon", ".svg": "image/svg+xml"}[strings.ToLower(filepath.Ext(name))]
+			if contentType == "" {
+				return fmt.Errorf("cluster asset %q has an unsupported file type", name)
+			}
+			row := struct {
+				ContentType string `json:"content_type"`
+				SHA256      string `json:"sha256"`
+				Data        string `json:"data"`
+			}{ContentType: contentType, SHA256: fmt.Sprintf("%x", sha256.Sum256(content)), Data: base64.StdEncoding.EncodeToString(content)}
+			encoded, err := json.Marshal(row)
+			if err != nil {
+				return fmt.Errorf("encode cluster asset row: %w", err)
+			}
+			value = string(encoded)
+		} else if errors.Is(readErr, os.ErrNotExist) {
+			value = `{"deleted":true}`
+		} else {
+			return fmt.Errorf("read cluster asset %q: %w", name, readErr)
+		}
+		key := "assets." + name
+		if _, err := config.BuildClusterSharedFiles(map[string]string{key: value}); err != nil {
+			return fmt.Errorf("validate cluster asset %q: %w", name, err)
+		}
+		record, found, err := s.store.GetConfigRecord(ctx, key)
+		if err != nil {
+			return fmt.Errorf("read cluster asset revision: %w", err)
+		}
+		if found && record.Value == value {
+			continue
+		}
+		var revision *int64
+		if found {
+			revision = &record.Revision
+		}
+		if err := s.store.CompareAndSwapConfigValue(ctx, key, value, writer, revision); err != nil {
+			if !errors.Is(err, store.ErrConfigRevisionConflict) {
+				return fmt.Errorf("write cluster asset row: %w", err)
+			}
+			latest, exists, readErr := s.store.GetConfigRecord(ctx, key)
+			if readErr != nil {
+				return fmt.Errorf("read cluster asset after conflict: %w", readErr)
+			}
+			if !exists {
+				return fmt.Errorf("cluster asset row disappeared during synchronization")
+			}
+			if err := config.ApplyClusterSharedAssets(s.dataDir, map[string]string{key: latest.Value}); err != nil {
+				return fmt.Errorf("apply newer cluster asset after conflict: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Server) auditConfigReloadRejected(changed, rejectedKeys []string, cause error) {
 	if s.log == nil {
 		return
@@ -422,8 +581,7 @@ func (s *Server) auditConfigReloadRejected(changed, rejectedKeys []string, cause
 	for _, file := range files {
 		clean := filepath.Clean(file)
 		if clean == filepath.Join(s.configDir, "server.yml") || clean == filepath.Join(s.configDir, "secrets.yml") ||
-			strings.HasPrefix(clean, filepath.Join(s.configDir, "server.d")+string(os.PathSeparator)) ||
-			strings.HasPrefix(clean, filepath.Join(s.configDir, "yaml.d")+string(os.PathSeparator)) {
+			strings.HasPrefix(clean, filepath.Join(s.configDir, "server.d")+string(os.PathSeparator)) {
 			details["file"] = clean
 			break
 		}
@@ -469,6 +627,15 @@ func configErrorLocation(err error) (int, int) {
 
 func (s *Server) newAuthService() *service.AuthService {
 	authService := service.NewAuthService(s.store)
+	authService.SetReservedUsernames(s.config.Server.Users.ReservedNames)
+	allowlist := s.config.Security.Allowlist
+	if len(allowlist) == 0 {
+		allowlist = s.config.Server.Security.Allowlist
+	}
+	authService.SetAllowlist(allowlist)
+	authService.SetAllowlistLookup(func(address netip.Addr) bool {
+		return s.allowlist != nil && s.allowlist.Contains(address)
+	})
 	authService.SetDefaultUserRoleID(s.config.Server.Users.Roles.Default)
 	session := s.config.Server.Session
 	authService.SetSessionPolicy(service.SessionPolicy{
@@ -481,6 +648,7 @@ func (s *Server) newAuthService() *service.AuthService {
 		ExtendOnActivity: session.ExtendOnActivity,
 	})
 	authService.SetPasswordPolicy(config.EffectivePasswordPolicy(s.config.Server.Security.Password, s.config.Server.Compliance))
+	s.authService = authService
 	if value, ok, err := s.store.GetConfigValue("session.timeout"); err == nil && ok {
 		if timeout, parseErr := config.ParseSessionTimeoutDuration(value); parseErr == nil {
 			authService.SetSessionIdleTimeout(timeout)
@@ -645,7 +813,7 @@ func New(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir, pidFile s
 	if appLogger != nil {
 		audit := cfg.Logs.Audit
 		appLogger.ConfigureAudit(logger.AuditConfig{
-			Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
+			Enabled: audit.Enabled, Format: audit.Format, ProductVersion: version, PCIEnabled: cfg.Server.Compliance.PCIDSS, Compliance: cfg.Server.Compliance, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
 			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.AuditCompression(cfg.Logs.Compress),
 		})
 	}
@@ -667,7 +835,7 @@ func New(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir, pidFile s
 	if !errors.As(err, &databaseErr) {
 		return nil, err
 	}
-	log.Printf("[server] database startup failed; entering maintenance mode")
+	log.Printf("[server] database startup failed during %s; entering maintenance mode", databaseErr.operation)
 	return newMaintenanceServer(cfg, appMode, dataDir, logDir, pidFile, appLogger, version, commitID, buildDate, officialSite, configDir, build), nil
 }
 
@@ -689,11 +857,58 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	}
 	// Open database and cache from the persisted runtime configuration. Cluster
 	// mode requires both a remote database and a shared Valkey/Redis cache.
-	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, backupDir)
+	db, err := store.OpenStoreWithResetCheck(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, backupDir)
 	if err != nil {
 		return nil, databaseStartupFailure("failed to open database", err)
 	}
 	db.SetAuditLogger(appLogger)
+	if db.ClusterEnabled() && !db.Degraded() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		nodeID := strings.TrimSpace(cfg.Server.Cluster.NodeID)
+		if nodeID == "" {
+			nodeID = service.ClusterNodeID()
+		}
+		sharedValues, seedConfigErr := config.ClusterSharedConfigValues(cfg)
+		if seedConfigErr == nil {
+			_, seedConfigErr = db.SeedClusterConfigIfEmpty(ctx, sharedValues, "node:"+nodeID)
+		}
+		if seedConfigErr != nil {
+			cancel()
+			_ = db.Close()
+			return nil, databaseStartupFailure("initialize shared configuration", seedConfigErr)
+		}
+		records, snapshotErr := db.ListConfigRecords(ctx)
+		cancel()
+		if snapshotErr != nil {
+			_ = db.Close()
+			return nil, databaseStartupFailure("read shared configuration", snapshotErr)
+		}
+		if len(records) > 0 {
+			values := make(map[string]string, len(records))
+			for _, record := range records {
+				values[record.Key] = record.Value
+			}
+			if configDir == "" || dataDir == "" {
+				_ = db.Close()
+				return nil, errors.New("cluster configuration and data directories are required")
+			}
+			if err := config.WriteClusterSharedConfig(configDir, values); err != nil {
+				_ = db.Close()
+				return nil, databaseStartupFailure("write shared configuration", err)
+			}
+			if err := config.ApplyClusterSharedAssets(dataDir, values); err != nil {
+				_ = db.Close()
+				return nil, databaseStartupFailure("write shared assets", err)
+			}
+			updated, err := config.LoadServerConfigForReload(configDir)
+			if err != nil {
+				_ = db.Close()
+				return nil, databaseStartupFailure("load shared configuration", err)
+			}
+			updated.Paths = config.ResolveServerPathsForReload(configDir, cfg.Paths)
+			*cfg = *updated
+		}
+	}
 	originCtx, originCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	proxyHost, proxyScheme, originErr := db.LatestLearnedOriginScheme(originCtx)
 	originCancel()
@@ -706,7 +921,10 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		return db.SaveLearnedOriginScheme(ctx, host, scheme, observedAt)
 	})
 	if secretsReadable {
-		initializeClusterAPIKey(db, configDir)
+		if err := initializeClusterAPIKey(db, configDir, "Caslink"); err != nil {
+			_ = db.Close()
+			return nil, databaseStartupFailure("initialize cluster API key state", err)
+		}
 	}
 	installationSecret, err := db.EnsureInstallationSecret()
 	if err != nil {
@@ -770,6 +988,12 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 			}
 			cfg.Server.Security.SetRuntimeEncryptionKey(cfg.Server.Security.RuntimeEncryptionKey(), version)
 		}
+		if rotatedAt, found, secretErr := config.GetSecretValue(configDir, "security.encryption_key_rotated_at"); secretErr != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("reload encryption key rotation time after recovery: %w", secretErr)
+		} else if found {
+			cfg.Server.Security.EncryptionKeyRotatedAt = rotatedAt
+		}
 		installationSecret, err = db.EnsureInstallationSecret()
 		if err != nil {
 			_ = db.Close()
@@ -791,7 +1015,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		}
 	}
 	if operatorTokenGenerated && appLogger != nil {
-		appLogger.Audit(logger.AuditEvent{Action: "config.secret_generated", ActorType: "system", Resource: "server.token", Result: "ok"})
+		appLogger.Audit(logger.AuditEvent{Event: "config.secret_generated", Actor: logger.AuditActor{Type: "system"}, Target: &logger.AuditTarget{Type: "config", ID: "server.operator_token"}, Result: "success"})
 	}
 	setupNeeded, err := service.NewAuthService(db).NeedsSetup(context.Background())
 	if err != nil {
@@ -800,7 +1024,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	}
 	var setupToken string
 	if secretsReadable {
-		if db.ClusterEnabled() && !setupNeeded {
+		if db.ClusterEnabled() && !db.Degraded() && !setupNeeded {
 			setupToken = ""
 		} else {
 			setupToken, err = config.EnsureSetupToken(configDir, setupNeeded)
@@ -816,7 +1040,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		digest := sha256.Sum256([]byte(operatorToken))
 		operatorHash = append(operatorHash, digest[:]...)
 	} else if secretsReadable {
-		log.Printf("ERROR server.token is invalid; operator authentication is disabled")
+		log.Printf("ERROR server.operator_token is invalid; operator authentication is disabled")
 	}
 	healthDegradedReasons := make([]string, 0, 5)
 	if !secretsReadable {
@@ -824,13 +1048,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	} else if !operatorTokenValid {
 		healthDegradedReasons = append(healthDegradedReasons, "server_token_invalid")
 	}
-	if cfg.ConfigConflict {
-		healthDegradedReasons = append(healthDegradedReasons, "config_conflict")
-	}
-	if cfg.ConfigMigrationFailed {
-		healthDegradedReasons = append(healthDegradedReasons, "config_migration_failed")
-	}
-	webhookDispatcher, err := notify.NewWebhookDispatcherWithSecretState(db.ServerDB, cfg, configDir, version, officialSite, secretsReadable)
+	webhookDispatcher, err := notify.NewWebhookDispatcherWithSecretState(db.ServerDB, cfg, configDir, version, secretsReadable)
 	if err != nil {
 		_ = db.Close()
 		return nil, databaseStartupFailure("initialize webhook delivery", err)
@@ -898,12 +1116,37 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 
 	cfg.Server.Scheduler.UpdateBuildEpoch = cfg.BuildEpoch
 	sched := scheduler.New(db, logDir, configDir, dataDir, backupDir, version, geoSvc, cfg.Server.Security, cfg.Server.Compliance.IsEnabled(), cfg.Server.Backup.Retention, cfg.Server.Scheduler, cfg.Logs.Audit.Filename)
+	sched.SetBackupTempDir(cfg.Paths.TemporaryDirectory())
+	sched.SetBackupPrimaryDefault(cfg.Paths.BackupSource == "default")
+	sched.SetDiskLowConfig(cfg.Notify.DiskLow)
+	sched.SetDatabaseErrorConfig(cfg.Notify.DatabaseError)
+	sched.SetDatabaseErrorRedactions(logger.ConfiguredSecretValues(cfg))
+	if db.HasMirror() {
+		sched.SetDatabaseMirrorSync(config.DatabaseMirrorSyncInterval.String(), db.SyncMirror)
+	}
+	sched.SetNodeID(cfg.Server.Cluster.NodeID)
 	sched.SetLogRotationConfig(cfg.Logs)
 	sched.SetDataConfig(cfg.Data)
 	pruneAfter, _ := config.ParseClusterPruneAfter(cfg.Server.Cluster.PruneAfter)
 	sched.SetClusterPruneAfter(pruneAfter)
 	if appLogger != nil {
 		sched.SetLogger(appLogger.Scheduler)
+		sched.SetUpdateFailureAudit(func(version, failureStage, reason string) error {
+			if !safeUpdateFailureField(version, 64) || !safeUpdateFailureField(failureStage, 64) || !safeUpdateFailureField(reason, 256) {
+				return errors.New("update failure details are invalid")
+			}
+			details, err := json.Marshal(map[string]string{
+				"version": version, "failure_stage": failureStage, "reason": reason,
+			})
+			if err != nil {
+				return fmt.Errorf("encode update failure details: %w", err)
+			}
+			_, err = appLogger.AppendAudit(logger.AuditEvent{
+				Event: "update.failed", Actor: logger.AuditActor{Type: "system"},
+				Target: &logger.AuditTarget{Type: "server", ID: "update"}, Details: json.RawMessage(details), Result: "failure",
+			})
+			return err
+		})
 	}
 	sched.SetBackupDiskThreshold(cfg.Server.Maintenance.Cleanup.DiskThreshold)
 	if appLogger != nil {
@@ -918,6 +1161,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize template renderer: %w", err)
 	}
+	renderer.SetDatabaseDegradedCheck(db.Degraded, store.DatabaseDegradedMessage())
 
 	// Initialize the metrics services with a shared registry and independent
 	// credentials persisted in secrets.yml.
@@ -970,7 +1214,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 	cfg.Server.Metrics.Auth.Tokens = tokens
 	if appLogger != nil {
 		for _, key := range generated {
-			appLogger.Audit(logger.AuditEvent{Action: "config.secret_generated", ActorType: "system", Resource: key, Result: "ok"})
+			appLogger.Audit(logger.AuditEvent{Event: "config.secret_generated", Actor: logger.AuditActor{Type: "system"}, Target: &logger.AuditTarget{Type: "config", ID: key}, Result: "success"})
 		}
 	}
 	// Keep one registry/handler pair for middleware and every service route.
@@ -998,7 +1242,7 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		} else {
 			leEmail := cfg.Server.SSL.LetsEncrypt.Email
 			if leEmail == "" {
-				leEmail = cfg.Server.Admin.Email
+				leEmail = cfg.Server.Contact.Admin.Email
 			}
 			hosts := append([]string(nil), cfg.Server.Domains...)
 			if len(cfg.Server.SSL.LetsEncrypt.Domains) > 0 {
@@ -1095,23 +1339,23 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		BuildDate:                       buildDate,
 		OfficialSite:                    officialSite,
 	}
-	s.rootHealthAlias.Store(cfg.Server.Healthz.Root.Enabled)
+	webHeaders := cfg.Web.Headers
+	s.webHeaders.Store(&webHeaders)
+	providerRouteConditions := func() map[string]bool { return externalAuthRouteConditions(s.config) }
+	routeRegistry.SetConditionResolver(providerRouteConditions)
+	routeRegistry.PageRegistry().SetConditionResolver(providerRouteConditions)
+	s.rootHealthAlias.Store(cfg.Healthz.RootAlias)
 	sched.SetSSLRenewer(s.renewServerDNSCertificates)
 	blocklistManager, blocklistErr := service.NewBlocklistManager(dataDir, cfg.Server.Security.Blocklists)
 	if blocklistErr != nil {
 		return nil, fmt.Errorf("initialize blocklists: %w", blocklistErr)
 	}
 	s.blocklists = blocklistManager
+	warmMetadataCache := func() { logRuntimeMetadataCacheWarm(db, blocklistManager, geoSvc) }
+	blocklistManager.SetUpdateCallback(warmMetadataCache)
+	geoSvc.SetUpdateCallback(warmMetadataCache)
+	warmMetadataCache()
 	s.scheduler.SetBlocklistManager(blocklistManager)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-		for _, result := range blocklistManager.LoadMissing(ctx) {
-			if result.Status == "error" {
-				log.Printf("[blocklist] startup load failed for %s (%s)", result.ID, result.LastError)
-			}
-		}
-	}()
 	if s.adminPath == "" {
 		s.adminPath = "administration"
 	}
@@ -1159,9 +1403,17 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		_ = db.Close()
 		return nil, databaseStartupFailure("initialize regular-user roles", err)
 	}
-	if err := roleService.AssignDefaultRole(context.Background(), defaultRoleID); err != nil {
+	s.allowlist = NewAllowlistLookup()
+	if err := s.reloadAllowlist(); err != nil {
 		_ = db.Close()
-		return nil, databaseStartupFailure("assign regular-user default roles", err)
+		return nil, databaseStartupFailure("load IP allowlist", err)
+	}
+	s.rateLimiter = NewRateLimiter()
+	s.rateLimiter.SetPolicy(s.config.RateLimit)
+	s.rateLimiter.SetMetrics(s.metrics)
+	if err := s.rateLimiter.StartPersistence(context.Background(), s.store); err != nil {
+		_ = db.Close()
+		return nil, databaseStartupFailure("initialize rate limit persistence", err)
 	}
 
 	s.setupMiddleware()
@@ -1169,11 +1421,21 @@ func newFullServer(cfg *config.ServerConfig, appMode mode.Mode, dataDir, logDir,
 		_ = db.Close()
 		return nil, databaseStartupFailure("initialize database-backed server routes", err)
 	}
+	if joinServer := strings.TrimSpace(os.Getenv("CLUSTER_API_SERVER")); joinServer != "" {
+		if strings.TrimSpace(os.Getenv("CLUSTER_API_KEY")) == "" {
+			log.Printf("ERROR CLUSTER_API_SERVER requires CLUSTER_API_KEY")
+		} else if s.clusterService != nil && !s.clusterService.NodeIdentityJoined() {
+			s.clusterJoinPending.Store(true)
+		}
+	}
 
 	return s, nil
 }
 
-func initializeClusterAPIKey(st *store.Store, configDir string) {
+func initializeClusterAPIKey(st *store.Store, configDir, appName string) error {
+	if st == nil || !st.ClusterEnabled() {
+		return nil
+	}
 	clusterService := service.NewClusterService(st)
 	clusterService.SetConfigDir(configDir)
 	key := os.Getenv("CLUSTER_API_KEY")
@@ -1182,23 +1444,32 @@ func initializeClusterAPIKey(st *store.Store, configDir string) {
 		log.Printf("ERROR CLUSTER_API_KEY must contain 64 to 512 printable ASCII characters")
 		key = ""
 	}
-	if key != "" && joinServer == "" && !clusterService.NodeIdentityJoined() {
-		if _, err := clusterService.InitializeClusterAPIKey(context.Background(), key); err != nil {
+	if joinServer == "" && !clusterService.NodeIdentityJoined() {
+		if _, err := clusterService.InitializeClusterState(context.Background(), appName, key); err != nil {
 			if errors.Is(err, service.ErrInvalidClusterAPIKey) {
 				log.Printf("ERROR CLUSTER_API_KEY could not be initialized")
 			} else {
-				log.Printf("ERROR could not initialize CLUSTER_API_KEY")
+				return fmt.Errorf("initialize CLUSTER_API_KEY state: %w", err)
+			}
+		}
+		if key != "" {
+			if _, err := clusterService.InitializeClusterAPIKey(context.Background(), key); err != nil {
+				if errors.Is(err, service.ErrInvalidClusterAPIKey) {
+					log.Printf("ERROR CLUSTER_API_KEY could not be initialized")
+				} else {
+					return fmt.Errorf("initialize CLUSTER_API_KEY state: %w", err)
+				}
 			}
 		}
 	}
 	configured, err := clusterService.ClusterAPIKeyConfigured(context.Background())
 	if err != nil {
-		log.Printf("ERROR could not read cluster API key state")
-		return
+		return fmt.Errorf("read cluster API key state: %w", err)
 	}
 	if configured {
 		log.Printf("WARN CLUSTER_API_KEY is enabled: a non-expiring, unlimited global admin key. Not recommended; remove it when automation no longer needs it.")
 	}
+	return nil
 }
 
 func startMixedModeReplication(cfg *config.ServerConfig, st *store.Store, dataDir, schemaVersion string, clusterService *service.ClusterService) error {
@@ -1254,7 +1525,33 @@ func mountMetricsRoutes(router chi.Router, prefix string, handler http.Handler) 
 
 // setupMiddleware configures HTTP middleware
 func (s *Server) setupMiddleware() {
+	s.warnInvalidAllowlistEntries()
+	s.router.Use(contentNegotiationMiddleware(s.config.Server.APIBasePath(), s.config.Server.AdminPath, s.routeRegistry))
+	// Request metadata and normalization run before middleware that can return
+	// early, including restore and removed-node maintenance responses.
+	s.router.Use(outputDebugMiddleware(s.config.CLI.Debug))
+	s.router.Use(responseTimeFloorMiddleware)
+	s.router.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
+	s.router.Use(middleware.RequestID)
+	s.router.Use(s.buildStampCookieMiddleware)
 	buildStamp := s.buildStamp()
+	s.router.Use(buildStampHeaderMiddleware(buildStamp))
+	// Real IP middleware only trusts forwarding headers from configured proxies.
+	s.router.Use(realIPMiddleware(s.trustedProxies, s.config.Server.TrustedProxies.ClientIPHeader))
+	// Access logging wraps URL normalization so redirects and rejected paths are logged.
+	s.router.Use(accessLogMiddleware(s.log))
+	// Recover panics from every later middleware and route; the outer access log
+	// observes the final error status while the request ID and build stamp remain set.
+	s.router.Use(middleware.Recoverer)
+	s.router.Use(URLNormalizeMiddleware)
+	s.router.Use(PathSecurityMiddleware)
+	s.router.Use(DatabaseMirrorSyncMaintenanceMiddleware(func() bool { return s.store.MirrorSyncing() }, config.NormalizeBaseURL(s.config.Server.BaseURL)+s.config.Server.APIBasePath()))
+	s.router.Use(baseURLPathMiddleware(s.config.Server.BaseURL))
+	s.router.Use(s.clusterJoinMaintenanceMiddleware)
+	s.router.Use(s.allowlistMiddleware)
+	s.router.Use(s.blocklistMiddleware)
+	s.router.Use(RateLimitMiddleware(s.rateLimiter))
+	s.router.Use(s.geoIPMiddleware)
 	s.router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if s.isTorRequest(r) {
@@ -1323,34 +1620,6 @@ func (s *Server) setupMiddleware() {
 			next.ServeHTTP(w, r)
 		})
 	})
-	s.router.Use(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r.Header.Set("X-Build", buildStamp)
-			w.Header().Set("X-Build", buildStamp)
-			next.ServeHTTP(w, r)
-		})
-	})
-
-	// Recovery middleware (always enabled)
-	s.router.Use(middleware.Recoverer)
-
-	// Request ID middleware
-	s.router.Use(middleware.RequestID)
-
-	// Real IP middleware — only trusts X-Forwarded-* from configured proxies
-	s.router.Use(realIPMiddleware(s.trustedProxies, s.config.Server.TrustedProxies.ClientIPHeader))
-	s.router.Use(baseURLPathMiddleware(s.config.Server.BaseURL))
-	s.router.Use(s.blocklistMiddleware)
-
-	// Access logging always uses the configured format; successful health checks
-	// are suppressed by the shared middleware in every runtime mode.
-	s.router.Use(accessLogMiddleware(s.log))
-
-	// URL normalization and path security per AI.md PART 5.
-	// Order matters: normalize first, then block traversal on the cleaned path.
-	s.router.Use(URLNormalizeMiddleware)
-	s.router.Use(PathSecurityMiddleware)
-
 	// HTTP metrics middleware — records request counts, latency, and sizes.
 	// Runs after path normalization so labels use clean paths.
 	if s.config.Server.Metrics.Enabled {
@@ -1429,6 +1698,115 @@ func (s *Server) setupMiddleware() {
 	}
 }
 
+func (s *Server) warnInvalidAllowlistEntries() {
+	s.warnInvalidAllowlistEntriesFrom(s.config)
+}
+
+func (s *Server) warnInvalidAllowlistEntriesFrom(cfg *config.ServerConfig) {
+	entries := cfg.Security.Allowlist
+	if len(entries) == 0 {
+		entries = cfg.Server.Security.Allowlist
+	}
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		value := strings.TrimSpace(entry.CIDR)
+		prefix, err := allowlistPrefix(value)
+		if err != nil {
+			if _, warned := s.allowlistWarnings.LoadOrStore("invalid:"+value, struct{}{}); !warned {
+				log.Printf("[config] WARN invalid security.allowlist entry skipped")
+			}
+			continue
+		}
+		cidr := prefix.String()
+		if _, duplicate := seen[cidr]; duplicate {
+			if _, warned := s.allowlistWarnings.LoadOrStore("duplicate:"+cidr, struct{}{}); !warned {
+				log.Printf("[config] WARN duplicate security.allowlist entry skipped")
+			}
+			continue
+		}
+		seen[cidr] = struct{}{}
+	}
+}
+
+func (s *Server) reloadAllowlist() error {
+	return s.reloadAllowlistFrom(s.config)
+}
+
+func (s *Server) reloadAllowlistFrom(cfg *config.ServerConfig) error {
+	s.warnInvalidAllowlistEntriesFrom(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	entries := make(map[string]AllowlistEntry)
+	seeds := cfg.Security.Allowlist
+	if len(seeds) == 0 {
+		seeds = cfg.Server.Security.Allowlist
+	}
+	for _, seed := range seeds {
+		prefix, err := allowlistPrefix(seed.CIDR)
+		if err != nil {
+			continue
+		}
+		cidr := prefix.String()
+		if _, exists := entries[cidr]; exists {
+			continue
+		}
+		entries[cidr] = AllowlistEntry{CIDR: cidr, Description: seed.Description, AddedBy: "config"}
+	}
+	rows, err := s.store.ServerDB.QueryContext(ctx, `SELECT cidr,description,added_at,added_by FROM `+s.store.SecurityAllowlistTable())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var entry AllowlistEntry
+		var addedAt string
+		if err := rows.Scan(&entry.CIDR, &entry.Description, &addedAt, &entry.AddedBy); err != nil {
+			return err
+		}
+		prefix, err := allowlistPrefix(entry.CIDR)
+		if err != nil {
+			return fmt.Errorf("invalid stored allowlist CIDR %q: %w", entry.CIDR, err)
+		}
+		entry.CIDR = prefix.String()
+		if _, configEntry := entries[entry.CIDR]; configEntry {
+			continue
+		}
+		entry.AddedAt, _ = time.Parse(time.RFC3339Nano, addedAt)
+		entries[entry.CIDR] = entry
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	loaded := make([]AllowlistEntry, 0, len(entries))
+	for _, entry := range entries {
+		loaded = append(loaded, entry)
+	}
+	if err := s.allowlist.Load(loaded); err != nil {
+		return err
+	}
+	atomic.StoreInt64(&s.allowlistRefreshedAt, time.Now().UnixNano())
+	return nil
+}
+
+func (s *Server) refreshSharedAllowlistIfStale() {
+	const refreshInterval = 2 * time.Second
+	now := time.Now()
+	last := atomic.LoadInt64(&s.allowlistRefreshedAt)
+	if last != 0 && now.Sub(time.Unix(0, last)) < refreshInterval {
+		return
+	}
+	s.allowlistRefreshMu.Lock()
+	defer s.allowlistRefreshMu.Unlock()
+	last = atomic.LoadInt64(&s.allowlistRefreshedAt)
+	if last != 0 && time.Since(time.Unix(0, last)) < refreshInterval {
+		return
+	}
+	if err := s.reloadAllowlist(); err != nil {
+		atomic.StoreInt64(&s.allowlistRefreshedAt, time.Now().UnixNano())
+		log.Printf("[server] WARN allowlist refresh failed")
+	}
+}
+
 func clusterRemovedAllowedPath(path, adminPath string) bool {
 	if path == "/healthz" || path == "/api/healthz" || strings.HasSuffix(path, "/server/healthz") {
 		return true
@@ -1453,7 +1831,7 @@ func registerDevelopmentErrorRoute(router chi.Router, enabled bool, handler http
 }
 
 func initializeOptionalOIDCHandler(authService *service.AuthService, cfg *config.ServerConfig, renderer *tmpl.Renderer) *handler.OIDCHandler {
-	if cfg == nil || (!cfg.Server.Auth.OIDC.Enabled && !cfg.Server.Auth.LDAP.Enabled && !cfg.Server.Auth.SAML.Enabled) {
+	if cfg == nil {
 		return nil
 	}
 	oidcHandler, err := handler.NewOIDCHandler(authService, cfg, renderer)
@@ -1466,10 +1844,57 @@ func initializeOptionalOIDCHandler(authService *service.AuthService, cfg *config
 	return oidcHandler
 }
 
+func externalAuthRouteConditions(cfg *config.ServerConfig) map[string]bool {
+	conditions := map[string]bool{
+		"healthz.root_alias":                       false,
+		"OIDC provider {provider} enabled":         false,
+		"LDAP provider {provider} enabled":         false,
+		"at least one LDAP provider enabled":       false,
+		"SAML provider {provider} enabled":         false,
+		"at least one SAML provider enabled":       false,
+		"any OIDC, LDAP, or SAML provider enabled": false,
+	}
+	if cfg == nil {
+		return conditions
+	}
+	conditions["healthz.root_alias"] = cfg.Healthz.RootAlias
+	for _, provider := range cfg.Server.Auth.OIDC.Providers {
+		conditions["OIDC provider {provider} enabled"] = conditions["OIDC provider {provider} enabled"] || cfg.Server.Auth.OIDC.Enabled && provider.IsEnabled()
+	}
+	for _, provider := range cfg.Server.Auth.LDAP.Providers {
+		conditions["LDAP provider {provider} enabled"] = conditions["LDAP provider {provider} enabled"] || cfg.Server.Auth.LDAP.Enabled && provider.IsEnabled()
+	}
+	for _, provider := range cfg.Server.Auth.SAML.Providers {
+		conditions["SAML provider {provider} enabled"] = conditions["SAML provider {provider} enabled"] || cfg.Server.Auth.SAML.Enabled && provider.IsEnabled()
+	}
+	conditions["at least one LDAP provider enabled"] = conditions["LDAP provider {provider} enabled"]
+	conditions["at least one SAML provider enabled"] = conditions["SAML provider {provider} enabled"]
+	conditions["any OIDC, LDAP, or SAML provider enabled"] = conditions["OIDC provider {provider} enabled"] || conditions["LDAP provider {provider} enabled"] || conditions["SAML provider {provider} enabled"]
+	return conditions
+}
+
+func externalAuthUnavailableHandler(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"ok":false,"error":"SERVICE_UNAVAILABLE","message":"External sign-in is unavailable"}`)
+		return
+	}
+	http.Error(w, "External sign-in is unavailable", http.StatusServiceUnavailable)
+}
+
 // setupRoutes configures HTTP routes
 func (s *Server) setupRoutes() error {
 	var errorPages *handler.PagesHandler
 	s.router.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		if binaryTextNotFound, _ := r.Context().Value(binaryTextNotFoundContextKey{}).(bool); binaryTextNotFound {
+			writeBinaryTextNotFound(w, r.Method == http.MethodHead)
+			return
+		}
+		if notAcceptable, _ := r.Context().Value(frontendNotAcceptableContextKey{}).(bool); notAcceptable {
+			writeNotAcceptable(w, r.Method == http.MethodHead)
+			return
+		}
 		if errorPages == nil {
 			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 			return
@@ -1499,16 +1924,7 @@ func (s *Server) setupRoutes() error {
 		adminPath = "administration"
 	}
 
-	// Create the always-on per-class rate limiter.
-	rateLimiter := NewRateLimiter()
-	rateLimiter.SetPolicy(s.config.RateLimit)
-	rateLimiter.SetMetrics(s.metrics)
-	if err := rateLimiter.StartPersistence(context.Background(), s.store); err != nil {
-		return err
-	}
-	s.rateLimiter = rateLimiter
-	s.router.Use(RateLimitMiddleware(rateLimiter))
-	s.router.Use(s.geoIPMiddleware)
+	rateLimiter := s.rateLimiter
 
 	// Create services
 	urlService := service.NewURLService(s.store)
@@ -1580,7 +1996,7 @@ func (s *Server) setupRoutes() error {
 	if k, err := appcrypto.DecodeKey(s.config.Server.Security.RuntimeEncryptionKey()); err == nil {
 		encryptionKey = k
 		if err := s.store.SetMFAEncryptionKey(encryptionKey); err != nil {
-			return fmt.Errorf("migrate stored MFA secrets: %w", err)
+			return fmt.Errorf("set MFA encryption key: %w", err)
 		}
 	} else {
 		log.Printf("Warning: security.encryption_key is not configured/valid — TOTP operations are unavailable: %v", err)
@@ -1595,18 +2011,6 @@ func (s *Server) setupRoutes() error {
 	orgService.SetDefaultVisibility(s.config.Server.Orgs.Profile.DefaultVisibility)
 	orgService.SetOrgPreferenceDefaults(s.config.Server.Orgs.Members.DefaultRole, s.config.Server.Orgs.Members.Require2FA, s.config.Server.Orgs.Members.AllowInvites)
 	inviteService := service.NewInviteService(s.store)
-	// disabled registration mode must reject all outstanding unused
-	// invite/activation links (PART 34). server.yml is the source of truth for
-	// the mode, so reconcile once at startup; the acceptance path also rejects
-	// links defensively when the mode is disabled.
-	if s.config.Server.Users.Enabled &&
-		s.config.Server.Users.Registration.NormalizedMode() == "disabled" {
-		if n, err := inviteService.RevokeUnusedByKind(context.Background(), service.InviteKindUserRegistration); err != nil {
-			s.log.Error.Printf("revoking unused user-registration invites for disabled mode: %v", err)
-		} else if n > 0 {
-			s.log.Server.Printf("registration disabled: revoked %d outstanding user-registration invite(s)", n)
-		}
-	}
 	domainService := service.NewDomainService(s.store, s.config.Server.Features.CustomDomains)
 	s.domainService = domainService
 	// Enable DNS-01 certificate issuance for custom domains (PART 36). Requires
@@ -1693,9 +2097,127 @@ func (s *Server) setupRoutes() error {
 
 	// Create handlers
 	notificationService := service.NewNotificationService(s.store)
-	notificationService.SetRetentionDays(s.config.Server.Notifications.RetentionDays)
 	s.notificationService = notificationService
 	s.scheduler.SetNotificationService(notificationService)
+	if s.store.HasMirror() {
+		var recoveryNotificationPending atomic.Bool
+		s.scheduler.SetDatabaseMirrorSync(config.DatabaseMirrorSyncInterval.String(), func(ctx context.Context) error {
+			wasDegraded := s.store.Degraded()
+			if err := s.store.SyncMirror(ctx); err != nil {
+				return err
+			}
+			if wasDegraded {
+				recoveryNotificationPending.Store(true)
+			}
+			if !recoveryNotificationPending.Load() {
+				return nil
+			}
+			err := notificationService.NotifyAdminsEvent(ctx, "database_recovered", "success", "Database recovered", "The remote database is back. Local mirror changes were reconciled, and conflicting remote values were kept.")
+			if err != nil {
+				return err
+			}
+			outage, replayed, conflicts := s.store.MirrorRecoveryStats()
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelQuery()
+			rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT email FROM admins WHERE disabled=0 AND COALESCE(email,'')<>'' ORDER BY id`)
+			if err != nil {
+				return err
+			}
+			var addresses []string
+			for rows.Next() {
+				var address string
+				if err := rows.Scan(&address); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				addresses = append(addresses, address)
+			}
+			if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+				return err
+			}
+			for _, address := range addresses {
+				err := emailService.SendDatabaseRecovered(address, outage, replayed, conflicts)
+				if err != nil {
+					return err
+				}
+			}
+			recoveryNotificationPending.Store(false)
+			return nil
+		})
+	}
+	s.scheduler.SetDiskLowEmailSender(func(ctx context.Context, path string, usedPercent float64, free uint64, threshold int) error {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelQuery()
+		rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT email FROM admins WHERE disabled=0 AND COALESCE(email,'')<>'' ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		var sendErr error
+		for rows.Next() {
+			var address string
+			if err := rows.Scan(&address); err != nil {
+				sendErr = errors.Join(sendErr, err)
+				break
+			}
+			if err := emailService.SendDiskLow(address, path, usedPercent, free, threshold); err != nil {
+				sendErr = errors.Join(sendErr, err)
+			}
+		}
+		sendErr = errors.Join(sendErr, rows.Err(), rows.Close())
+		return sendErr
+	})
+	s.scheduler.SetDatabaseErrorEmailSender(func(ctx context.Context, since time.Time, probeError string) error {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelQuery()
+		rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT email FROM admins WHERE disabled=0 AND COALESCE(email,'')<>'' ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		var sendErr error
+		for rows.Next() {
+			var address string
+			if err := rows.Scan(&address); err != nil {
+				sendErr = errors.Join(sendErr, err)
+				break
+			}
+			if err := emailService.SendDatabaseError(address, since, probeError); err != nil {
+				sendErr = errors.Join(sendErr, err)
+			}
+		}
+		sendErr = errors.Join(sendErr, rows.Err(), rows.Close())
+		return sendErr
+	})
+	s.store.SetDatabaseDegradedHandler(s.scheduler.HandleDatabaseDegraded)
+	failurePreferences := service.NewAdminPreferenceService(s.store)
+	s.scheduler.SetFailureEmailSender(func(ctx context.Context, event, taskName, taskError string, nextRun time.Time) error {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelQuery()
+		rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id,email FROM admins WHERE disabled=0 AND COALESCE(email,'')<>'' ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		var sendErr error
+		for rows.Next() {
+			var adminID int64
+			var address string
+			if err := rows.Scan(&adminID, &address); err != nil {
+				sendErr = errors.Join(sendErr, err)
+				break
+			}
+			preferences, err := failurePreferences.Get(ctx, adminID)
+			if err != nil {
+				sendErr = errors.Join(sendErr, err)
+				continue
+			}
+			if !preferences.Notifications.Email[event] {
+				continue
+			}
+			if err := emailService.SendScheduledTaskFailure(address, event, taskName, taskError, nextRun); err != nil {
+				sendErr = errors.Join(sendErr, err)
+			}
+		}
+		return errors.Join(sendErr, rows.Err(), rows.Close())
+	})
 	urlHandler := handler.NewURLHandler(urlService, analyticsService, s.renderer, s.config)
 	urlHandler.SetNotificationService(notificationService)
 	urlHandler.SetResourceResolvers(authService, orgService)
@@ -1709,7 +2231,11 @@ func (s *Server) setupRoutes() error {
 	qrHandler := handler.NewQRHandler(qrService, urlService, s.config)
 	bulkHandler := handler.NewBulkHandler(bulkService)
 	adminHandler := handler.NewAdminHandler(authService, userAdminService, auditService, domainService, s.scheduler, s.Version, s.mode.String(), adminPath, s.config, s.configDir, s.store, func() *apktor.TorManager { return s.torManager })
-	adminHandler.SetOperatorTokenRegenerator(func(ctx context.Context, admin *service.Admin, r *http.Request, currentPassword, serverToken, totpCode string) (string, error) {
+	adminHandler.SetProcessStartedAt(s.startedAt)
+	s.adminHandler = adminHandler
+	s.clusterService = adminHandler.ClusterService()
+	adminHandler.SetAllowlistRefresh(s.reloadAllowlist)
+	adminHandler.SetOperatorTokenRegenerator(func(ctx context.Context, admin *service.Admin, r *http.Request, currentPassword, serverToken, totpCode, challengeID, assertion string) (string, error) {
 		cookie, err := r.Cookie(authService.SessionCookieName("admin"))
 		if err != nil || cookie.Value == "" {
 			return "", service.ErrInvalidWebSession
@@ -1718,23 +2244,37 @@ func (s *Server) setupRoutes() error {
 		if err != nil {
 			return "", err
 		}
-		switch authMethod {
-		case "password":
-			if serverToken != "" || authService.VerifyAdminPassword(ctx, admin.ID, currentPassword) != nil {
+		passkeyAuth := challengeID != "" && assertion != ""
+		if authMethod == "passkey" {
+			if !passkeyAuth || currentPassword != "" || serverToken != "" || totpCode != "" {
 				return "", errors.New("reauthentication failed")
 			}
-		case "server_token":
-			if currentPassword != "" || !config.ValidOperatorToken(serverToken) {
+			fingerprint, ok := r.Context().Value(handler.CredentialFingerprintContextKey).(string)
+			if !ok || webauthnSvc == nil || webauthnSvc.VerifyReauthentication("admin:"+strconv.FormatInt(admin.ID, 10), challengeID, fingerprint, []byte(assertion), r) != nil {
 				return "", errors.New("reauthentication failed")
 			}
-			digest := sha256.Sum256([]byte(serverToken))
-			if subtle.ConstantTimeCompare(digest[:], s.operatorHashSnapshot()) != 1 {
+		} else {
+			if passkeyAuth {
 				return "", errors.New("reauthentication failed")
 			}
-		default:
-			return "", service.ErrInvalidWebSession
+			switch authMethod {
+			case "password":
+				if serverToken != "" || authService.VerifyAdminPassword(ctx, admin.ID, currentPassword) != nil {
+					return "", errors.New("reauthentication failed")
+				}
+			case "server_token":
+				if currentPassword != "" || !config.ValidOperatorToken(serverToken) {
+					return "", errors.New("reauthentication failed")
+				}
+				digest := sha256.Sum256([]byte(serverToken))
+				if subtle.ConstantTimeCompare(digest[:], s.operatorHashSnapshot()) != 1 {
+					return "", errors.New("reauthentication failed")
+				}
+			default:
+				return "", service.ErrInvalidWebSession
+			}
 		}
-		if admin.TOTPEnabled {
+		if admin.TOTPEnabled && !passkeyAuth {
 			secret, err := totpService.GetTOTPSecretFor("admin", admin.ID)
 			if err != nil || !totpService.VerifyTOTPCode(secret, totpCode) {
 				return "", errors.New("reauthentication failed")
@@ -1746,7 +2286,7 @@ func (s *Server) setupRoutes() error {
 		if err != nil {
 			return "", err
 		}
-		if err := config.SetSecretValue(s.configDir, "server.token", replacement); err != nil {
+		if err := config.SetSecretValue(s.configDir, "server.operator_token", replacement); err != nil {
 			return "", err
 		}
 		if err := s.reloadOperatorSecret(); err != nil {
@@ -1760,10 +2300,69 @@ func (s *Server) setupRoutes() error {
 			}
 		}
 		clientIP := config.NormalizeClientIP(config.PeerIP(r.RemoteAddr))
-		if err := auditService.RecordEvent(ctx, &admin.ID, "admin", "security.operator_token_regenerated", "server.token", "", clientIP, r.UserAgent()); err != nil {
+		if err := auditService.RecordEvent(ctx, &admin.ID, "admin", "security.operator_token_regenerated", "server.operator_token", "", clientIP, r.UserAgent()); err != nil {
 			return "", fmt.Errorf("record operator token regeneration audit event: %w", err)
 		}
 		return replacement, nil
+	})
+	adminHandler.SetClusterAPIKeyAction(func(ctx context.Context, admin *service.Admin, r *http.Request, remove bool, key, reason, currentPassword, serverToken, totpCode, challengeID, assertion string) error {
+		cookie, err := r.Cookie(authService.SessionCookieName("admin"))
+		if err != nil || cookie.Value == "" {
+			return service.ErrInvalidWebSession
+		}
+		authMethod, err := authService.AdminSessionAuthMethod(ctx, cookie.Value)
+		if err != nil {
+			return err
+		}
+		passkeyAuth := challengeID != "" && assertion != ""
+		verifyPasskey := func() error {
+			if !passkeyAuth {
+				return errors.New("reauthentication failed")
+			}
+			fingerprint, ok := r.Context().Value(handler.CredentialFingerprintContextKey).(string)
+			if !ok || webauthnSvc == nil || webauthnSvc.VerifyReauthentication("admin:"+strconv.FormatInt(admin.ID, 10), challengeID, fingerprint, []byte(assertion), r) != nil {
+				return errors.New("reauthentication failed")
+			}
+			return nil
+		}
+		if authMethod == "passkey" {
+			if currentPassword != "" || serverToken != "" || totpCode != "" || verifyPasskey() != nil {
+				return errors.New("reauthentication failed")
+			}
+		} else {
+			switch authMethod {
+			case "password":
+				if serverToken != "" || authService.VerifyAdminPassword(ctx, admin.ID, currentPassword) != nil {
+					return errors.New("reauthentication failed")
+				}
+			case "server_token":
+				if currentPassword != "" || !config.ValidOperatorToken(serverToken) {
+					return errors.New("reauthentication failed")
+				}
+				digest := sha256.Sum256([]byte(serverToken))
+				if subtle.ConstantTimeCompare(digest[:], s.operatorHashSnapshot()) != 1 {
+					return errors.New("reauthentication failed")
+				}
+			default:
+				return service.ErrInvalidWebSession
+			}
+			if admin.TOTPEnabled {
+				secret, err := totpService.GetTOTPSecretFor("admin", admin.ID)
+				if passkeyAuth || err != nil || !totpService.VerifyTOTPCode(secret, totpCode) {
+					return errors.New("reauthentication failed")
+				}
+			} else {
+				hasPasskeys, err := webauthnSvc.HasCredentials("admin:" + strconv.FormatInt(admin.ID, 10))
+				if err != nil || (hasPasskeys && (totpCode != "" || verifyPasskey() != nil)) || (!hasPasskeys && (totpCode != "" || passkeyAuth)) {
+					return errors.New("reauthentication failed")
+				}
+			}
+		}
+		clusterService := service.NewClusterService(s.store)
+		if remove {
+			return clusterService.RemoveClusterAPIKey(ctx)
+		}
+		return clusterService.SetClusterAPIKey(ctx, key)
 	})
 	adminHandler.SetRootHealthAliasUpdateCallback(s.rootHealthAlias.Store)
 	adminHandler.SetBlocklistManager(s.blocklists)
@@ -1772,7 +2371,7 @@ func (s *Server) setupRoutes() error {
 	adminHandler.SetBillingService(billingService)
 	adminHandler.SetRestartCallback(s.RequestRestart)
 	adminHandler.SetRestartRequiredCallback(func(keys []string) { s.setRestartRequiredKeys(keys...) })
-	adminHandler.SetClusterRemovalGate(func() { s.clusterRemoved.Store(true) })
+	adminHandler.SetClusterRemovalGate(s.gateClusterRemoval)
 	adminHandler.SetRestartSupport(svcmgr.RestartsAfterExit75())
 	adminHandler.SetUpdateRestartCallback(s.RequestUpdateRestart)
 	adminHandler.SetServerSSLRenewer(func(ctx context.Context, domain string) (time.Time, error) {
@@ -1805,6 +2404,7 @@ func (s *Server) setupRoutes() error {
 	})
 	adminHandler.SetRenderer(s.renderer)
 	adminHandler.SetNotificationService(notificationService)
+	adminHandler.SetWebhookDispatcher(s.webhookDispatcher)
 	adminHandler.SetEmailService(emailService)
 	adminHandler.SetPGPManager(s.pgpManager)
 	adminHandler.SetWebAuthnService(webauthnSvc)
@@ -1898,7 +2498,7 @@ func (s *Server) setupRoutes() error {
 	s.scheduler.SetPrivacyRequestWorker(userDataService.ProcessNextPrivacyRequest)
 	s.scheduler.SetPrivacyRequestCleanup(userDataService.DailyCleanup)
 	s.scheduler.SetOrganizationPurge(orgService.PurgeDeletedOrganizations)
-	userDataService.ConfigureProfileAssetDirectory(s.dataDir)
+	userDataService.ConfigureProfileAssetDirectory(filepath.Join(s.dataDir, "uploads", "avatars"))
 	if exportKey, keyErr := appcrypto.DecodeKey(s.config.Server.Security.RuntimeEncryptionKey()); keyErr == nil && s.dataDir != "" {
 		userDataService.ConfigureExportStorage(filepath.Join(s.dataDir, "privacy", "exports"), exportKey)
 	}
@@ -1917,6 +2517,8 @@ func (s *Server) setupRoutes() error {
 	domainHandler := handler.NewDomainHandler(domainService, authService, orgService, auditService)
 	domainHandler.SetPageRenderer(s.renderer, s.config)
 	pagesHandler := handler.NewPagesHandler(s.config, s.renderer, s.Version, s.BuildDate, s.OfficialSite, func() *apktor.TorManager { return s.torManager })
+	adminHandler.SetHealthStatusProvider(s.currentHealthStatus)
+	pagesHandler.SetHealthStatusProvider(s.currentHealthStatus)
 	s.maintenancePages = pagesHandler
 	adminHandler.SetRootSecretRotationSetup(func(rotation *service.RootSecretRotationService) {
 		rotation.SetEncryptionKeyChangeHook(func(ctx context.Context, previous, next []byte, version int) error {
@@ -1934,6 +2536,10 @@ func (s *Server) setupRoutes() error {
 			if err := domainService.SetEncryptionKey(next, version); err != nil {
 				return err
 			}
+			rotatedAt, found, err := config.GetSecretValue(s.configDir, "security.encryption_key_rotated_at")
+			if err != nil || !found {
+				return errors.Join(errors.New("reload encryption key rotation time"), err)
+			}
 			if s.dataDir != "" {
 				userDataService.ConfigureExportStorage(filepath.Join(s.dataDir, "privacy", "exports"), next)
 			}
@@ -1941,12 +2547,15 @@ func (s *Server) setupRoutes() error {
 			s.configReloadMu.Lock()
 			s.config.Server.Security.EncryptionKey = encodedNext
 			s.config.Server.Security.EncryptionKeyVersion = version
+			s.config.Server.Security.EncryptionKeyRotatedAt = rotatedAt
 			s.config.Server.Security.SetRuntimeEncryptionKey(encodedNext, version)
 			s.initialConfig.Server.Security.EncryptionKey = encodedNext
 			s.initialConfig.Server.Security.EncryptionKeyVersion = version
+			s.initialConfig.Server.Security.EncryptionKeyRotatedAt = rotatedAt
 			if s.lastReloadConfig != nil {
 				s.lastReloadConfig.Server.Security.EncryptionKey = encodedNext
 				s.lastReloadConfig.Server.Security.EncryptionKeyVersion = version
+				s.lastReloadConfig.Server.Security.EncryptionKeyRotatedAt = rotatedAt
 				s.lastReloadConfig.Server.Security.SetRuntimeEncryptionKey(encodedNext, version)
 			}
 			s.configReloadMu.Unlock()
@@ -1970,7 +2579,7 @@ func (s *Server) setupRoutes() error {
 			return fmt.Errorf("register public page %s: %w", page.Path, err)
 		}
 	}
-	for _, page := range handler.AuthPageMetadata(s.config, oidcHandler != nil) {
+	for _, page := range handler.AuthPageMetadata(s.config, true) {
 		if err := pageRegistry.Add(page); err != nil {
 			return fmt.Errorf("register authentication page %s: %w", page.Path, err)
 		}
@@ -2002,12 +2611,11 @@ func (s *Server) setupRoutes() error {
 	pagesHandler.SetPGPManager(s.pgpManager)
 	pagesHandler.SetEmailService(emailService)
 	pagesHandler.SetWebhookDispatcher(s.webhookDispatcher)
-	// Custom domain resolver (PART 36). Registered before any route is mounted
-	// on the router (chi requires all Use() calls to precede routing). It
-	// attaches the resolved custom domain to the request context when the Host
-	// is a verified, active custom domain, and passes every other Host through
-	// untouched.
-	s.router.Use(CustomDomainMiddleware(domainService))
+	// Custom domain resolution (PART 36) runs after original-peer trust has
+	// been recorded and before routes are mounted. It rejects unknown hosts,
+	// renders inactive-domain status, and carries accepted hosts into URL
+	// generation.
+	s.router.Use(CustomDomainMiddleware(domainService, s.config))
 	s.registerDebugRoutes(s.router, pagesHandler)
 
 	// Static assets (CSS, JS, PWA manifest, service worker)
@@ -2026,26 +2634,10 @@ func (s *Server) setupRoutes() error {
 	s.router.Get("/manifest.json", tmpl.ManifestHandler(pwaName, pwaDescription, s.buildStamp(), s.config.Server.BaseURL).ServeHTTP)
 	s.router.Get("/sw.js", tmpl.ServiceWorkerHandler(s.buildStamp(), pwaName, s.config.Server.BaseURL).ServeHTTP)
 
-	// Serve embedded locale JSON files for frontend i18n (AI.md PART 31).
-	// GET /locales/{lang}.json → returns the embedded translation file.
-	s.router.Get("/locales/{lang}.json", func(w http.ResponseWriter, r *http.Request) {
-		lang := chi.URLParam(r, "lang")
-		data, err := i18n.LocaleJSON(lang)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		if _, err := w.Write(data); err != nil {
-			return
-		}
-	})
-
 	// Well-known / health — no auth, no CSRF
 	s.router.Get("/.well-known/caslink", federationHandler.WellKnown)
 	// /server/healthz is always registered (PART 13). The bare-root /healthz
-	// alias is opt-in via server.healthz.root.enabled; when enabled it mounts
+	// alias is opt-in via healthz.root_alias; when enabled it mounts
 	// the same handler directly (never a redirect to /server/healthz).
 	healthMetadata := handler.HealthMetadata{
 		Project: handler.ProjectInfo{
@@ -2057,14 +2649,14 @@ func (s *Server) setupRoutes() error {
 			GeoIP:         "active",
 			CustomSlugs:   s.config.Caslink.URL.AllowCustomCodes,
 			Analytics:     s.config.Caslink.Analytics.Enabled,
-			MultiUser:     s.config.Server.Users.Enabled,
+			MultiUser:     true,
 			Organizations: s.config.Server.Orgs.Enabled,
 			CustomDomains: s.config.Server.Features.CustomDomains.Enabled,
 			Billing:       s.config.Server.Features.Billing.Enabled,
 			Federation:    s.config.Server.Features.Federation.Enabled,
 		},
 		Cluster: func(ctx context.Context) handler.ClusterInfo {
-			return handler.HealthClusterSnapshot(ctx, s.store, s.configDir)
+			return handler.HealthClusterSnapshot(ctx, s.store, s.configDir, s.clusterHeartbeatOK.Load())
 		},
 		CheckOrder: func() []string {
 			order := make([]string, 0)
@@ -2125,15 +2717,15 @@ func (s *Server) setupRoutes() error {
 	s.router.Get("/llms.txt", s.llmsTxt)
 	s.router.Get("/.well-known/pgp-key.asc", s.wellKnownPGPKey)
 	s.router.Get("/.well-known/change-password", s.wellKnownChangePassword)
-	// ACME HTTP-01 challenge handler — serves challenge tokens for Let's Encrypt
-	// HTTP-01 verification. Returns 404 when no challenge is active for the token.
-	s.router.Get("/.well-known/acme-challenge/{token}", s.wellKnownACMEChallenge)
+	if s.config.Server.SSL.LetsEncrypt.Enabled {
+		s.router.Get("/.well-known/acme-challenge/{token}", s.wellKnownACMEChallenge)
+	}
 
 	// GraphQL API per AI.md PART 14.
 	// The server-rendered console embeds GraphiQL for browsers and a GET
 	// endpoint form for text browsers; query execution uses the public API.
 	graphqlConsole := handler.GraphQLConsole(s.renderer, s.config, s.Version)
-	s.router.With(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web)).Get("/server/docs/graphql", graphqlConsole)
+	s.router.With(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders)).Get("/server/docs/graphql", graphqlConsole)
 	// Unversioned alias — mounts the SAME handler as the versioned canonical
 	// route below, never a redirect (per PART 14 Route Migration Rule).
 	s.router.Get("/api/graphql", graphql.QueryHandler(graphqlResolver))
@@ -2141,7 +2733,7 @@ func (s *Server) setupRoutes() error {
 
 	// Auth routes — /server/auth/* per spec PART 17
 	s.router.Route("/server/auth", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 		r.Use(RateLimitMiddleware(rateLimiter))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 
@@ -2152,41 +2744,47 @@ func (s *Server) setupRoutes() error {
 		r.Post("/password/change-required", authUserHandler.ChangeRequiredPassword)
 		r.Post("/logout", authUserHandler.Logout)
 		r.Get("/saml/{provider}/metadata", adminHandler.SAMLMetadata)
-		r.Get("/admin-email/verify", adminHandler.VerifyAdminEmail)
-		if s.config.Server.Users.Enabled {
-			r.Get("/register", authUserHandler.RegisterPage)
-			r.Post("/register", authUserHandler.Register)
-			r.Get("/invite/user/{token}", authUserHandler.UserInvitePage)
-			r.Post("/invite/user/{token}", authUserHandler.CompleteUserInviteWeb)
-			r.Get("/verify/{token}", authUserHandler.VerifyUserEmail)
-			r.Post("/verify/{token}", authUserHandler.VerifyUserEmail)
-			r.Get("/activate/{token}", authUserHandler.UserActivationPage)
-			r.Post("/activate/{token}", authUserHandler.CompleteUserActivationWeb)
-		}
+		r.Get("/register", authUserHandler.RegisterPage)
+		r.Post("/register", authUserHandler.Register)
+		r.Get("/invite/user/{token}", authUserHandler.UserInvitePage)
+		r.Post("/invite/user/{token}", authUserHandler.CompleteUserInviteWeb)
+		r.Get("/verify/{token}", authUserHandler.VerifyUserEmail)
+		r.Post("/verify/{token}", authUserHandler.VerifyUserEmail)
+		r.Get("/activate/{token}", authUserHandler.UserActivationPage)
+		r.Post("/activate/{token}", authUserHandler.CompleteUserActivationWeb)
 		r.Get("/invite/server/{token}", authUserHandler.AdminInvitePage)
 		r.Post("/invite/server/{token}", authUserHandler.AdminInvitePage)
-		if oidcHandler != nil {
-			if s.config.Server.Auth.SAML.Enabled {
-				r.Get("/saml/{provider}", oidcHandler.SAMLBegin)
-				r.Post("/saml/{provider}/acs", oidcHandler.SAMLACS)
-				r.Get("/saml/{provider}/slo", oidcHandler.SAMLLogout)
-				r.Get("/saml/{provider}/slo/callback", oidcHandler.SAMLLogoutCallback)
-				r.Post("/saml/{provider}/slo/callback", oidcHandler.SAMLLogoutCallback)
-			}
-			if s.config.Server.Auth.OIDC.Enabled {
-				r.Get("/oidc/{provider}", oidcHandler.Begin)
-				r.Get("/oidc/{provider}/callback", oidcHandler.Callback)
-				r.Post("/oidc/{provider}/backchannel-logout", oidcHandler.BackchannelLogout)
-			}
-			if s.config.Server.Auth.LDAP.Enabled {
-				r.Get("/ldap", oidcHandler.LDAPChooser)
-				r.Get("/ldap/{provider}", oidcHandler.LDAPLogin)
-				r.Post("/ldap/{provider}", oidcHandler.LDAPLogin)
-			}
-			if s.config.Server.Auth.OIDC.Enabled || s.config.Server.Auth.LDAP.Enabled || s.config.Server.Auth.SAML.Enabled {
-				r.Get("/external/username", oidcHandler.ExternalUsername)
-				r.Post("/external/username", oidcHandler.ExternalUsername)
-			}
+		if oidcHandler == nil {
+			unavailable := externalAuthUnavailableHandler
+			r.Get("/saml", unavailable)
+			r.Get("/saml/{provider}", unavailable)
+			r.Post("/saml/{provider}/acs", unavailable)
+			r.Get("/saml/{provider}/slo", unavailable)
+			r.Get("/saml/{provider}/slo/callback", unavailable)
+			r.Post("/saml/{provider}/slo/callback", unavailable)
+			r.Get("/oidc/{provider}", unavailable)
+			r.Get("/oidc/{provider}/callback", unavailable)
+			r.Post("/oidc/{provider}/backchannel-logout", unavailable)
+			r.Get("/ldap", unavailable)
+			r.Get("/ldap/{provider}", unavailable)
+			r.Post("/ldap/{provider}", unavailable)
+			r.Get("/external/username", unavailable)
+			r.Post("/external/username", unavailable)
+		} else {
+			r.Get("/saml", oidcHandler.SAMLChooser)
+			r.Get("/saml/{provider}", oidcHandler.SAMLBegin)
+			r.Post("/saml/{provider}/acs", oidcHandler.SAMLACS)
+			r.Get("/saml/{provider}/slo", oidcHandler.SAMLLogout)
+			r.Get("/saml/{provider}/slo/callback", oidcHandler.SAMLLogoutCallback)
+			r.Post("/saml/{provider}/slo/callback", oidcHandler.SAMLLogoutCallback)
+			r.Get("/oidc/{provider}", oidcHandler.Begin)
+			r.Get("/oidc/{provider}/callback", oidcHandler.Callback)
+			r.Post("/oidc/{provider}/backchannel-logout", oidcHandler.BackchannelLogout)
+			r.Get("/ldap", oidcHandler.LDAPChooser)
+			r.Get("/ldap/{provider}", oidcHandler.LDAPLogin)
+			r.Post("/ldap/{provider}", oidcHandler.LDAPLogin)
+			r.Get("/external/username", oidcHandler.ExternalUsername)
+			r.Post("/external/username", oidcHandler.ExternalUsername)
 		}
 
 		// Password reset per spec PART 23 / PART 26
@@ -2209,7 +2807,7 @@ func (s *Server) setupRoutes() error {
 
 	// User routes — /users/* per spec PART 17 (requires auth)
 	s.router.Route("/users", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 		r.Use(UserAuthMiddleware(authService))
 		r.Use(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
@@ -2232,7 +2830,9 @@ func (s *Server) setupRoutes() error {
 		// create". Works fully without JavaScript.
 		r.Get("/urls/{code}", urlHandler.WebURLManage)
 		r.Post("/urls/{code}", urlHandler.WebURLManage)
-		r.Post("/urls/{code}/federation", urlHandler.WebFederationPublish)
+		if s.config.Server.Features.Federation.Enabled {
+			r.Post("/urls/{code}/federation", urlHandler.WebFederationPublish)
+		}
 		r.Get("/urls/bulk", userHandler.Bulk)
 		r.Get("/urls/export", bulkHandler.Export)
 		r.Post("/urls/import", bulkHandler.Import)
@@ -2250,32 +2850,30 @@ func (s *Server) setupRoutes() error {
 		r.Get("/security/password", userSecurityHandler.Password)
 		r.Post("/security/password", userSecurityHandler.Password)
 		r.Get("/security/sessions", userSecurityHandler.Sessions)
-		r.Post("/security/sessions", userSecurityHandler.Sessions)
+		r.Post("/security/sessions/{session_id}/revoke", userSecurityHandler.Sessions)
 		r.Get("/security/2fa", userSecurityHandler.TwoFactor)
-		r.Post("/security/2fa", userSecurityHandler.TwoFactor)
+		r.Post("/security/2fa/start", userSecurityHandler.TwoFactor)
+		r.Post("/security/2fa/verify", userSecurityHandler.TwoFactor)
+		r.Post("/security/2fa/disable", userSecurityHandler.TwoFactor)
 		r.Get("/security/passkeys", userSecurityHandler.Passkeys)
 		r.Post("/security/passkeys/{passkey_id}/revoke", userSecurityHandler.Passkeys)
 		r.Get("/security/recovery", userSecurityHandler.Recovery)
 		r.Post("/security/recovery/regenerate", userSecurityHandler.Recovery)
-		r.Post("/security/recovery/confirm", userSecurityHandler.RecoveryConfirm)
 		r.Post("/security/recovery-keys/ack", userSecurityHandler.RecoveryConfirm)
 
-		// WebAuthn ceremony API endpoints (passkey registration/login per PART 34).
-		// These are intentionally under /users/* (requires user session).
-		r.Post("/passkeys/begin-register", userSecurityHandler.PasskeyBeginRegister)
-		r.Post("/passkeys/finish-register", userSecurityHandler.PasskeyFinishRegister)
-		r.Post("/passkeys/begin-login", userSecurityHandler.PasskeyBeginLogin)
-		r.Post("/passkeys/finish-login", userSecurityHandler.PasskeyFinishLogin)
+		r.Post("/security/passkeys/registration/start", userSecurityHandler.APIStartPasskeyRegistration)
+		r.Post("/security/passkeys/registration/complete", userSecurityHandler.APICompletePasskeyRegistration)
 
 		// Custom-domain forms stay under /users/domains; JSON operations use
 		// the separate versioned API prefix.
 		r.Get("/domains/add", domainHandler.UserDomainAddPage)
 		r.Post("/domains/add", domainHandler.UserDomainAddPage)
+		r.Post("/domains/{domain}/subdomains", domainHandler.UserDomainSubdomainsAction)
+		r.Post("/domains/{domain}/web", domainHandler.UserDomainWebAction)
 		r.Get("/domains/{domain}/dns", domainHandler.UserDomainDNSPage)
 		r.Get("/domains/{domain}/ssl", domainHandler.UserDomainSSLPage)
 		r.Post("/domains/{domain}/ssl", domainHandler.UserDomainSSLPage)
 		r.Post("/domains/{domain}/ssl/renew", domainHandler.UserDomainSSLPage)
-		r.Get("/domains/{domain}/verify", domainHandler.UserDomainVerifyPage)
 		r.Post("/domains/{domain}/verify", domainHandler.UserDomainVerifyPage)
 		r.Get("/domains/{domain}/delete", domainHandler.UserDomainDeletePage)
 		r.Post("/domains/{domain}/delete", domainHandler.UserDomainDeletePage)
@@ -2284,13 +2882,13 @@ func (s *Server) setupRoutes() error {
 	// Register public profiles after static user routes so names such as
 	// "tokens" resolve to the authenticated token-management page.
 	userPageMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders),
 		UserAuthMiddleware(authService),
 		MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	deletionStatusMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	s.router.With(userPageMiddleware...).Get("/users/dashboard", userHandler.Dashboard)
@@ -2333,7 +2931,7 @@ func (s *Server) setupRoutes() error {
 
 	// Organization routes — /orgs/* per spec PART 17 (requires auth)
 	orgWebMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders),
 		UserAuthMiddleware(authService),
 		MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods }),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
@@ -2341,14 +2939,13 @@ func (s *Server) setupRoutes() error {
 	s.router.With(orgWebMiddleware...).Get("/orgs", orgHandler.ListOrgs)
 	s.router.With(orgWebMiddleware...).Get("/orgs/new", orgHandler.CreateOrgPage)
 	s.router.With(orgWebMiddleware...).Post("/orgs/new", orgHandler.CreateOrg)
-	s.router.With(orgWebMiddleware...).Post("/orgs", orgHandler.CreateOrg)
 	s.router.With(orgWebMiddleware...).Get("/orgs/invite/accept/{token}", orgHandler.OrgAcceptInvite)
 	s.router.With(orgWebMiddleware...).Post("/orgs/invite/accept/{token}", orgHandler.OrgAcceptInviteAction)
 	s.router.With(orgWebMiddleware...).Get("/orgs/{slug}/email", orgHandler.OrgEmailPage)
 	s.router.With(orgWebMiddleware...).Post("/orgs/{slug}/email", orgHandler.OrgEmailAction)
 	s.router.With(orgWebMiddleware...).Post("/orgs/{slug}/email/preferences", orgHandler.OrgEmailPreferencesAction)
 	orgEmailVerifyMiddleware := []func(http.Handler) http.Handler{
-		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web),
+		SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders),
 		CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log),
 	}
 	s.router.With(orgEmailVerifyMiddleware...).Get("/orgs/{slug}/email/verify/{token}", orgHandler.OrgEmailVerify)
@@ -2385,11 +2982,12 @@ func (s *Server) setupRoutes() error {
 	orgMemberPage.Get("/orgs/{slug}/domains", domainHandler.OrgDomainsPage)
 	orgMemberPage.Get("/orgs/{slug}/domains/add", domainHandler.OrgDomainAddPage)
 	orgMemberPage.Post("/orgs/{slug}/domains/add", domainHandler.OrgDomainAddPage)
+	orgMemberPage.Post("/orgs/{slug}/domains/{domain}/subdomains", domainHandler.OrgDomainSubdomainsAction)
+	orgMemberPage.Post("/orgs/{slug}/domains/{domain}/web", domainHandler.OrgDomainWebAction)
 	orgMemberPage.Get("/orgs/{slug}/domains/{domain}/dns", domainHandler.OrgDomainDNSPage)
 	orgMemberPage.Get("/orgs/{slug}/domains/{domain}/ssl", domainHandler.OrgDomainSSLPage)
 	orgMemberPage.Post("/orgs/{slug}/domains/{domain}/ssl", domainHandler.OrgDomainSSLPage)
 	orgMemberPage.Post("/orgs/{slug}/domains/{domain}/ssl/renew", domainHandler.OrgDomainSSLPage)
-	orgMemberPage.Get("/orgs/{slug}/domains/{domain}/verify", domainHandler.OrgDomainVerifyPage)
 	orgMemberPage.Post("/orgs/{slug}/domains/{domain}/verify", domainHandler.OrgDomainVerifyPage)
 	orgMemberPage.Get("/orgs/{slug}/domains/{domain}/delete", domainHandler.OrgDomainDeletePage)
 	orgMemberPage.Post("/orgs/{slug}/domains/{domain}/delete", domainHandler.OrgDomainDeletePage)
@@ -2400,8 +2998,8 @@ func (s *Server) setupRoutes() error {
 	s.router.Get("/server", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/server/about", http.StatusMovedPermanently)
 	})
-	publicPage := s.router.With(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
-	publicOfflinePage := s.router.With(offlinePublicPage(s.config), SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
+	publicPage := s.router.With(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
+	publicOfflinePage := s.router.With(offlinePublicPage(s.config), SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders), CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 	publicPage.Get("/server/tracking.js", pagesHandler.TrackingJS)
 	publicOfflinePage.Get("/server/about", pagesHandler.About)
 	publicOfflinePage.Get("/server/help", pagesHandler.Help)
@@ -2415,20 +3013,16 @@ func (s *Server) setupRoutes() error {
 	publicPage.Get("/server/security/report/{tracking_id}", pagesHandler.SecurityReportStatus)
 	publicPage.Get("/server/dpo", pagesHandler.DPO)
 	s.router.Route("/server/preferences", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 		r.Get("/", pagesHandler.Preferences)
 		r.Post("/", pagesHandler.SavePreferences)
 		r.Get("/sync", pagesHandler.PreferencesSync)
 		r.Post("/sync", pagesHandler.PreferencesSyncPost)
 		r.Get("/sync/import", pagesHandler.PreferencesSyncImport)
-		if handler.PreferenceTokensEnabled(s.config) {
-			r.With(UserAuthMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/tokens", userHandler.Tokens)
-			r.With(UserAuthMiddleware(authService), MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Post("/tokens", userHandler.Tokens)
-		}
 	})
 	s.router.Route("/server/contact", func(r chi.Router) {
-		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 		r.Get("/", pagesHandler.Contact)
 		r.Post("/", pagesHandler.ContactSubmit)
@@ -2441,7 +3035,7 @@ func (s *Server) setupRoutes() error {
 
 	// Server-admin management uses direct PART 17 section paths; the admin root is dashboard-only.
 	s.router.Route("/server/"+adminPath, func(r chi.Router) {
-		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 		r.Use(CSRFMiddlewareWithSecrets(s.config.Server.APIBasePath(), s.config, s.store, s.log))
 		r.Get("/announcements", adminHandler.AdminAnnouncements)
 		r.Post("/announcements", adminHandler.AdminAnnouncementsSave)
@@ -2475,17 +3069,15 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/admins/manage", adminHandler.AdminServerAdminManage)
 			ar.Post("/admins/invite", adminHandler.AdminServerInvitePage)
 			ar.Post("/admins/invites/{id}/revoke", adminHandler.AdminServerInviteRevoke)
-			if s.config.Server.Users.Enabled {
-				ar.Get("/users/roles", adminHandler.AdminRolesPage)
-				ar.Post("/users/roles", adminHandler.AdminRolesPage)
-				ar.Get("/users/roles/{id}", adminHandler.AdminRoleDetail)
-				ar.Post("/users/roles/{id}", adminHandler.AdminRoleUpdate)
-				ar.Post("/users/roles/{id}/delete", adminHandler.AdminRoleDelete)
-				ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.ConfigModerationUserSessionsRevoke)
-				ar.Post("/moderation/users/{id}/password-reset", adminHandler.ConfigModerationUserPasswordReset)
-				ar.Post("/moderation/users/{id}/role", adminHandler.ConfigModerationUserRole)
-				ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.ConfigModerationUserDisableTOTP)
-			}
+			ar.Get("/users/roles", adminHandler.AdminRolesPage)
+			ar.Post("/users/roles", adminHandler.AdminRolesPage)
+			ar.Get("/users/roles/{id}", adminHandler.AdminRoleDetail)
+			ar.Post("/users/roles/{id}", adminHandler.AdminRoleUpdate)
+			ar.Post("/users/roles/{id}/delete", adminHandler.AdminRoleDelete)
+			ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.ConfigModerationUserSessionsRevoke)
+			ar.Post("/moderation/users/{id}/password-reset", adminHandler.ConfigModerationUserPasswordReset)
+			ar.Post("/moderation/users/{id}/role", adminHandler.ConfigModerationUserRole)
+			ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.ConfigModerationUserDisableTOTP)
 			if s.config.Server.Features.Billing.Enabled {
 				ar.Get("/billing", adminHandler.BillingPage)
 				ar.Get("/billing/plans", adminHandler.BillingPage)
@@ -2577,13 +3169,16 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/tracking", adminHandler.AdminTracking)
 			ar.Post("/tracking", adminHandler.AdminTrackingSave)
 			ar.Post("/tracking/test", adminHandler.AdminTrackingTest)
+			ar.Get("/contact", adminHandler.AdminContactSettings)
+			ar.Post("/contact", adminHandler.AdminContactSettings)
+			ar.Post("/contact/test", adminHandler.AdminContactSettingsTest)
 
 			// Public page content
 			ar.Get("/pages", adminHandler.AdminOperatorPages)
 			ar.Get("/pages/contact", adminHandler.AdminContactPage)
 			ar.Post("/pages/contact", adminHandler.AdminContactPageSave)
-			ar.Get("/pages/{page:header|about|privacy|terms|footer}", adminHandler.AdminOperatorPage)
-			ar.Post("/pages/{page:header|about|privacy|terms|footer}", adminHandler.AdminOperatorPageSave)
+			ar.Get("/pages/{page:about|privacy|terms}", adminHandler.AdminOperatorPage)
+			ar.Post("/pages/{page:about|privacy|terms}", adminHandler.AdminOperatorPageSave)
 			ar.Get("/footer", adminHandler.AdminOperatorPage)
 			ar.Post("/footer", adminHandler.AdminOperatorPageSave)
 			ar.Post("/pages/{page:about|privacy|terms|help}/delete", adminHandler.AdminOperatorPageDelete)
@@ -2622,6 +3217,7 @@ func (s *Server) setupRoutes() error {
 
 			// Logs
 			ar.Get("/logs", adminHandler.AdminLogFiles)
+			ar.Get("/logs/settings", adminHandler.AdminLogFiles)
 			ar.Get("/logs/audit", adminHandler.AdminLogAudit)
 			ar.Get("/logs/security/fail2ban", adminHandler.AdminLogFail2banPage)
 			ar.Get("/logs/security/fail2ban/download", adminHandler.AdminLogFail2banDownload)
@@ -2634,10 +3230,9 @@ func (s *Server) setupRoutes() error {
 
 			// Backup/restore
 			ar.Get("/backup", adminHandler.ConfigBackupManagement)
-			ar.Post("/backup", adminHandler.ConfigBackupCreate)
+			ar.Post("/backup", adminHandler.ConfigBackupPost)
 			ar.Post("/backup/password", adminHandler.ConfigBackupPassword)
 			ar.Post("/backup/password/remove", adminHandler.ConfigBackupPasswordRemove)
-			ar.Post("/backup/settings", adminHandler.ConfigBackupSettings)
 			ar.Post("/backup/test", adminHandler.ConfigBackupTest)
 			ar.Post("/backup/{id}/delete", adminHandler.ConfigBackupDelete)
 			ar.Post("/backup/restore", func(w http.ResponseWriter, r *http.Request) {
@@ -2764,23 +3359,21 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/domains/{domain}/unsuspend", adminHandler.ConfigDomainUnsuspend)
 			ar.Post("/domains/{domain}/delete", adminHandler.ConfigDomainDelete)
 
-			if s.config.Server.Users.Enabled {
-				// User moderation
-				ar.Get("/users", adminHandler.UserList)
-				ar.Post("/users", adminHandler.CreateUser)
+			// User moderation
+			ar.Get("/users", adminHandler.UserList)
+			ar.Post("/users", adminHandler.CreateUser)
 
-				// User invites
-				ar.Get("/users/invites", adminHandler.ConfigUsersInvites)
-				ar.Post("/users/invites", adminHandler.ConfigUsersInvitesAction)
-				ar.Post("/users/invites/{id}/revoke", adminHandler.ConfigUsersInvitesRevoke)
+			// User invites
+			ar.Get("/users/invites", adminHandler.ConfigUsersInvites)
+			ar.Post("/users/invites", adminHandler.ConfigUsersInvitesAction)
+			ar.Post("/users/invites/{id}/revoke", adminHandler.ConfigUsersInvitesRevoke)
 
-				// Moderation queue
-				ar.Get("/moderation/users", adminHandler.ConfigModerationUsers)
-				ar.Get("/moderation/users/{id}", adminHandler.ConfigModerationUserDetail)
-				ar.Post("/moderation/users/{id}/disable", adminHandler.ConfigModerationUserDisable)
-				ar.Post("/moderation/users/{id}/enable", adminHandler.ConfigModerationUserEnable)
-				ar.Post("/moderation/users/{id}/delete", adminHandler.ConfigModerationUserDelete)
-			}
+			// Moderation queue
+			ar.Get("/moderation/users", adminHandler.ConfigModerationUsers)
+			ar.Get("/moderation/users/{id}", adminHandler.ConfigModerationUserDetail)
+			ar.Post("/moderation/users/{id}/disable", adminHandler.ConfigModerationUserDisable)
+			ar.Post("/moderation/users/{id}/enable", adminHandler.ConfigModerationUserEnable)
+			ar.Post("/moderation/users/{id}/delete", adminHandler.ConfigModerationUserDelete)
 
 			// Organization audit pages
 			ar.Get("/orgs/{slug}/security/audit", adminHandler.AdminOrgAudit)
@@ -2810,6 +3403,8 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/nodes/add/join", adminHandler.ConfigClusterJoinPageAction)
 			ar.Get("/nodes/settings", adminHandler.ConfigClusterSettings)
 			ar.Post("/nodes/settings", adminHandler.ConfigClusterSettingsAction)
+			ar.Post("/nodes/api-key", adminHandler.ConfigClusterAPIKeySet)
+			ar.Post("/nodes/api-key/remove", adminHandler.ConfigClusterAPIKeyRemove)
 			ar.Get("/nodes/{node}", adminHandler.ConfigClusterNode)
 
 		})
@@ -2822,13 +3417,13 @@ func (s *Server) setupRoutes() error {
 	}
 
 	// /api/autodiscover — NOT versioned; clients call this before knowing the API version (AI.md PART 14).
-	autodiscover := handler.AutodiscoverHandlerWithCLIVersions(s.Version, s.config, func() *apktor.TorManager { return s.torManager }, func() *i2psvc.Manager { return s.i2pManager }, func() map[string]any {
-		versions := make(map[string]any)
+	autodiscover := handler.AutodiscoverHandlerWithCLIVersions(s.Version, s.config, func() *apktor.TorManager { return s.torManager }, func() *i2psvc.Manager { return s.i2pManager }, func() map[string]handler.AutodiscoverRelease {
+		versions := make(map[string]handler.AutodiscoverRelease)
 		if s.cliBinaryHandler == nil {
 			return versions
 		}
 		for platform, release := range s.cliBinaryHandler.Versions() {
-			versions[platform] = map[string]string{"version": release.Version, "sha256": release.SHA256}
+			versions[platform] = handler.AutodiscoverRelease{Version: release.Version, SHA256: release.SHA256}
 		}
 		return versions
 	})
@@ -2843,7 +3438,7 @@ func (s *Server) setupRoutes() error {
 	browserReports := handler.NewBrowserReportHandler(s.log)
 	browserReports.SetPolicy(s.config.Web.CSP.ReportsSampleRate, s.config.Web.Reports.RateLimitPerMinute, s.config.Server.Privacy.HashReportIPs, []byte(s.config.Server.Security.RuntimeEncryptionKey()))
 	s.router.Route(s.config.Server.APIBasePath(), func(r chi.Router) {
-		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+		r.Use(SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 		if s.config.Server.Metrics.Enabled {
 			mountMetricsRoutes(r, "/server/metrics", s.metricsHandler)
 		}
@@ -2852,14 +3447,16 @@ func (s *Server) setupRoutes() error {
 			cliDownload = bearerMiddleware(MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })(cliDownload))
 		}
 		r.With(RateLimitMiddleware(rateLimiter)).Method(http.MethodGet, "/cli/binaries/{filename}", cliDownload)
-		clusterJoin := handler.NewClusterJoinHandler(service.NewClusterService(s.store), s.config, s.configDir, s.Version)
+		clusterJoin := handler.NewClusterJoinHandler(s.clusterService, s.config, s.configDir, s.Version)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/nodes/join", clusterJoin.ServeHTTP)
 
 		// Public endpoints (no auth)
 		r.Get("/server/healthz", healthAPI)
 		r.Get("/server/healthz.txt", healthAPI)
 		r.Get("/server/cluster/identity", adminHandler.APIClusterIdentity)
-		r.Get("/federation/announcements", federationHandler.Feed)
+		if s.config.Server.Features.Federation.Enabled {
+			r.Get("/federation/announcements", federationHandler.Feed)
+		}
 		r.Get("/server/"+adminPath+"/setup", setupAPI.Status)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/verify", setupAPI.Verify)
 		r.With(RateLimitMiddleware(rateLimiter)).Post("/server/"+adminPath+"/setup/recovery", setupAPI.Recover)
@@ -2904,11 +3501,28 @@ func (s *Server) setupRoutes() error {
 		r.Route("/server/auth", func(ar chi.Router) {
 			ar.Use(RateLimitMiddleware(rateLimiter))
 			ar.Post("/login", authUserHandler.Login)
-			if s.config.Server.Auth.SAML.Enabled {
-				ar.Get("/saml/{provider}/metadata", adminHandler.APIPublicSAMLMetadata)
+			ar.Get("/saml/{provider}/metadata", adminHandler.APIPublicSAMLMetadata)
+			if oidcHandler == nil {
+				unavailable := externalAuthUnavailableHandler
+				ar.Get("/saml", unavailable)
+				ar.Get("/saml/{provider}", unavailable)
+				ar.Post("/saml/{provider}/exchange", unavailable)
+				ar.With(bearerMiddleware).Post("/saml/{provider}/slo", unavailable)
+				ar.Get("/oidc/{provider}", unavailable)
+				ar.Post("/oidc/{provider}/callback", unavailable)
+				ar.Get("/ldap", unavailable)
+				ar.Post("/ldap/{provider}", unavailable)
+				ar.Post("/ldap/{provider}/exchange", unavailable)
+			} else {
+				ar.Get("/saml", oidcHandler.APISAMLProviders)
 				ar.Get("/saml/{provider}", oidcHandler.SAMLBegin)
 				ar.Post("/saml/{provider}/exchange", oidcHandler.SAMLExchange)
 				ar.With(bearerMiddleware).Post("/saml/{provider}/slo", oidcHandler.SAMLAPILogout)
+				ar.Get("/oidc/{provider}", oidcHandler.Begin)
+				ar.Post("/oidc/{provider}/callback", oidcHandler.Callback)
+				ar.Get("/ldap", oidcHandler.APILDAPProviders)
+				ar.Post("/ldap/{provider}", oidcHandler.APILDAPLogin)
+				ar.Post("/ldap/{provider}/exchange", oidcHandler.APILDAPExchange)
 			}
 			ar.With(bearerMiddleware).Post("/password/change-required", authUserHandler.ChangeRequiredPassword)
 			ar.Post("/refresh", authUserHandler.APIRefreshSession)
@@ -2917,30 +3531,17 @@ func (s *Server) setupRoutes() error {
 			ar.Post("/recovery/use", twoFactorHandler.Recovery)
 			ar.Post("/passkey/challenge", twoFactorHandler.PasskeyChallenge)
 			ar.Post("/passkey/verify", twoFactorHandler.PasskeyVerify)
-			if s.config.Server.Users.Enabled {
-				ar.Post("/register", authUserHandler.Register)
-				ar.Post("/verify", authUserHandler.APIVerifyUserEmail)
-				ar.Get("/activate/{token}", authUserHandler.APIValidateUserActivation)
-				ar.Post("/activate/{token}", authUserHandler.APIActivateUser)
-				ar.Get("/invite/user/{token}", authUserHandler.APIValidateUserInvite)
-				ar.Post("/invite/user/{token}", authUserHandler.APICompleteUserInvite)
-			}
+			ar.Post("/register", authUserHandler.Register)
+			ar.Post("/verify", authUserHandler.APIVerifyUserEmail)
+			ar.Get("/activate/{token}", authUserHandler.APIValidateUserActivation)
+			ar.Post("/activate/{token}", authUserHandler.APIActivateUser)
+			ar.Get("/invite/user/{token}", authUserHandler.APIValidateUserInvite)
+			ar.Post("/invite/user/{token}", authUserHandler.APICompleteUserInvite)
 			ar.Get("/invite/server/{token}", authUserHandler.APIValidateAdminInvite)
 			ar.Post("/invite/server/{token}", authUserHandler.APICompleteAdminInvite)
 			ar.Post("/password/forgot", passwordHandler.ForgotPassword)
 			ar.Post("/username/forgot", passwordHandler.ForgotUsername)
 			ar.Post("/password/reset", passwordHandler.ResetPassword)
-			if oidcHandler != nil {
-				if s.config.Server.Auth.OIDC.Enabled {
-					ar.Get("/oidc/{provider}", oidcHandler.Begin)
-					ar.Post("/oidc/{provider}/callback", oidcHandler.Callback)
-				}
-				if s.config.Server.Auth.LDAP.Enabled {
-					ar.Get("/ldap", oidcHandler.APILDAPProviders)
-					ar.Post("/ldap/{provider}", oidcHandler.APILDAPLogin)
-					ar.Post("/ldap/{provider}/exchange", oidcHandler.APILDAPExchange)
-				}
-			}
 			ar.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/check", pagesHandler.APIAuthCheck)
 		})
 
@@ -3003,13 +3604,11 @@ func (s *Server) setupRoutes() error {
 			ar.Patch("/security/settings", adminHandler.AdminSecuritySettingsAPI)
 			ar.Get("/security/ratelimit", adminHandler.APIServerRateLimits)
 			ar.Patch("/security/ratelimit", adminHandler.APIServerRateLimits)
-			if s.config.Server.Users.Enabled {
-				ar.Get("/roles", adminHandler.APIServerRoles)
-				ar.Post("/roles", adminHandler.APIServerRoles)
-				ar.Get("/roles/{id}", adminHandler.APIServerRole)
-				ar.Patch("/roles/{id}", adminHandler.APIServerRole)
-				ar.Delete("/roles/{id}", adminHandler.APIServerRole)
-			}
+			ar.Get("/roles", adminHandler.APIServerRoles)
+			ar.Post("/roles", adminHandler.APIServerRoles)
+			ar.Get("/roles/{id}", adminHandler.APIServerRole)
+			ar.Patch("/roles/{id}", adminHandler.APIServerRole)
+			ar.Delete("/roles/{id}", adminHandler.APIServerRole)
 			ar.Get("/security/tokens", adminHandler.APIAdminTokens)
 			ar.Delete("/security/tokens/{id}", adminHandler.APIRevokeAdminToken)
 			ar.Post("/security/tokens/{id}/rotate", adminHandler.APIRotateAdminToken)
@@ -3053,23 +3652,21 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/admins/invites", adminHandler.APIAdminInvites)
 			ar.Delete("/admins/invites/{id}", adminHandler.APIRevokeAdminInvite)
 			ar.Post("/restart", adminHandler.APIAdminRestart)
-			if s.config.Server.Users.Enabled {
-				ar.Get("/users", adminHandler.APIUserList)
-				ar.Post("/users", adminHandler.APICreateUser)
-				ar.Get("/moderation/users", adminHandler.APIUserList)
-				ar.Get("/moderation/users/{id}", adminHandler.APIUserDetail)
-				ar.Post("/moderation/users/{id}/disable", adminHandler.APIDisableUser)
-				ar.Post("/moderation/users/{id}/enable", adminHandler.APIEnableUser)
-				ar.Delete("/moderation/users/{id}", adminHandler.APIDeleteModeratedUser)
-				ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.APIRevokeModeratedUserSessions)
-				ar.Put("/moderation/users/{id}/role", adminHandler.APIAssignModeratedUserRole)
-				ar.Post("/moderation/users/{id}/password-reset", adminHandler.APISendModeratedUserPasswordReset)
-				ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.APIDisableModeratedUserTOTP)
-				ar.Get("/users/invites", adminHandler.APIUserInvites)
-				ar.Post("/users/invites", adminHandler.APICreateUserInvite)
-				ar.Get("/users/invites/{id}", adminHandler.APIGetUserInvite)
-				ar.Delete("/users/invites/{id}", adminHandler.APIRevokeUserInvite)
-			}
+			ar.Get("/users", adminHandler.APIUserList)
+			ar.Post("/users", adminHandler.APICreateUser)
+			ar.Get("/moderation/users", adminHandler.APIUserList)
+			ar.Get("/moderation/users/{id}", adminHandler.APIUserDetail)
+			ar.Post("/moderation/users/{id}/disable", adminHandler.APIDisableUser)
+			ar.Post("/moderation/users/{id}/enable", adminHandler.APIEnableUser)
+			ar.Delete("/moderation/users/{id}", adminHandler.APIDeleteModeratedUser)
+			ar.Post("/moderation/users/{id}/sessions/revoke", adminHandler.APIRevokeModeratedUserSessions)
+			ar.Put("/moderation/users/{id}/role", adminHandler.APIAssignModeratedUserRole)
+			ar.Post("/moderation/users/{id}/password-reset", adminHandler.APISendModeratedUserPasswordReset)
+			ar.Post("/moderation/users/{id}/2fa/disable", adminHandler.APIDisableModeratedUserTOTP)
+			ar.Get("/users/invites", adminHandler.APIUserInvites)
+			ar.Post("/users/invites", adminHandler.APICreateUserInvite)
+			ar.Get("/users/invites/{id}", adminHandler.APIGetUserInvite)
+			ar.Delete("/users/invites/{id}", adminHandler.APIRevokeUserInvite)
 			if s.config.Server.Orgs.Enabled {
 				ar.Get("/moderation/orgs", adminHandler.APIModerationOrgs)
 				ar.Get("/moderation/orgs/{slug}", adminHandler.APIModerationOrgDetail)
@@ -3161,6 +3758,9 @@ func (s *Server) setupRoutes() error {
 			ar.Patch("/footer", adminHandler.APIAdminFooter)
 			ar.Get("/pages/contact", adminHandler.APIAdminContactPage)
 			ar.Patch("/pages/contact", adminHandler.APIAdminContactPage)
+			ar.Get("/contact", adminHandler.APIAdminContactSettings)
+			ar.Patch("/contact", adminHandler.APIAdminContactSettings)
+			ar.Post("/contact/test", adminHandler.APIAdminContactTest)
 			ar.Get("/pages/help", adminHandler.APIAdminPagesHelp)
 			ar.Patch("/pages/help", adminHandler.APIAdminPagesHelp)
 			// Web configuration and exact well-known previews (PART 17).
@@ -3187,8 +3787,8 @@ func (s *Server) setupRoutes() error {
 				ar.Get("/pages/"+page, adminHandler.APIAdminOperatorPage)
 				ar.Patch("/pages/"+page, adminHandler.APIAdminOperatorPage)
 			}
-			ar.Delete("/pages/{page}", adminHandler.APIAdminPageReset)
-			ar.Post("/pages/{page}/preview", adminHandler.APIAdminPagePreview)
+			ar.Delete("/pages/{page:about|privacy|terms|help}", adminHandler.APIAdminPageReset)
+			ar.Post("/pages/{page:about|privacy|terms|help}/preview", adminHandler.APIAdminPagePreview)
 			// Info API
 			ar.Get("/info", adminHandler.APIConfigInfo)
 			// Log API
@@ -3291,7 +3891,6 @@ func (s *Server) setupRoutes() error {
 		// Users API — /api/v1/users/*
 		r.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Get("/users", userHandler.APIProfile)
 		r.With(bearerMiddleware, MFARequirementMiddleware(authService, adminPath, s.config.Server.APIBasePath(), func() bool { return s.config.Server.Security.MFA.Enabled }, func() bool { return s.config.User.Auth.Require2FA }, func() []string { return s.config.Server.Security.MFA.Methods })).Patch("/users", userHandler.APIUpdateProfile)
-		r.Get("/users/{username}", userHandler.APIPublicProfile)
 		r.Route("/users", func(ar chi.Router) {
 			ar.Use(bearerMiddleware)
 			ar.Use(BearerUserContextMiddleware(authService))
@@ -3303,7 +3902,9 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/data/requests/{request_id}", userHandler.APIGetUserDataRequest)
 			ar.Post("/data/delete", userHandler.APIRequestDataDeletion)
 			ar.Post("/data/delete/{request_id}/cancel", userHandler.APICancelUserDataDeletion)
-			ar.Post("/urls/{code}/federation", federationHandler.Publish)
+			if s.config.Server.Features.Federation.Enabled {
+				ar.Post("/urls/{code}/federation", federationHandler.Publish)
+			}
 			userSecurityAPIHandler := handler.NewUserSecurityHandler(authService, totpService, qrService, emailService, webauthnSvc, s.renderer, s.config)
 			userSecurityAPIHandler.SetMFARequirement(func() bool { return s.config.User.Auth.Require2FA })
 			userSecurityAPIHandler.SetMFAAllowed(func() bool { return s.config.User.Auth.Allow2FA })
@@ -3365,12 +3966,15 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/domains", domainHandler.APIListUserDomains)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/domains", domainHandler.APIAddUserDomain)
 			ar.Get("/domains/{domain}", domainHandler.APIGetUserDomain)
+			ar.With(RateLimitMiddleware(rateLimiter)).Post("/domains/{domain}/subdomains", domainHandler.APISetUserDomainSubdomains)
+			ar.With(RateLimitMiddleware(rateLimiter)).Post("/domains/{domain}/web", domainHandler.APISetUserDomainWeb)
 			ar.Get("/domains/{domain}/dns", domainHandler.APIUserDomainDNS)
 			ar.Get("/domains/{domain}/ssl", domainHandler.APIUserDomainSSL)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/domains/{domain}/ssl", domainHandler.APIUserDomainSSLConfigure)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/domains/{domain}/ssl/renew", domainHandler.APIUserDomainSSLRenew)
 			ar.Delete("/domains/{domain}", domainHandler.APIDeleteUserDomain)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/domains/{domain}/verify", domainHandler.APIVerifyUserDomain)
+			ar.Get("/{username}", userHandler.APIPublicProfile)
 		})
 
 		// Customer billing API — account ownership is derived from the authenticated user.
@@ -3457,6 +4061,8 @@ func (s *Server) setupRoutes() error {
 			ar.Get("/{slug}/domains", domainHandler.APIListOrgDomains)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/{slug}/domains", domainHandler.APIAddOrgDomain)
 			ar.Get("/{slug}/domains/{domain}", domainHandler.APIGetOrgDomain)
+			ar.With(RateLimitMiddleware(rateLimiter)).Post("/{slug}/domains/{domain}/subdomains", domainHandler.APISetOrgDomainSubdomains)
+			ar.With(RateLimitMiddleware(rateLimiter)).Post("/{slug}/domains/{domain}/web", domainHandler.APISetOrgDomainWeb)
 			ar.Get("/{slug}/domains/{domain}/dns", domainHandler.APIOrgDomainDNS)
 			ar.Get("/{slug}/domains/{domain}/ssl", domainHandler.APIOrgDomainSSL)
 			ar.With(RateLimitMiddleware(rateLimiter)).Post("/{slug}/domains/{domain}/ssl", domainHandler.APIOrgDomainSSLConfigure)
@@ -3472,7 +4078,7 @@ func (s *Server) setupRoutes() error {
 	// both direct aliases. Tool calls re-enter the router with the same Bearer
 	// credential so existing authorization and route middleware remain active.
 	mcpHandler := s.mcpHandler(s.config.Server.APIBasePath(), tokenService)
-	mcpRoute := s.router.With(RateLimitMiddleware(rateLimiter), SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web))
+	mcpRoute := s.router.With(RateLimitMiddleware(rateLimiter), SecurityHeadersMiddlewareForConfig(s.config.Server.SSL.Enabled, s.mode.IsDevelopment(), s.config.Server.APIBasePath(), s.config.Server.Tracking, s.config.Web, s.config, &s.webHeaders))
 	mcpRoute.Post(s.config.Server.APIBasePath()+"/server/mcp", mcpHandler.ServeHTTP)
 	mcpRoute.Post("/api/mcp", mcpHandler.ServeHTTP)
 	mcpRoute.Post("/mcp", mcpHandler.ServeHTTP)
@@ -3500,6 +4106,117 @@ func (s *Server) setupRoutes() error {
 	// (progressive enhancement / no-JS, PART 16) submits back to the same URL.
 	s.router.Get("/{code}", urlHandler.RedirectURL)
 	s.router.Post("/{code}", urlHandler.RedirectURL)
+	if err := registerAIResponseContracts(s.routeRegistry, s.config.Server.APIBasePath(), adminPath, s.config.Server.Orgs.Enabled, s.config.Server.Orgs.NormalizedCreationMode()); err != nil {
+		return err
+	}
+	return nil
+}
+
+func registerAIResponseContracts(registry *routecontract.Registry, apiBasePath, adminPath string, orgsEnabled bool, orgCreationMode string) error {
+	contracts := []struct {
+		method   string
+		path     string
+		response any
+		status   int
+	}{
+		{http.MethodGet, "/api/autodiscover", handler.AutodiscoverSuccessResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath, handler.AutodiscoverSuccessResponse{}, http.StatusOK},
+		{http.MethodGet, "/api/healthz", handler.HealthResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath + "/server/healthz", handler.HealthResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath + "/server/healthz.txt", handler.HealthResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/setup", handler.SetupStatusResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/admins/invite", handler.AdminInviteCreatedResponse{}, http.StatusCreated},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/admins/invites", []handler.AdminInviteSummary{}, http.StatusOK},
+		{http.MethodDelete, apiBasePath + "/server/" + adminPath + "/admins/invites/{id}", handler.InviteRevokedResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath + "/server/auth/invite/server/{token}", handler.AdminInviteValidationResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/auth/invite/server/{token}", handler.AdminInviteAcceptanceResponse{}, http.StatusCreated},
+		{http.MethodGet, apiBasePath + "/server/auth/invite/user/{token}", handler.UserInviteValidationResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/auth/invite/user/{token}", handler.UserInviteAcceptanceResponse{}, http.StatusCreated},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/users/invites", []handler.UserInviteSummary{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/users/invites", handler.UserInviteCreatedResponse{}, http.StatusCreated},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/users/invites/{id}", handler.UserInviteSummary{}, http.StatusOK},
+		{http.MethodDelete, apiBasePath + "/server/" + adminPath + "/users/invites/{id}", handler.InviteRevokedResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/admins/{username}/disable", handler.AdminStatusChangeResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/admins/{username}/enable", handler.AdminStatusChangeResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/moderation/users/{id}/disable", handler.ModerationUserStatusResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/moderation/users/{id}/enable", handler.ModerationUserStatusResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/security/blocked-ips/bulk", handler.IPBlockBulkResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/nodes", handler.ClusterNodesResponse{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/nodes/tokens", handler.ClusterJoinTokenCreatedResponse{}, http.StatusCreated},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/nodes/{node}", handler.ClusterNodeDetailResponse{}, http.StatusOK},
+		{http.MethodGet, apiBasePath + "/server/" + adminPath + "/nodes/settings", service.NodeIdentity{}, http.StatusOK},
+		{http.MethodPost, apiBasePath + "/server/" + adminPath + "/nodes/leave", handler.ClusterLeaveResponse{}, http.StatusOK},
+	}
+	if orgsEnabled {
+		orgsPath := apiBasePath + "/server/" + adminPath + "/moderation/orgs"
+		contracts = append(contracts,
+			struct {
+				method   string
+				path     string
+				response any
+				status   int
+			}{http.MethodGet, orgsPath, handler.ModerationOrganizationListResponse{}, http.StatusOK},
+			struct {
+				method   string
+				path     string
+				response any
+				status   int
+			}{http.MethodGet, orgsPath + "/{slug}", service.ModerationOrganization{}, http.StatusOK},
+			struct {
+				method   string
+				path     string
+				response any
+				status   int
+			}{http.MethodDelete, orgsPath + "/{slug}", handler.ModerationOrganizationDeleteResponse{}, http.StatusAccepted},
+			struct {
+				method   string
+				path     string
+				response any
+				status   int
+			}{http.MethodPost, orgsPath + "/{slug}/disable", handler.ModerationOrganizationStatusResponse{}, http.StatusOK},
+			struct {
+				method   string
+				path     string
+				response any
+				status   int
+			}{http.MethodPost, orgsPath + "/{slug}/enable", handler.ModerationOrganizationStatusResponse{}, http.StatusOK},
+		)
+		if orgCreationMode != "disabled" {
+			contracts = append(contracts, struct {
+				method   string
+				path     string
+				response any
+				status   int
+			}{http.MethodPost, orgsPath, service.ModerationOrganization{}, http.StatusCreated})
+		}
+		if orgCreationMode == "invite" {
+			contracts = append(contracts,
+				struct {
+					method   string
+					path     string
+					response any
+					status   int
+				}{http.MethodGet, orgsPath + "/invites", handler.ModerationOrgInviteListResponse{}, http.StatusOK},
+				struct {
+					method   string
+					path     string
+					response any
+					status   int
+				}{http.MethodPost, orgsPath + "/invites", handler.ModerationOrgInviteCreatedResponse{}, http.StatusCreated},
+				struct {
+					method   string
+					path     string
+					response any
+					status   int
+				}{http.MethodDelete, orgsPath + "/invites/{invite_id}", handler.ModerationOrgInviteRevokedResponse{}, http.StatusOK},
+			)
+		}
+	}
+	for _, contract := range contracts {
+		if err := registry.SetResponseContract(contract.method, contract.path, contract.response, "", "", "", contract.status); err != nil {
+			return fmt.Errorf("register response contract for %s %s: %w", contract.method, contract.path, err)
+		}
+	}
 	return nil
 }
 
@@ -3737,7 +4454,7 @@ func (s *Server) baseURL(r *http.Request) string {
 		prefix := strings.TrimRight(config.NormalizeBaseURL(s.config.Server.BaseURL), "/")
 		return "http://" + s.i2pManager.Status().EepsiteAddress + prefix
 	}
-	host := config.RequestAuthorityMode(r, strings.Join(s.config.Server.Domains, ","), s.mode.String(), s.config.Server.EffectivePortForProto(scheme))
+	host := config.RequestAuthorityConfigured(r, s.config, s.config.Server.EffectivePortForProto(scheme))
 	if host == "" {
 		return ""
 	}
@@ -4020,7 +4737,7 @@ func (s *Server) serverDNSCertificate(ctx context.Context, host string, force bo
 	}
 	email := le.Email
 	if email == "" {
-		email = s.config.Server.Admin.Email
+		email = s.config.Server.Contact.Admin.Email
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -4078,7 +4795,7 @@ func (s *Server) serverACMECertificate(ctx context.Context, host string) (*tls.C
 	}
 	email := le.Email
 	if email == "" {
-		email = s.config.Server.Admin.Email
+		email = s.config.Server.Contact.Admin.Email
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -4107,7 +4824,7 @@ func (s *Server) markDNSCredentialsValidated(ctx context.Context) error {
 	}
 	value := time.Now().UTC().Format(time.RFC3339Nano)
 	return s.store.WriteServer(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO app_secrets (name,value) VALUES ('dns_validated_at',?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`, value)
+		_, err := tx.ExecContext(ctx, `INSERT INTO app_secrets (name,value,updated_at) VALUES ('dns_validated_at',?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`, value, value)
 		return err
 	})
 }
@@ -4154,9 +4871,6 @@ func (s *Server) renewServerDNSCertificates(ctx context.Context) error {
 			_, err := s.serverACMECertificate(ctx, domain)
 			if err != nil {
 				log.Printf("[scheduler] ssl_renewal: certificate renewal failed for %q", domain)
-				if s.notificationService != nil {
-					_ = s.notificationService.NotifyAdminsEvent(ctx, "ssl_renewal_failed", "error", "SSL renewal failed: "+domain, "The app-managed certificate could not be renewed. The scheduler will retry according to its configured backoff.")
-				}
 				return fmt.Errorf("scheduled certificate renewal failed for %q", domain)
 			}
 			if s.notificationService != nil {
@@ -4183,11 +4897,6 @@ func (s *Server) renewServerDNSCertificates(ctx context.Context) error {
 				log.Printf("[scheduler] ssl_renewal: DNS provider variables missing for %q: %s", domain, strings.Join(names, ","))
 			} else {
 				log.Printf("[scheduler] ssl_renewal: DNS certificate renewal failed for %q", domain)
-			}
-			if s.notificationService != nil {
-				if notifyErr := s.notificationService.NotifyAdminsEvent(ctx, "ssl_renewal_failed", "error", "SSL renewal failed: "+domain, "The app-managed certificate could not be renewed. The scheduler will retry according to its configured backoff."); notifyErr != nil {
-					log.Printf("[scheduler] ssl_renewal: could not queue failure notification")
-				}
 			}
 			return fmt.Errorf("scheduled DNS certificate renewal failed for %q", domain)
 		}
@@ -4306,6 +5015,13 @@ func listenerAddress(listener net.Listener) (string, int, error) {
 }
 
 func (s *Server) start(ctx context.Context, address string, port int, listeners ServerListeners, afterBind func() error, ready chan<- struct{}, selectDefaultPort bool) error {
+	if s.store != nil && s.store.ClusterEnabled() {
+		snapshotCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if err := s.syncClusterSharedSnapshot(snapshotCtx, true); err != nil && ctx.Err() == nil {
+			log.Printf("[cluster] initial shared configuration sync failed")
+		}
+		cancel()
+	}
 	if s.store != nil && !s.store.ClusterEnabled() {
 		go s.runRuntimeSecretRefresh(ctx)
 	}
@@ -4485,15 +5201,14 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 	if err := s.scheduler.RunNow("public_ip_refresh"); err != nil {
 		log.Printf("[domain] initial public IP refresh was not queued: %v", err)
 	}
-	if s.geoip != nil && s.geoip.NeedsUpdate(time.Now()) {
-		if err := s.scheduler.RunNow("geoip_update"); err != nil {
-			log.Printf("[geoip] initial database refresh was not queued: %v", err)
-		}
-	}
 	if s.store.ClusterEnabled() {
 		clusterCtx, cancelCluster := context.WithCancel(context.Background())
 		s.clusterCancel = cancelCluster
-		clusterService := service.NewClusterService(s.store)
+		clusterService := s.clusterService
+		if clusterService == nil {
+			clusterService = service.NewClusterService(s.store)
+			s.clusterService = clusterService
+		}
 		clusterService.SetConfigDir(s.configDir)
 		clusterService.SetDataDir(s.dataDir)
 		clusterService.SetTorStatusProvider(func() service.ClusterTorStatus {
@@ -4506,6 +5221,20 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 				Status: status.Status, OnionAddress: status.Hostname,
 			}
 		})
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-clusterCtx.Done():
+					return
+				case <-ticker.C:
+				}
+				if err := s.syncClusterSharedSnapshot(clusterCtx, false); err != nil && clusterCtx.Err() == nil {
+					log.Printf("[cluster] shared configuration synchronization failed")
+				}
+			}
+		}()
 		go func() {
 			ticker := time.NewTicker(5 * time.Second)
 			defer ticker.Stop()
@@ -4538,8 +5267,39 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 				} else {
 					heartbeatErr = clusterService.RecordHeartbeat(clusterCtx, service.ClusterNodeID(), s.Version, s.CommitID, started)
 				}
+				s.clusterHeartbeatOK.Store(heartbeatErr == nil)
 				if errors.Is(heartbeatErr, service.ErrClusterNodeRemoved) {
 					s.clusterRemoved.Store(true)
+					leaveActive := clusterService.ClusterLeaveActive()
+					if !leaveActive {
+						completed, recoveryErr := clusterService.CompletePendingClusterLeave()
+						if recoveryErr != nil {
+							log.Printf("[cluster] self-removal recovery failed: %v", recoveryErr)
+						} else if completed {
+							if s.log != nil {
+								s.log.Audit(logger.AuditEvent{Event: "cluster.removed_self_cleanup", Actor: logger.AuditActor{Type: "system"}, Target: &logger.AuditTarget{Type: "cluster_node", ID: "self"}, Result: "success", Details: "standalone SQLite export installed after interrupted self-removal"})
+							}
+							s.RequestRestart()
+							return
+						}
+					}
+					if leaveActive {
+						select {
+						case <-clusterCtx.Done():
+							return
+						case <-ticker.C:
+						}
+						continue
+					}
+					if config.ClusterLeavePending(s.configDir) {
+						log.Printf("[cluster] interrupted self-removal remains gated until its verified export can be installed")
+						select {
+						case <-clusterCtx.Done():
+							return
+						case <-ticker.C:
+						}
+						continue
+					}
 					cleanupErr := config.ApplyStandaloneConfiguration(s.configDir)
 					pgpErr := os.Remove(filepath.Join(s.configDir, "security", "pgp.priv.asc.enc"))
 					if errors.Is(pgpErr, os.ErrNotExist) {
@@ -4553,13 +5313,13 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 					s.config.Server.Cluster = config.ClusterConfig{}
 					cleanupFailed := cleanupErr != nil || pgpErr != nil
 					if s.log != nil {
-						result := "ok"
+						result := "success"
 						details := "node was removed; shared credentials were cleared"
 						if cleanupFailed {
-							result = "error"
+							result = "failure"
 							details = "node was removed; local credential cleanup failed"
 						}
-						s.log.Audit(logger.AuditEvent{Action: "cluster.removed_self_cleanup", ActorType: "system", Resource: "cluster node", Result: result, Details: details})
+						s.log.Audit(logger.AuditEvent{Event: "cluster.removed_self_cleanup", Actor: logger.AuditActor{Type: "system"}, Target: &logger.AuditTarget{Type: "cluster_node", ID: "self"}, Result: result, Details: details})
 					}
 					if cleanupErr != nil {
 						log.Printf("[cluster] removed-node configuration cleanup failed: %v", cleanupErr)
@@ -4575,6 +5335,13 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 						_ = s.store.Close()
 					}
 					return
+				}
+				if heartbeatErr == nil && !clusterService.ClusterLeaveActive() && config.ClusterRemovalPending(s.configDir) {
+					if err := config.ClearClusterLeavePending(s.configDir); err != nil {
+						log.Printf("[cluster] clear interrupted leave marker: %v", err)
+					} else if err := clusterService.DiscardClusterLeaveStage(); err != nil {
+						log.Printf("[cluster] discard interrupted leave export: %v", err)
+					}
 				}
 				select {
 				case <-clusterCtx.Done():
@@ -4608,6 +5375,9 @@ func (s *Server) start(ctx context.Context, address string, port int, listeners 
 		case <-serverReady:
 			if ready != nil {
 				close(ready)
+			}
+			if s.clusterJoinPending.Load() {
+				go s.runAutomatedClusterJoin(readyCtx)
 			}
 			if state := s.pendingMaintenanceRecovery; state != nil {
 				s.pendingMaintenanceRecovery = nil
@@ -4814,7 +5584,7 @@ func (s *Server) queueBackupRestore(_ context.Context, name, password, scheduled
 		if err != nil {
 			return fmt.Errorf("load restored configuration: %w", err)
 		}
-		db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, s.configDir, s.dataDir, s.config.Paths.Backup)
+		db, err := store.OpenStoreWithResetCheck(cfg.Server.Database, cfg.Server.Cache, s.configDir, s.dataDir, s.config.Paths.Backup)
 		if err != nil {
 			return fmt.Errorf("open restored application database: %w", err)
 		}
@@ -4861,12 +5631,12 @@ func (s *Server) applyPendingBackupRestore() error {
 	}
 	if err := restore(); err != nil {
 		if s.log != nil {
-			s.log.Audit(logger.AuditEvent{Action: "backup.failed", ActorType: "system", Resource: "backup restore", Result: "error", Details: "reason=restore_failed;error=" + err.Error()})
+			s.log.Audit(logger.AuditEvent{Event: "backup.failed", Actor: logger.AuditActor{Type: "system"}, Target: &logger.AuditTarget{Type: "backup", ID: backupName}, Result: "failure", Reason: "restore_failed", Details: map[string]string{"error": err.Error()}})
 		}
 		return fmt.Errorf("restore verified backup: %w", err)
 	}
 	if s.log != nil {
-		s.log.Audit(logger.AuditEvent{Action: "backup.restored", ActorType: "administrator", Resource: "backup:" + backupName, Result: "ok", Details: "filename=" + backupName + ";restored_by=administrator"})
+		s.log.Audit(logger.AuditEvent{Event: "backup.restored", Actor: logger.AuditActor{Type: "admin"}, Target: &logger.AuditTarget{Type: "backup", ID: backupName}, Result: "success", Details: map[string]string{"filename": backupName}})
 	}
 	return nil
 }
@@ -4939,8 +5709,116 @@ func (s *Server) NotifyUpdateRollbackNotification(ctx context.Context, previousV
 	return nil
 }
 
+// NotifyUpdateFailed reports a staged update rejected before the installed
+// binary was replaced. Details contain no filesystem paths or credentials.
+func (s *Server) NotifyUpdateFailed(ctx context.Context, version, failureStage, reason string) error {
+	if err := s.RecordUpdateFailedAudit(ctx, version, failureStage, reason); err != nil {
+		return err
+	}
+	return s.NotifyUpdateFailedNotification(ctx, version, failureStage, reason)
+}
+
+// RecordUpdateFailedAudit records a pre-replacement failure without claiming
+// that the candidate binary was installed or rolled back.
+func (s *Server) RecordUpdateFailedAudit(ctx context.Context, version, failureStage, reason string) error {
+	if s == nil || s.log == nil && s.store == nil {
+		return errors.New("update failure audit service is unavailable")
+	}
+	if !safeUpdateFailureField(version, 64) || !safeUpdateFailureField(failureStage, 64) || !safeUpdateFailureField(reason, 256) {
+		return errors.New("update failure details are invalid")
+	}
+	details, err := json.Marshal(map[string]string{
+		"version":       version,
+		"failure_stage": failureStage,
+		"reason":        reason,
+	})
+	if err != nil {
+		return fmt.Errorf("encode update failure details: %w", err)
+	}
+	if s.log != nil {
+		_, err = s.log.AppendAudit(logger.AuditEvent{
+			Event: "update.failed", Actor: logger.AuditActor{Type: "system"},
+			Target: &logger.AuditTarget{Type: "server", ID: "update"}, Details: json.RawMessage(details), Result: "failure",
+		})
+	} else {
+		err = service.NewAuditService(s.store).RecordEvent(ctx, nil, "system", "update.failed", "server.update", string(details), "", "")
+	}
+	if err != nil {
+		return fmt.Errorf("record update.failed audit event: %w", err)
+	}
+	return nil
+}
+
+// NotifyUpdateFailedNotification sends the pre-replacement failure notice.
+func (s *Server) NotifyUpdateFailedNotification(ctx context.Context, version, failureStage, reason string) error {
+	if s == nil || s.notificationService == nil {
+		return errors.New("update failure notification service is unavailable")
+	}
+	if !safeUpdateFailureField(version, 64) || !safeUpdateFailureField(failureStage, 64) || !safeUpdateFailureField(reason, 256) {
+		return errors.New("update failure details are invalid")
+	}
+	title := "Update failed: " + version
+	message := fmt.Sprintf("Update %s failed during %s: %s", version, failureStage, reason)
+	if err := s.notificationService.NotifyAdminsEvent(ctx, "update_failed", "error", title, message); err != nil {
+		return fmt.Errorf("notify Server Admins about failed update: %w", err)
+	}
+	return nil
+}
+
+func safeUpdateFailureField(value string, maxLength int) bool {
+	if value == "" || len(value) > maxLength || strings.ContainsAny(value, "/\\\r\n\x00") || strings.Contains(value, "://") {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // ServeHTTP dispatches a request through the server's registered routes.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	apiBasePath := ""
+	if s.config != nil {
+		apiBasePath = s.config.Server.APIBasePath()
+	}
+	if strings.HasSuffix(r.URL.Path, ".txt") && isAPIRequestPath(r.URL.Path, apiBasePath) &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		canonicalPath := strings.TrimSuffix(r.URL.Path, ".txt")
+		if canonicalPath != r.URL.Path && s.router.Match(chi.NewRouteContext(), r.Method, canonicalPath) {
+			if route, ok := s.routeRegistry.RouteForRequest(r.Method, canonicalPath); ok && route.Binary != "" {
+				request := r.Clone(context.WithValue(r.Context(), binaryTextNotFoundContextKey{}, true))
+				s.router.ServeHTTP(w, request)
+				return
+			}
+			request := r.Clone(context.WithValue(r.Context(), textRepresentationContextKey{}, true))
+			request.URL.Path = canonicalPath
+			request.URL.RawPath = ""
+			request.Header.Set("Accept", "text/plain")
+			s.router.ServeHTTP(w, request)
+			return
+		}
+	}
+	if shouldDispatchFrontendJSON(r, apiBasePath, s.config.Server.AdminPath) &&
+		s.router.Match(chi.NewRouteContext(), r.Method, r.URL.Path) {
+		pageRoute, _ := s.routeRegistry.RouteForRequest(r.Method, r.URL.Path)
+		pairedMethod, apiPath := declaredFrontendAPIPath(pageRoute, r.URL.Path, apiBasePath)
+		if pairedMethod != "" {
+			r = r.Clone(r.Context())
+			r.Method = pairedMethod
+		}
+		request := r.Clone(r.Context())
+		request.URL.Path = apiPath
+		request.URL.RawPath = ""
+		w.Header().Add("Vary", "Accept")
+		w.Header().Add("Vary", "User-Agent")
+		if !s.router.Match(chi.NewRouteContext(), r.Method, apiPath) {
+			request = request.WithContext(context.WithValue(request.Context(), frontendNotAcceptableContextKey{}, true))
+		}
+		s.router.ServeHTTP(w, request)
+		return
+	}
 	s.router.ServeHTTP(w, r)
 }
 

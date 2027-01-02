@@ -396,22 +396,6 @@ func TestTokensGetAuthorizedEmptyList(t *testing.T) {
 	}
 }
 
-func TestPreferenceTokensPageUsesItsHubAndCanonicalFormTarget(t *testing.T) {
-	h, authService, _, _, _ := newUserTestHandler(t)
-	user := seedUser(t, authService, "pref-token-user", "pref-token@example.test")
-	r := withUser(httptest.NewRequest(http.MethodGet, "/server/preferences/tokens", nil), user)
-	w := httptest.NewRecorder()
-	h.Tokens(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
-	}
-	for _, want := range []string{`href="/server/preferences"`, `action="/server/preferences/tokens"`} {
-		if !strings.Contains(w.Body.String(), want) {
-			t.Errorf("preference token page is missing %q", want)
-		}
-	}
-}
-
 func TestTokensPageUsesLocalizedRevokeConfirmation(t *testing.T) {
 	h, authService, tokenService, _, _ := newUserTestHandler(t)
 	user := seedUser(t, authService, "token-confirm-user", "token-confirm@example.test")
@@ -1460,8 +1444,16 @@ func TestUserNotificationCenterClearNoJSAndAPI(t *testing.T) {
 	page := withUser(httptest.NewRequest(http.MethodGet, "/users/notifications", nil), user)
 	pageResponse := httptest.NewRecorder()
 	h.Notifications(pageResponse, page)
-	if pageResponse.Code != http.StatusOK || !strings.Contains(pageResponse.Body.String(), `<dialog open`) || !strings.Contains(pageResponse.Body.String(), `action="/users/notifications/clear"`) {
+	if pageResponse.Code != http.StatusOK || !strings.Contains(pageResponse.Body.String(), `<dialog open`) || !strings.Contains(pageResponse.Body.String(), `action="/users/notifications/clear"`) || strings.Contains(pageResponse.Body.String(), `http-equiv="refresh"`) {
 		t.Fatalf("notification page status=%d body=%s", pageResponse.Code, pageResponse.Body.String())
+	}
+	history := withUser(httptest.NewRequest(http.MethodGet, "/users/notifications", nil), user)
+	history.Header.Set("Accept", "application/json")
+	historyResponse := httptest.NewRecorder()
+	h.Notifications(historyResponse, history)
+	historyJSON := compactJSONForTest(t, historyResponse.Body.String())
+	if historyResponse.Code != http.StatusOK || !strings.Contains(historyJSON, `"unread_count":1`) || !strings.Contains(historyJSON, `"title":"Clear me"`) || strings.Contains(historyJSON, `"title":"Keep me"`) {
+		t.Fatalf("notification JSON history status=%d body=%s", historyResponse.Code, historyResponse.Body.String())
 	}
 	post := withUser(httptest.NewRequest(http.MethodPost, "/users/notifications/clear", strings.NewReader("action=clear_all")), user)
 	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")

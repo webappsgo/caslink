@@ -2,6 +2,8 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
+	"container/heap"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,12 +11,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/paths"
 )
@@ -62,7 +66,8 @@ func (h *AdminHandler) AdminLogFail2banPage(w http.ResponseWriter, r *http.Reque
 	page.Unavailable = unavailable
 	page.InstallLine = i18n.Tr(r, "admin.logs.fail2ban.install_instruction")
 	if !unavailable {
-		files := generatedFail2banFiles(h.cfg.Paths.Log)
+		securityPath, _ := h.logPath("security")
+		files := generatedFail2banFiles(securityPath)
 		page.Filter, page.Jail = files["filter"], files["jail"]
 	}
 	fragment, err := h.renderer.RenderContent("template/admin/fail2ban.tmpl", page)
@@ -71,7 +76,7 @@ func (h *AdminHandler) AdminLogFail2banPage(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	layout := h.adminTemplateData(r, admin, i18n.Tr(r, "admin.logs.fail2ban.title"), "logs")
-	layout.Content = conformAdminContent(fragment, r, i18n.Tr(r, "admin.logs.fail2ban.title"), "", "")
+	layout.Content = applyAdminBreadcrumb(conformAdminContent(fragment, r, i18n.Tr(r, "admin.logs.fail2ban.title"), "", ""), layout.Breadcrumb, layout.Lang)
 	h.renderer.Render(w, "template/admin/generic.tmpl", layout)
 }
 
@@ -222,8 +227,12 @@ func (h *AdminHandler) streamLogExport(w http.ResponseWriter, r *http.Request, p
 	// return a complete 413 response before sending any download bytes.
 	var size int64
 	var count int
-	err = scanExportLines(input, info.Size(), filter, func(raw, line string) error {
-		encoded, err := renderExportLine(raw, line, kind, filter.format, logKindIsJSON(h.cfg, kind))
+	selected, matched, err := scanExportLines(input, info.Size(), filter)
+	if err != nil {
+		return err
+	}
+	for _, entry := range selected {
+		encoded, err := renderExportLine(entry.raw, entry.line, kind, filter.format, logKindIsJSON(h.cfg, kind))
 		if err != nil {
 			return err
 		}
@@ -235,10 +244,6 @@ func (h *AdminHandler) streamLogExport(w http.ResponseWriter, r *http.Request, p
 		if _, err := output.Write(encoded); err != nil {
 			return err
 		}
-		return nil
-	})
-	if err != nil {
-		return err
 	}
 	if _, err := output.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -256,6 +261,9 @@ func (h *AdminHandler) streamLogExport(w http.ResponseWriter, r *http.Request, p
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if matched > len(selected) {
+		w.Header().Set("X-Export-Truncated", "true")
+	}
 	w.WriteHeader(http.StatusOK)
 	responseStarted = true
 	if _, err := io.Copy(w, output); err != nil {
@@ -279,31 +287,66 @@ func (f logExportFilter) untilText() string {
 	return f.until.Format(time.RFC3339)
 }
 
-func scanExportLines(file *os.File, snapshotSize int64, filter logExportFilter, visit func(raw, line string) error) error {
+type exportEntry struct {
+	raw   string
+	line  string
+	when  time.Time
+	order int64
+}
+
+type exportEntryHeap []exportEntry
+
+func (entries exportEntryHeap) Len() int { return len(entries) }
+func (entries exportEntryHeap) Less(i, j int) bool {
+	if entries[i].when.Equal(entries[j].when) {
+		return entries[i].order < entries[j].order
+	}
+	return entries[i].when.Before(entries[j].when)
+}
+func (entries exportEntryHeap) Swap(i, j int)   { entries[i], entries[j] = entries[j], entries[i] }
+func (entries *exportEntryHeap) Push(value any) { *entries = append(*entries, value.(exportEntry)) }
+func (entries *exportEntryHeap) Pop() any {
+	old := *entries
+	last := old[len(old)-1]
+	*entries = old[:len(old)-1]
+	return last
+}
+
+func scanExportLines(file *os.File, snapshotSize int64, filter logExportFilter) ([]exportEntry, int, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
+		return nil, 0, err
 	}
 	reader := bufio.NewReaderSize(io.LimitReader(file, snapshotSize), 64*1024)
 	needle := filter.query
-	count := 0
+	selected := make(exportEntryHeap, 0, min(filter.limit, 100000))
+	matched := 0
+	var order int64
 	for {
 		raw, readErr := reader.ReadString('\n')
 		line := strings.TrimSuffix(strings.TrimSuffix(raw, "\n"), "\r")
 		if line != "" || readErr == nil {
 			if exportLineMatches(line, needle, filter) {
-				if count < filter.limit {
-					if err := visit(raw, line); err != nil {
-						return err
-					}
-					count++
+				matched++
+				when, ok := exportLineTime(line)
+				if !ok {
+					when = time.Time{}
+				}
+				entry := exportEntry{raw: raw, line: line, when: when, order: order}
+				if len(selected) < filter.limit {
+					heap.Push(&selected, entry)
+				} else if selected[0].when.Before(entry.when) || (selected[0].when.Equal(entry.when) && selected[0].order < entry.order) {
+					selected[0] = entry
+					heap.Fix(&selected, 0)
 				}
 			}
+			order++
 		}
 		if readErr == io.EOF {
-			return nil
+			sort.Slice(selected, func(i, j int) bool { return selected.Less(i, j) })
+			return selected, matched, nil
 		}
 		if readErr != nil {
-			return readErr
+			return nil, 0, readErr
 		}
 	}
 }
@@ -362,9 +405,9 @@ func exportLineTime(line string) (time.Time, bool) {
 func renderExportLine(raw, line, kind, format string, storedJSON bool) ([]byte, error) {
 	switch format {
 	case "text":
-		return []byte(raw), nil
+		return []byte(jsonutil.SanitizeText(raw, "message")), nil
 	case "cef":
-		return []byte(raw), nil
+		return []byte(jsonutil.SanitizeText(raw, "message")), nil
 	case "json":
 		when, ok := exportLineTime(line)
 		if !ok {
@@ -379,11 +422,11 @@ func renderExportLine(raw, line, kind, format string, storedJSON bool) ([]byte, 
 		} else {
 			entry["line"] = line
 		}
-		encoded, err := json.Marshal(entry)
-		if err != nil {
+		var encoded bytes.Buffer
+		if err := jsonutil.Write(&encoded, entry); err != nil {
 			return nil, err
 		}
-		return append(encoded, '\n'), nil
+		return encoded.Bytes(), nil
 	default:
 		return nil, fmt.Errorf("unsupported export format")
 	}
@@ -401,7 +444,7 @@ func logKindIsJSON(cfg *config.ServerConfig, kind string) bool {
 	case "error":
 		return cfg.Logs.Error.Type == "json"
 	case "audit":
-		return cfg.Logs.Audit.Format == "json"
+		return cfg.Logs.Audit.Format == "ocsf"
 	case "security":
 		return cfg.Logs.Security.Type == "json"
 	case "debug":
@@ -429,7 +472,8 @@ func (h *AdminHandler) APIAdminLogFail2ban(w http.ResponseWriter, r *http.Reques
 		jsonAdminErr(w, http.StatusConflict, "CONFLICT", "Fail2ban rules require the security log format to be fail2ban.")
 		return
 	}
-	files := generatedFail2banFiles(h.cfg.Paths.Log)
+	securityPath, _ := h.logPath("security")
+	files := generatedFail2banFiles(securityPath)
 	for key := range r.URL.Query() {
 		if key != "part" {
 			jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "Only the part query parameter is supported.")
@@ -454,7 +498,8 @@ func (h *AdminHandler) AdminLogFail2banDownload(w http.ResponseWriter, r *http.R
 		http.Error(w, "Fail2ban rules require the security log format to be fail2ban.", http.StatusConflict)
 		return
 	}
-	files := generatedFail2banFiles(h.cfg.Paths.Log)
+	securityPath, _ := h.logPath("security")
+	files := generatedFail2banFiles(securityPath)
 	for key := range r.URL.Query() {
 		if key != "part" {
 			http.Error(w, "Only the part query parameter is supported.", http.StatusUnprocessableEntity)
@@ -470,12 +515,12 @@ func (h *AdminHandler) AdminLogFail2banDownload(w http.ResponseWriter, r *http.R
 	writeFail2banDownload(w, file)
 }
 
-func generatedFail2banFiles(logDir string) map[string]fail2banFile {
+func generatedFail2banFiles(securityPath string) map[string]fail2banFile {
 	const internalName = "caslink"
 	filter := "[Definition]\n" +
 		"failregex = ^\\S+ \\[security\\] Failed login attempt from <HOST> for user .*$\n" +
 		"            ^\\S+ \\[security\\] Rate limit exceeded from <HOST>$\n\n"
-	jail := fmt.Sprintf("[%s]\nenabled  = true\nfilter   = %s\nlogpath  = %s\nmaxretry = 5\n", internalName, internalName, filepath.Join(logDir, "security.log"))
+	jail := fmt.Sprintf("[%s]\nenabled  = true\nfilter   = %s\nlogpath  = %s\nmaxretry = 5\n", internalName, internalName, securityPath)
 	return map[string]fail2banFile{
 		"filter": {File: internalName + ".conf", InstallTo: "/etc/fail2ban/filter.d/", Content: filter},
 		"jail":   {File: internalName + ".local", InstallTo: "/etc/fail2ban/jail.d/", Content: jail},

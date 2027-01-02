@@ -27,7 +27,10 @@ import (
 	"github.com/webappsgo/caslink/src/server/tmpl"
 )
 
-type databaseStartupError struct{ err error }
+type databaseStartupError struct {
+	operation string
+	err       error
+}
 
 type maintenanceRecoveryState struct {
 	Reason string    `json:"reason"`
@@ -128,6 +131,27 @@ func removeMaintenanceRecoveryState(dataDir string) error {
 
 func (s *Server) sendMaintenanceRecoveryEmail(cause string, since time.Time, status string) {
 	recoveredAt := time.Now().UTC()
+	log.Printf("Issue resolved, exiting maintenance mode")
+	duration := recoveredAt.Sub(since)
+	if duration < 0 {
+		duration = 0
+	}
+	details := map[string]any{
+		"duration_seconds": int64(duration / time.Second),
+		"disabled_by":      cause,
+	}
+	if s.log != nil {
+		s.log.Audit(logger.AuditEvent{
+			Event:    "server.maintenance_exited",
+			Category: "server",
+			Severity: "info",
+			Actor:    logger.AuditActor{Type: "system"},
+			Details:  details,
+			Result:   "success",
+		})
+	} else {
+		log.Printf("AUDIT event=server.maintenance_exited duration_seconds=%d disabled_by=%q", details["duration_seconds"], cause)
+	}
 	retry := false
 	if s.emailService != nil {
 		var err error
@@ -169,7 +193,7 @@ func (e *databaseStartupError) Error() string { return e.err.Error() }
 func (e *databaseStartupError) Unwrap() error { return e.err }
 
 func databaseStartupFailure(operation string, err error) error {
-	return &databaseStartupError{err: fmt.Errorf("%s: %w", operation, err)}
+	return &databaseStartupError{operation: operation, err: fmt.Errorf("%s: %w", operation, err)}
 }
 
 type maintenanceRuntime struct {
@@ -284,7 +308,7 @@ func (s *Server) maintenanceRequest(w http.ResponseWriter, r *http.Request) {
 	apiBase := s.config.Server.APIBasePath()
 	healthPaths := map[string]bool{
 		"/server/healthz":           true,
-		"/healthz":                  s.config.Server.Healthz.Root.Enabled,
+		"/healthz":                  s.config.Healthz.RootAlias,
 		"/api/healthz":              true,
 		apiBase + "/server/healthz": true,
 	}

@@ -2,12 +2,12 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"runtime"
 	"sync/atomic"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/store"
 )
 
@@ -66,9 +66,7 @@ func (s *Server) APIAdminStats(w http.ResponseWriter, r *http.Request) {
 		"users": nil, "orgs": nil, "resources": nil,
 	}
 	if s.store != nil {
-		if s.config.Server.Users.Enabled {
-			data["users"] = aggregateCount(r.Context(), s.store.UsersDB, "SELECT COUNT(*) FROM users")
-		}
+		data["users"] = aggregateCount(r.Context(), s.store.UsersDB, "SELECT COUNT(*) FROM users")
 		if s.config.Server.Orgs.Enabled {
 			data["orgs"] = aggregateCount(r.Context(), s.store.UsersDB, "SELECT COUNT(*) FROM organizations")
 		}
@@ -79,15 +77,17 @@ func (s *Server) APIAdminStats(w http.ResponseWriter, r *http.Request) {
 
 func writeAdminJSON(w http.ResponseWriter, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(value)
+	_ = jsonutil.Write(w, value)
 }
 
 func aggregateCount(ctx context.Context, db store.DatabaseAccess, query string) any {
 	if db == nil {
 		return nil
 	}
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int64
-	if err := db.QueryRowContext(ctx, query).Scan(&count); err != nil {
+	if err := db.QueryRowContext(queryCtx, query).Scan(&count); err != nil {
 		return nil
 	}
 	return count

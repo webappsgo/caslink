@@ -212,7 +212,10 @@ type Logger struct {
 	logDir             string
 	auditFilename      string
 	accessFilename     string
+	serverFilename     string
 	errorFilename      string
+	securityFilename   string
+	debugFilename      string
 	devMode            bool
 	level              logLevel
 	auditConfig        AuditConfig
@@ -220,6 +223,7 @@ type Logger struct {
 	accessFormat       string
 	accessCustom       string
 	securityFormat     string
+	auditFormat        string
 	syslogSink         *remoteSyslogSink
 	lokiSink           *appmetrics.LokiSink
 	syslogForwardDebug bool
@@ -279,6 +283,10 @@ func (w securityLogWriter) Write(line []byte) (int, error) {
 // AuditConfig controls event selection and field masking for audit.log.
 type AuditConfig struct {
 	Enabled          bool
+	Format           string
+	ProductVersion   string
+	PCIEnabled       bool
+	Compliance       config.ComplianceConfig
 	Events           map[string]bool
 	MaskUsernames    bool
 	IncludeUserAgent bool
@@ -295,7 +303,55 @@ func (l *Logger) ConfigureAudit(config AuditConfig) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	config.Events = cloneAuditEvents(config.Events)
+	config.Format = strings.ToLower(strings.TrimSpace(config.Format))
+	if config.Format == "" {
+		config.Format = "ocsf"
+	}
+	minimum := minimumAuditRetention(config.Compliance)
+	if minimum != "" && !strings.EqualFold(strings.TrimSpace(config.Keep), "forever") && !auditRetentionAtLeast(config.Keep, minimum) {
+		config.Keep = minimum
+	}
+	l.auditFormat = config.Format
 	l.auditConfig = config
+}
+
+// AuditPCIEnabled reports whether audit events may record their source IP.
+func (l *Logger) AuditPCIEnabled() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.auditConfig.PCIEnabled
+}
+
+func minimumAuditRetention(compliance config.ComplianceConfig) string {
+	minimum := 0
+	for _, standard := range []struct {
+		enabled bool
+		years   int
+	}{{compliance.GDPR, 1}, {compliance.CCPA, 1}, {compliance.HIPAA, 6}, {compliance.SOC2, 1}, {compliance.PCIDSS, 1}, {compliance.ISO27001, 3}, {compliance.FedRAMP, 1}, {compliance.LGPD, 1}, {compliance.PIPEDA, 2}, {compliance.APPI, 1}, {compliance.PDPA, 1}} {
+		if standard.enabled && standard.years > minimum {
+			minimum = standard.years
+		}
+	}
+	if minimum == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%dy", minimum)
+}
+
+func auditRetentionAtLeast(configured, minimum string) bool {
+	configured = strings.ToLower(strings.TrimSpace(configured))
+	if configured == "forever" {
+		return true
+	}
+	if !strings.HasSuffix(configured, "d") && !strings.HasSuffix(configured, "w") && !strings.HasSuffix(configured, "mo") && !strings.HasSuffix(configured, "m") && !strings.HasSuffix(configured, "y") {
+		return false
+	}
+	current, currentErr := auditRetention(configured)
+	required, requiredErr := auditRetention(minimum)
+	return currentErr == nil && requiredErr == nil && current >= required
 }
 
 // ConfigureSyslogRedactions adds configured secret values that must be masked
@@ -433,9 +489,16 @@ func (l *Logger) ConfigureDebug(enabled bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if enabled && l.debugFile == nil {
-		file, err := os.OpenFile(filepath.Join(l.logDir, "debug.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		path, err := config.ResolveLogPath(l.logDir, l.debugFilename)
 		if err != nil {
-			return fmt.Errorf("open debug.log: %w", err)
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", l.debugFilename, err)
 		}
 		l.debugFile = file
 		l.debugWriter = &levelWriter{output: io.MultiWriter(os.Stderr, file), threshold: l.level, defaultSeverity: debugLevel, source: "debug"}
@@ -447,7 +510,7 @@ func (l *Logger) ConfigureDebug(enabled bool) error {
 	if !enabled && l.debugFile != nil {
 		l.Debug.SetOutput(io.Discard)
 		if err := l.debugFile.Close(); err != nil {
-			return fmt.Errorf("close debug.log: %w", err)
+			return fmt.Errorf("close %s: %w", l.debugFilename, err)
 		}
 		l.debugFile = nil
 		l.debugWriter = nil
@@ -504,7 +567,7 @@ func NewWithAuditFileModeAndName(logDir string, devMode bool, auditFileMode os.F
 	if devMode {
 		defaultLevel = debugLevel
 	}
-	l := &Logger{logDir: logDir, auditFilename: auditFilename, accessFilename: "access.log", errorFilename: "error.log", devMode: devMode, level: defaultLevel, auditFileMode: auditFileMode, auditConfig: AuditConfig{Enabled: true, IncludeUserAgent: true, Rotate: "daily", Keep: "none"}, accessFormat: "apache", securityFormat: "fail2ban"}
+	l := &Logger{logDir: logDir, auditFilename: auditFilename, accessFilename: "access.log", serverFilename: "server.log", errorFilename: "error.log", securityFilename: "security.log", debugFilename: "debug.log", devMode: devMode, level: defaultLevel, auditFileMode: auditFileMode, auditConfig: AuditConfig{Enabled: true, Format: "ocsf", IncludeUserAgent: true, Rotate: "daily", Keep: "0"}, accessFormat: "apache", securityFormat: "fail2ban", auditFormat: "ocsf"}
 
 	open := func(name string) (*os.File, error) {
 		return os.OpenFile(filepath.Join(logDir, name),
@@ -515,7 +578,7 @@ func NewWithAuditFileModeAndName(logDir string, devMode bool, auditFileMode os.F
 	if l.accessFile, err = open("access.log"); err != nil {
 		return nil, err
 	}
-	if l.serverFile, err = open("server.log"); err != nil {
+	if l.serverFile, err = open(l.serverFilename); err != nil {
 		return nil, err
 	}
 	if l.errorFile, err = open("error.log"); err != nil {
@@ -537,11 +600,11 @@ func NewWithAuditFileModeAndName(logDir string, devMode bool, auditFileMode os.F
 		l.Close()
 		return nil, fmt.Errorf("set audit log permissions: %w", err)
 	}
-	if l.securityFile, err = open("security.log"); err != nil {
+	if l.securityFile, err = open(l.securityFilename); err != nil {
 		return nil, err
 	}
 	if devMode {
-		if l.debugFile, err = open("debug.log"); err != nil {
+		if l.debugFile, err = open(l.debugFilename); err != nil {
 			return nil, err
 		}
 	}
@@ -640,7 +703,6 @@ type AuditTarget struct {
 }
 
 // AuditEvent is the JSON Lines record written to audit.log per AI.md PART 11.
-// The legacy fields are accepted as input aliases while callers are migrated.
 type AuditEvent struct {
 	ID       string       `json:"id"`
 	Time     string       `json:"time"`
@@ -655,12 +717,6 @@ type AuditEvent struct {
 	Reason   string       `json:"reason,omitempty"`
 	Source   string       `json:"source,omitempty"`
 	Prev     string       `json:"prev"`
-
-	Action    string `json:"-"`
-	ActorType string `json:"-"`
-	ActorID   string `json:"-"`
-	Resource  string `json:"-"`
-	IP        string `json:"-"`
 }
 
 // AppendAudit normalizes and appends one structured audit event, synchronizes
@@ -676,7 +732,7 @@ func (l *Logger) AppendAudit(ev AuditEvent) (string, error) {
 		return "", fmt.Errorf("generate audit event ID: %w", err)
 	}
 	ev.Time = auditTime(now, ev.Time)
-	ev.Event = firstNonEmpty(ev.Event, ev.Action, "system.event")
+	ev.Event = firstNonEmpty(ev.Event, "system.event")
 	ev.Category = firstNonEmpty(ev.Category, auditCategory(ev.Event))
 	l.mu.Lock()
 	config := l.auditConfig
@@ -686,20 +742,13 @@ func (l *Logger) AppendAudit(ev AuditEvent) (string, error) {
 	}
 	ev.Result = auditResult(ev.Result)
 	ev.Severity = firstNonEmpty(ev.Severity, auditSeverity(ev.Event, ev.Result))
-	if ev.Actor.Type == "" {
-		ev.Actor.Type = ev.ActorType
-	}
 	ev.Actor.Type = normalizeActorType(ev.Actor.Type)
 	if ev.Actor.Type == "" {
 		ev.Actor.Type = "system"
 	}
-	if ev.Actor.ID == "" {
-		ev.Actor.ID = ev.ActorID
-	}
 	if ev.Actor.Type == "system" || ev.Actor.Type == "anonymous" {
 		ev.Actor.ID = ""
 	}
-	ev.Actor.IP = firstNonEmpty(ev.Actor.IP, ev.IP)
 	if config.MaskUsernames {
 		ev.Actor.ID = maskAuditUsername(ev.Actor.ID)
 	}
@@ -708,9 +757,6 @@ func (l *Logger) AppendAudit(ev AuditEvent) (string, error) {
 		ev.Actor.UserAgent = ""
 	}
 	ev.Actor.UserAgent = maskAuditEmail(ev.Actor.UserAgent)
-	if ev.Target == nil && ev.Resource != "" {
-		ev.Target = auditTarget(ev.Resource)
-	}
 	if ev.Target != nil {
 		target := *ev.Target
 		target.ID = maskAuditEmail(target.ID)
@@ -738,7 +784,7 @@ func (l *Logger) AppendAudit(ev AuditEvent) (string, error) {
 
 func (l *Logger) appendAuditLocked(ev AuditEvent) (string, error) {
 	ev.Prev = l.auditPrev
-	data, err := json.Marshal(ev)
+	data, err := marshalAuditEvent(ev, l.auditFormat, l.auditConfig.ProductVersion, l.auditConfig.PCIEnabled)
 	if err != nil {
 		return "", fmt.Errorf("encode audit event: %w", err)
 	}
@@ -874,17 +920,6 @@ func normalizeActorType(value string) string {
 	default:
 		return ""
 	}
-}
-
-func auditTarget(resource string) *AuditTarget {
-	targetType, id, found := strings.Cut(resource, ":")
-	if !found {
-		targetType, id = "resource", resource
-	}
-	if targetType == "" || id == "" {
-		return nil
-	}
-	return &AuditTarget{Type: targetType, ID: id}
 }
 
 func auditDetails(value any) any {
@@ -1065,16 +1100,14 @@ func verifyAuditBytes(data []byte, startPrev string, anchorExists bool) (string,
 	expected := startPrev
 	brokenReason, brokenLine := "", 0
 	for index, line := range lines {
-		var fields struct {
-			Prev string `json:"prev"`
-		}
-		if err := json.Unmarshal([]byte(line), &fields); err != nil {
+		previous, err := auditPreviousHash(line)
+		if err != nil {
 			brokenReason, brokenLine = "malformed_entry", index+1
 			break
 		}
-		if fields.Prev != expected {
+		if previous != expected {
 			brokenReason, brokenLine = "chain_mismatch", index+1
-			if index == 0 && !anchorExists && fields.Prev != zeroAuditHash {
+			if index == 0 && !anchorExists && previous != zeroAuditHash {
 				brokenReason = "anchor_missing"
 			} else if index == 0 && anchorExists {
 				brokenReason = "anchor_mismatch"
@@ -1084,6 +1117,29 @@ func verifyAuditBytes(data []byte, startPrev string, anchorExists bool) (string,
 		expected = hashAuditLine([]byte(line))
 	}
 	return brokenReason, brokenLine, hashAuditLine([]byte(lines[len(lines)-1])), needsSeparator
+}
+
+func auditPreviousHash(line string) (string, error) {
+	if strings.HasPrefix(line, "CEF:0|") {
+		for _, field := range strings.Fields(line) {
+			if value, ok := strings.CutPrefix(field, "cs1="); ok {
+				return strings.ReplaceAll(value, `\\`, `\`), nil
+			}
+		}
+		return "", errors.New("CEF entry has no chain hash")
+	}
+	var fields struct {
+		Unmapped struct {
+			Prev string `json:"prev"`
+		} `json:"unmapped"`
+	}
+	if err := json.Unmarshal([]byte(line), &fields); err != nil {
+		return "", err
+	}
+	if fields.Unmapped.Prev == "" {
+		return "", errors.New("audit entry has no chain hash")
+	}
+	return fields.Unmapped.Prev, nil
 }
 
 func readAuditFile(file *os.File) ([]byte, error) {
@@ -1158,7 +1214,7 @@ func (l *Logger) auditAnchorPath() string {
 // operation that produced the event.
 func (l *Logger) Audit(ev AuditEvent) {
 	if _, err := l.AppendAudit(ev); err != nil {
-		log.Printf("[audit] failed to append event %q: %v", firstNonEmpty(ev.Event, ev.Action), err)
+		log.Printf("[audit] failed to append event %q: %v", ev.Event, err)
 	}
 }
 
@@ -1210,14 +1266,23 @@ func (l *Logger) Reopen() error {
 			_ = file.Close()
 		}
 	}
-	for _, name := range []string{l.accessFilename, "server.log", l.errorFilename, l.auditFilename, "security.log"} {
+	for _, name := range []string{l.accessFilename, l.serverFilename, l.errorFilename, l.auditFilename, l.securityFilename} {
 		flags := os.O_CREATE | os.O_APPEND | os.O_WRONLY
 		mode := os.FileMode(0644)
 		if name == l.auditFilename {
 			flags = os.O_CREATE | os.O_APPEND | os.O_RDWR
 			mode = l.auditFileMode
 		}
-		file, err := os.OpenFile(filepath.Join(l.logDir, name), flags, mode)
+		path, pathErr := config.ResolveLogPath(l.logDir, name)
+		if pathErr != nil {
+			closeOpened()
+			return pathErr
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			closeOpened()
+			return err
+		}
+		file, err := os.OpenFile(path, flags, mode)
 		if err != nil {
 			closeOpened()
 			return fmt.Errorf("reopen %s: %w", name, err)
@@ -1229,12 +1294,21 @@ func (l *Logger) Reopen() error {
 		return fmt.Errorf("set reopened %s permissions: %w", l.auditFilename, err)
 	}
 	if l.devMode {
-		file, err := os.OpenFile(filepath.Join(l.logDir, "debug.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		path, err := config.ResolveLogPath(l.logDir, l.debugFilename)
 		if err != nil {
 			closeOpened()
-			return fmt.Errorf("reopen debug.log: %w", err)
+			return err
 		}
-		files["debug.log"] = file
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			closeOpened()
+			return err
+		}
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		if err != nil {
+			closeOpened()
+			return fmt.Errorf("reopen %s: %w", l.debugFilename, err)
+		}
+		files[l.debugFilename] = file
 	}
 	auditInfo, err := files[l.auditFilename].Stat()
 	if err != nil {
@@ -1248,9 +1322,9 @@ func (l *Logger) Reopen() error {
 		}
 	}
 	oldFiles := []*os.File{l.accessFile, l.serverFile, l.errorFile, l.auditFile, l.securityFile, l.debugFile}
-	l.accessFile, l.serverFile = files[l.accessFilename], files["server.log"]
+	l.accessFile, l.serverFile = files[l.accessFilename], files[l.serverFilename]
 	l.errorFile, l.auditFile = files[l.errorFilename], files[l.auditFilename]
-	l.securityFile, l.debugFile = files["security.log"], files["debug.log"]
+	l.securityFile, l.debugFile = files[l.securityFilename], files[l.debugFilename]
 	l.serverWriter.setOutput(io.MultiWriter(os.Stderr, l.serverFile))
 	l.errorWriter.setOutput(io.MultiWriter(os.Stderr, l.errorFile))
 	l.schedulerWriter.setOutput(l.serverFile)

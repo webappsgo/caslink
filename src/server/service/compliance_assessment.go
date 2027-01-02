@@ -226,10 +226,12 @@ func (s *ComplianceReportService) Create(ctx context.Context, standard string, c
 
 func (s *ComplianceReportService) Get(ctx context.Context, id string) (ComplianceReport, error) {
 	var report ComplianceReport
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelQuery()
 	err := s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
 		var snapshot string
 		var createdAt string
-		if err := q.QueryRowContext(ctx, `SELECT id,status,snapshot,created_at FROM compliance_reports WHERE id=?`, id).Scan(&report.ID, &report.Status, &snapshot, &createdAt); err != nil {
+		if err := q.QueryRowContext(queryCtx, `SELECT id,status,snapshot,created_at FROM compliance_reports WHERE id=?`, id).Scan(&report.ID, &report.Status, &snapshot, &createdAt); err != nil {
 			return err
 		}
 		report.Snapshot = json.RawMessage(snapshot)

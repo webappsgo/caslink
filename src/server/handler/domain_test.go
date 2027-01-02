@@ -86,6 +86,120 @@ func TestListUserDomainsEmpty(t *testing.T) {
 	}
 }
 
+func TestAPISetUserDomainTargetSupportsMainNamespaceOnly(t *testing.T) {
+	h, _, _, user := newDomainTestHandler(t)
+	domain, err := h.domainService.AddDomain(context.Background(), "user", user.ID, "target.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/target.example.com/target", strings.NewReader(`{"target":null}`))
+	request = withUser(request, user)
+	request = withChiURLParam(request, "domain", domain.Domain)
+	response := httptest.NewRecorder()
+	h.APISetUserDomainTarget(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", response.Code, response.Body.String())
+	}
+	var body struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Domain struct {
+				Target json.RawMessage `json:"target"`
+			} `json:"domain"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.OK || string(body.Data.Domain.Target) != "null" {
+		t.Fatalf("response target = %s, ok=%v", body.Data.Domain.Target, body.OK)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/target.example.com/target", strings.NewReader(`{"target":{"type":"profile","id":"12"}}`))
+	request = withUser(request, user)
+	request = withChiURLParam(request, "domain", domain.Domain)
+	response = httptest.NewRecorder()
+	h.APISetUserDomainTarget(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("unsupported target status = %d, want 404: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestAPISetUserDomainUseRequiresStrictBoolean(t *testing.T) {
+	h, _, _, user := newDomainTestHandler(t)
+	domain, err := h.domainService.AddDomain(context.Background(), "user", user.ID, "boolean.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, endpoint := range []struct {
+		name  string
+		field string
+		run   func(http.ResponseWriter, *http.Request)
+	}{
+		{"web", "web_enabled", h.APISetUserDomainWeb},
+		{"subdomains", "cover_subdomains", h.APISetUserDomainSubdomains},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			for _, body := range []string{`{"` + endpoint.field + `":"false"}`, `{"` + endpoint.field + `":0}`, `{"` + endpoint.field + `":false,"extra":true}`, `{"` + endpoint.field + `":false,"` + endpoint.field + `":true}`, `{"` + endpoint.field + `":false} {}`} {
+				r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/boolean.example.com/"+endpoint.name, strings.NewReader(body))
+				r = withUser(r, user)
+				r = withChiURLParam(r, "domain", domain.Domain)
+				w := httptest.NewRecorder()
+				endpoint.run(w, r)
+				if w.Code != http.StatusBadRequest {
+					t.Errorf("body %s status=%d, want 400", body, w.Code)
+				}
+			}
+			r := httptest.NewRequest(http.MethodPost, "/api/v1/users/domains/boolean.example.com/"+endpoint.name, strings.NewReader(`{"`+endpoint.field+`":false}`))
+			r = withUser(r, user)
+			r = withChiURLParam(r, "domain", domain.Domain)
+			w := httptest.NewRecorder()
+			endpoint.run(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("boolean false status=%d, want 200: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestAPIOrgDomainReadsRequireOwnerOrAdmin(t *testing.T) {
+	h, orgs, auth, owner := newDomainTestHandler(t)
+	org, err := orgs.CreateOrganization(context.Background(), owner.ID, "Domain Access Org", "domain-access-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := auth.RegisterUser(context.Background(), "domainreader", "domainreader@caslink.test", "correct-horse-battery-staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orgs.AddMemberByEmail(context.Background(), org.ID, member.Email, "member"); err != nil {
+		t.Fatal(err)
+	}
+	domainName := seedOrgDomain(t, h, org.ID, "readrestricted.example.com")
+	token := &service.TokenRecord{OwnerType: "user", OwnerID: member.ID}
+	for _, endpoint := range []struct {
+		name string
+		path string
+		run  func(http.ResponseWriter, *http.Request)
+	}{
+		{"list", "/domains", h.APIListOrgDomains},
+		{"detail", "/domains/" + domainName, h.APIGetOrgDomain},
+		{"dns", "/domains/" + domainName + "/dns", h.APIOrgDomainDNS},
+		{"ssl", "/domains/" + domainName + "/ssl", h.APIOrgDomainSSL},
+	} {
+		t.Run(endpoint.name, func(t *testing.T) {
+			r := withBearer(httptest.NewRequest(http.MethodGet, "/api/v1/orgs/"+org.Slug+endpoint.path, nil), token)
+			r = withChiURLParam(r, "slug", org.Slug)
+			r = withChiURLParam(r, "domain", domainName)
+			w := httptest.NewRecorder()
+			endpoint.run(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Fatalf("member status=%d, want 403: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 // TestAddUserDomainUnauthenticated verifies 401 when no user is attached.
 func TestAddUserDomainUnauthenticated(t *testing.T) {
 	h, _, _, _ := newDomainTestHandler(t)
@@ -134,6 +248,25 @@ func TestAddUserDomainSuccess(t *testing.T) {
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Domain map[string]json.RawMessage `json:"domain"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	for _, key := range []string{"id", "domain", "web_enabled", "cover_subdomains", "status", "verification_status", "verification_token"} {
+		if _, ok := body.Data.Domain[key]; !ok {
+			t.Errorf("domain response is missing %q: %s", key, w.Body.String())
+		}
+	}
+	for _, key := range []string{"ID", "Domain", "VerificationToken", "SSLCredentials", "SSLCertPEM", "SSLKeyPEM"} {
+		if _, ok := body.Data.Domain[key]; ok {
+			t.Errorf("domain response exposed non-contract field %q", key)
+		}
 	}
 }
 
@@ -276,9 +409,8 @@ func TestListOrgDomainsForbiddenForNonMember(t *testing.T) {
 	}
 }
 
-// TestListOrgDomainsSuccessForMember verifies 200 for an actual org member
-// (the owner, in this case).
-func TestListOrgDomainsSuccessForMember(t *testing.T) {
+// TestListOrgDomainsSuccessForOwner verifies the organization owner can list domains.
+func TestListOrgDomainsSuccessForOwner(t *testing.T) {
 	h, orgService, _, user := newDomainTestHandler(t)
 
 	org, err := orgService.CreateOrganization(context.Background(), user.ID, "Acme Corp", "acme")
@@ -973,8 +1105,8 @@ func TestAPIDeleteUserDomainCrossOwnerRejected(t *testing.T) {
 
 // ---- org domain detail / delete (CRUD parity) --------------------------
 
-// TestAPIGetOrgDomainSuccessForMember verifies a member can read an org domain.
-func TestAPIGetOrgDomainSuccessForMember(t *testing.T) {
+// TestAPIGetOrgDomainSuccessForOwner verifies the organization owner can read a domain.
+func TestAPIGetOrgDomainSuccessForOwner(t *testing.T) {
 	h, orgService, _, user := newDomainTestHandler(t)
 	org, err := orgService.CreateOrganization(context.Background(), user.ID, "Acme Corp", "acme")
 	if err != nil {
@@ -1108,9 +1240,8 @@ func TestAPIUserDomainSSLNotFoundForOtherUser(t *testing.T) {
 	}
 }
 
-// TestAPIOrgDomainSSLSuccessForMember verifies a member can read an org
-// domain's SSL status.
-func TestAPIOrgDomainSSLSuccessForMember(t *testing.T) {
+// TestAPIOrgDomainSSLSuccessForOwner verifies the organization owner can read SSL status.
+func TestAPIOrgDomainSSLSuccessForOwner(t *testing.T) {
 	h, orgService, _, user := newDomainTestHandler(t)
 	org, err := orgService.CreateOrganization(context.Background(), user.ID, "Acme Corp", "acme")
 	if err != nil {

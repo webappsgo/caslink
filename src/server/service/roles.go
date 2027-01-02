@@ -73,27 +73,9 @@ func (s *UserRoleService) Seed(ctx context.Context, seeds []UserRoleSeed) error 
 				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM server_roles WHERE id = ? OR name = ?)`, name, name, string(encoded), true, now, now, name, name); err != nil {
 				return fmt.Errorf("seed role %q: %w", name, err)
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE users SET role_id = ? WHERE role = ? AND (role_id IS NULL OR role_id = 'user')`, name, name); err != nil {
-				return fmt.Errorf("migrate users to role %q: %w", name, err)
-			}
 		}
 		return nil
 	})
-}
-
-// AssignDefaultRole migrates accounts without a role to the configured default.
-func (s *UserRoleService) AssignDefaultRole(ctx context.Context, roleID string) error {
-	if _, err := s.Get(ctx, roleID); err != nil {
-		return fmt.Errorf("load default role: %w", err)
-	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE users SET role_id = ? WHERE role_id IS NULL`, roleID)
-	if err != nil {
-		return fmt.Errorf("assign default role: %w", err)
-	}
-	if _, err := result.RowsAffected(); err != nil {
-		return fmt.Errorf("confirm default role assignments: %w", err)
-	}
-	return nil
 }
 
 func (s *UserRoleService) List(ctx context.Context) ([]UserRole, error) {

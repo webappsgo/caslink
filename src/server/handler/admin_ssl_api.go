@@ -24,7 +24,7 @@ import (
 var sslProviderNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 type adminSSLSettings struct {
-	Enabled       bool                `json:"enabled"`
+	Enabled       string              `json:"enabled"`
 	LetsEncrypt   adminSSLLetsEncrypt `json:"letsencrypt"`
 	Domains       []string            `json:"domains"`
 	Source        string              `json:"certificate_source"`
@@ -34,14 +34,18 @@ type adminSSLSettings struct {
 }
 
 type adminSSLLetsEncrypt struct {
-	Enabled   bool   `json:"enabled"`
-	Email     string `json:"email"`
-	Challenge string `json:"challenge"`
-	Provider  string `json:"dns_provider"`
+	Enabled   bool        `json:"enabled"`
+	Email     string      `json:"email"`
+	Challenge string      `json:"challenge"`
+	DNS       adminSSLDNS `json:"dns"`
+}
+
+type adminSSLDNS struct {
+	Provider string `json:"provider"`
 }
 
 type adminSSLUpdate struct {
-	Enabled     *bool
+	Enabled     *string
 	Domains     *[]string
 	LetsEncrypt *adminSSLLetsEncryptUpdate
 }
@@ -50,7 +54,11 @@ type adminSSLLetsEncryptUpdate struct {
 	Enabled   *bool
 	Email     *string
 	Challenge *string
-	Provider  *string
+	DNS       *adminSSLDNSUpdate
+}
+
+type adminSSLDNSUpdate struct {
+	Provider *string
 }
 
 // APIAdminSSL serves the server-level SSL settings API.
@@ -102,7 +110,7 @@ func (h *AdminHandler) APIAdminSSLDNSCredentials(w http.ResponseWriter, r *http.
 }
 
 func (h *AdminHandler) dnsCredentialStatus(ctx context.Context) (dnsCredentialStatus, error) {
-	provider := h.cfg.Server.SSL.LetsEncrypt.DNSProvider
+	provider := h.cfg.Server.SSL.LetsEncrypt.DNS.Provider
 	stored, err := config.DNSCredentialSecrets(h.configDir)
 	if err != nil {
 		return dnsCredentialStatus{}, err
@@ -136,8 +144,10 @@ func (h *AdminHandler) dnsCredentialStatus(ctx context.Context) (dnsCredentialSt
 	}
 	var validatedAt *string
 	if h.store != nil {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 		var value string
-		err := h.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name='dns_validated_at'`).Scan(&value)
+		err := h.store.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM app_secrets WHERE name='dns_validated_at'`).Scan(&value)
+		cancelQuery()
 		if err == nil {
 			if parsed, parseErr := time.Parse(time.RFC3339Nano, value); parseErr == nil {
 				formatted := parsed.UTC().Format(time.RFC3339)
@@ -181,7 +191,7 @@ func (h *AdminHandler) apiAdminSSLDNSCredentialsUpdate(w http.ResponseWriter, r 
 		jsonAdminErr(w, http.StatusUnauthorized, "REAUTHENTICATION_REQUIRED", "Current administrator password is invalid")
 		return
 	}
-	provider := h.cfg.Server.SSL.LetsEncrypt.DNSProvider
+	provider := h.cfg.Server.SSL.LetsEncrypt.DNS.Provider
 	if !containsDNSProvider(appssl.DNSProviderCodes(), provider) {
 		jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "A supported DNS provider must be selected first")
 		return
@@ -300,12 +310,12 @@ func (h *AdminHandler) adminSSLSettings(r *http.Request) adminSSLSettings {
 		domains = append(domains, h.cfg.Server.Domains...)
 	}
 	settings := adminSSLSettings{
-		Enabled: sslConfig.Enabled,
+		Enabled: adminSSLMode(sslConfig.EnabledMode, sslConfig.Enabled),
 		LetsEncrypt: adminSSLLetsEncrypt{
 			Enabled:   sslConfig.LetsEncrypt.Enabled,
 			Email:     sslConfig.LetsEncrypt.Email,
 			Challenge: sslConfig.LetsEncrypt.Challenge,
-			Provider:  sslConfig.LetsEncrypt.DNSProvider,
+			DNS:       adminSSLDNS{Provider: sslConfig.LetsEncrypt.DNS.Provider},
 		},
 		Domains: domains,
 		Source:  appssl.SourceNone.String(),
@@ -330,8 +340,10 @@ func (h *AdminHandler) adminSSLSettings(r *http.Request) adminSSLSettings {
 	h.sslRenewalMu.Unlock()
 	if h.store != nil {
 		var attempt, code string
-		err := h.store.ReadServer(r.Context(), func(q store.ReadQuerier) error {
-			return q.QueryRowContext(r.Context(), `SELECT last_attempt_at,last_error_code FROM ssl_renewal_state WHERE id='server'`).Scan(&attempt, &code)
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		err := h.store.ReadServer(ctx, func(q store.ReadQuerier) error {
+			return q.QueryRowContext(ctx, `SELECT last_attempt_at,last_error_code FROM ssl_renewal_state WHERE id='server'`).Scan(&attempt, &code)
 		})
 		if err == nil {
 			if parsed, parseErr := time.Parse(time.RFC3339Nano, attempt); parseErr == nil {
@@ -350,11 +362,20 @@ func (h *AdminHandler) adminSSLSettings(r *http.Request) adminSSLSettings {
 	return settings
 }
 
+func adminSSLMode(mode string, _ bool) string {
+	switch mode {
+	case "true", "false", "auto":
+		return mode
+	default:
+		return "auto"
+	}
+}
+
 func (h *AdminHandler) persistSSLRenewalState(ctx context.Context, attempted time.Time, errorCode string) error {
 	if h.store == nil {
 		return nil
 	}
-	return h.store.Write(ctx, store.ServerRole, func(tx *sql.Tx) error {
+	return h.store.WriteWithTimeout(ctx, store.ServerRole, 10*time.Second, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO ssl_renewal_state(id,last_attempt_at,last_error_code) VALUES('server',?,?) ON CONFLICT(id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at,last_error_code=excluded.last_error_code`, attempted.UTC().Format(time.RFC3339Nano), errorCode)
 		return err
 	})
@@ -366,9 +387,13 @@ func (h *AdminHandler) apiAdminSSLUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	current := h.cfg.Server.SSL
+	current.EnabledMode = adminSSLMode(current.EnabledMode, current.Enabled)
 	updated := current
 	if body.Enabled != nil {
-		updated.Enabled = *body.Enabled
+		updated.EnabledMode = *body.Enabled
+		if *body.Enabled != "auto" {
+			updated.Enabled = *body.Enabled == "true"
+		}
 	}
 	if body.Domains != nil {
 		updated.LetsEncrypt.Domains = append([]string(nil), (*body.Domains)...)
@@ -383,8 +408,9 @@ func (h *AdminHandler) apiAdminSSLUpdate(w http.ResponseWriter, r *http.Request)
 		if body.LetsEncrypt.Challenge != nil {
 			updated.LetsEncrypt.Challenge = strings.TrimSpace(*body.LetsEncrypt.Challenge)
 		}
-		if body.LetsEncrypt.Provider != nil {
-			updated.LetsEncrypt.DNSProvider = strings.TrimSpace(*body.LetsEncrypt.Provider)
+		if body.LetsEncrypt.DNS != nil && body.LetsEncrypt.DNS.Provider != nil {
+			updated.LetsEncrypt.DNS.Provider = strings.TrimSpace(*body.LetsEncrypt.DNS.Provider)
+			updated.LetsEncrypt.DNSProvider = updated.LetsEncrypt.DNS.Provider
 		}
 	}
 	if err := validateAdminSSLConfig(updated, h.cfg.Server.Mode); err != nil {
@@ -395,18 +421,18 @@ func (h *AdminHandler) apiAdminSSLUpdate(w http.ResponseWriter, r *http.Request)
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Server configuration path is unavailable")
 		return
 	}
-	if updated.LetsEncrypt.DNSProvider != current.LetsEncrypt.DNSProvider {
+	if updated.LetsEncrypt.DNS.Provider != current.LetsEncrypt.DNS.Provider {
 		if err := h.clearDNSCredentialValidation(r.Context()); err != nil {
 			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to reset DNS credential validation status")
 			return
 		}
 	}
 	values := map[string]any{
-		"ssl.enabled":                  updated.Enabled,
+		"ssl.enabled":                  updated.EnabledMode,
 		"ssl.letsencrypt.enabled":      updated.LetsEncrypt.Enabled,
 		"ssl.letsencrypt.email":        updated.LetsEncrypt.Email,
 		"ssl.letsencrypt.challenge":    updated.LetsEncrypt.Challenge,
-		"ssl.letsencrypt.dns_provider": updated.LetsEncrypt.DNSProvider,
+		"ssl.letsencrypt.dns.provider": updated.LetsEncrypt.DNS.Provider,
 		"ssl.letsencrypt.domains":      updated.LetsEncrypt.Domains,
 	}
 	if err := config.SetServerValues(h.configDir, values); err != nil {
@@ -414,7 +440,7 @@ func (h *AdminHandler) apiAdminSSLUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	h.cfg.Server.SSL = updated
-	restartRequired := updated.Enabled != current.Enabled
+	restartRequired := updated.EnabledMode != current.EnabledMode
 	h.recordAudit(r, adminActorID(r), "ssl_settings_updated", "ssl", "TLS listener or certificate settings updated")
 	status := http.StatusOK
 	if restartRequired {
@@ -450,7 +476,7 @@ func decodeAdminSSLUpdate(w http.ResponseWriter, r *http.Request) (adminSSLUpdat
 	for key, raw := range top {
 		switch key {
 		case "enabled":
-			var value bool
+			var value string
 			if json.Unmarshal(raw, &value) != nil {
 				jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid SSL setting")
 				return adminSSLUpdate{}, false
@@ -479,7 +505,7 @@ func decodeAdminSSLUpdate(w http.ResponseWriter, r *http.Request) (adminSSLUpdat
 						return adminSSLUpdate{}, false
 					}
 					settings.Enabled = &item
-				case "email", "challenge", "dns_provider":
+				case "email", "challenge":
 					var item string
 					if json.Unmarshal(value, &item) != nil {
 						jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid SSL setting")
@@ -490,9 +516,27 @@ func decodeAdminSSLUpdate(w http.ResponseWriter, r *http.Request) (adminSSLUpdat
 						settings.Email = &item
 					case "challenge":
 						settings.Challenge = &item
-					case "dns_provider":
-						settings.Provider = &item
 					}
+				case "dns":
+					var dnsFields map[string]json.RawMessage
+					if json.Unmarshal(value, &dnsFields) != nil || len(dnsFields) == 0 {
+						jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid SSL setting")
+						return adminSSLUpdate{}, false
+					}
+					dns := &adminSSLDNSUpdate{}
+					for dnsField, dnsValue := range dnsFields {
+						if dnsField != "provider" {
+							jsonAdminErr(w, http.StatusBadRequest, "UNKNOWN_SETTING", "Unknown, read-only, or secret SSL setting")
+							return adminSSLUpdate{}, false
+						}
+						var item string
+						if json.Unmarshal(dnsValue, &item) != nil {
+							jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", "Invalid SSL setting")
+							return adminSSLUpdate{}, false
+						}
+						dns.Provider = &item
+					}
+					settings.DNS = dns
 				default:
 					jsonAdminErr(w, http.StatusBadRequest, "UNKNOWN_SETTING", "Unknown, read-only, or secret SSL setting")
 					return adminSSLUpdate{}, false
@@ -508,6 +552,9 @@ func decodeAdminSSLUpdate(w http.ResponseWriter, r *http.Request) (adminSSLUpdat
 }
 
 func validateAdminSSLConfig(settings config.SSLConfig, mode string) error {
+	if settings.EnabledMode != "" && adminSSLMode(settings.EnabledMode, settings.Enabled) != settings.EnabledMode {
+		return errors.New("invalid SSL enabled mode")
+	}
 	if settings.LetsEncrypt.Challenge == "" {
 		settings.LetsEncrypt.Challenge = "http-01"
 	}
@@ -525,13 +572,14 @@ func validateAdminSSLConfig(settings config.SSLConfig, mode string) error {
 	if settings.LetsEncrypt.Enabled && settings.LetsEncrypt.Email == "" {
 		return errors.New("acme email is required when enabled")
 	}
-	if settings.LetsEncrypt.DNSProvider != "" && !sslProviderNamePattern.MatchString(settings.LetsEncrypt.DNSProvider) {
+	provider := settings.LetsEncrypt.DNS.Provider
+	if provider != "" && !sslProviderNamePattern.MatchString(provider) {
 		return errors.New("invalid Let's Encrypt DNS provider")
 	}
-	if settings.LetsEncrypt.DNSProvider != "" && !containsDNSProvider(appssl.DNSProviderCodes(), settings.LetsEncrypt.DNSProvider) {
+	if provider != "" && !containsDNSProvider(appssl.DNSProviderCodes(), provider) {
 		return errors.New("unsupported Let's Encrypt DNS provider")
 	}
-	if settings.LetsEncrypt.Challenge == "dns-01" && settings.LetsEncrypt.Enabled && settings.LetsEncrypt.DNSProvider == "" {
+	if settings.LetsEncrypt.Challenge == "dns-01" && settings.LetsEncrypt.Enabled && provider == "" {
 		return errors.New("acme DNS provider is required for DNS-01")
 	}
 	devMode := strings.EqualFold(mode, "development") || strings.EqualFold(mode, "debug")

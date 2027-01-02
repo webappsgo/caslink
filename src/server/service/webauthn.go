@@ -92,10 +92,6 @@ func NewWebAuthnService(st *store.Store, rpid, origin string) (*WebAuthnService,
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WebAuthn instance: %w", err)
 	}
-	if err := st.MigrateLegacyPasskeys(rpid); err != nil {
-		return nil, fmt.Errorf("migrate legacy WebAuthn credentials: %w", err)
-	}
-
 	return &WebAuthnService{
 		store:  st,
 		wauth:  wauth,
@@ -125,6 +121,62 @@ func (s *WebAuthnService) StoreSessionWithBindingHash(userID string, data *webau
 		return "", fmt.Errorf("webauthn: invalid ceremony binding hash")
 	}
 	return s.storeSession(userID, data, bindingHash)
+}
+
+func (s *WebAuthnService) StoreDiscoverableLoginSession(data *webauthn.SessionData) (string, error) {
+	if data == nil || len(data.UserID) != 0 {
+		return "", fmt.Errorf("webauthn: invalid discoverable login session")
+	}
+	sessID := uuid.NewString()
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return "", fmt.Errorf("webauthn: encode discoverable login session: %w", err)
+	}
+	expires := time.Now().UTC().Add(webauthnSessionTTL).Unix()
+	if err := s.store.WriteUsers(context.Background(), func(tx *sql.Tx) error {
+		now := time.Now().UTC().Unix()
+		if _, err := tx.Exec(`DELETE FROM webauthn_challenges WHERE expires_at<=? OR used_at IS NOT NULL`, now); err != nil {
+			return fmt.Errorf("webauthn: prune discoverable login sessions: %w", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO webauthn_challenges(id,purpose,user_type,user_id,binding,challenge,rp_id,origin,session_data,expires_at) VALUES(?,'login',NULL,NULL,NULL,?,?,?,?,?)`, sessID, data.Challenge, s.rpid, s.origin, payload, expires); err != nil {
+			return fmt.Errorf("webauthn: store discoverable login session: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	return sessID, nil
+}
+
+func (s *WebAuthnService) LoadDiscoverableLoginSession(sessID string) (*webauthn.SessionData, error) {
+	if strings.TrimSpace(sessID) == "" {
+		return nil, fmt.Errorf("webauthn: missing discoverable login session")
+	}
+	var payload []byte
+	consumed := false
+	now := time.Now().UTC().Unix()
+	if err := s.store.WriteUsers(context.Background(), func(tx *sql.Tx) error {
+		if err := tx.QueryRow(`SELECT session_data FROM webauthn_challenges WHERE id=? AND purpose='login' AND user_type IS NULL AND user_id IS NULL AND binding IS NULL AND used_at IS NULL AND expires_at>?`, sessID, now).Scan(&payload); err != nil {
+			return err
+		}
+		result, err := tx.Exec(`UPDATE webauthn_challenges SET used_at=? WHERE id=? AND purpose='login' AND user_type IS NULL AND user_id IS NULL AND binding IS NULL AND used_at IS NULL AND expires_at>?`, now, sessID, now)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		consumed = err == nil && count == 1
+		return err
+	}); err != nil {
+		return nil, fmt.Errorf("webauthn: consume discoverable login session: %w", err)
+	}
+	if !consumed {
+		return nil, fmt.Errorf("webauthn: discoverable login session is unavailable")
+	}
+	var sessionData webauthn.SessionData
+	if err := json.Unmarshal(payload, &sessionData); err != nil || len(sessionData.UserID) != 0 {
+		return nil, fmt.Errorf("webauthn: invalid stored discoverable login session")
+	}
+	return &sessionData, nil
 }
 
 func (s *WebAuthnService) storeSession(userID string, data *webauthn.SessionData, bindingHash any) (string, error) {
@@ -283,7 +335,15 @@ func (s *WebAuthnService) BeginRegistration(userID, username, displayName string
 		exclusions = append(exclusions, c.Descriptor())
 	}
 
-	options, sessionData, err := s.wauth.BeginRegistration(user, webauthn.WithExclusions(exclusions))
+	options, sessionData, err := s.wauth.BeginRegistration(
+		user,
+		webauthn.WithExclusions(exclusions),
+		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
+			RequireResidentKey: protocol.ResidentKeyNotRequired(),
+			ResidentKey:        protocol.ResidentKeyRequirementPreferred,
+			UserVerification:   protocol.VerificationRequired,
+		}),
+	)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to begin WebAuthn registration: %w", err)
 	}
@@ -505,8 +565,77 @@ func (s *WebAuthnService) BeginLogin(userID, username string) (*protocol.Credent
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to begin WebAuthn login: %w", err)
 	}
+	options.Response.UserVerification = protocol.VerificationRequired
+	sessionData.UserVerification = protocol.VerificationRequired
 
 	return options, sessionData, nil
+}
+
+func (s *WebAuthnService) BeginDiscoverableLogin() (*protocol.CredentialAssertion, *webauthn.SessionData, error) {
+	options, sessionData, err := s.wauth.BeginDiscoverableLogin()
+	if err != nil {
+		return nil, nil, fmt.Errorf("webauthn: begin discoverable login: %w", err)
+	}
+	options.Response.UserVerification = protocol.VerificationRequired
+	sessionData.UserVerification = protocol.VerificationRequired
+	return options, sessionData, nil
+}
+
+func (s *WebAuthnService) FinishDiscoverableLogin(sessionData *webauthn.SessionData, request *http.Request) (string, int64, error) {
+	if sessionData == nil || request == nil || len(sessionData.UserID) != 0 {
+		return "", 0, fmt.Errorf("webauthn: invalid discoverable login input")
+	}
+	accountKey := ""
+	_, credential, err := s.wauth.FinishPasskeyLogin(func(rawID, userHandle []byte) (webauthn.User, error) {
+		credentialID := base64.RawURLEncoding.EncodeToString(rawID)
+		var userType string
+		var userID int64
+		var storedHandle string
+		lookupCtx, cancel := context.WithTimeout(request.Context(), 15*time.Second)
+		err := s.store.UsersDB.QueryRowContext(lookupCtx, `SELECT p.user_type,p.user_id,u.user_handle FROM passkeys p JOIN webauthn_users u ON u.user_type=p.user_type AND u.user_id=p.user_id AND u.rp_id=p.rp_id WHERE p.credential_id=? AND p.rp_id=? AND p.state='active'`, credentialID, s.rpid).Scan(&userType, &userID, &storedHandle)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("webauthn: discoverable credential is not registered")
+		}
+		decodedHandle, err := base64.RawURLEncoding.DecodeString(storedHandle)
+		if err != nil || !bytes.Equal(decodedHandle, userHandle) {
+			return nil, fmt.Errorf("webauthn: discoverable credential owner does not match its user handle")
+		}
+		accountKey = webAuthnAccountKey(userType, userID)
+		credentials, err := s.loadCredentials(accountKey)
+		if err != nil {
+			return nil, err
+		}
+		var username string
+		table := "users"
+		if userType == "admin" {
+			table = "admins"
+		}
+		lookupCtx, cancel = context.WithTimeout(request.Context(), 5*time.Second)
+		err = s.store.UsersDB.QueryRowContext(lookupCtx, `SELECT username FROM `+table+` WHERE id=?`, userID).Scan(&username)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("webauthn: discoverable account is unavailable")
+		}
+		return &webAuthnUser{id: append([]byte(nil), userHandle...), name: username, displayName: username, credentials: credentials}, nil
+	}, *sessionData, request)
+	if err != nil {
+		if userType, userID, parseErr := parseWebAuthnAccountID(accountKey); parseErr == nil {
+			return userType, userID, err
+		}
+		return "", 0, err
+	}
+	if err := cloneWarningError(credential); err != nil {
+		return "", 0, err
+	}
+	userType, userID, err := parseWebAuthnAccountID(accountKey)
+	if err != nil {
+		return "", 0, err
+	}
+	if err := s.updateCredentialAfterLogin(accountKey, credential); err != nil {
+		return "", 0, err
+	}
+	return userType, userID, nil
 }
 
 // BeginReauthentication issues an assertion challenge bound to the current
@@ -524,6 +653,8 @@ func (s *WebAuthnService) BeginReauthentication(userID, username, credentialFing
 	if err != nil {
 		return "", nil, err
 	}
+	options.Response.UserVerification = protocol.VerificationRequired
+	sessionData.UserVerification = protocol.VerificationRequired
 	payload, err := json.Marshal(sessionData)
 	if err != nil {
 		return "", nil, fmt.Errorf("webauthn: encode reauthentication session: %w", err)
@@ -728,7 +859,10 @@ func webAuthnAccountKey(userType string, userID int64) string {
 
 func (s *WebAuthnService) userHandle(userType string, userID int64) ([]byte, error) {
 	var handle string
-	if err := s.store.UsersDB.QueryRow(`SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle); err == nil {
+	readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(readCtx, `SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle)
+	readCancel()
+	if err == nil {
 		decoded, err := base64.RawURLEncoding.DecodeString(handle)
 		if err != nil || len(decoded) != 32 {
 			return nil, fmt.Errorf("stored WebAuthn user handle is invalid")
@@ -742,12 +876,21 @@ func (s *WebAuthnService) userHandle(userType string, userID int64) ([]byte, err
 		return nil, fmt.Errorf("generate WebAuthn user handle: %w", err)
 	}
 	encoded := base64.RawURLEncoding.EncodeToString(randomHandle)
-	if _, err := s.store.UsersDB.Exec(`INSERT INTO webauthn_users(user_type,user_id,rp_id,user_handle) VALUES(?,?,?,?)`, userType, userID, s.rpid, encoded); err != nil {
-		if queryErr := s.store.UsersDB.QueryRow(`SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle); queryErr != nil {
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err = s.store.UsersDB.ExecContext(writeCtx, `INSERT INTO webauthn_users(user_type,user_id,rp_id,user_handle) VALUES(?,?,?,?)`, userType, userID, s.rpid, encoded)
+	writeCancel()
+	if err != nil {
+		readCtx, readCancel = context.WithTimeout(context.Background(), 5*time.Second)
+		queryErr := s.store.UsersDB.QueryRowContext(readCtx, `SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle)
+		readCancel()
+		if queryErr != nil {
 			return nil, errors.Join(err, queryErr)
 		}
 	}
-	if err := s.store.UsersDB.QueryRow(`SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle); err != nil {
+	readCtx, readCancel = context.WithTimeout(context.Background(), 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(readCtx, `SELECT user_handle FROM webauthn_users WHERE user_type=? AND user_id=? AND rp_id=?`, userType, userID, s.rpid).Scan(&handle)
+	readCancel()
+	if err != nil {
 		return nil, err
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(handle)

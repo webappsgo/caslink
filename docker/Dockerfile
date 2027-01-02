@@ -33,7 +33,7 @@ ARG VERSION=devel
 ARG BUILD_DATE
 ARG BUILD_EPOCH
 ARG COMMIT_ID
-ARG LICENSE=MIT
+ARG LICENSE=GPL-3.0-or-later
 
 # OCI labels are intentionally NOT baked here — CI applies all
 # org.opencontainers.image.* metadata at build time via docker/metadata-action

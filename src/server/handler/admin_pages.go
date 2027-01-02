@@ -104,7 +104,7 @@ func (h *AdminHandler) saveHelpContent(content string) error {
 	if len(content) > maxHelpContentBytes {
 		return fmt.Errorf("help content must be at most %d bytes", maxHelpContentBytes)
 	}
-	if err := config.SetDropInValue(h.configDir, "pages.yml", []string{"server", "pages", "help", "content"}, content); err != nil {
+	if err := config.SetDropInValue(h.configDir, "pages.yml", []string{"page", "help", "content"}, content); err != nil {
 		return err
 	}
 	h.cfg.Server.Pages.Help.Content = content

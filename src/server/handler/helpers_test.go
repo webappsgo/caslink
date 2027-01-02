@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/webappsgo/caslink/src/config"
@@ -308,6 +310,33 @@ func TestNewPageDataDefaults(t *testing.T) {
 	}
 }
 
+func TestNewPageDataLoadsOnlyDeclaredPageScripts(t *testing.T) {
+	tests := []struct {
+		path string
+		want []string
+	}{
+		{"/server/auth/login", []string{"auth-passkey-login"}},
+		{"/server/auth/2fa", []string{"auth-passkey-login"}},
+		{"/users/security/passkeys", []string{"user-security-passkeys", "recovery-key-download"}},
+		{"/server/admin/alice/profile/security", []string{"admin-security-passkeys", "recovery-key-download"}},
+		{"/server/administration/security", []string{"admin-token-reauth"}},
+		{"/server/administration/nodes", []string{"admin-cluster-key-reauth"}},
+		{"/server/admin/alice/profile/security/totp/verify", []string{"admin-security-passkeys", "recovery-key-download"}},
+		{"/server/admin/debug/components", []string{"debug-gallery"}},
+		{"/server/admin/settings", nil},
+	}
+
+	for _, test := range tests {
+		t.Run(test.path, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, test.path, nil)
+			data := newPageData(config.DefaultConfig(), request, "Page", nil)
+			if !reflect.DeepEqual(data.PageScripts, test.want) {
+				t.Errorf("PageScripts = %v, want %v", data.PageScripts, test.want)
+			}
+		})
+	}
+}
+
 // TestNewPageDataWithUser verifies a supplied user is attached to the page
 // data unchanged.
 func TestNewPageDataWithUser(t *testing.T) {
@@ -321,8 +350,8 @@ func TestNewPageDataWithUser(t *testing.T) {
 	if data.User != user {
 		t.Errorf("expected user to be attached, got %v", data.User)
 	}
-	if user.Avatar == nil || *user.Avatar != "https://avatars.example.test/user.png" {
-		t.Errorf("clearnet avatar URL = %v, want configured URL", user.Avatar)
+	if user.Avatar == nil || !strings.Contains(*user.Avatar, "gravatar.com/avatar/") || strings.Contains(*user.Avatar, "avatars.example.test") {
+		t.Errorf("unsupported external avatar URL was rendered: %v", user.Avatar)
 	}
 
 	overlayUser := &service.User{ID: 2, Username: "alice", Email: "alice@example.test", AvatarType: "gravatar"}

@@ -27,11 +27,17 @@ func (h *AdminHandler) adminInviteHistoryHTML(r *http.Request, admin *service.Ad
 	now := time.Now().UTC()
 	for _, invite := range invites {
 		status := adminInviteStatus(invite, now)
+		expires := i18n.T(lang, "admin.admins.invite_never_expires")
+		expiresDateTime := ""
+		if invite.HasExpiry {
+			expires = requestTimestamp(r, invite.ExpiresAt)
+			expiresDateTime = invite.ExpiresAt.Format(time.RFC3339)
+		}
 		fmt.Fprintf(&rows, `<tr><td>%d</td><td>%s</td><td>%d / %s</td><td><time datetime="%s">%s</time></td><td><time datetime="%s">%s</time></td><td>`,
 			invite.ID, template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_status_"+status)), invite.UseCount,
 			inviteMaxUsesLabel(invite.MaxUses, lang), template.HTMLEscapeString(invite.CreatedAt.Format(time.RFC3339)),
-			template.HTMLEscapeString(invite.CreatedAt.Format(time.DateTime)), template.HTMLEscapeString(invite.ExpiresAt.Format(time.RFC3339)),
-			template.HTMLEscapeString(invite.ExpiresAt.Format(time.DateTime)))
+			template.HTMLEscapeString(invite.CreatedAt.Format(time.DateTime)), template.HTMLEscapeString(expiresDateTime),
+			template.HTMLEscapeString(expires))
 		if status == "active" {
 			fmt.Fprintf(&rows, `<form method="post" action="%s/admins/invites/%d/revoke"><input type="hidden" name="csrf_token" value="%s"><button class="btn btn-secondary" type="submit">%s</button></form>`,
 				template.HTMLEscapeString(h.basePath()), invite.ID, template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.T(lang, "admin.admins.invite_revoke")))

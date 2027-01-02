@@ -14,6 +14,7 @@ import (
 
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/logger"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 )
@@ -116,14 +117,12 @@ func TestPrimaryAdminMFARecoveryPromptAndStatePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read MFA recovery audit event: %v", err)
 	}
-	var event struct {
-		Event   string            `json:"event"`
-		Details map[string]string `json:"details"`
-	}
+	var event logger.AuditEvent
 	if err := json.Unmarshal(bytes.TrimSpace(audit), &event); err != nil {
 		t.Fatalf("decode MFA recovery audit event: %v", err)
 	}
-	if event.Event != "admin.mfa_recovered" || event.Details["actor"] != "root" || event.Details["username"] != "primary" {
+	details, _ := event.Details.(map[string]any)
+	if event.Event != "admin.mfa_recovered" || details["actor"] != "root" || details["username"] != "primary" {
 		t.Errorf("MFA recovery audit event = %+v, want event, root actor, and primary admin", event)
 	}
 }
@@ -173,7 +172,11 @@ func TestPrimaryAdminMFARecoveryRetriesAuditAfterCommittedDeletion(t *testing.T)
 		t.Fatalf("retry output = %q", output.String())
 	}
 	audit, err := os.ReadFile(filepath.Join(fixture.logDir, "audit.log"))
-	if err != nil || !strings.Contains(string(audit), `"event":"admin.mfa_recovered"`) {
+	var event logger.AuditEvent
+	if err == nil {
+		event, err = logger.DecodeAuditLine(bytes.TrimSpace(audit))
+	}
+	if err != nil || event.Event != "admin.mfa_recovered" {
 		t.Fatalf("retry did not append recovery audit event: error=%v", err)
 	}
 }

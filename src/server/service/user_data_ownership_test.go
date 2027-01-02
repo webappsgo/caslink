@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/webappsgo/caslink/src/server/store"
@@ -107,6 +108,46 @@ func TestBillingProviderTransactionRetentionIsExplicit(t *testing.T) {
 		entry, ok := privacyOwnershipEntryForTarget("users", table)
 		if !ok || entry.cleanupSQL == "" {
 			t.Errorf("local billing table %s must be deleted with the account", table)
+		}
+	}
+}
+
+func TestProfileAssetOwnershipUsesStoredUserReferenceColumn(t *testing.T) {
+	entry, ok := privacyOwnershipEntryForTarget("users", "users")
+	if !ok || entry.referenceColumn != "avatar_paths" || entry.referenceAction != "file" || !entry.referenceJSON {
+		t.Fatalf("profile asset ownership entry = %+v, found %v", entry, ok)
+	}
+	for _, registered := range privacyOwnershipRegistry {
+		if registered.database == "files" && registered.table == "profile_assets" {
+			t.Fatal("profile assets remain registered as a synthetic file store")
+		}
+	}
+}
+
+func TestProviderOwnershipRegistryDeclaresStoredReferenceColumns(t *testing.T) {
+	st := newFullSchemaStore(t)
+	if _, err := NewBillingService(st, bytes.Repeat([]byte{1}, 32)); err != nil {
+		t.Fatalf("initialize billing schema: %v", err)
+	}
+	for _, entry := range privacyOwnershipRegistry {
+		if entry.database != "provider" || entry.providerSourceQuery == "" {
+			continue
+		}
+		if entry.referenceTable == "" || entry.referenceOwnerColumn == "" || entry.providerIDColumn == "" || entry.referenceColumn == "" {
+			t.Errorf("provider registry entry %s lacks its stored ownership reference declaration", entry.table)
+			continue
+		}
+		for _, column := range []string{entry.referenceOwnerColumn, entry.providerIDColumn, entry.referenceColumn} {
+			exists, err := st.UsersTableHasColumn(context.Background(), entry.referenceTable, column)
+			if err != nil || !exists {
+				t.Errorf("provider registry source users.%s.%s exists=%t err=%v", entry.referenceTable, column, exists, err)
+			}
+			if !strings.Contains(entry.providerSourceQuery, column) {
+				t.Errorf("provider cleanup query for %s does not read declared column %s", entry.table, column)
+			}
+		}
+		if !strings.Contains(entry.providerSourceQuery, entry.referenceTable) {
+			t.Errorf("provider cleanup query for %s does not read declared source table %s", entry.table, entry.referenceTable)
 		}
 	}
 }

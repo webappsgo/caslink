@@ -18,7 +18,10 @@ func TestSignedSessionCookieRejectsTamperingAndCrossAccountUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth := NewAuthService(st)
-	signed, err := auth.SignSessionCookie(context.Background(), "user", "session-id")
+	if _, err := st.UsersDB.ExecContext(context.Background(), `INSERT INTO user_sessions(id,token_hash,user_id,expires_at) VALUES('session-id',?,1,?)`, hashToken("session-token"), time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := auth.SignSessionCookie(context.Background(), "user", "session-token")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,12 +95,16 @@ func TestRateLimitSessionIdentityUsesActiveAccountWithoutExtendingSession(t *tes
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
+	adminSessionID, err := auth.SessionIDFromCookie(ctx, "admin", adminSession)
+	if err != nil {
+		t.Fatalf("resolve administrator session ID: %v", err)
+	}
 	adminCookie, err := auth.SignSessionCookie(ctx, "admin", adminSession)
 	if err != nil {
 		t.Fatalf("SignSessionCookie(admin): %v", err)
 	}
 	lastActive := time.Now().Add(-time.Minute).Unix()
-	if _, err := st.ServerDB.ExecContext(ctx, `UPDATE admin_sessions SET last_active=? WHERE id=?`, lastActive, adminSession); err != nil {
+	if _, err := st.ServerDB.ExecContext(ctx, `UPDATE admin_sessions SET last_active=? WHERE id=?`, lastActive, adminSessionID); err != nil {
 		t.Fatalf("set administrator session activity: %v", err)
 	}
 	identity, ok := auth.RateLimitSessionIdentity(ctx, "admin", adminCookie)
@@ -105,7 +112,7 @@ func TestRateLimitSessionIdentityUsesActiveAccountWithoutExtendingSession(t *tes
 		t.Fatalf("administrator rate-limit identity = %q, %t", identity, ok)
 	}
 	var persistedLastActive int64
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT last_active FROM admin_sessions WHERE id=?`, adminSession).Scan(&persistedLastActive); err != nil || persistedLastActive != lastActive {
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT last_active FROM admin_sessions WHERE id=?`, adminSessionID).Scan(&persistedLastActive); err != nil || persistedLastActive != lastActive {
 		t.Fatalf("rate-limit lookup changed administrator activity: last_active=%d err=%v", persistedLastActive, err)
 	}
 
@@ -116,6 +123,10 @@ func TestRateLimitSessionIdentityUsesActiveAccountWithoutExtendingSession(t *tes
 	userSession, err := auth.CreateUserSession(ctx, user.ID, false)
 	if err != nil {
 		t.Fatalf("CreateUserSession: %v", err)
+	}
+	userSessionID, err := auth.SessionIDFromCookie(ctx, "user", userSession)
+	if err != nil {
+		t.Fatalf("resolve user session ID: %v", err)
 	}
 	userCookie, err := auth.SignSessionCookie(ctx, "user", userSession)
 	if err != nil {
@@ -131,7 +142,7 @@ func TestRateLimitSessionIdentityUsesActiveAccountWithoutExtendingSession(t *tes
 	if _, ok := auth.RateLimitSessionIdentity(ctx, "user", adminCookie); ok {
 		t.Fatal("administrator cookie received a user account bucket")
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_sessions SET expires_at=? WHERE id=?`, time.Now().Add(-time.Second).Unix(), userSession); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_sessions SET expires_at=? WHERE id=?`, time.Now().Add(-time.Second).Unix(), userSessionID); err != nil {
 		t.Fatalf("expire user session: %v", err)
 	}
 	if _, ok := auth.RateLimitSessionIdentity(ctx, "user", userCookie); ok {
@@ -147,7 +158,10 @@ func TestSignedSessionCookieAcceptsPreviousKeyOnlyDuringGrace(t *testing.T) {
 	}
 	auth := NewAuthService(st)
 	peerAuth := NewAuthService(st)
-	signed, err := auth.SignSessionCookie(ctx, "admin", "session-id")
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,token_hash,admin_id,expires_at) VALUES('session-id',?,1,?)`, hashToken("session-token"), time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := auth.SignSessionCookie(ctx, "admin", "session-token")
 	if err != nil {
 		t.Fatal(err)
 	}

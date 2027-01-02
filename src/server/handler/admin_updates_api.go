@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,45 @@ func persistServerUpdateCheck(ctx context.Context, st *store.Store, branch, curr
 		latest, available = release.TagName, true
 	}
 	return st.PersistUpdateCheck(ctx, branch, current, latest, available, time.Now().UTC())
+}
+
+func updateDeferValue(days int) string {
+	if days == 0 {
+		return "0"
+	}
+	return strconv.Itoa(days) + "d"
+}
+
+func parseUpdateDeferValue(value string) (int, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	if strings.HasSuffix(strings.ToLower(value), "d") {
+		days, err := strconv.Atoi(value[:len(value)-1])
+		return days, err == nil && days >= 0 && days <= 365
+	}
+	if days, err := strconv.Atoi(value); err == nil {
+		return days, days >= 0 && days <= 365
+	}
+	duration, err := config.ParseSessionTimeoutDuration(value)
+	if err != nil || duration%(24*time.Hour) != 0 {
+		return 0, false
+	}
+	days := int(duration / (24 * time.Hour))
+	return days, days >= 0 && days <= 365
+}
+
+func updateSettingsJSON(settings config.UpdateConfig) map[string]any {
+	return map[string]any{"update": map[string]any{
+		"branch":       settings.Branch,
+		"auto_install": settings.AutoInstall,
+		"defer":        updateDeferValue(settings.DeferDays),
+		"min_version": map[string]string{
+			"cli":   settings.CLIMinVersion,
+			"agent": settings.AgentMinVersion,
+		},
+	}}
 }
 
 func (h *AdminHandler) APIAdminUpdates(w http.ResponseWriter, r *http.Request) {
@@ -63,11 +103,7 @@ func (h *AdminHandler) APIAdminUpdates(w http.ResponseWriter, r *http.Request) {
 		"channel":        settings.Branch,
 		"staged":         staged,
 		"update_pending": pending,
-		"settings": map[string]any{"update": map[string]any{
-			"branch": settings.Branch, "auto_install": settings.AutoInstall,
-			"defer_days": settings.DeferDays, "cli_min_version": settings.CLIMinVersion,
-			"agent_min_version": settings.AgentMinVersion,
-		}},
+		"settings":       updateSettingsJSON(settings),
 	})
 }
 
@@ -111,7 +147,7 @@ func (h *AdminHandler) APIAdminUpdatesPatch(w http.ResponseWriter, r *http.Reque
 		}
 		settings.Branch = canonical
 	}
-	values := make(map[string]any, len(settingsRaw))
+	values := make(map[string]any, len(settingsRaw)+2)
 	for key, value := range settingsRaw {
 		if strings.TrimSpace(string(value)) == "null" {
 			jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The update setting value is invalid.")
@@ -129,7 +165,7 @@ func (h *AdminHandler) APIAdminUpdatesPatch(w http.ResponseWriter, r *http.Reque
 				jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The update channel must be stable, beta, or devel.")
 				return
 			}
-			values["server.update.branch"] = canonical
+			values["update.branch"] = canonical
 		case "auto_install":
 			var enabled bool
 			if json.Unmarshal(value, &enabled) != nil {
@@ -137,35 +173,56 @@ func (h *AdminHandler) APIAdminUpdatesPatch(w http.ResponseWriter, r *http.Reque
 				return
 			}
 			settings.AutoInstall = enabled
-			values["server.update.auto_install"] = enabled
-		case "defer_days":
-			var days int
-			if json.Unmarshal(value, &days) != nil || days < 0 || days > 365 {
+			values["update.auto_install"] = enabled
+		case "defer":
+			var rawDefer string
+			if err := json.Unmarshal(value, &rawDefer); err != nil {
+				rawDefer = strings.TrimSpace(string(value))
+			}
+			days, valid := parseUpdateDeferValue(rawDefer)
+			if !valid {
 				jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The update defer period must be between 0 and 365 days.")
 				return
 			}
 			settings.DeferDays = days
-			values["server.update.defer_days"] = days
-		case "cli_min_version", "agent_min_version":
-			var version string
-			if json.Unmarshal(value, &version) != nil || !validUpdateMinimumVersionForBranch(version, settings.Branch) {
-				jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The minimum version is invalid.")
+			values["update.defer"] = days
+		case "min_version":
+			var minimums map[string]json.RawMessage
+			if err := json.Unmarshal(value, &minimums); err != nil || len(minimums) == 0 {
+				jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The minimum versions are invalid.")
 				return
 			}
-			version = strings.TrimSpace(version)
-			if key == "cli_min_version" {
-				settings.CLIMinVersion = version
-				values["server.update.cli_min_version"] = version
-			} else {
-				settings.AgentMinVersion = version
-				values["server.update.agent_min_version"] = version
+			for minimumKey, rawVersion := range minimums {
+				var version string
+				if json.Unmarshal(rawVersion, &version) != nil {
+					jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The minimum version is invalid.")
+					return
+				}
+				version = strings.TrimSpace(version)
+				if !validUpdateMinimumVersionForBranch(version, settings.Branch) {
+					jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "The minimum version is invalid.")
+					return
+				}
+				switch minimumKey {
+				case "cli":
+					settings.CLIMinVersion = version
+					settings.MinVersion.CLI = version
+					values["update.min_version.cli"] = version
+				case "agent":
+					settings.AgentMinVersion = version
+					settings.MinVersion.Agent = version
+					values["update.min_version.agent"] = version
+				default:
+					jsonAdminErr(w, http.StatusBadRequest, "UNKNOWN_SETTING", "Unknown minimum version setting.")
+					return
+				}
 			}
 		default:
 			jsonAdminErr(w, http.StatusBadRequest, "UNKNOWN_SETTING", "Unknown update setting.")
 			return
 		}
 	}
-	if err := config.SetDropInValues(h.configDir, "maintenance.yml", values); err != nil {
+	if err := config.SetConfigValues(h.configDir, values); err != nil {
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Update settings could not be saved.")
 		return
 	}
@@ -173,12 +230,8 @@ func (h *AdminHandler) APIAdminUpdatesPatch(w http.ResponseWriter, r *http.Reque
 	if h.scheduler != nil {
 		h.scheduler.SetUpdateSettings(settings.Branch, settings.AutoInstall, settings.DeferDays)
 	}
-	h.recordAudit(r, adminActorID(r), "update.settings_changed", "server.update", "Update policy changed")
-	jsonAdminOK(w, map[string]any{"settings": map[string]any{"update": map[string]any{
-		"branch": settings.Branch, "auto_install": settings.AutoInstall,
-		"defer_days": settings.DeferDays, "cli_min_version": settings.CLIMinVersion,
-		"agent_min_version": settings.AgentMinVersion,
-	}}})
+	h.recordAudit(r, adminActorID(r), "update.settings_changed", "update", "Update policy changed")
+	jsonAdminOK(w, map[string]any{"settings": updateSettingsJSON(settings)})
 }
 
 func (h *AdminHandler) APIAdminUpdatesCheck(w http.ResponseWriter, r *http.Request) {
@@ -264,7 +317,7 @@ func (h *AdminHandler) APIAdminUpdatesApply(w http.ResponseWriter, r *http.Reque
 		jsonAdminErr(w, http.StatusInternalServerError, "UPDATE_STAGE_FAILED", "The server update could not be staged.")
 		return
 	}
-	h.recordAudit(r, adminActorID(r), "update.staged", "server.update", "version="+release.TagName)
+	h.recordAudit(r, adminActorID(r), "update.staged", "update", "version="+release.TagName)
 	respondJSON(w, http.StatusAccepted, map[string]string{"status": "restarting", "version": release.TagName})
 	h.scheduleUpdateRestart()
 }
@@ -295,7 +348,7 @@ func (h *AdminHandler) APIAdminUpdatesDismiss(w http.ResponseWriter, r *http.Req
 		jsonAdminErr(w, http.StatusInternalServerError, "PREFERENCE_SAVE_FAILED", "The update dismissal could not be saved.")
 		return
 	}
-	h.recordAudit(r, actor, "update.dismissed", "server.update", "version="+body.Version)
+	h.recordAudit(r, actor, "update.dismissed", "update", "version="+body.Version)
 	jsonAdminOK(w, map[string]string{"update_dismissed_version": body.Version})
 }
 

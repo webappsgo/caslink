@@ -83,7 +83,9 @@ func (s *UserConsentService) List(ctx context.Context, userID int64) ([]UserCons
 	if s == nil || s.store == nil || userID <= 0 {
 		return nil, fmt.Errorf("user consent service is unavailable")
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx,
 		`SELECT id, category, value, policy_version, source, created_at FROM user_consents WHERE user_id = ? ORDER BY created_at, id`, userID,
 	)
 	if err != nil {

@@ -14,7 +14,39 @@ import (
 	"testing"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/config"
 )
+
+func TestSAMLChooserAndAPIListOnlyEnabledProviders(t *testing.T) {
+	h := newOIDCTestHandler(t)
+	h.config.Server.Auth.SAML.Enabled = true
+	disabled := false
+	h.config.Server.Auth.SAML.Providers = []config.SAMLProvider{
+		{Name: "primary", DisplayName: "Primary IdP"},
+		{Name: "disabled", DisplayName: "Disabled IdP", Enabled: &disabled},
+	}
+
+	page := httptest.NewRecorder()
+	h.SAMLChooser(page, httptest.NewRequest(http.MethodGet, "/server/auth/saml", nil))
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Primary IdP") || strings.Contains(page.Body.String(), "Disabled IdP") || !strings.Contains(page.Body.String(), "/server/auth/saml/primary") {
+		t.Fatalf("SAML chooser status=%d body=%s", page.Code, page.Body.String())
+	}
+
+	api := httptest.NewRecorder()
+	h.APISAMLProviders(api, httptest.NewRequest(http.MethodGet, "/api/v1/server/auth/saml", nil))
+	if api.Code != http.StatusOK || !strings.Contains(api.Body.String(), `"id": "primary"`) || !strings.Contains(api.Body.String(), `"display_name": "Primary IdP"`) || strings.Contains(api.Body.String(), "disabled") {
+		t.Fatalf("SAML provider API status=%d body=%s", api.Code, api.Body.String())
+	}
+
+	h.config.Server.Auth.SAML.Enabled = false
+	for name, handler := range map[string]http.HandlerFunc{"chooser": h.SAMLChooser, "api": h.APISAMLProviders} {
+		response := httptest.NewRecorder()
+		handler(response, httptest.NewRequest(http.MethodGet, "/server/auth/saml", nil))
+		if response.Code != http.StatusNotFound {
+			t.Errorf("disabled SAML %s status=%d body=%s", name, response.Code, response.Body.String())
+		}
+	}
+}
 
 func TestValidateSAMLRedirectSignature(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)

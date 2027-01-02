@@ -2,7 +2,7 @@
 <div class="container container-md">
   <article>
     <header class="page-header mb-4">
-      <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/server/help"}}">← {{t .Lang "help.title"}}</a></nav>
+      <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/server/help"}}">{{t .Lang "nav.back_to_help"}}</a></nav>
       <h1 class="page-title">{{t .Lang "help.mcp.page_title"}}</h1>
       <p class="page-lead">{{t .Lang "help.mcp.page_intro"}}</p>
     </header>
@@ -15,12 +15,9 @@
     <section class="section-card" id="endpoint" aria-labelledby="endpoint-title">
       <h2 id="endpoint-title">{{t .Lang "help.mcp.endpoint_title"}}</h2>
       <p>{{t .Lang "help.mcp.endpoint_intro"}}</p>
-      <ul>
-        <li><code>{{.URL}}</code></li>
-        <li><code>{{.APIURL}}</code></li>
-        <li><code>{{.RootURL}}</code></li>
-      </ul>
-      <div class="code-block break-anywhere"><pre tabindex="0"><code>{{.URL}}</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="{{.URL}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "help.mcp.copy_endpoint"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <div class="code-block"><code id="mcp-endpoint" class="code-content" tabindex="0">{{.URL}}</code><button class="btn copy-btn" type="button" data-js-copy aria-controls="mcp-endpoint" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "help.mcp.copy_endpoint"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <div class="code-block"><code id="mcp-api-url" class="code-content" tabindex="0">{{.APIURL}}</code><button class="btn copy-btn" type="button" data-js-copy aria-controls="mcp-api-url" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <div class="code-block"><code id="mcp-root-url" class="code-content" tabindex="0">{{.RootURL}}</code><button class="btn copy-btn" type="button" data-js-copy aria-controls="mcp-root-url" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
     </section>
 
     <section class="section-card" id="authentication" aria-labelledby="authentication-title">
@@ -31,9 +28,9 @@
     <section class="section-card" id="connect" aria-labelledby="connect-title">
       <h2 id="connect-title">{{t .Lang "help.mcp.connect_title"}}</h2>
       <h3>{{t .Lang "help.mcp.claude_code"}}</h3>
-      <div class="code-block break-anywhere"><pre tabindex="0"><code>claude mcp add --transport http caslink {{.URL}} --header "Authorization: Bearer $MCP_TOKEN"</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="claude mcp add --transport http caslink {{.URL}} --header &quot;Authorization: Bearer $MCP_TOKEN&quot;" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "help.mcp.copy_claude_command"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <div class="code-block"><pre id="mcp-claude-command" class="code-content code-content--wrap" tabindex="0"><code>claude mcp add --transport http caslink {{.URL}} --header "Authorization: Bearer $MCP_TOKEN"</code></pre><button class="btn copy-btn" type="button" data-js-copy aria-controls="mcp-claude-command" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "help.mcp.copy_claude_command"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
       <h3>{{t .Lang "help.mcp.generic_client"}}</h3>
-      <div class="code-block break-anywhere"><pre tabindex="0"><code>{
+      <div class="code-block"><pre id="mcp-generic-config" class="code-content code-content--wrap" tabindex="0"><code>{
   "mcpServers": {
     "caslink": {
       "type": "http",
@@ -41,14 +38,14 @@
       "headers": { "Authorization": "Bearer $MCP_TOKEN" }
     }
   }
-}</code></pre></div>
+}</code></pre><button class="btn copy-btn" type="button" data-js-copy aria-controls="mcp-generic-config" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
       <h3>{{t .Lang "help.mcp.verify_curl"}}</h3>
-      <div class="code-block break-anywhere"><pre tabindex="0"><code>curl -X POST '{{.URL}}' \
+      <div class="code-block"><pre id="mcp-curl-command" class="code-content code-content--wrap" tabindex="0"><code>curl -X POST '{{.URL}}' \
   -H "Authorization: Bearer $MCP_TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'MCP-Protocol-Version: {{.Protocol}}' \
   -H 'Mcp-Method: tools/list' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","_meta":{"io.modelcontextprotocol/protocolVersion":"{{.Protocol}}"}}'</code></pre></div>
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","_meta":{"io.modelcontextprotocol/protocolVersion":"{{.Protocol}}"}}'</code></pre><button class="btn copy-btn" type="button" data-js-copy aria-controls="mcp-curl-command" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
     </section>
 
     <section class="section-card" id="tools" aria-labelledby="tools-title">

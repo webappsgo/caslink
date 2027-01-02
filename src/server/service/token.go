@@ -107,7 +107,9 @@ func (s *TokenService) PasswordChangeRequired(ctx context.Context, ownerType str
 		table = "admins"
 	}
 	var required bool
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT must_change_password FROM `+table+` WHERE id=?`, ownerID).Scan(&required)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT must_change_password FROM `+table+` WHERE id=?`, ownerID).Scan(&required)
+	cancelQuery()
 	if err != nil {
 		return false, fmt.Errorf("load token owner's password restriction: %w", err)
 	}
@@ -120,7 +122,9 @@ func (s *TokenService) IsPrimaryAdmin(ctx context.Context, ownerID int64) (bool,
 		return false, errors.New("token store is unavailable")
 	}
 	var primary bool
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT is_primary FROM admins WHERE id=?`, ownerID).Scan(&primary)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT is_primary FROM admins WHERE id=?`, ownerID).Scan(&primary)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -130,6 +134,37 @@ func (s *TokenService) IsPrimaryAdmin(ctx context.Context, ownerID int64) (bool,
 // NewTokenService creates a new token service.
 func NewTokenService(st *store.Store) *TokenService {
 	return &TokenService{store: st}
+}
+
+func captureTokenUpsert(ctx context.Context, st *store.Store, tx *sql.Tx, id int64) (store.RowEvent, error) {
+	return st.CaptureRowEventFromTx(ctx, tx, store.UsersRole, "tokens", "upsert", map[string]any{"id": id})
+}
+
+func captureRevokedTokenUpsert(ctx context.Context, st *store.Store, tx *sql.Tx, tokenHash string) (store.RowEvent, error) {
+	return st.CaptureRowEventFromTx(ctx, tx, store.UsersRole, "revoked_tokens", "upsert", map[string]any{"token_hash": tokenHash})
+}
+
+func tokenDeleteEvents(ctx context.Context, st *store.Store, tx *sql.Tx, where string, args ...any) ([]store.RowEvent, error) {
+	if !st.MixedModeReplicationEnabled() {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM tokens WHERE `+where+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list token rows for replication: %w", err)
+	}
+	var events []store.RowEvent
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("read token row for replication: %w", err)
+		}
+		events = append(events, store.RowEvent{Table: "tokens", Op: "delete", PK: map[string]any{"id": id}})
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("finish reading token rows for replication: %w", err)
+	}
+	return events, nil
 }
 
 // SetExpiryPolicy applies the configured API-token lifetime limits.
@@ -158,7 +193,7 @@ func (s *TokenService) CreateAPIToken(ctx context.Context, ownerID int64, ownerT
 //
 // Only the SHA-256 hash and the display prefix (first 8 chars) are persisted.
 // The full plaintext is returned once and never stored.
-// Writes to the unified tokens table; keeps old api_tokens untouched.
+// Writes to the unified tokens table.
 func (s *TokenService) CreateToken(ctx context.Context, ownerID int64, ownerType, name string, scopes []string, expiresAt *time.Time) (string, error) {
 	if expiresAt != nil && s.maxExpiry > 0 && expiresAt.After(time.Now().UTC().Add(s.maxExpiry)) {
 		return "", fmt.Errorf("%w of %s", ErrTokenExpiryTooLong, s.maxExpiry)
@@ -197,11 +232,41 @@ func (s *TokenService) CreateToken(ctx context.Context, ownerID int64, ownerType
 	ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	_, err = s.store.UsersDB.ExecContext(ctx2,
-		`INSERT INTO tokens (owner_type, owner_id, name, token_hash, token_prefix, token_last4, scope, expires_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ownerType, ownerID, name, tokenHash, displayPrefix, displayLast4, scope, expiresVal, time.Now().UTC(),
-	)
+	err = s.store.WriteWithRowEvents(ctx2, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		if _, err := tx.ExecContext(ctx2,
+			`INSERT INTO tokens (owner_type, owner_id, name, token_hash, token_prefix, token_last4, scope, expires_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			ownerType, ownerID, name, tokenHash, displayPrefix, displayLast4, scope, expiresVal, time.Now().UTC(),
+		); err != nil {
+			return nil, err
+		}
+		var id int64
+		if err := tx.QueryRowContext(ctx2, `SELECT id FROM tokens WHERE token_hash=?`, tokenHash).Scan(&id); err != nil {
+			return nil, fmt.Errorf("read created token id: %w", err)
+		}
+		if strings.EqualFold(ownerType, "user") && name == "login" {
+			if _, err := tx.ExecContext(ctx2, `UPDATE users SET last_login=? WHERE id=?`, time.Now().UTC(), ownerID); err != nil {
+				return nil, fmt.Errorf("update user last login: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx2, `DELETE FROM account_auth_failures WHERE user_type='user' AND user_id=?`, ownerID); err != nil {
+				return nil, fmt.Errorf("reset user authentication failures: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx2, `DELETE FROM account_auth_lockouts WHERE user_type='user' AND user_id=?`, ownerID); err != nil {
+				return nil, fmt.Errorf("clear user authentication lockout: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx2, `INSERT INTO user_activity(user_id,event_type,result) VALUES(?,'login','success')`, ownerID); err != nil {
+				return nil, fmt.Errorf("record successful user login: %w", err)
+			}
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		event, err := captureTokenUpsert(ctx2, s.store, tx, id)
+		if err != nil {
+			return nil, fmt.Errorf("capture created token: %w", err)
+		}
+		return []store.RowEvent{event}, nil
+	})
 	if err != nil {
 		return "", fmt.Errorf("failed to store token: %w", err)
 	}
@@ -209,10 +274,50 @@ func (s *TokenService) CreateToken(ctx context.Context, ownerID int64, ownerType
 	return plaintext, nil
 }
 
+// RecordUserAPIRequest increments the authenticated user's UTC daily request
+// aggregate. Operator, admin, and organization credentials do not use this
+// user-specific table.
+func (s *TokenService) RecordUserAPIRequest(ctx context.Context, userID int64, at time.Time) error {
+	if s == nil || s.store == nil || userID <= 0 {
+		return errors.New("user API request counter is unavailable")
+	}
+	day := at.UTC().Format("2006-01-02")
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		query := `INSERT INTO user_api_daily_counts(user_id,day,requests) VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET requests=user_api_daily_counts.requests+1`
+		driver := s.store.DriverName()
+		switch driver {
+		case "mysql", "mariadb":
+			query = `INSERT INTO user_api_daily_counts(user_id,day,requests) VALUES(?,?,1) ON DUPLICATE KEY UPDATE requests=requests+1`
+		case "sqlserver":
+			query = `MERGE user_api_daily_counts WITH (HOLDLOCK) AS target
+				USING (SELECT ? AS user_id, ? AS day) AS source
+				ON target.user_id=source.user_id AND target.day=source.day
+				WHEN MATCHED THEN UPDATE SET requests=target.requests+1
+				WHEN NOT MATCHED THEN INSERT(user_id,day,requests) VALUES(source.user_id,source.day,1);`
+		}
+		if _, err := tx.ExecContext(ctx, query, userID, day); err != nil {
+			return fmt.Errorf("increment user daily API request count: %w", err)
+		}
+		return nil
+	})
+}
+
 // ValidateToken looks up a token by its SHA-256 hash using constant-time
 // comparison and returns the record if the token is valid and not expired.
 // Checks the unified tokens table per AI.md PART 11.
 func (s *TokenService) ValidateToken(ctx context.Context, plaintext string) (*TokenRecord, error) {
+	return s.validateToken(ctx, plaintext, true)
+}
+
+// ValidateTokenReadOnly validates a bearer token without recording activity.
+// It is used by HEAD requests, which must not mutate product state.
+func (s *TokenService) ValidateTokenReadOnly(ctx context.Context, plaintext string) (*TokenRecord, error) {
+	return s.validateToken(ctx, plaintext, false)
+}
+
+func (s *TokenService) validateToken(ctx context.Context, plaintext string, recordUsage bool) (*TokenRecord, error) {
 	wantHash := hashAPIToken(plaintext)
 
 	ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -281,15 +386,30 @@ func (s *TokenService) ValidateToken(ctx context.Context, plaintext string) (*To
 		rec.LastUsedAt = &t
 	}
 
-	// Update last_used_at asynchronously — ignore errors (non-critical).
-	go func() {
-		bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer bgCancel()
-		_, _ = s.store.UsersDB.ExecContext(bgCtx,
-			`UPDATE tokens SET last_used_at = ? WHERE id = ? AND token_hash = ?`,
-			time.Now().UTC(), rec.ID, wantHash,
-		)
-	}()
+	if recordUsage {
+		go func() {
+			bgCtx, bgCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer bgCancel()
+			_ = s.store.WriteWithRowEvents(bgCtx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+				result, err := tx.ExecContext(bgCtx,
+					`UPDATE tokens SET last_used_at = ? WHERE id = ? AND token_hash = ?`,
+					time.Now().UTC(), rec.ID, wantHash,
+				)
+				if err != nil {
+					return nil, err
+				}
+				updated, err := result.RowsAffected()
+				if err != nil || updated == 0 || !s.store.MixedModeReplicationEnabled() {
+					return nil, err
+				}
+				event, err := captureTokenUpsert(bgCtx, s.store, tx, rec.ID)
+				if err != nil {
+					return nil, fmt.Errorf("capture token activity: %w", err)
+				}
+				return []store.RowEvent{event}, nil
+			})
+		}()
+	}
 
 	return &rec, nil
 }
@@ -360,55 +480,77 @@ func (s *TokenService) AdoptExistingAdminToken(ctx context.Context, adminID int6
 	wantHash := hashAPIToken(plaintext)
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		var tokenID, ownerType, scope, storedHash string
+	return s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		var tokenID int64
+		var ownerType, scope, storedHash string
 		var ownerID int64
 		var expiresAt sql.NullTime
 		if err := tx.QueryRowContext(ctx, `SELECT id,owner_type,owner_id,scope,expires_at,token_hash FROM tokens WHERE token_hash=?`, wantHash).Scan(&tokenID, &ownerType, &ownerID, &scope, &expiresAt, &storedHash); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return ErrTokenNotFound
+				return nil, ErrTokenNotFound
 			}
-			return fmt.Errorf("find administrator token for adoption: %w", err)
+			return nil, fmt.Errorf("find administrator token for adoption: %w", err)
 		}
 		if subtle.ConstantTimeCompare([]byte(storedHash), []byte(wantHash)) != 1 || ownerType != "admin" || ownerID != adminID || scope == "agent" || (expiresAt.Valid && !time.Now().UTC().Before(expiresAt.Time)) {
-			return ErrTokenNotFound
+			return nil, ErrTokenNotFound
 		}
-		var currentProfileID string
+		var changes []store.RowEvent
+		var currentProfileID sql.NullInt64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM tokens WHERE owner_type='admin' AND owner_id=? AND name='profile' ORDER BY created_at DESC,id DESC LIMIT 1`, adminID).Scan(&currentProfileID); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("find current profile token: %w", err)
+			return nil, fmt.Errorf("find current profile token: %w", err)
 		}
-		if currentProfileID == tokenID {
-			return nil
+		if currentProfileID.Valid && currentProfileID.Int64 == tokenID {
+			return nil, nil
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT id,token_hash,COALESCE(token_prefix,'') FROM tokens WHERE owner_type='admin' AND owner_id=? AND name='profile'`, adminID)
 		if err != nil {
-			return fmt.Errorf("list current profile tokens: %w", err)
+			return nil, fmt.Errorf("list current profile tokens: %w", err)
 		}
-		type oldToken struct{ id, hash, prefix string }
+		type oldToken struct {
+			id           int64
+			hash, prefix string
+		}
 		var old []oldToken
 		for rows.Next() {
 			var token oldToken
 			if err := rows.Scan(&token.id, &token.hash, &token.prefix); err != nil {
 				_ = rows.Close()
-				return fmt.Errorf("read current profile token: %w", err)
+				return nil, fmt.Errorf("read current profile token: %w", err)
 			}
 			old = append(old, token)
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("finish reading current profile tokens: %w", err)
+			return nil, fmt.Errorf("finish reading current profile tokens: %w", err)
 		}
 		for _, token := range old {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO revoked_tokens(token_hash,token_prefix,revoked_at) VALUES(?,?,?) ON CONFLICT(token_hash) DO NOTHING`, token.hash, token.prefix, time.Now().UTC()); err != nil {
-				return fmt.Errorf("revoke previous profile token: %w", err)
+				return nil, fmt.Errorf("revoke previous profile token: %w", err)
+			}
+			if s.store.MixedModeReplicationEnabled() {
+				event, err := captureRevokedTokenUpsert(ctx, s.store, tx, token.hash)
+				if err != nil {
+					return nil, fmt.Errorf("capture previous profile token revocation: %w", err)
+				}
+				changes = append(changes, event)
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE id=? AND owner_type='admin' AND owner_id=?`, token.id, adminID); err != nil {
-				return fmt.Errorf("remove previous profile token: %w", err)
+				return nil, fmt.Errorf("remove previous profile token: %w", err)
+			}
+			if s.store.MixedModeReplicationEnabled() {
+				changes = append(changes, store.RowEvent{Table: "tokens", Op: "delete", PK: map[string]any{"id": token.id}})
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE tokens SET name='profile' WHERE id=? AND owner_type='admin' AND owner_id=?`, tokenID, adminID); err != nil {
-			return fmt.Errorf("adopt existing profile token: %w", err)
+			return nil, fmt.Errorf("adopt existing profile token: %w", err)
 		}
-		return nil
+		if s.store.MixedModeReplicationEnabled() {
+			event, err := captureTokenUpsert(ctx, s.store, tx, tokenID)
+			if err != nil {
+				return nil, fmt.Errorf("capture adopted profile token: %w", err)
+			}
+			changes = append(changes, event)
+		}
+		return changes, nil
 	})
 }
 
@@ -419,29 +561,40 @@ func (s *TokenService) RevokeToken(ctx context.Context, tokenID int64, ownerType
 	ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	return s.store.WriteUsers(ctx2, func(tx *sql.Tx) error {
+	return s.store.WriteWithRowEvents(ctx2, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
 		var tokenHash, tokenPrefix string
 		if err := tx.QueryRowContext(ctx2, `SELECT token_hash, token_prefix FROM tokens WHERE id = ? AND owner_type = ? AND owner_id = ?`, tokenID, ownerType, ownerID).Scan(&tokenHash, &tokenPrefix); err != nil {
 			if err == sql.ErrNoRows {
-				return fmt.Errorf("%w: token not found or not owned by user", ErrTokenNotFound)
+				return nil, fmt.Errorf("%w: token not found or not owned by user", ErrTokenNotFound)
 			}
-			return fmt.Errorf("failed to read token for revocation: %w", err)
+			return nil, fmt.Errorf("failed to read token for revocation: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx2, `INSERT OR IGNORE INTO revoked_tokens (token_hash, token_prefix, revoked_at) VALUES (?, ?, ?)`, tokenHash, tokenPrefix, time.Now().UTC()); err != nil {
-			return fmt.Errorf("failed to record token revocation: %w", err)
+			return nil, fmt.Errorf("failed to record token revocation: %w", err)
+		}
+		var changes []store.RowEvent
+		if s.store.MixedModeReplicationEnabled() {
+			event, err := captureRevokedTokenUpsert(ctx2, s.store, tx, tokenHash)
+			if err != nil {
+				return nil, fmt.Errorf("capture token revocation: %w", err)
+			}
+			changes = append(changes, event)
 		}
 		res, err := tx.ExecContext(ctx2, `DELETE FROM tokens WHERE id = ? AND owner_type = ? AND owner_id = ?`, tokenID, ownerType, ownerID)
 		if err != nil {
-			return fmt.Errorf("failed to revoke token: %w", err)
+			return nil, fmt.Errorf("failed to revoke token: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("failed to confirm token revocation: %w", err)
+			return nil, fmt.Errorf("failed to confirm token revocation: %w", err)
 		}
 		if n == 0 {
-			return fmt.Errorf("%w: token not found or not owned by user", ErrTokenNotFound)
+			return nil, fmt.Errorf("%w: token not found or not owned by user", ErrTokenNotFound)
 		}
-		return nil
+		if s.store.MixedModeReplicationEnabled() {
+			changes = append(changes, store.RowEvent{Table: "tokens", Op: "delete", PK: map[string]any{"id": tokenID}})
+		}
+		return changes, nil
 	})
 }
 
@@ -451,24 +604,43 @@ func (s *TokenService) SetSAMLTokenIdentity(ctx context.Context, token, source, 
 	if s == nil || s.store == nil || !strings.HasPrefix(source, "saml:") || nameID == "" {
 		return ErrTokenNotFound
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE tokens SET saml_source=?,saml_name_id=?,saml_session_index=? WHERE token_hash=?`, source, nameID, sessionIndex, hashAPIToken(token))
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated != 1 {
-		return ErrTokenNotFound
-	}
-	return nil
+	wantHash := hashAPIToken(token)
+	return s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		var id int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM tokens WHERE token_hash=?`, wantHash).Scan(&id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrTokenNotFound
+			}
+			return nil, err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE tokens SET saml_source=?,saml_name_id=?,saml_session_index=? WHERE token_hash=?`, source, nameID, sessionIndex, wantHash)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if updated != 1 {
+			return nil, ErrTokenNotFound
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		event, err := captureTokenUpsert(ctx, s.store, tx, id)
+		if err != nil {
+			return nil, fmt.Errorf("capture SAML token identity: %w", err)
+		}
+		return []store.RowEvent{event}, nil
+	})
 }
 
 // SAMLTokenIdentity returns the SAML linkage attached to a bearer token.
 func (s *TokenService) SAMLTokenIdentity(ctx context.Context, tokenID int64) (string, string, string, error) {
 	var source, nameID, sessionIndex string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT saml_source,saml_name_id,saml_session_index FROM tokens WHERE id=?`, tokenID).Scan(&source, &nameID, &sessionIndex)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT saml_source,saml_name_id,saml_session_index FROM tokens WHERE id=?`, tokenID).Scan(&source, &nameID, &sessionIndex)
+	cancelQuery()
 	return source, nameID, sessionIndex, err
 }
 
@@ -490,16 +662,16 @@ func (s *TokenService) RotateToken(ctx context.Context, tokenID int64, ownerType
 	}
 	now := time.Now().UTC()
 	var record TokenRecord
-	err = s.store.WriteUsers(ctx2, func(tx *sql.Tx) error {
+	err = s.store.WriteWithRowEvents(ctx2, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
 		var expiresAt sql.NullTime
 		var previousHash, previousPrefix string
 		if err := tx.QueryRowContext(ctx2, `SELECT id, owner_type, owner_id, name, scope, expires_at, created_at, token_hash, COALESCE(token_prefix, '')
 			FROM tokens WHERE id = ? AND owner_type = ? AND owner_id = ?`, tokenID, ownerType, ownerID).
 			Scan(&record.ID, &record.OwnerType, &record.OwnerID, &record.Name, &record.Scope, &expiresAt, &record.CreatedAt, &previousHash, &previousPrefix); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return ErrTokenNotFound
+				return nil, ErrTokenNotFound
 			}
-			return fmt.Errorf("failed to load token for rotation: %w", err)
+			return nil, fmt.Errorf("failed to load token for rotation: %w", err)
 		}
 		if expiresAt.Valid {
 			expires := expiresAt.Time.UTC()
@@ -512,7 +684,15 @@ func (s *TokenService) RotateToken(ctx context.Context, tokenID int64, ownerType
 			record.ExpiresAt = &expires
 		}
 		if _, err := tx.ExecContext(ctx2, `INSERT INTO revoked_tokens (token_hash, token_prefix, revoked_at) VALUES (?, ?, ?)`, previousHash, previousPrefix, now); err != nil {
-			return fmt.Errorf("failed to record replaced token: %w", err)
+			return nil, fmt.Errorf("failed to record replaced token: %w", err)
+		}
+		var changes []store.RowEvent
+		if s.store.MixedModeReplicationEnabled() {
+			event, err := captureRevokedTokenUpsert(ctx2, s.store, tx, previousHash)
+			if err != nil {
+				return nil, fmt.Errorf("capture replaced token revocation: %w", err)
+			}
+			changes = append(changes, event)
 		}
 		var expiryValue any
 		if record.ExpiresAt != nil {
@@ -521,16 +701,23 @@ func (s *TokenService) RotateToken(ctx context.Context, tokenID int64, ownerType
 		result, err := tx.ExecContext(ctx2, `UPDATE tokens SET token_hash = ?, token_prefix = ?, token_last4 = ?, created_at = ?, last_used_at = NULL, expires_at = ?
 			WHERE id = ? AND owner_type = ? AND owner_id = ?`, tokenHash, displayPrefix, displayLast4, now, expiryValue, tokenID, ownerType, ownerID)
 		if err != nil {
-			return fmt.Errorf("failed to rotate token: %w", err)
+			return nil, fmt.Errorf("failed to rotate token: %w", err)
 		}
 		updated, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("failed to verify token rotation: %w", err)
+			return nil, fmt.Errorf("failed to verify token rotation: %w", err)
 		}
 		if updated != 1 {
-			return ErrTokenNotFound
+			return nil, ErrTokenNotFound
 		}
-		return nil
+		if s.store.MixedModeReplicationEnabled() {
+			event, err := captureTokenUpsert(ctx2, s.store, tx, tokenID)
+			if err != nil {
+				return nil, fmt.Errorf("capture rotated token: %w", err)
+			}
+			changes = append(changes, event)
+		}
+		return changes, nil
 	})
 	if err != nil {
 		return "", nil, err

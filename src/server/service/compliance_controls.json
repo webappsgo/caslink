@@ -39,7 +39,7 @@
     "standard": "gdpr",
     "requirement": "DPO contact",
     "kind": "Server",
-    "detail": "`server.contact.dpo.*`, shown on `/server/dpo` and in the privacy policy"
+    "detail": "`contact.dpo.*`, shown on `/server/dpo` and in the privacy policy"
   },
   {
     "standard": "gdpr",
@@ -327,7 +327,7 @@
     "standard": "lgpd",
     "requirement": "DPO requirement",
     "kind": "Server",
-    "detail": "`server.contact.dpo.*`, shown on `/server/dpo`"
+    "detail": "`contact.dpo.*`, shown on `/server/dpo`"
   },
   {
     "standard": "lgpd",

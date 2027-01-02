@@ -55,30 +55,3 @@ func validBlocklistFormat(format string) bool {
 		return false
 	}
 }
-
-func migrateLegacyBlocklists(legacy BlocklistConfig) []BlocklistExtraSource {
-	var migrated []BlocklistExtraSource
-	seen := map[string]bool{}
-	for _, old := range legacy.Sources {
-		if old.Type != "ip" && old.Type != "domain" {
-			fmt.Fprintln(os.Stderr, "config: legacy mixed blocklist source cannot be migrated safely — retaining it as legacy configuration")
-			continue
-		}
-		id := strings.ToLower(strings.TrimSpace(old.Name))
-		id = strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
-				return r
-			}
-			return '_'
-		}, id)
-		id = strings.Trim(id, "_-")
-		if !blocklistIDPattern.MatchString(id) || id == "firehol_level1" || seen[id] {
-			fmt.Fprintln(os.Stderr, "config: legacy blocklist source has an invalid or duplicate name — retaining it as legacy configuration")
-			continue
-		}
-		seen[id] = true
-		enabled := old.Enabled
-		migrated = append(migrated, BlocklistExtraSource{ID: id, Type: old.Type, URL: old.URL, Format: "auto", Enabled: &enabled})
-	}
-	return migrated
-}

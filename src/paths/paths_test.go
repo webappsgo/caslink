@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestGetProjectTempRootUsesExplicitOverride(t *testing.T) {
@@ -464,4 +465,54 @@ func assertPathsEqual(t *testing.T, got, want *Paths) {
 func testTempDir(t *testing.T) string {
 	t.Helper()
 	return t.TempDir()
+}
+
+func TestCleanupApplicationTempFilesRemovesOnlyOldOwnedRegularFiles(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cache", "tmp")
+	now := time.Now().UTC()
+	oldAppFile := filepath.Join(root, "nested", "caslink-backup-stage-old")
+	newAppFile := filepath.Join(root, "caslink-backup-stage-new")
+	oldOtherFile := filepath.Join(root, "other-tool-file")
+	for _, path := range []string{oldAppFile, newAppFile, oldOtherFile} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("temp"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := now.Add(-25 * time.Hour)
+	if err := os.Chtimes(oldAppFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldOtherFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	linkTarget := filepath.Join(t.TempDir(), "caslink-external-target")
+	if err := os.WriteFile(linkTarget, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(root, "caslink-external-link")
+	if err := os.Symlink(linkTarget, linkPath); err == nil {
+		t.Cleanup(func() { _ = os.Remove(linkPath) })
+	}
+
+	removed, err := CleanupApplicationTempFiles(root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 {
+		t.Fatalf("removed %d files, want 1", removed)
+	}
+	for _, path := range []string{oldAppFile} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("stale app file remains at %s: %v", path, err)
+		}
+	}
+	for _, path := range []string{newAppFile, oldOtherFile, linkTarget} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("file was removed or changed at %s: %v", path, err)
+		}
+	}
 }

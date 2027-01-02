@@ -38,7 +38,7 @@ func (h *AdminHandler) APIRevokeModeratedUserSessions(w http.ResponseWriter, r *
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "user.sessions_revoked", "user:"+strconv.FormatInt(userID, 10), "revoked="+strconv.FormatInt(revoked, 10))
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	jsonAdminOK(w, map[string]int64{"revoked": revoked})
 }
 
@@ -92,7 +92,7 @@ func (h *AdminHandler) APIDeleteModeratedUser(w http.ResponseWriter, r *http.Req
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "user.deleted", "user:"+strconv.FormatInt(userID, 10), "reason="+strings.TrimSpace(body.Reason))
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataAccountDeletion)
+	setClearSiteDataHeader(w, clearSiteDataAccountDeletion)
 	_ = writeIndentedJSON(w, http.StatusAccepted, map[string]any{"ok": true, "data": map[string]string{"id": strconv.FormatInt(userID, 10), "status": "deleted", "purge_after": purgeAfter.UTC().Format("2006-01-02T15:04:05Z")}})
 }
 
@@ -183,7 +183,7 @@ func (h *AdminHandler) APIDisableModeratedUserTOTP(w http.ResponseWriter, r *htt
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "user.mfa_disabled", "user:"+strconv.FormatInt(userID, 10), "reason="+body.Reason+";disabled_by=admin;revoked_sessions="+strconv.FormatInt(revoked, 10))
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	if h.emailService != nil && email != "" {
 		if err := h.emailService.SendTwoFactorDisabled(email, username, "admin", realClientIP(r), requestTimestamp(r, time.Now())); err != nil {
 			log.Print("admin moderation two-factor disable notification failed")

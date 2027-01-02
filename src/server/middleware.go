@@ -28,10 +28,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
+	"github.com/webappsgo/caslink/src/common/httputil"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
@@ -39,6 +42,7 @@ import (
 	appmetrics "github.com/webappsgo/caslink/src/metrics"
 	"github.com/webappsgo/caslink/src/server/handler"
 	"github.com/webappsgo/caslink/src/server/requestprivacy"
+	"github.com/webappsgo/caslink/src/server/routecontract"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 	servertracking "github.com/webappsgo/caslink/src/server/tracking"
@@ -50,7 +54,7 @@ import (
 func PrivacySignalMiddleware(audit *service.AuditService, log *logger.Logger, configured ...config.WebHeadersConfig) func(http.Handler) http.Handler {
 	honorGPC, honorDNT := true, false
 	if len(configured) > 0 {
-		honorGPC, honorDNT = configured[0].HonorSecGPC, configured[0].HonorDNT
+		honorGPC, honorDNT = configured[0].HonorGPC, configured[0].HonorDNT
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -121,26 +125,92 @@ const (
 )
 
 type rateLimitContextKey struct{}
+type activeRequestContextKey struct{}
+type allowlistContextKey struct{}
 
-// CustomDomainMiddleware resolves the request Host against registered custom
-// domains (PART 36 resolver). When the Host is a verified, active,
-// non-wildcard custom domain, the resolved *service.CustomDomain is attached
-// to the request context so downstream handlers can scope short-code lookups
-// to that domain's owner. Every other Host — the main application host, health
-// checks, unknown hosts — passes through untouched: resolution never blocks or
-// 404s a request, so it cannot break the primary site. Lookups are cached in
-// the domain service, so this adds no per-request DB cost on the hot path.
-func CustomDomainMiddleware(domainService *service.DomainService) func(http.Handler) http.Handler {
+func isAllowlistedRequest(r *http.Request) bool {
+	return r.Context().Value(allowlistContextKey{}) == true
+}
+
+// CustomDomainMiddleware accepts only the configured primary origin or a
+// registered active custom domain and records the accepted host for URL
+// generation. Unknown hosts receive 404; inactive domains receive a status
+// page unless web serving was disabled, which also receives 404.
+func CustomDomainMiddleware(domainService *service.DomainService, cfg *config.ServerConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if domainService != nil && r.Host != "" {
-				if cd, err := domainService.Resolve(r.Context(), r.Host); err == nil && cd != nil {
+			host := config.RequestHostCandidate(r)
+			if host == "" {
+				http.NotFound(w, r)
+				return
+			}
+			if domainService != nil {
+				cd, err := domainService.Resolve(r.Context(), host)
+				if err == nil && cd != nil {
+					r = r.WithContext(config.WithResolvedHost(r.Context(), host))
 					r = r.WithContext(context.WithValue(r.Context(), customDomainContextKey, cd))
+					next.ServeHTTP(w, r)
+					return
 				}
+				if errors.Is(err, service.ErrDomainInactive) && cd != nil {
+					if !cd.WebEnabled {
+						http.NotFound(w, r)
+						return
+					}
+					writeCustomDomainStatus(w, r, cd)
+					return
+				}
+				if err != nil && !errors.Is(err, service.ErrDomainNotFound) {
+					http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+					return
+				}
+			}
+			scheme := config.RequestProto(r)
+			primaryHost := cfg != nil && strings.EqualFold(config.RequestFQDNConfigured(r, cfg), host)
+			ownOrigin := cfg != nil && config.IsOwnOrigin(r, cfg, scheme+"://"+host)
+			loopbackSelfCheck := isLoopbackSelfCheckHost(host) && isLoopbackPeer(config.OriginalPeer(r))
+			if cfg == nil || !primaryHost && !ownOrigin && !loopbackSelfCheck {
+				http.NotFound(w, r)
+				return
+			}
+			if !loopbackSelfCheck {
+				r = r.WithContext(config.WithResolvedHost(r.Context(), host))
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func isLoopbackPeer(peer string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(peer))
+	if err != nil {
+		host = strings.Trim(strings.TrimSpace(peer), "[]")
+	}
+	address := net.ParseIP(host)
+	return address != nil && address.IsLoopback()
+}
+
+func isLoopbackSelfCheckHost(host string) bool {
+	hostname := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		hostname = parsedHost
+	}
+	if strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(hostname), "."), "localhost") {
+		return true
+	}
+	address := net.ParseIP(strings.Trim(hostname, "[]"))
+	return address != nil && address.IsLoopback()
+}
+
+func writeCustomDomainStatus(w http.ResponseWriter, r *http.Request, domain *service.CustomDomain) {
+	statusLabel := i18n.Tr(r, "users.domains.status")
+	stateLabel := i18n.Tr(r, "users.domains.state_"+domain.Status)
+	verificationLabel := i18n.Tr(r, "users.domains.verification")
+	verificationState := i18n.Tr(r, "users.domains.verification_"+domain.VerificationStatus)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = fmt.Fprintf(w, "<!doctype html><html lang=%q><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>%s</title></head><body><main><h1>%s</h1><p>%s</p><p>%s: %s</p><p>%s: %s</p></main></body></html>",
+		i18n.LangFromContext(r.Context()), template.HTMLEscapeString(statusLabel), template.HTMLEscapeString(statusLabel), template.HTMLEscapeString(domain.Domain), template.HTMLEscapeString(statusLabel), template.HTMLEscapeString(stateLabel), template.HTMLEscapeString(verificationLabel), template.HTMLEscapeString(verificationState))
 }
 
 // writeJSONError writes a canonical error envelope to w:
@@ -201,10 +271,9 @@ func jsonEscape(s string) string {
 // ---- Security headers middleware ----------------------------------------
 
 // defaultCSP is the spec-canonical Content-Security-Policy (AI.md PART 11/16).
-// script-src is 'self' with no 'unsafe-inline': all JavaScript lives in
-// static/js/app.js — no inline scripts, no inline event handlers — so every
-// injected <script> (inline or cross-origin) is blocked. style-src keeps
-// 'unsafe-inline' because inline style="" attributes remain in templates.
+// script-src is 'self' with no 'unsafe-inline': app and API-doc JavaScript uses
+// external files, with no inline scripts or event handlers. style-src keeps
+// 'unsafe-inline' because templates still use style attributes.
 // frame-ancestors / base-uri / form-action are defence-in-depth directives
 // that don't vary per request.
 const defaultCSP = "default-src 'self'; " +
@@ -227,9 +296,7 @@ const defaultCSP = "default-src 'self'; " +
 const cspReportPath = "/server/reports/csp"
 
 // defaultPermissionsPolicy is the spec-canonical Permissions-Policy header
-// (AI.md PART 11 "Permissions-Policy Configuration"). Features required by
-// the spec itself are scoped to self; advertising/tracking proposals and all
-// sensor/hardware features are locked to () (disabled for everyone).
+// (AI.md PART 11 "Permissions-Policy Configuration").
 const defaultPermissionsPolicy = "" +
 	"autoplay=(self), " +
 	"encrypted-media=(self), " +
@@ -238,15 +305,20 @@ const defaultPermissionsPolicy = "" +
 	"picture-in-picture=(self), " +
 	"publickey-credentials-get=(self), " +
 	"storage-access=(self), " +
-	"web-share=(self), " +
+	"accelerometer=(), " +
 	"camera=(), " +
+	"display-capture=(), " +
 	"geolocation=(), " +
+	"gyroscope=(), " +
+	"hid=(), " +
+	"idle-detection=(), " +
+	"magnetometer=(), " +
 	"microphone=(), " +
-	"usb=(), " +
 	"midi=(), " +
-	"interest-cohort=(), " +
-	"browsing-topics=(), " +
-	"attribution-reporting=()"
+	"screen-wake-lock=(), " +
+	"serial=(), " +
+	"usb=(), " +
+	"xr-spatial-tracking=()"
 
 // SecurityHeadersMiddleware adds standard security headers to every response
 // per AI.md PART 11 "Security Headers". When tlsEnabled is true an HSTS
@@ -259,10 +331,13 @@ func SecurityHeadersMiddleware(tlsEnabled, devMode bool, apiBasePath string, tra
 	if len(trackingConfigs) > 0 {
 		tracking = trackingConfigs[0]
 	}
-	return SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode, apiBasePath, tracking, defaultConfig.Web)
+	return SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode, apiBasePath, tracking, defaultConfig.Web, defaultConfig, nil)
 }
 
-func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath string, tracking config.TrackingConfig, web config.WebConfig) func(http.Handler) http.Handler {
+func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath string, tracking config.TrackingConfig, web config.WebConfig, serverConfig *config.ServerConfig, headerPolicies ...*atomic.Pointer[config.WebHeadersConfig]) func(http.Handler) http.Handler {
+	if serverConfig == nil {
+		serverConfig = config.DefaultConfig()
+	}
 	csp := defaultCSP
 	if web.CSP.ReportsEnabled {
 		csp += "; report-uri " + apiBasePath + cspReportPath
@@ -282,6 +357,12 @@ func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath st
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			headers := web.Headers
+			if len(headerPolicies) > 0 && headerPolicies[0] != nil {
+				if current := headerPolicies[0].Load(); current != nil {
+					headers = *current
+				}
+			}
 			overlay := config.RequestOverlayHost(r) != ""
 			responseCSP := clearnetCSP
 			if overlay {
@@ -293,11 +374,25 @@ func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath st
 			h.Set("X-Frame-Options", "SAMEORIGIN")
 			h.Set("X-XSS-Protection", "1; mode=block")
 			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-			h.Set("X-Permitted-Cross-Domain-Policies", "none")
-			h.Set("Origin-Agent-Cluster", "?1")
+			if headers.CrossDomainPolicies != "" {
+				h.Set("X-Permitted-Cross-Domain-Policies", headers.CrossDomainPolicies)
+			} else {
+				h.Del("X-Permitted-Cross-Domain-Policies")
+			}
+			if headers.OriginAgentCluster {
+				h.Set("Origin-Agent-Cluster", "?1")
+			} else {
+				h.Del("Origin-Agent-Cluster")
+			}
 			// Cross-origin isolation headers — PART 11 defaults
-			h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
-			h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+			h.Set("Cross-Origin-Opener-Policy", headers.COOP)
+			h.Set("Cross-Origin-Embedder-Policy", headers.COEP)
+			h.Set("Cross-Origin-Resource-Policy", headers.CORP)
+			if headers.DNSPrefetchControl == "" {
+				h.Del("X-DNS-Prefetch-Control")
+			} else {
+				h.Set("X-DNS-Prefetch-Control", headers.DNSPrefetchControl)
+			}
 			if web.CSP.Enabled {
 				h.Set(cspHeader, responseCSP)
 			} else {
@@ -305,6 +400,18 @@ func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath st
 				h.Del("Content-Security-Policy-Report-Only")
 			}
 			h.Set("Permissions-Policy", defaultPermissionsPolicy)
+			defaultURL, nelURL := reportingEndpointURLs(r, apiBasePath, serverConfig)
+			if defaultURL != "" && nelURL != "" {
+				h.Set("Reporting-Endpoints", `default="`+defaultURL+`", nel="`+nelURL+`"`)
+				defaultReport, _ := json.Marshal(reportToGroup{Group: "default", MaxAge: 10886400, Endpoints: []reportToEndpoint{{URL: defaultURL}}})
+				nelReport, _ := json.Marshal(reportToGroup{Group: "nel", MaxAge: 10886400, Endpoints: []reportToEndpoint{{URL: nelURL}}})
+				h.Set("Report-To", string(defaultReport)+", "+string(nelReport))
+				h.Set("NEL", `{"report_to":"nel","max_age":2592000,"include_subdomains":true,"failure_fraction":1.0}`)
+			} else {
+				h.Del("Reporting-Endpoints")
+				h.Del("Report-To")
+				h.Del("NEL")
+			}
 			if tlsEnabled && !overlay && web.HSTS.Enabled && web.HSTS.MaxAgeSeconds > 0 {
 				value := "max-age=" + strconv.Itoa(web.HSTS.MaxAgeSeconds)
 				if web.HSTS.IncludeSubdomains {
@@ -317,17 +424,45 @@ func SecurityHeadersMiddlewareForConfig(tlsEnabled, devMode bool, apiBasePath st
 			} else {
 				h.Del("Strict-Transport-Security")
 			}
-			// Echo existing request ID (chi sets X-Request-Id) or generate one.
-			reqID := r.Header.Get("X-Request-Id")
-			if reqID == "" {
-				b := make([]byte, 16)
-				_, _ = rand.Read(b)
-				reqID = hex.EncodeToString(b)
-			}
+			reqID := uuid.NewString()
+			r.Header.Set("X-Request-Id", reqID)
 			h.Set("X-Request-Id", reqID)
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+type reportToEndpoint struct {
+	URL string `json:"url"`
+}
+
+type reportToGroup struct {
+	Group     string             `json:"group"`
+	MaxAge    int                `json:"max_age"`
+	Endpoints []reportToEndpoint `json:"endpoints"`
+}
+
+func reportingEndpointURLs(r *http.Request, apiBasePath string, cfg *config.ServerConfig) (string, string) {
+	if cfg == nil {
+		return "", ""
+	}
+	fqdn := config.RequestFQDNConfigured(r, cfg)
+	if fqdn == "" {
+		fqdn = config.StartupFQDN(cfg.Server.Domains, cfg.Server.Mode)
+	}
+	if fqdn == "" {
+		return "", ""
+	}
+	if net.ParseIP(fqdn) != nil && strings.Contains(fqdn, ":") {
+		fqdn = "[" + fqdn + "]"
+	}
+	basePath := strings.TrimRight(config.NormalizeBaseURL(cfg.Server.BaseURL), "/")
+	if basePath == "/" {
+		basePath = ""
+	}
+	path := basePath + strings.TrimRight(apiBasePath, "/") + "/server/reports/"
+	base := "https://" + fqdn + path
+	return base + "default", base + "nel"
 }
 
 func extendCSP(csp string, sources map[string][]string) string {
@@ -390,6 +525,8 @@ type RateLimiter struct {
 	buckets             map[string]*rateBucket
 	lru                 *list.List
 	maxBuckets          int
+	maxActiveRequests   int
+	activeRequests      int
 	metrics             *appmetrics.Metrics // optional; nil disables ratelimit metric recording
 	policy              config.RateLimitConfig
 	tokens              *service.TokenService
@@ -404,7 +541,11 @@ type RateLimiter struct {
 
 // NewRateLimiter creates an always-on rate limiter with the documented defaults.
 func NewRateLimiter() *RateLimiter {
-	return &RateLimiter{buckets: make(map[string]*rateBucket), lru: list.New(), maxBuckets: 100_000, policy: config.DefaultConfig().RateLimit}
+	policy := config.DefaultConfig().RateLimit
+	return &RateLimiter{
+		buckets: make(map[string]*rateBucket), lru: list.New(), maxBuckets: 100_000,
+		maxActiveRequests: policy.MaxActiveRequests, policy: policy,
+	}
 }
 
 // StartPersistence reloads the last durable snapshot and flushes hot counters
@@ -556,7 +697,43 @@ func (rl *RateLimiter) Stop(ctx context.Context) error {
 
 func (rl *RateLimiter) SetPolicy(policy config.RateLimitConfig) {
 	rl.mu.Lock()
+	if policy.MaxActiveRequests <= 0 || policy.MaxActiveRequests > config.MaxActiveRequests {
+		policy.MaxActiveRequests = config.DefaultConfig().RateLimit.MaxActiveRequests
+	}
 	rl.policy = policy
+	rl.maxActiveRequests = policy.MaxActiveRequests
+	rl.mu.Unlock()
+}
+
+// SetMaxActiveRequests updates the no-queue cap for executing HTTP handlers.
+func (rl *RateLimiter) SetMaxActiveRequests(limit int) {
+	rl.mu.Lock()
+	if limit <= 0 || limit > config.MaxActiveRequests {
+		limit = config.DefaultConfig().RateLimit.MaxActiveRequests
+	}
+	rl.maxActiveRequests = limit
+	rl.policy.MaxActiveRequests = limit
+	rl.mu.Unlock()
+}
+
+func (rl *RateLimiter) tryAcquireActiveRequest() bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if rl.maxActiveRequests <= 0 {
+		rl.maxActiveRequests = config.DefaultConfig().RateLimit.MaxActiveRequests
+	}
+	if rl.activeRequests >= rl.maxActiveRequests {
+		return false
+	}
+	rl.activeRequests++
+	return true
+}
+
+func (rl *RateLimiter) releaseActiveRequest() {
+	rl.mu.Lock()
+	if rl.activeRequests > 0 {
+		rl.activeRequests--
+	}
 	rl.mu.Unlock()
 }
 
@@ -767,12 +944,28 @@ func (rl *RateLimiter) allowWithBackend(ctx context.Context, key string, limit i
 	return true, 0
 }
 
-// RateLimitMiddleware applies always-on general, authentication, strict-action,
-// upload, and per-client burst budgets. Valid Bearer credentials are checked
-// before selecting the token-scoped identity; raw credentials are never keys.
+// RateLimitMiddleware applies the active-request cap and endpoint-class,
+// authentication, strict-action, upload, and per-client burst budgets.
 func RateLimitMiddleware(rl *RateLimiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Context().Value(activeRequestContextKey{}) == true {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if rl != nil && !rl.tryAcquireActiveRequest() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, i18n.Tr(r, "errors.rate_limited"), http.StatusServiceUnavailable)
+				return
+			}
+			if rl != nil {
+				defer rl.releaseActiveRequest()
+			}
+			r = r.WithContext(context.WithValue(r.Context(), activeRequestContextKey{}, true))
+			if isAllowlistedRequest(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if r.Context().Value(rateLimitContextKey{}) == true {
 				next.ServeHTTP(w, r)
 				return
@@ -905,7 +1098,13 @@ func (rl *RateLimiter) rateIdentity(r *http.Request, ip string, tokens *service.
 	if tokens == nil {
 		return identity, ownerIdentity, false, "invalid"
 	}
-	record, err := tokens.ValidateToken(r.Context(), plaintext)
+	var record *service.TokenRecord
+	var err error
+	if r.Method == http.MethodHead || routecontract.IsHeadRequest(r.Context()) {
+		record, err = tokens.ValidateTokenReadOnly(r.Context(), plaintext)
+	} else {
+		record, err = tokens.ValidateToken(r.Context(), plaintext)
+	}
 	if err != nil {
 		prefix := "invalid"
 		var validationErr *service.TokenValidationError
@@ -1196,6 +1395,35 @@ var csrfFallbackSecret = make([]byte, 32)
 func init() {
 	if _, err := rand.Read(csrfFallbackSecret); err != nil {
 		panic("initialize CSRF middleware fallback key")
+	}
+}
+
+func DatabaseMirrorSyncMaintenanceMiddleware(syncing func() bool, apiBasePath string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if syncing == nil || !syncing() || r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || r.Method == http.MethodTrace {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "5")
+			w.Header().Set("X-Maintenance-Mode", "true")
+			apiPath := strings.TrimRight(apiBasePath, "/")
+			isAPI := apiPath != "" && (r.URL.Path == apiPath || strings.HasPrefix(r.URL.Path, apiPath+"/"))
+			isJSON := isAPI || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")
+			if isJSON {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = jsonutil.Write(w, map[string]any{
+					"ok": false, "error": "MAINTENANCE", "message": "Database synchronization is in progress",
+					"details": map[string]string{"reason": "database_sync"},
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Database synchronization</title></head><body><main><h1>Database synchronization is in progress</h1><p>Writes are temporarily paused while the local mirror is reconciled. Try again shortly.</p></main></body></html>`)
+		})
 	}
 }
 
@@ -1850,7 +2078,12 @@ func UserAuthMiddleware(authService *service.AuthService) func(http.Handler) htt
 				return
 			}
 
-			user, err := authService.ValidateUserSession(r.Context(), cookie.Value)
+			var user *service.User
+			if r.Method == http.MethodHead || routecontract.IsHeadRequest(r.Context()) {
+				user, err = authService.ValidateUserSessionReadOnly(r.Context(), cookie.Value)
+			} else {
+				user, err = authService.ValidateUserSession(r.Context(), cookie.Value)
+			}
 			if err != nil {
 				sessionExpired(w, r)
 				return
@@ -1885,7 +2118,12 @@ func OptionalUserAuthMiddleware(authService *service.AuthService) func(http.Hand
 				next.ServeHTTP(w, r)
 				return
 			}
-			user, err := authService.ValidateUserSession(r.Context(), cookie.Value)
+			var user *service.User
+			if r.Method == http.MethodHead {
+				user, err = authService.ValidateUserSessionReadOnly(r.Context(), cookie.Value)
+			} else {
+				user, err = authService.ValidateUserSession(r.Context(), cookie.Value)
+			}
 			if err != nil {
 				next.ServeHTTP(w, r)
 				return
@@ -1965,7 +2203,12 @@ func adminAuthMiddleware(authService *service.AuthService, adminPath, configDir 
 				return
 			}
 
-			admin, err := authService.ValidateSession(r.Context(), cookie.Value)
+			var admin *service.Admin
+			if r.Method == http.MethodHead {
+				admin, err = authService.ValidateSessionReadOnly(r.Context(), cookie.Value)
+			} else {
+				admin, err = authService.ValidateSession(r.Context(), cookie.Value)
+			}
 			if err != nil {
 				sessionExpired(w, r)
 				return
@@ -1984,6 +2227,8 @@ func adminAuthMiddleware(authService *service.AuthService, adminPath, configDir 
 			}
 
 			ctx := context.WithValue(r.Context(), adminContextKey, admin)
+			fingerprint := sha256.Sum256([]byte(cookie.Value))
+			ctx = context.WithValue(ctx, credentialFingerprintContextKey, hex.EncodeToString(fingerprint[:]))
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -2102,30 +2347,38 @@ func mfaEnrollmentRouteAllowed(method, pathname, adminPath, apiBasePath string) 
 		parts := strings.Split(relative, "/")
 		if len(parts) >= 3 && parts[1] == "profile" && parts[2] == "security" {
 			if len(parts) == 3 {
-				return true
+				return method == http.MethodGet
 			}
 			suffix := strings.Join(parts[3:], "/")
 			switch suffix {
-			case "totp/setup", "totp/verify", "totp/disable", "totp/recovery-keys",
-				"passkey/setup", "passkey/register", "recovery-keys/ack",
-				"reauthenticate/passkey/challenge":
-				return true
+			case "totp/setup", "passkey/setup":
+				return method == http.MethodGet || method == http.MethodPost
+			case "totp/verify", "totp/disable", "totp/recovery-keys",
+				"passkey/register", "recovery-keys/ack", "reauthenticate/passkey/challenge":
+				return method == http.MethodPost
+			default:
+				return false
 			}
 		}
 	}
-	if clean == "/users/security" || clean == "/users/security/2fa" || clean == "/users/security/passkeys" || clean == "/users/security/recovery" {
+	if method == http.MethodGet && (clean == "/users/security" || clean == "/users/security/2fa" || clean == "/users/security/passkeys" || clean == "/users/security/recovery") {
 		return true
+	}
+	if method != http.MethodPost {
+		return false
 	}
 	for _, route := range []string{
 		"/users/security/2fa/start", "/users/security/2fa/verify", "/users/security/2fa/disable",
 		"/users/security/passkeys/registration/start", "/users/security/passkeys/registration/complete",
-		"/users/security/recovery-keys/ack", "/users/security/recovery/confirm",
-		"/users/passkeys/begin-register", "/users/passkeys/finish-register",
+		"/users/security/recovery-keys/ack",
 		"/users/reauthenticate", "/users/reauthenticate/passkey/challenge",
 	} {
 		if clean == route {
 			return true
 		}
+	}
+	if strings.HasPrefix(clean, "/users/security/sessions/") && strings.HasSuffix(clean, "/revoke") {
+		return true
 	}
 	return false
 }
@@ -2148,7 +2401,9 @@ func writeMFAEnrollmentRequired(w http.ResponseWriter, r *http.Request, security
 }
 
 func sessionExpired(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("Sec-Fetch-Dest") == "empty" || strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "cors") {
+	acceptsJSON := httputil.AcceptsMediaType(r.Header.Get("Accept"), "application/json")
+	xhrRequest := strings.EqualFold(r.Header.Get("X-Requested-With"), "XMLHttpRequest")
+	if acceptsJSON || xhrRequest || r.Header.Get("Sec-Fetch-Dest") == "empty" || strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "cors") {
 		w.Header().Set("X-Caslink-Session-Expired", "true")
 		writeJSONErrorCode(w, http.StatusUnauthorized, "TOKEN_EXPIRED", i18n.T(i18n.LangFromContext(r.Context()), "errors.token_expired"))
 		return
@@ -2209,7 +2464,7 @@ func BearerAuthMiddleware(tokenService *service.TokenService) func(http.Handler)
 }
 
 // BearerAuthMiddlewareWithOperator accepts either a stored API token or the
-// installation's server.token. The operator token is compared by SHA-256 hash.
+// installation's server.operator_token. The operator token is compared by SHA-256 hash.
 func BearerAuthMiddlewareWithOperator(tokenService *service.TokenService, operatorHash []byte, clusterServices ...*service.ClusterService) func(http.Handler) http.Handler {
 	return BearerAuthMiddlewareWithOperatorSource(tokenService, func() []byte {
 		return append([]byte(nil), operatorHash...)
@@ -2236,7 +2491,7 @@ func BearerAuthMiddlewareWithOperatorSource(tokenService *service.TokenService, 
 			if len(currentOperatorHash) == sha256.Size {
 				supplied := sha256.Sum256([]byte(plaintext))
 				if subtle.ConstantTimeCompare(supplied[:], currentOperatorHash) == 1 {
-					rec := &service.TokenRecord{OwnerType: "admin", Name: "server.token", Operator: true}
+					rec := &service.TokenRecord{OwnerType: "admin", Name: "server.operator_token", Operator: true}
 					if !tokenScopeAllowsREST(rec, r) {
 						writeJSONError(w, http.StatusForbidden, "Token scope does not allow this route")
 						return
@@ -2261,7 +2516,13 @@ func BearerAuthMiddlewareWithOperatorSource(tokenService *service.TokenService, 
 				writeJSONError(w, http.StatusUnauthorized, "Invalid or expired token")
 				return
 			}
-			rec, err := tokenService.ValidateToken(r.Context(), plaintext)
+			var rec *service.TokenRecord
+			var err error
+			if r.Method == http.MethodHead || routecontract.IsHeadRequest(r.Context()) {
+				rec, err = tokenService.ValidateTokenReadOnly(r.Context(), plaintext)
+			} else {
+				rec, err = tokenService.ValidateToken(r.Context(), plaintext)
+			}
 			if err != nil {
 				w.Header().Set("WWW-Authenticate", `Bearer realm="caslink", error="invalid_token"`)
 				var tokenErr *service.TokenValidationError
@@ -2296,6 +2557,12 @@ func BearerAuthMiddlewareWithOperatorSource(tokenService *service.TokenService, 
 				writeJSONError(w, http.StatusForbidden, "Token scope does not allow this route")
 				return
 			}
+			if !rec.Operator && strings.EqualFold(rec.OwnerType, "user") && r.Method != http.MethodHead && !routecontract.IsHeadRequest(r.Context()) {
+				if err := tokenService.RecordUserAPIRequest(r.Context(), rec.OwnerID, time.Now().UTC()); err != nil {
+					writeJSONError(w, http.StatusInternalServerError, "Unable to record authenticated request")
+					return
+				}
+			}
 			ctx := context.WithValue(r.Context(), bearerContextKey, rec)
 			fingerprint := sha256.Sum256([]byte(plaintext))
 			ctx = context.WithValue(ctx, credentialFingerprintContextKey, hex.EncodeToString(fingerprint[:]))
@@ -2323,6 +2590,9 @@ func tokenScopeAllowsREST(record *service.TokenRecord, r *http.Request) bool {
 	case "read":
 		return r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
 	case "read-write":
+		if isReadWriteScopeDeleteAction(r) {
+			return false
+		}
 		return r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions ||
 			r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch
 	case "agent":
@@ -2330,6 +2600,16 @@ func tokenScopeAllowsREST(record *service.TokenRecord, r *http.Request) bool {
 	default:
 		return false
 	}
+}
+
+func isReadWriteScopeDeleteAction(r *http.Request) bool {
+	if r == nil || r.URL == nil || r.Method != http.MethodPost {
+		return false
+	}
+	segments := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	return len(segments) == 5 && strings.EqualFold(segments[0], "api") &&
+		strings.TrimSpace(segments[1]) != "" && strings.EqualFold(segments[2], "users") &&
+		strings.EqualFold(segments[3], "data") && strings.EqualFold(segments[4], "delete")
 }
 
 func agentScopeRouteAllowed(ownerType string, r *http.Request) bool {
@@ -2406,7 +2686,7 @@ func RequireAdminTokenScope(next http.Handler) http.Handler {
 }
 
 // RequireBearerAdmin rejects any request whose Bearer token is not admin-scoped
-// (an adm_ token or the built-in server.token). It MUST run AFTER BearerAuthMiddleware,
+// (an adm_ token or the built-in server.operator_token). It MUST run AFTER BearerAuthMiddleware,
 // which attaches the *service.TokenRecord to the context. This enforces the
 // PART 24 rule that admin API endpoints accept ONLY admin tokens and never a
 // usr_/org_ token — without it, any valid token could reach admin operations
@@ -2464,6 +2744,8 @@ type statusRecorder struct {
 	status int
 	bytes  int
 }
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter { return sr.ResponseWriter }
 
 func (sr *statusRecorder) WriteHeader(code int) {
 	sr.status = code

@@ -95,7 +95,7 @@ func TestPrepareRuntimePathsCreatesAndProtectsServicePaths(t *testing.T) {
 		configDir: 0755, filepath.Join(configDir, "server.d"): 0700,
 		filepath.Join(configDir, "assets"): 0700, filepath.Join(configDir, "ssl"): 0700,
 		filepath.Join(configDir, "tor"): 0700, filepath.Join(configDir, "i2p"): 0700,
-		filepath.Join(dataDir, "security"): 0700, filepath.Join(dataDir, "tor"): 0700,
+		filepath.Join(dataDir, "assets"): 0700, filepath.Join(dataDir, "security"): 0700, filepath.Join(dataDir, "tor"): 0700,
 		filepath.Join(dataDir, "tor", "site"): 0700,
 		filepath.Join(dataDir, "i2p"):         0700, databaseDir: 0700,
 		serverConfig: 0600, filepath.Join(configDir, "server.d", "private.yml"): 0600,

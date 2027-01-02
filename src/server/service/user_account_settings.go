@@ -28,9 +28,11 @@ type UserAccountSettingsUpdate struct {
 func (s *AuthService) GetUserAccountSettings(ctx context.Context, userID int64) (UserAccountSettings, error) {
 	var settings UserAccountSettings
 	var timezone string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT display_name,bio,location,website,timezone FROM users WHERE id=?`, userID).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT display_name,bio,location,website,timezone FROM users WHERE id=?`, userID).Scan(
 		&settings.DisplayName, &settings.Bio, &settings.Location, &settings.Website, &timezone,
 	)
+	cancelQuery()
 	if err != nil {
 		return UserAccountSettings{}, err
 	}
@@ -88,7 +90,7 @@ func (s *AuthService) UpdateUserAccountSettings(ctx context.Context, userID int6
 		return UserAccountSettings{}, fmt.Errorf("no account settings provided")
 	}
 	args = append(args, userID)
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE users SET `+strings.Join(fields, ",")+` WHERE id=?`, args...)
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE users SET `+strings.Join(fields, ",")+` WHERE id=?`, args...)
 	if err != nil {
 		return UserAccountSettings{}, err
 	}

@@ -43,7 +43,9 @@ func NewAdminPreferenceService(st *store.Store) *AdminPreferenceService {
 }
 
 func (s *AdminPreferenceService) ensure(ctx context.Context) error {
-	_, err := s.store.UsersDB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS admin_preferences (admin_id INTEGER PRIMARY KEY, preferences_json TEXT NOT NULL, updated_at DATETIME NOT NULL)`)
+	schemaCtx, cancelSchema := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancelSchema()
+	_, err := s.store.UsersDB.ExecContext(schemaCtx, `CREATE TABLE IF NOT EXISTS admin_preferences (admin_id INTEGER PRIMARY KEY, preferences_json TEXT NOT NULL, updated_at DATETIME NOT NULL)`)
 	return err
 }
 
@@ -54,7 +56,9 @@ func (s *AdminPreferenceService) Get(ctx context.Context, adminID int64) (AdminP
 	}
 	out := AdminPreferences{Theme: "dark", FontSize: "medium", DateFormat: "YYYY-MM-DD", TimeFormat: "24h", Notifications: defaultAdminNotifications()}
 	var raw string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT preferences_json FROM admin_preferences WHERE admin_id = ?`, adminID).Scan(&raw)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT preferences_json FROM admin_preferences WHERE admin_id = ?`, adminID).Scan(&raw)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, nil
 	}
@@ -99,29 +103,7 @@ func (s *AdminPreferenceService) Get(ctx context.Context, adminID int64) (AdminP
 			}
 		}
 	} else {
-		var legacy map[string]bool
-		if len(stored.Notifications) > 0 && json.Unmarshal(stored.Notifications, &legacy) == nil && legacy != nil {
-			defaults := defaultAdminNotifications()
-			for key, value := range legacy {
-				switch key {
-				case "session":
-					defaults.WebUI["admin_login"] = value
-				case "system":
-					defaults.WebUI["disk_low"] = value
-				case "backup":
-					defaults.WebUI["backup_failed"] = value
-				case "certificate":
-					defaults.WebUI["ssl_expiring"] = value
-				case "scheduled_task":
-					defaults.WebUI["scheduler_error"] = value
-				case "updates":
-					defaults.WebUI["update_available"] = value
-				}
-			}
-			out.Notifications = defaults
-		} else {
-			out.Notifications = defaultAdminNotifications()
-		}
+		out.Notifications = defaultAdminNotifications()
 	}
 	return out, nil
 }
@@ -135,7 +117,9 @@ func (s *AdminPreferenceService) Save(ctx context.Context, adminID int64, prefs 
 	if err != nil {
 		return fmt.Errorf("encode admin preferences: %w", err)
 	}
-	res, err := s.store.UsersDB.ExecContext(ctx, `UPDATE admin_preferences SET preferences_json = ?, updated_at = ? WHERE admin_id = ?`, string(body), time.Now().UTC(), adminID)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	res, err := s.store.UsersDB.ExecContext(writeCtx, `UPDATE admin_preferences SET preferences_json = ?, updated_at = ? WHERE admin_id = ?`, string(body), time.Now().UTC(), adminID)
+	cancelWrite()
 	if err != nil {
 		return fmt.Errorf("update admin preferences: %w", err)
 	}
@@ -144,7 +128,10 @@ func (s *AdminPreferenceService) Save(ctx context.Context, adminID int64, prefs 
 		return fmt.Errorf("check admin preference update: %w", err)
 	}
 	if updated == 0 {
-		if _, err := s.store.UsersDB.ExecContext(ctx, `INSERT INTO admin_preferences (admin_id, preferences_json, updated_at) VALUES (?, ?, ?)`, adminID, string(body), time.Now().UTC()); err != nil {
+		writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+		_, err := s.store.UsersDB.ExecContext(writeCtx, `INSERT INTO admin_preferences (admin_id, preferences_json, updated_at) VALUES (?, ?, ?)`, adminID, string(body), time.Now().UTC())
+		cancelWrite()
+		if err != nil {
 			return fmt.Errorf("insert admin preferences: %w", err)
 		}
 	}

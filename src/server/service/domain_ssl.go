@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -80,18 +81,20 @@ func (s *DomainService) getOwnedDomainByName(ctx context.Context, ownerType stri
 	var provider, credentials, certPEM, keyPEM, lastErr sql.NullString
 	var challenge sql.NullString
 	var issuedAt sql.NullTime
-	err := s.store.UsersDB.QueryRowContext(ctx,
-		`SELECT id, owner_type, owner_id, domain, is_apex, is_wildcard,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
+		`SELECT id, owner_type, owner_id, domain, is_apex, is_wildcard, web_enabled, cover_subdomains, parent_id,
 		        verification_status, verified_at, ssl_enabled, ssl_status, ssl_expires_at,
 		        ssl_provider, ssl_challenge, ssl_credentials, ssl_cert_pem, ssl_key_pem,
 		        ssl_issued_at, ssl_last_error, status, created_at, updated_at
 		 FROM custom_domains WHERE domain = ? AND owner_type = ? AND owner_id = ?`,
 		name, ownerType, ownerID).Scan(
-		&d.ID, &d.OwnerType, &d.OwnerID, &d.Domain, &d.IsApex, &d.IsWildcard,
+		&d.ID, &d.OwnerType, &d.OwnerID, &d.Domain, &d.IsApex, &d.IsWildcard, &d.WebEnabled, &d.CoverSubdomains, &d.ParentID,
 		&d.VerificationStatus, &d.VerifiedAt, &d.SSLEnabled, &d.SSLStatus, &d.SSLExpiresAt,
 		&provider, &challenge, &credentials, &certPEM, &keyPEM,
 		&issuedAt, &lastErr, &d.Status, &d.CreatedAt, &d.UpdatedAt,
 	)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, model.ErrDomainNotFound
 	}
@@ -173,14 +176,14 @@ func (s *DomainService) IssueDNS01Cert(ctx context.Context, ownerType string, ow
 	if err != nil {
 		return nil, err
 	}
-	if cd.VerificationStatus != "verified" || cd.Status != "active" {
+	if cd.VerificationStatus != "verified" || cd.Status != "active" || !cd.WebEnabled {
 		return nil, model.ErrDomainNotVerified
 	}
 	if cd.SSLProvider == "" || cd.SSLCredentials == "" {
 		return nil, model.ErrSSLNotConfigured
 	}
 
-	credBytes, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), cd.SSLCredentials)
+	credBytes, err := s.decryptDomainSSLValue(ctx, cd.ID, "ssl_credentials", cd.SSLCredentials)
 	if err != nil {
 		return nil, s.recordSSLError(ctx, cd, model.ErrSSLCredentialsInvalid)
 	}
@@ -242,11 +245,13 @@ func (s *DomainService) RenewExpiringDNSCertificates(ctx context.Context) error 
 		return nil
 	}
 	cutoff := time.Now().Add(30 * 24 * time.Hour)
-	rows, err := s.store.UsersDB.QueryContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx,
 		`SELECT owner_type, owner_id, domain
 		 FROM custom_domains
 		 WHERE verification_status = 'verified' AND status = 'active'
-		   AND ssl_enabled = 1 AND ssl_provider IS NOT NULL AND ssl_provider <> ''
+		   AND web_enabled = 1 AND ssl_enabled = 1 AND ssl_provider IS NOT NULL AND ssl_provider <> ''
 		   AND ssl_expires_at IS NOT NULL AND ssl_expires_at <= ?
 		 ORDER BY ssl_expires_at ASC`, cutoff)
 	if err != nil {
@@ -297,36 +302,44 @@ func (s *DomainService) CertificateFor(ctx context.Context, host string) (*tls.C
 		return nil, nil
 	}
 
-	s.certCacheMu.RLock()
-	cached, ok := s.certCache[name]
-	s.certCacheMu.RUnlock()
-	if ok {
-		return cached, nil
-	}
 	if !s.sslConfigured() {
 		return nil, nil
 	}
 
+	var domainID int64
 	var certPEM, keyPEM sql.NullString
-	err := s.store.UsersDB.QueryRowContext(ctx,
-		`SELECT ssl_cert_pem, ssl_key_pem FROM custom_domains
-		 WHERE domain = ? AND ssl_enabled = 1 AND ssl_status = 'active'`,
-		name).Scan(&certPEM, &keyPEM)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
+		`SELECT id, ssl_cert_pem, ssl_key_pem FROM custom_domains d
+		 WHERE domain = ? AND verification_status='verified' AND status='active'
+		   AND web_enabled = 1 AND ssl_enabled = 1 AND ssl_status = 'active'
+		   AND (parent_id IS NULL OR EXISTS (
+		     SELECT 1 FROM custom_domains p WHERE p.id=d.parent_id AND p.owner_type=d.owner_type AND p.owner_id=d.owner_id
+		       AND p.verification_status='verified' AND p.status='active' AND p.cover_subdomains=1
+		   ))`,
+		name).Scan(&domainID, &certPEM, &keyPEM)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load certificate for %s: %w", name, err)
 	}
+	s.certCacheMu.RLock()
+	cached, ok := s.certCache[name]
+	s.certCacheMu.RUnlock()
+	if ok {
+		return cached, nil
+	}
 	if certPEM.String == "" || keyPEM.String == "" {
 		return nil, nil
 	}
 
-	certBytes, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), certPEM.String)
+	certBytes, err := s.decryptDomainSSLValue(ctx, domainID, "ssl_cert_pem", certPEM.String)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt certificate for %s: %w", name, err)
 	}
-	keyBytes, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), keyPEM.String)
+	keyBytes, err := s.decryptDomainSSLValue(ctx, domainID, "ssl_key_pem", keyPEM.String)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt certificate key for %s: %w", name, err)
 	}
@@ -339,6 +352,56 @@ func (s *DomainService) CertificateFor(ctx context.Context, host string) (*tls.C
 	s.certCache[name] = &pair
 	s.certCacheMu.Unlock()
 	return &pair, nil
+}
+
+func (s *DomainService) decryptDomainSSLValue(ctx context.Context, domainID int64, column, stored string) ([]byte, error) {
+	if column != "ssl_credentials" && column != "ssl_cert_pem" && column != "ssl_key_pem" {
+		return nil, errors.New("unsupported encrypted domain SSL field")
+	}
+	current := s.encryptionKeySnapshot()
+	plain, currentErr := appcrypto.DecryptGCM(current, stored)
+	if currentErr == nil {
+		return plain, nil
+	}
+	logFailure := func() {
+		log.Printf("WARN security.decrypt_failed table=custom_domains row_id=%d", domainID)
+	}
+	var wrapped, expires string
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='encryption_key_previous_until' WHERE p.name='encryption_key_previous'`).Scan(&wrapped, &expires)
+	cancelQuery()
+	if errors.Is(err, sql.ErrNoRows) {
+		logFailure()
+		return nil, currentErr
+	}
+	if err != nil {
+		logFailure()
+		return nil, err
+	}
+	until, err := time.Parse(time.RFC3339, expires)
+	if err != nil || !time.Now().UTC().Before(until) || !strings.HasPrefix(wrapped, "enc:v1:") {
+		logFailure()
+		return nil, currentErr
+	}
+	previous, err := appcrypto.DecryptGCM(current, strings.TrimPrefix(wrapped, "enc:v1:"))
+	if err != nil || len(previous) != appcrypto.KeySize {
+		logFailure()
+		return nil, currentErr
+	}
+	plain, err = appcrypto.DecryptGCM(previous, stored)
+	if err != nil {
+		logFailure()
+		return nil, err
+	}
+	resealed, err := appcrypto.EncryptGCM(current, plain)
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.store.UsersDB.ExecContext(ctx, `UPDATE custom_domains SET `+column+`=? WHERE id=? AND `+column+`=?`, resealed, domainID, stored)
+	if err != nil {
+		return nil, fmt.Errorf("re-encrypt custom-domain SSL value: %w", err)
+	}
+	return plain, nil
 }
 
 // purgeCachedCert drops any memoised certificate for host so the next

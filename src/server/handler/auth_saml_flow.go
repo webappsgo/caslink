@@ -25,9 +25,11 @@ import (
 	dsig "github.com/russellhaering/goxmldsig"
 	"github.com/supatype/saml"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service/extauth"
+	"github.com/webappsgo/caslink/src/server/tmpl"
 )
 
 type samlBrowserTransaction struct {
@@ -46,6 +48,75 @@ type samlLogoutTransaction struct {
 	Native    bool
 	UserType  string
 	UserID    int64
+}
+
+func (h *OIDCHandler) enabledSAMLLinks() []oidcProviderLink {
+	if h == nil || h.config == nil || !h.config.Server.Auth.SAML.Enabled {
+		return nil
+	}
+	links := make([]oidcProviderLink, 0, len(h.config.Server.Auth.SAML.Providers))
+	for _, provider := range h.config.Server.Auth.SAML.Providers {
+		if !provider.IsEnabled() {
+			continue
+		}
+		displayName := strings.TrimSpace(provider.DisplayName)
+		if displayName == "" {
+			displayName = provider.Name
+		}
+		links = append(links, oidcProviderLink{DisplayName: displayName, URL: "/server/auth/saml/" + url.PathEscape(provider.Name)})
+	}
+	return links
+}
+
+// SAMLChooser lists enabled providers for browser sign-in.
+func (h *OIDCHandler) SAMLChooser(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, i18n.Tr(r, "errors.method_not_allowed"), http.StatusMethodNotAllowed)
+		return
+	}
+	providers := h.enabledSAMLLinks()
+	if len(providers) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	data := struct {
+		tmpl.Data
+		Providers []oidcProviderLink
+	}{Data: newPageData(h.config, r, i18n.Tr(r, "auth.saml_choose_provider"), nil), Providers: providers}
+	h.renderer.Render(w, "template/auth/saml_chooser.tmpl", data)
+}
+
+// APISAMLProviders lists enabled SAML providers for native clients.
+func (h *OIDCHandler) APISAMLProviders(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, i18n.Tr(r, "errors.method_not_allowed"))
+		return
+	}
+	if h == nil || h.config == nil {
+		http.NotFound(w, r)
+		return
+	}
+	providers := h.enabledSAMLLinks()
+	if len(providers) == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	type providerItem struct {
+		ID          string `json:"id"`
+		DisplayName string `json:"display_name"`
+	}
+	items := make([]providerItem, 0, len(providers))
+	for _, provider := range h.config.Server.Auth.SAML.Providers {
+		if !h.config.Server.Auth.SAML.Enabled || !provider.IsEnabled() {
+			continue
+		}
+		displayName := strings.TrimSpace(provider.DisplayName)
+		if displayName == "" {
+			displayName = provider.Name
+		}
+		items = append(items, providerItem{ID: provider.Name, DisplayName: displayName})
+	}
+	respondJSON(w, http.StatusOK, map[string]any{"providers": items})
 }
 
 func (h *OIDCHandler) samlProvider(name string) (config.SAMLProvider, bool) {
@@ -136,21 +207,22 @@ func fetchSAMLMetadata(ctx context.Context, rawURL string) ([]byte, error) {
 	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	var body []byte
+	err = httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, u.String(), nil)
+	}, func(response *http.Response) error {
+		if response.StatusCode != http.StatusOK {
+			return httpretry.StatusError(response)
+		}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
+		if readErr == nil && len(body) > 2<<20 {
+			return errors.New("SAML metadata response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
-		return nil, err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("SAML metadata endpoint returned HTTP %d", response.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
-	if err != nil || len(body) > 2<<20 {
-		return nil, errors.New("SAML metadata response is invalid or too large")
+		return nil, fmt.Errorf("SAML metadata response: %w", err)
 	}
 	return body, nil
 }
@@ -378,7 +450,7 @@ func (h *OIDCHandler) resolveSAMLIdentity(w http.ResponseWriter, r *http.Request
 		h.finishExternalLoginWithSAML(w, r, nil, account.User, tx.NativeID, "saml", provider.Name, identity.NameID, identity.SessionIndex)
 		return
 	}
-	if !adminAllowed && (!h.config.Server.Users.Enabled || !provider.AutoRegister) {
+	if !adminAllowed && !provider.AutoRegister {
 		h.samlFailure(w, r, provider.Name, "registration_disabled", http.StatusForbidden)
 		return
 	}
@@ -510,7 +582,7 @@ func (h *OIDCHandler) SAMLAPILogout(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
-	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataTokenRevocation)
+	setClearSiteDataHeader(w, clearSiteDataTokenRevocation)
 	if !provider.SLOEnabled {
 		respondJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 		return
@@ -647,7 +719,7 @@ func (h *OIDCHandler) SAMLLogout(w http.ResponseWriter, r *http.Request) {
 		h.samlFailure(w, r, provider.Name, "local_logout_failed", http.StatusInternalServerError)
 		return
 	}
-	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	secure, httpOnly, sameSite := sessionCookieSettings(r, h.config.Server.Session)
 	http.SetCookie(w, &http.Cookie{Name: h.authService.SessionCookieName(userType), Value: "", Path: "/", MaxAge: -1, Expires: time.Unix(0, 0), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite})
 	http.Redirect(w, r, request.Redirect(relay).String(), http.StatusSeeOther)
@@ -737,7 +809,7 @@ func (h *OIDCHandler) SAMLLogoutCallback(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	h.recordSAMLLogoutAudit(r, "saml.slo_completed", tx.UserType, tx.UserID, provider.Name, "sp")
-	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	http.Redirect(w, r, "/server/auth/login", http.StatusSeeOther)
 }
 
@@ -804,7 +876,7 @@ func (h *OIDCHandler) handleIDPLogoutRequest(w http.ResponseWriter, r *http.Requ
 		h.samlFailure(w, r, provider.Name, "logout_session_revoke_failed", http.StatusInternalServerError)
 		return
 	}
-	setClearSiteDataHeader(w, h.config.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	h.recordSAMLLogoutAudit(r, "saml.slo_initiated", "", 0, provider.Name, "idp")
 	responseURL, err := sp.MakeRedirectLogoutResponse(request.ID, samlMessageValue(r, "RelayState"))
 	if err != nil {

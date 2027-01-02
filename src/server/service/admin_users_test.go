@@ -4,7 +4,53 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 )
+
+func TestGetModerationUserActivityLimitsLoginHistoryAndDateRange(t *testing.T) {
+	st := newFullSchemaStore(t)
+	ctx := context.Background()
+	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES('activity-user','activity@example.test','unused')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.FixedZone("test", -5*60*60))
+	for index := int64(0); index < 21; index++ {
+		result := "failure"
+		if index%2 == 0 {
+			result = "success"
+		}
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_activity(user_id,event_type,result,created_at) VALUES(?,'login',?,?)`, userID, result, now.UTC().Unix()-index); err != nil {
+			t.Fatal(err)
+		}
+	}
+	today := now.UTC().Format("2006-01-02")
+	oldest := now.UTC().AddDate(0, 0, -29).Format("2006-01-02")
+	outside := now.UTC().AddDate(0, 0, -30).Format("2006-01-02")
+	for _, row := range []struct {
+		day      string
+		requests int
+	}{{today, 7}, {oldest, 3}, {outside, 99}} {
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_api_daily_counts(user_id,day,requests) VALUES(?,?,?)`, userID, row.day, row.requests); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	activity, err := NewUserAdminService(st).GetModerationUserActivity(ctx, userID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if activity.Role != "user" || len(activity.LoginEvents) != 20 || activity.LoginEvents[0].CreatedAt.Unix() != now.UTC().Unix() {
+		t.Fatalf("moderation login history mismatch: role=%q events=%+v", activity.Role, activity.LoginEvents)
+	}
+	if len(activity.APIRequests) != 2 || activity.APIRequests[0].Day != today || activity.APIRequests[0].Requests != 7 || activity.APIRequests[1].Day != oldest || activity.APIRequests[1].Requests != 3 {
+		t.Fatalf("moderation daily API range mismatch: %+v", activity.APIRequests)
+	}
+}
 
 // mustHashPassword hashes a password via the real Argon2id code path so
 // tests never fabricate a hash value.
@@ -130,7 +176,7 @@ func TestListUsers(t *testing.T) {
 func TestModeratedUserSessionsAndRole(t *testing.T) {
 	st := newFullSchemaStore(t)
 	auth := NewAuthService(st)
-	user, err := auth.RegisterUser(t.Context(), "moderated-role", "moderated-role@example.test", "correct-horse-battery")
+	user, err := auth.RegisterUser(t.Context(), "member-role-user", "member-role-user@example.test", "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +192,7 @@ func TestModeratedUserSessionsAndRole(t *testing.T) {
 		t.Fatalf("AssignUserRole old=%q err=%v", oldRole, err)
 	}
 	var roleID, role string
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT role_id, role FROM users WHERE id=?`, user.ID).Scan(&roleID, &role); err != nil {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT u.role_id, r.name FROM users u JOIN server_roles r ON r.id=u.role_id WHERE u.id=?`, user.ID).Scan(&roleID, &role); err != nil {
 		t.Fatal(err)
 	}
 	if roleID != "reviewer" || role != "reviewer" {

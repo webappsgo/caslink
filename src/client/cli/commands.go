@@ -3,6 +3,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -21,17 +22,9 @@ import (
 
 	"github.com/webappsgo/caslink/src/client/config"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httpretry"
+	"github.com/webappsgo/caslink/src/common/urlutil"
 )
-
-type clusterHealthResponse struct {
-	OK   bool `json:"ok"`
-	Data struct {
-		Cluster struct {
-			Primary string   `json:"primary"`
-			Nodes   []string `json:"nodes"`
-		} `json:"cluster"`
-	} `json:"data"`
-}
 
 // GlobalFlags holds values parsed from persistent root flags.
 // Exported so main.go can populate it before handing off to cobra.
@@ -100,14 +93,11 @@ type client struct {
 	cfg        *config.CLIConfig // kept for cluster persistence
 }
 
-// apiBasePath returns the versioned API mount prefix (e.g. "/api/v1"),
-// falling back to "v1" when the discovered version is empty (PART 14).
-func (c *client) apiBasePath() string {
-	v := c.apiVersion
-	if v == "" {
-		v = "v1"
+func (c *client) apiVersionSegment() string {
+	if c.apiVersion == "" {
+		return "v1"
 	}
-	return "/api/" + v
+	return c.apiVersion
 }
 
 func validClusterURL(value string) bool {
@@ -136,14 +126,7 @@ func newClient(cfg *config.CLIConfig, gf GlobalFlags) *client {
 	if err != nil || timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	retries := cfg.Retry
-	if retries < 1 {
-		retries = 3
-	}
-	retryDelay, err := time.ParseDuration(cfg.RetryDelay)
-	if err != nil || retryDelay < 0 {
-		retryDelay = time.Second
-	}
+	retries, retryDelay := cfg.RetryPolicy()
 	return &client{
 		base:       strings.TrimRight(base, "/"),
 		cluster:    cfg.Cluster,
@@ -209,32 +192,50 @@ func (c *client) getBytesWithFailover(path string) ([]byte, error) {
 	base := c.base
 	bases := append([]string{base}, c.cluster...)
 	var lastErr error
+	ctx, cancel := c.requestContext(context.Background())
+	defer cancel()
 	for _, candidate := range bases {
 		c.base = strings.TrimRight(candidate, "/")
-		requestURL := c.base + c.apiBasePath() + path
-		req, err := http.NewRequest(http.MethodGet, requestURL, nil)
-		if err != nil {
-			c.base = base
-			return nil, fmt.Errorf("build request: %w", err)
-		}
-		if c.token != "" {
-			req.Header.Set("Authorization", "Bearer "+c.token)
-		}
-		resp, err := c.http.Do(req)
+		var responseStatus int
+		var responseStatusErr *httpretry.HTTPStatusError
+		var data []byte
+		err := httpretry.DoWithResponse(ctx, c.http, c.retry, c.retryDelay, func(requestCtx context.Context) (*http.Request, error) {
+			requestURL := urlutil.BuildAPIURL(c.base, "/api/{api_version}"+path, map[string]string{"api_version": c.apiVersionSegment()}, nil)
+			if requestURL == "" {
+				return nil, fmt.Errorf("invalid server URL")
+			}
+			req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			if c.token != "" {
+				req.Header.Set("Authorization", "Bearer "+c.token)
+			}
+			return req, nil
+		}, func(resp *http.Response) error {
+			responseStatus = resp.StatusCode
+			responseStatusErr = httpretry.StatusError(resp)
+			var readErr error
+			data, readErr = io.ReadAll(resp.Body)
+			if readErr != nil {
+				return readErr
+			}
+			if resp.ContentLength > int64(len(data)) {
+				return io.ErrUnexpectedEOF
+			}
+			if httpretry.CanRetry(http.MethodGet, resp.Header, responseStatusErr) {
+				return responseStatusErr
+			}
+			return nil
+		})
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil || !canFailoverRequest(http.MethodGet, err) {
+				break
+			}
 			continue
 		}
-		data, readErr := io.ReadAll(resp.Body)
-		closeErr := resp.Body.Close()
-		if readErr == nil {
-			readErr = closeErr
-		}
-		if readErr != nil {
-			lastErr = readErr
-			continue
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if responseStatus >= 200 && responseStatus < 300 {
 			c.base = strings.TrimRight(candidate, "/")
 			if c.base != base && c.cfg != nil {
 				c.cfg.Server = c.base
@@ -244,15 +245,27 @@ func (c *client) getBytesWithFailover(path string) ([]byte, error) {
 		}
 		var apiErr apiResponse
 		if json.Unmarshal(data, &apiErr) == nil && !apiErr.OK {
+			if canFailoverRequest(http.MethodGet, responseStatusErr) && ctx.Err() == nil {
+				lastErr = responseStatusErr
+				continue
+			}
 			c.base = base
 			if apiErr.Message != "" {
 				return nil, fmt.Errorf("[%s] %s", apiErr.Error, apiErr.Message)
 			}
 			return nil, fmt.Errorf("server error: %s", apiErr.Error)
 		}
-		lastErr = fmt.Errorf("server returned HTTP %d", resp.StatusCode)
+		lastErr = responseStatusErr
+		if canFailoverRequest(http.MethodGet, lastErr) && ctx.Err() == nil {
+			continue
+		}
+		c.base = base
+		return nil, lastErr
 	}
 	c.base = base
+	if ctx.Err() != nil && lastErr == nil {
+		lastErr = ctx.Err()
+	}
 	return nil, fmt.Errorf("QR request failed: %w", lastErr)
 }
 
@@ -306,34 +319,26 @@ func (c *client) refreshCluster() {
 		time.Now().Unix()-c.cfg.ClusterRefreshedAt < 30*60 {
 		return
 	}
-	requestURL := c.base + c.apiBasePath() + "/server/healthz"
-	req, err := http.NewRequest(http.MethodGet, requestURL, nil)
+	response, err := c.doWithFailover(http.MethodGet, "/server/healthz", nil)
 	if err != nil {
 		return
 	}
-	req.Header.Set("Accept", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	var health struct {
+		Cluster struct {
+			Primary string   `json:"primary"`
+			Nodes   []string `json:"nodes"`
+		} `json:"cluster"`
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
+	if json.Unmarshal(response.Data, &health) != nil {
 		return
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return
-	}
-	var health clusterHealthResponse
-	if json.NewDecoder(resp.Body).Decode(&health) != nil || !health.OK {
-		return
-	}
-	primary := strings.TrimRight(health.Data.Cluster.Primary, "/")
+	primary := strings.TrimRight(health.Cluster.Primary, "/")
 	if primary != "" && validClusterURL(primary) {
 		c.base = primary
 		c.cfg.Server = primary
 	}
 	c.cluster = c.cluster[:0]
-	for _, node := range health.Data.Cluster.Nodes {
+	for _, node := range health.Cluster.Nodes {
 		node = strings.TrimRight(node, "/")
 		if node != "" && validClusterURL(node) && node != strings.TrimRight(c.cfg.Server, "/") {
 			c.cluster = append(c.cluster, node)
@@ -350,13 +355,16 @@ func (c *client) refreshCluster() {
 // never retry a businessError against other cluster members — the primary
 // was reached and legitimately rejected the request.
 type businessError struct {
-	err    error
-	status int
-	code   string
+	err        error
+	status     int
+	code       string
+	retryAfter time.Duration
 }
 
 func (e *businessError) Error() string { return e.err.Error() }
-func (e *businessError) Unwrap() error { return e.err }
+func (e *businessError) Unwrap() error {
+	return errors.Join(e.err, &httpretry.HTTPStatusError{Status: e.status, RetryAfter: e.retryAfter})
+}
 func (e *businessError) ExitCode() int {
 	switch e.status {
 	case http.StatusUnauthorized, http.StatusForbidden:
@@ -418,6 +426,8 @@ func usageArgs(validate cobra.PositionalArgs) cobra.PositionalArgs {
 // order. The first success promotes that URL for the rest of the session.
 // 4xx business errors (including 401) are never retried or failed over.
 func (c *client) doWithFailover(method, path string, body io.Reader) (*apiResponse, error) {
+	ctx, cancel := c.requestContext(context.Background())
+	defer cancel()
 	var payload []byte
 	if body != nil {
 		var readErr error
@@ -430,49 +440,26 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 		previous := c.base
 		c.base = base
 		defer func() { c.base = previous }()
-		attempts := c.retry
-		if attempts < 1 {
-			attempts = 1
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(payload)
 		}
-		var last error
-		for i := 0; i < attempts; i++ {
-			var reader io.Reader
-			if body != nil {
-				reader = bytes.NewReader(payload)
-			}
-			response, err := c.do(method, path, reader)
-			if err == nil {
-				return response, nil
-			}
-			var business *businessError
-			if errors.As(err, &business) {
-				if business.status < http.StatusInternalServerError {
-					return nil, err
-				}
-				last = err
-				if i+1 < attempts && c.retryDelay > 0 {
-					time.Sleep(c.retryDelay)
-				}
-				continue
-			}
-			var connection ConnectionError
-			if !errors.As(err, &connection) {
-				return nil, err
-			}
-			last = err
-			if i+1 < attempts && c.retryDelay > 0 {
-				time.Sleep(c.retryDelay)
-			}
-		}
-		return nil, last
+		return c.doWithContext(ctx, method, path, reader)
 	}
 	ar, err := request(c.base)
 	if err == nil {
 		return ar, nil
 	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
 	// Fail over only after connection failures or exhausted 5xx retries.
 	var bizErr *businessError
-	if errors.As(err, &bizErr) && bizErr.status < http.StatusInternalServerError {
+	if errors.As(err, &bizErr) {
+		if !canFailoverRequest(method, err) {
+			return nil, err
+		}
+	} else if !canFailoverRequest(method, err) {
 		return nil, err
 	}
 	if len(c.cluster) == 0 {
@@ -480,6 +467,9 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 	}
 	lastErr := err
 	for _, alt := range c.cluster {
+		if ctx.Err() != nil {
+			break
+		}
 		altBase := strings.TrimRight(alt, "/")
 		if altBase == c.base {
 			continue
@@ -497,7 +487,10 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 			}
 			return ar2, nil
 		}
-		if errors.As(err2, &bizErr) && bizErr.status < http.StatusInternalServerError {
+		if errors.As(err2, &bizErr) && !canFailoverRequest(method, err2) {
+			return nil, err2
+		}
+		if !errors.As(err2, &bizErr) && !canFailoverRequest(method, err2) {
 			return nil, err2
 		}
 		lastErr = err2
@@ -507,44 +500,94 @@ func (c *client) doWithFailover(method, path string, body io.Reader) (*apiRespon
 }
 
 func (c *client) do(method, path string, body io.Reader) (*apiResponse, error) {
+	ctx, cancel := c.requestContext(context.Background())
+	defer cancel()
+	return c.doWithContext(ctx, method, path, body)
+}
+
+func (c *client) doWithContext(ctx context.Context, method, path string, body io.Reader) (*apiResponse, error) {
 	if c.base == "" {
 		return nil, ConfigError{err: fmt.Errorf("no server is configured; use --server or run login")}
 	}
-	url := c.base + c.apiBasePath() + path
-	req, err := http.NewRequest(method, url, body)
-	if err != nil {
-		return nil, ConfigError{err: fmt.Errorf("invalid server URL: %w", err)}
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
+	var payload []byte
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.debug {
-		_, _ = fmt.Fprintf(os.Stderr, ">> %s %s\n", method, url)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, ConnectionError{err: fmt.Errorf("request failed: %w", err)}
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNoContent {
-		return &apiResponse{OK: true}, nil
-	}
-
-	var ar apiResponse
-	if err := json.NewDecoder(resp.Body).Decode(&ar); err != nil {
-		if resp.StatusCode >= http.StatusInternalServerError {
-			return nil, &businessError{err: fmt.Errorf("server returned HTTP %d", resp.StatusCode), status: resp.StatusCode}
+		var err error
+		payload, err = io.ReadAll(body)
+		if err != nil {
+			return nil, fmt.Errorf("read request body: %w", err)
 		}
-		return nil, fmt.Errorf("decode response (HTTP %d): %w", resp.StatusCode, err)
+	}
+	var responseStatus int
+	var responseStatusErr *httpretry.HTTPStatusError
+	var ar apiResponse
+	err := httpretry.DoWithResponse(ctx, c.http, c.retry, c.retryDelay, func(requestCtx context.Context) (*http.Request, error) {
+		requestURL := urlutil.BuildAPIURL(c.base, "/api/{api_version}"+path, map[string]string{"api_version": c.apiVersionSegment()}, nil)
+		if requestURL == "" {
+			return nil, fmt.Errorf("invalid server URL")
+		}
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(requestCtx, method, requestURL, reader)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if c.debug {
+			_, _ = fmt.Fprintf(os.Stderr, ">> %s %s\n", method, requestURL)
+		}
+		return req, nil
+	}, func(resp *http.Response) error {
+		responseStatus = resp.StatusCode
+		responseStatusErr = httpretry.StatusError(resp)
+		if responseStatus == http.StatusNoContent {
+			ar = apiResponse{OK: true}
+			return nil
+		}
+		var attemptResponse apiResponse
+		decodeErr := json.NewDecoder(resp.Body).Decode(&attemptResponse)
+		if decodeErr != nil {
+			if responseStatus < http.StatusOK || responseStatus >= http.StatusMultipleChoices {
+				if httpretry.CanRetry(method, nil, responseStatusErr) {
+					return responseStatusErr
+				}
+				return nil
+			}
+			return decodeErr
+		}
+		ar = attemptResponse
+		if httpretry.CanRetry(method, nil, responseStatusErr) {
+			return responseStatusErr
+		}
+		return nil
+	})
+	if err != nil {
+		var statusError *httpretry.HTTPStatusError
+		if errors.As(err, &statusError) {
+			responseStatusErr = statusError
+		} else {
+			var requestError *httpretry.RequestError
+			if errors.As(err, &requestError) {
+				return nil, ConnectionError{err: fmt.Errorf("request failed: %w", err)}
+			}
+			return nil, fmt.Errorf("decode response (HTTP %d): %w", responseStatus, err)
+		}
+	}
+	if responseStatus == http.StatusNoContent {
+		return &apiResponse{OK: true}, nil
 	}
 
 	// Handle token revocation per AI.md PART 33.
 	// On TOKEN_REVOKED or TOKEN_EXPIRED the CLI clears the cached token
 	// so the next invocation prompts for fresh credentials.
-	if resp.StatusCode == http.StatusUnauthorized &&
+	if responseStatus == http.StatusUnauthorized &&
 		(ar.Error == "TOKEN_REVOKED" || ar.Error == "TOKEN_EXPIRED") {
 		rejectedToken := c.token
 		c.token = ""
@@ -563,13 +606,31 @@ func (c *client) do(method, path string, body io.Reader) (*apiResponse, error) {
 		return nil, RevokedTokenError{cleanupErr: cleanupErr}
 	}
 
-	if !ar.OK {
+	if !ar.OK || responseStatus < http.StatusOK || responseStatus >= http.StatusMultipleChoices {
 		if ar.Message != "" {
-			return nil, &businessError{err: fmt.Errorf("[%s] %s", ar.Error, ar.Message), status: resp.StatusCode, code: ar.Error}
+			return nil, &businessError{err: fmt.Errorf("[%s] %s", ar.Error, ar.Message), status: responseStatus, code: ar.Error, retryAfter: responseStatusErr.RetryAfter}
 		}
-		return nil, &businessError{err: fmt.Errorf("server error: %s", ar.Error), status: resp.StatusCode, code: ar.Error}
+		if ar.Error != "" {
+			return nil, &businessError{err: fmt.Errorf("server error: %s", ar.Error), status: responseStatus, code: ar.Error, retryAfter: responseStatusErr.RetryAfter}
+		}
+		return nil, &businessError{err: fmt.Errorf("server returned HTTP %d", responseStatus), status: responseStatus, retryAfter: responseStatusErr.RetryAfter}
 	}
 	return &ar, nil
+}
+
+func (c *client) requestContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	timeout := 30 * time.Second
+	if c != nil && c.http != nil && c.http.Timeout > 0 {
+		timeout = c.http.Timeout
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
+func canFailoverRequest(method string, err error) bool {
+	return httpretry.CanRetry(method, nil, err)
 }
 
 // BuildRootCmd constructs and returns the root cobra command.

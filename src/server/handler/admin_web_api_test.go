@@ -133,39 +133,86 @@ func TestAdminWebAPIsReportPGPKeypairAvailabilityWithoutToggle(t *testing.T) {
 	check(true)
 }
 
-func TestSaveAdminWebSettingsPersistsClearSiteDataPolicy(t *testing.T) {
+func TestSaveAdminWebSettingsPersistsCanonicalPrivacySignalKeys(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	settings := h.currentAdminWebSettings()
-	settings.Headers.ClearSiteDataOnLogout = false
-	settings.Headers.ClearSiteDataOnAccountDelete = false
-	settings.Headers.ClearSiteDataOnConsentWithdrawal = false
-	settings.Headers.ClearSiteDataExecutionContexts = true
+	settings.Healthz.RootAlias = true
+	settings.Headers.HonorGPC = false
+	settings.Headers.HonorDNT = true
 	if err := h.saveAdminWebSettings(settings); err != nil {
 		t.Fatalf("save admin web settings: %v", err)
 	}
-	if h.cfg.Web.Headers.ClearSiteDataOnLogout || h.cfg.Web.Headers.ClearSiteDataOnAccountDelete || h.cfg.Web.Headers.ClearSiteDataOnConsentWithdrawal || !h.cfg.Web.Headers.ClearSiteDataExecutionContexts {
-		t.Fatalf("saved Clear-Site-Data policy not applied: %+v", h.cfg.Web.Headers)
+	if !h.cfg.Healthz.RootAlias || h.cfg.Web.Headers.HonorGPC || !h.cfg.Web.Headers.HonorDNT {
+		t.Fatalf("saved privacy signal settings not applied: %+v", h.cfg.Web.Headers)
 	}
 	loaded, err := config.LoadServerConfigFromDir(h.configDir)
 	if err != nil {
 		t.Fatalf("load persisted admin web settings: %v", err)
 	}
-	if loaded.Web.Headers.ClearSiteDataOnLogout || loaded.Web.Headers.ClearSiteDataOnAccountDelete || loaded.Web.Headers.ClearSiteDataOnConsentWithdrawal || !loaded.Web.Headers.ClearSiteDataExecutionContexts {
-		t.Fatalf("persisted Clear-Site-Data policy = %+v", loaded.Web.Headers)
+	if !loaded.Healthz.RootAlias || loaded.Web.Headers.HonorGPC || !loaded.Web.Headers.HonorDNT {
+		t.Fatalf("persisted privacy signal settings = %+v", loaded.Web.Headers)
 	}
 }
 
-func TestAPIAdminWebAcceptsClearSiteDataPolicyKeys(t *testing.T) {
+func TestAPIAdminWebAcceptsCanonicalPrivacySignalKeys(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
-	r := httptest.NewRequest(http.MethodPatch, "/api/v1/admin/web", strings.NewReader(`{"headers":{"clear_site_data_on_logout":false,"clear_site_data_on_account_delete":false,"clear_site_data_on_consent_withdrawal":false,"clear_site_data_execution_contexts":true}}`))
+	r := httptest.NewRequest(http.MethodPatch, "/api/v1/admin/web", strings.NewReader(`{"healthz":{"root_alias":true},"headers":{"honor_gpc":false,"honor_dnt":true}}`))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.APIAdminWeb(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("PATCH /admin/web status=%d body=%s", w.Code, w.Body.String())
 	}
-	if h.cfg.Web.Headers.ClearSiteDataOnLogout || h.cfg.Web.Headers.ClearSiteDataOnAccountDelete || h.cfg.Web.Headers.ClearSiteDataOnConsentWithdrawal || !h.cfg.Web.Headers.ClearSiteDataExecutionContexts {
-		t.Fatalf("API did not apply Clear-Site-Data policy: %+v", h.cfg.Web.Headers)
+	if !h.cfg.Healthz.RootAlias || h.cfg.Web.Headers.HonorGPC || !h.cfg.Web.Headers.HonorDNT {
+		t.Fatalf("API did not apply privacy signal settings: %+v", h.cfg.Web.Headers)
+	}
+}
+
+func TestAPIAdminWebRejectsClearSiteDataConfiguration(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	r := httptest.NewRequest(http.MethodPatch, "/api/v1/admin/web", strings.NewReader(`{"headers":{"clear_site_data_on_logout":false}}`))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.APIAdminWeb(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH with a project-defined constant status=%d body=%s, want 400", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIAdminWebRejectsRemovedThemeSettings(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	r := httptest.NewRequest(http.MethodPatch, "/api/v1/admin/web", strings.NewReader(`{"ui":{"theme":"light","accent":"#123456"}}`))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.APIAdminWeb(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("PATCH with removed web.ui fields status=%d body=%s, want 400", w.Code, w.Body.String())
+	}
+}
+
+func TestAPIAdminWebReturnsOnlyCanonicalPrivacySignalSettings(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	w := httptest.NewRecorder()
+	h.APIAdminWeb(w, httptest.NewRequest(http.MethodGet, "/api/v1/admin/web", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /admin/web status=%d body=%s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Headers map[string]any `json:"headers"`
+			UI      any            `json:"ui"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode /admin/web response: %v", err)
+	}
+	if response.Data.Headers["honor_gpc"] != true || response.Data.Headers["honor_dnt"] != false || response.Data.UI != nil {
+		t.Fatalf("web settings response has stale or missing settings: %+v", response.Data)
+	}
+	for key := range response.Data.Headers {
+		if strings.HasPrefix(key, "clear_site_data_") || key == "honor_sec_gpc" {
+			t.Fatalf("web settings response contains removed key %q", key)
+		}
 	}
 }
 

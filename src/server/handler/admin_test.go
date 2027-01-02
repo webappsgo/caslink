@@ -326,6 +326,9 @@ func TestDashboardAuthenticatedRenders(t *testing.T) {
 	if !strings.Contains(body, `<a class="skip-link" href="#main-content">`) || !strings.Contains(body, `<a class="skip-link" href="#admin-navigation">`) {
 		t.Fatalf("expected content and navigation skip links before the admin chrome")
 	}
+	if !strings.Contains(body, i18n.T("en", "admin.security.mfa_recommendation")) || !strings.Contains(body, `href="/server/admin/steward/profile/security"`) {
+		t.Fatal("administrator without MFA must see a localized recommendation and a link to personal security settings")
+	}
 	if strings.Count(body, `<a class="skip-link" href="#main-content">`) != 1 || strings.Count(body, `<a class="skip-link" href="#admin-navigation">`) != 1 {
 		t.Fatalf("expected exactly one content and navigation skip link")
 	}
@@ -336,6 +339,53 @@ func TestDashboardAuthenticatedRenders(t *testing.T) {
 		if !strings.Contains(body, landmark) {
 			t.Errorf("expected admin landmark %q", landmark)
 		}
+	}
+}
+
+func TestDashboardDoesNotRecommendMFAWhenAdminHasFactor(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		seed func(*testing.T, *store.Store, *service.Admin)
+	}{
+		{
+			name: "totp",
+			seed: func(t *testing.T, st *store.Store, admin *service.Admin) {
+				t.Helper()
+				if _, err := st.UsersDB.Exec(`INSERT INTO totp_secrets(user_type,user_id,secret,state) VALUES('admin',?,'enc:v1:dashboard-test','active')`, admin.ID); err != nil {
+					t.Fatalf("enable TOTP: %v", err)
+				}
+			},
+		},
+		{
+			name: "passkey",
+			seed: func(t *testing.T, st *store.Store, admin *service.Admin) {
+				t.Helper()
+				_, err := st.UsersDB.Exec(`INSERT INTO passkeys (id, credential_id, user_type, user_id, name, public_key, rp_id, credential_json, state) VALUES (?, ?, 'admin', ?, ?, ?, ?, ?, 'active')`, "dashboard-key", "dashboard-credential", admin.ID, "Work key", "public-key", "localhost", `{}`)
+				if err != nil {
+					t.Fatalf("insert active passkey: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h, auth, st := newAdminTestHandler(t)
+			cookie := seedAdminSession(t, h, auth)
+			admin, err := auth.GetAdminByUsername(t.Context(), "steward")
+			if err != nil {
+				t.Fatalf("load administrator: %v", err)
+			}
+			test.seed(t, st, admin)
+			request := httptest.NewRequest(http.MethodGet, "/server/admin/dashboard", nil)
+			request.AddCookie(cookie)
+			response := httptest.NewRecorder()
+			h.Dashboard(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("dashboard status=%d body=%s", response.Code, response.Body.String())
+			}
+			if strings.Contains(response.Body.String(), i18n.T("en", "admin.security.mfa_recommendation")) {
+				t.Fatal("administrator with an active MFA factor must not see an enrollment recommendation")
+			}
+		})
 	}
 }
 

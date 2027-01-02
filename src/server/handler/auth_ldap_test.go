@@ -47,6 +47,22 @@ func TestLDAPMethodErrorsAreLocalized(t *testing.T) {
 	}
 }
 
+func TestSharedLoginOmitsLDAPWhenConfiguredBindSecretCannotBeResolved(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.Auth.LDAP.Enabled = true
+	cfg.Server.Auth.LDAP.Providers = []config.LDAPProvider{{
+		Name: "corp", Server: "ldap.example.test:636", BaseDN: "dc=example,dc=test", BindPassword: "enc:v1:invalid",
+	}}
+	if _, ok := resolveLDAPProvider(cfg, cfg.Server.Auth.LDAP.Providers[0]); ok {
+		t.Fatal("LDAP provider with an unavailable bind secret was treated as enabled")
+	}
+	for _, link := range sharedLoginProviderLinks(cfg) {
+		if link.URL == "/server/auth/ldap" {
+			t.Fatal("shared login linked to an LDAP chooser with no usable provider")
+		}
+	}
+}
+
 func TestAPILDAPFirstLoginUsesBoundBrowserHandoffAndSingleUseExchange(t *testing.T) {
 	h, _ := newLDAPAPIHandler(t)
 	enabledLDAPConfig(h)
@@ -129,7 +145,6 @@ func TestAPILDAPFirstLoginUsesBoundBrowserHandoffAndSingleUseExchange(t *testing
 }
 
 func enabledLDAPConfig(h *OIDCHandler) {
-	h.config.Server.Users.Enabled = true
 	h.config.Server.Auth.LDAP.Enabled = true
 	h.config.Server.Auth.LDAP.Providers = []config.LDAPProvider{{
 		Name: "corp", DisplayName: "Corporate directory", Server: "ldaps://ldap.example.test",

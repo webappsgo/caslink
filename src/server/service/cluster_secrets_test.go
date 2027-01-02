@@ -1,16 +1,47 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/store"
 )
+
+func TestEncryptionKeyRotationPayloadCarriesVersionAndTimestamp(t *testing.T) {
+	encodedKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.DecodeKey(encodedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotatedAt := time.Date(2026, time.December, 23, 12, 30, 0, 0, time.UTC).Format(time.RFC3339)
+	payload, err := marshalEncryptionKeyRotationPayload(key, 7, rotatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secrets, names, decoded, err := decodeEncryptionKeyRotation(string(payload), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(decoded, key) || secrets["security.encryption_key_version"] != int64(7) || secrets["security.encryption_key_rotated_at"] != rotatedAt {
+		t.Fatalf("decoded rotation secrets=%v key_matches=%t", secrets, bytes.Equal(decoded, key))
+	}
+	if len(names) != 3 || names[2] != "security.encryption_key_rotated_at" {
+		t.Fatalf("rotation snapshot fields=%v, want key, version, and timestamp", names)
+	}
+	if _, _, _, err := decodeEncryptionKeyRotation(string(payload), 8); err == nil {
+		t.Fatal("rotation payload with a mismatched row version was accepted")
+	}
+}
 
 func TestAuditClusterSecretInsertConflict(t *testing.T) {
 	svc := newClusterTestStore(t)

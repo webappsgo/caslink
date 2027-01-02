@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.update_page.title"}}</h1></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{t .Lang "admin.update_page.title"}}</h1></header>
 {{if .Flash}}<section class="section-card" aria-labelledby="updates-flash-title"><h2 id="updates-flash-title">{{t .Lang "common.status"}}</h2><div class="alert alert-success" role="status" aria-live="polite">{{.Flash}}</div></section>{{end}}
 {{if .Error}}<section class="section-card" aria-labelledby="updates-error-title"><h2 id="updates-error-title">{{t .Lang "common.error"}}</h2><div class="alert alert-error" role="alert">{{.Error}}</div></section>{{end}}
 <section class="section-card" aria-labelledby="updates-version-title">
@@ -44,19 +44,20 @@
       </select>
     </div>
     <div class="form-group">
-      <label class="check"><input type="checkbox" name="update.auto_install"{{if .AutoInstall}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "admin.update_page.auto_install"}}</span></label>
+      <input type="hidden" name="update.auto_install" value="0">
+      <label class="check"><input type="checkbox" name="update.auto_install" value="on"{{if .AutoInstall}} checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "admin.update_page.auto_install"}}</span></label>
     </div>
     <div class="form-group">
       <label for="update-defer-days">{{t .Lang "admin.update_page.defer_days"}}</label>
-      <input id="update-defer-days" type="number" name="update.defer_days" min="0" max="365" value="{{.DeferDays}}" class="input">
+      <input id="update-defer-days" type="text" name="update.defer" value="{{.DeferDays}}d" placeholder="0 or 30d" class="input">
     </div>
     <div class="form-group">
       <label for="update-cli-min-version">{{t .Lang "admin.update_page.cli_min_version"}}</label>
-      <input id="update-cli-min-version" name="update.cli_min_version" value="{{.CLIMinVersion}}" class="input">
+      <input id="update-cli-min-version" name="update.min_version.cli" value="{{.CLIMinVersion}}" class="input">
     </div>
     <div class="form-group">
       <label for="update-agent-min-version">{{t .Lang "admin.update_page.agent_min_version"}}</label>
-      <input id="update-agent-min-version" name="update.agent_min_version" value="{{.AgentMinVersion}}" class="input">
+      <input id="update-agent-min-version" name="update.min_version.agent" value="{{.AgentMinVersion}}" class="input">
     </div>
     <button type="submit" class="btn btn-secondary">{{t .Lang "admin.update_page.save"}}</button>
   </form>

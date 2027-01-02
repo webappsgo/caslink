@@ -533,7 +533,7 @@ func TestAdminPasskeyRenameBrowserActionUsesProfileSecurityRoute(t *testing.T) {
 
 func TestAdminCannotDisableRequiredLastTOTPFactor(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
-	h.cfg.Security.MFA.Enabled = true
+	h.cfg.Server.Security.MFA.Enabled = true
 	h.SetAdminTOTPServices(service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1), nil)
 	const password = "SuperSecret123!"
 	cookie := seedAdminSessionWithPassword(t, h, auth, password)
@@ -565,10 +565,56 @@ func TestAdminCannotDisableRequiredLastTOTPFactor(t *testing.T) {
 	}
 }
 
+func TestAdminCannotRemoveLastAllowedPasskeyWhenDisallowedTOTPRemains(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	adminCookie := seedAdminSession(t, h, auth)
+	admin, err := auth.GetAdminByUsername(t.Context(), "steward")
+	if err != nil {
+		t.Fatalf("get admin: %v", err)
+	}
+	h.SetAdminTOTPServices(service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1), nil)
+	secret, err := h.totpService.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("generate TOTP secret: %v", err)
+	}
+	if _, err := h.totpService.EnableTOTPFor("admin", admin.ID, secret); err != nil {
+		t.Fatalf("enable admin TOTP: %v", err)
+	}
+	h.webauthnService, err = service.NewWebAuthnService(st, "localhost", "http://localhost")
+	if err != nil {
+		t.Fatalf("create WebAuthn service: %v", err)
+	}
+	if _, err := st.UsersDB.Exec(`INSERT INTO passkeys(id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES(?,?,'admin',?,?,?,?,'{}','active')`, "only-allowed-key", "only-allowed-credential", admin.ID, "Work key", "AQ==", "localhost"); err != nil {
+		t.Fatalf("insert allowed passkey: %v", err)
+	}
+	// The canonical policy requires the passkey. The legacy alias is deliberately
+	// left disabled to ensure removal follows the current configuration contract.
+	h.cfg.Server.Security.MFA.Enabled = true
+	h.cfg.Server.Security.MFA.Methods = []string{"passkey"}
+	h.cfg.Security.MFA.Enabled = false
+	h.cfg.Security.MFA.Methods = nil
+
+	request := httptest.NewRequest(http.MethodDelete, "/api/v1/server/admin/steward/profile/security/passkey/only-allowed-key", nil)
+	routeContext := chi.NewRouteContext()
+	routeContext.URLParams.Add("admin_username", "steward")
+	routeContext.URLParams.Add("passkey_id", "only-allowed-key")
+	request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, routeContext))
+	request.AddCookie(adminCookie)
+	response := httptest.NewRecorder()
+	h.AdminPasskeyRemove(response, request)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "MFA_REQUIRED") {
+		t.Fatalf("removing last allowed passkey with only a disallowed TOTP remaining status/body=%d %s", response.Code, response.Body.String())
+	}
+	var remaining int
+	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM passkeys WHERE user_type='admin' AND user_id=? AND id='only-allowed-key' AND state='active'`, admin.ID).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatalf("allowed passkey count after rejected removal=%d err=%v, want 1", remaining, err)
+	}
+}
+
 func TestAdminCanDisableLastTOTPAfterMFARequirementIsTurnedOff(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	h.cfg.Security.MFA.Enabled = true
-	h.cfg.Security.MFA.Methods = []string{"totp"}
+	h.cfg.Server.Security.MFA.Methods = []string{"totp"}
 	h.SetAdminTOTPServices(service.NewTOTPService(st, []byte("0123456789abcdef0123456789abcdef"), 1), nil)
 	const password = "SuperSecret123!"
 	cookie := seedAdminSessionWithPassword(t, h, auth, password)
@@ -612,7 +658,7 @@ func TestAdminCanDisableLastTOTPAfterMFARequirementIsTurnedOff(t *testing.T) {
 func TestAdminPasskeyEnrollmentHonorsAllowedMethods(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)
-	h.cfg.Security.MFA.Methods = []string{"totp"}
+	h.cfg.Server.Security.MFA.Methods = []string{"totp"}
 	var err error
 	h.webauthnService, err = service.NewWebAuthnService(st, "localhost", "http://localhost")
 	if err != nil {

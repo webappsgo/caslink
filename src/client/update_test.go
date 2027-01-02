@@ -155,7 +155,7 @@ func TestClientUpdateDownloadsVerifiedBinaryFromMountedServerRoute(t *testing.T)
 		t.Fatalf("save update test server config: %v", err)
 	}
 	serverConfig.Server.FQDN = "localhost"
-	serverConfig.Server.Domains = []string{"localhost"}
+	serverConfig.Server.Domains = nil
 	serverConfig.Server.Mode = "development"
 	serverConfig.Client.BinaryDownload.Dir = filepath.Join(root, "release")
 	runtimeServer, err := server.New(serverConfig, mode.Development,

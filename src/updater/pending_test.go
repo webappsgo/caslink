@@ -11,7 +11,7 @@ func TestPendingUpdateRecordRoundTripIsPrivate(t *testing.T) {
 	root := t.TempDir()
 	binary := filepath.Join(root, "caslink")
 	path := PendingUpdatePath(binary)
-	record := PendingUpdateRecord{PreviousVersion: "1.2.2", AttemptedVersion: "1.2.3", InstallPath: binary, OriginalMode: 0o755}
+	record := PendingUpdateRecord{PreviousVersion: "1.2.2", AttemptedVersion: "1.2.3", Attempt: "1.2.3", InstallPath: binary, OriginalMode: 0o755}
 	if err := WritePendingUpdate(path, record); err != nil {
 		t.Fatalf("WritePendingUpdate() error = %v", err)
 	}
@@ -30,6 +30,48 @@ func TestPendingUpdateRecordRoundTripIsPrivate(t *testing.T) {
 		if info.Mode().Perm() != 0o600 {
 			t.Errorf("pending record mode = %o, want 600", info.Mode().Perm())
 		}
+	}
+}
+
+func TestStagedUpdateFailurePersistsAndValidatesVersion(t *testing.T) {
+	dataDir := t.TempDir()
+	want := StagedUpdateFailure{Version: "v1.2.3", FailureStage: "checksum", Reason: "staged update failed verification"}
+	if err := WriteStagedUpdateFailure(dataDir, want); err != nil {
+		t.Fatalf("WriteStagedUpdateFailure() error = %v", err)
+	}
+	got, err := ReadStagedUpdateFailure(dataDir)
+	if err != nil {
+		t.Fatalf("ReadStagedUpdateFailure() error = %v", err)
+	}
+	if got != want {
+		t.Fatalf("ReadStagedUpdateFailure() = %+v, want %+v", got, want)
+	}
+	if err := WriteStagedUpdateFailure(dataDir, StagedUpdateFailure{Version: "../candidate", FailureStage: "checksum", Reason: "failed"}); err == nil {
+		t.Fatal("WriteStagedUpdateFailure() accepted an unsafe release version")
+	}
+}
+
+func TestRollbackRestoreFailureDeliveryPhasesPersist(t *testing.T) {
+	dataDir := t.TempDir()
+	want := RollbackRestoreFailure{
+		PreviousVersion: "v1.2.2", AttemptedVersion: "v1.2.3",
+		FailureStage: "restore_rename", Reason: "previous binary could not be restored",
+	}
+	if err := WriteRollbackRestoreFailure(dataDir, want); err != nil {
+		t.Fatalf("WriteRollbackRestoreFailure() error = %v", err)
+	}
+	if err := UpdateRollbackRestoreFailureDelivery(dataDir, true, false, false); err != nil {
+		t.Fatalf("persist rollback-started audit phase: %v", err)
+	}
+	if err := UpdateRollbackRestoreFailureDelivery(dataDir, false, true, true); err != nil {
+		t.Fatalf("persist rollback-failed and notification phases: %v", err)
+	}
+	got, err := ReadRollbackRestoreFailure(dataDir)
+	if err != nil {
+		t.Fatalf("ReadRollbackRestoreFailure() error = %v", err)
+	}
+	if got.PreviousVersion != want.PreviousVersion || got.AttemptedVersion != want.AttemptedVersion || got.FailureStage != want.FailureStage || !got.RollbackStartedAudit || !got.RollbackFailedAudit || !got.NotificationSent {
+		t.Fatalf("rollback failure state = %+v, want all delivery phases persisted", got)
 	}
 }
 
@@ -61,6 +103,25 @@ func TestReadyMarkerMustContainMatchingVersion(t *testing.T) {
 	}
 	if ready, err := HasReadyMarker(root, "1.2.3"); err != nil || ready {
 		t.Fatalf("mismatched HasReadyMarker() = %t, %v; want false, nil", ready, err)
+	}
+}
+
+func TestUpdateAttemptMarkerCanBeConsumedOnlyOnce(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "update"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uid := CurrentUpdateUserID()
+	if err := WriteUpdateAttemptMarker(dataDir, "1.2.3", uid); err != nil {
+		t.Fatalf("WriteUpdateAttemptMarker() error = %v", err)
+	}
+	consumed, err := ConsumeUpdateAttemptMarker(dataDir, "1.2.3", uid)
+	if err != nil || !consumed {
+		t.Fatalf("first ConsumeUpdateAttemptMarker() = %t, %v; want true, nil", consumed, err)
+	}
+	consumed, err = ConsumeUpdateAttemptMarker(dataDir, "1.2.3", uid)
+	if err != nil || consumed {
+		t.Fatalf("second ConsumeUpdateAttemptMarker() = %t, %v; want false, nil", consumed, err)
 	}
 }
 
@@ -194,7 +255,7 @@ func TestApplyStagedUpdatePreservesPreviousAndStagesPendingRecord(t *testing.T) 
 	if err != nil {
 		t.Fatalf("ReadPendingUpdate() error = %v", err)
 	}
-	if record.PreviousVersion != "1.2.2" || record.AttemptedVersion != "1.2.3" || record.InstallPath != binary {
+	if record.PreviousVersion != "1.2.2" || record.AttemptedVersion != "1.2.3" || record.Attempt != "1.2.3" || record.InstallPath != binary {
 		t.Errorf("pending record = %+v, unexpected transaction metadata", record)
 	}
 	if ready, err := HasReadyMarker(dataDir, "1.2.3"); err != nil || ready {

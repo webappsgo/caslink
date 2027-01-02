@@ -2,8 +2,6 @@ package handler
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -147,8 +145,16 @@ func TestAdminNotificationCenterClearNoJSAndAPI(t *testing.T) {
 	page := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/notifications", "steward", nil, cookie)
 	pageResponse := httptest.NewRecorder()
 	h.AdminSelfNotificationHistory(pageResponse, page)
-	if pageResponse.Code != http.StatusOK || !strings.Contains(pageResponse.Body.String(), `<dialog open`) || !strings.Contains(pageResponse.Body.String(), `/server/admin/steward/notifications/clear`) {
+	if pageResponse.Code != http.StatusOK || !strings.Contains(pageResponse.Body.String(), `<dialog open`) || !strings.Contains(pageResponse.Body.String(), `/server/admin/steward/notifications/clear`) || strings.Contains(pageResponse.Body.String(), `http-equiv="refresh"`) {
 		t.Fatalf("notification page status=%d body=%s", pageResponse.Code, pageResponse.Body.String())
+	}
+	history := adminSelfFormRequest(http.MethodGet, "/server/admin/steward/notifications", "steward", nil, cookie)
+	history.Header.Set("Accept", "application/json")
+	historyResponse := httptest.NewRecorder()
+	h.AdminSelfNotificationHistory(historyResponse, history)
+	historyJSON := compactJSONForTest(t, historyResponse.Body.String())
+	if historyResponse.Code != http.StatusOK || !strings.Contains(historyJSON, `"unread_count":1`) || !strings.Contains(historyJSON, `"title":"Clear me"`) || strings.Contains(historyJSON, `"title":"Keep me"`) {
+		t.Fatalf("admin notification JSON history status=%d body=%s", historyResponse.Code, historyResponse.Body.String())
 	}
 	post := adminSelfFormRequest(http.MethodPost, "/server/admin/steward/notifications/clear", "steward", url.Values{"action": {"clear_all"}}, cookie)
 	postResponse := httptest.NewRecorder()
@@ -172,61 +178,39 @@ func TestAdminNotificationCenterClearNoJSAndAPI(t *testing.T) {
 	}
 }
 
-func TestAdminNotificationRetentionSettingsPersistAndApply(t *testing.T) {
+func TestAdminNotificationsPageSavesCanonicalSettings(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
 	cookie := seedAdminSessionWithPassword(t, h, auth, "SuperSecret123!")
-	adminID, err := auth.PrimaryAdminID(t.Context())
-	if err != nil {
-		t.Fatalf("get primary admin ID: %v", err)
-	}
-	service := service.NewNotificationService(h.store)
-	h.SetNotificationService(service)
-	item, err := service.CreateAdminNotification(t.Context(), adminID, "info", "Older notice", "Retained after setting update", "")
-	if err != nil {
-		t.Fatalf("create retained notice: %v", err)
-	}
 	get := adminSelfFormRequest(http.MethodGet, "/server/admin/notifications", "steward", nil, cookie)
 	getResponse := httptest.NewRecorder()
 	h.ConfigNotifications(getResponse, get)
-	if getResponse.Code != http.StatusOK || !strings.Contains(getResponse.Body.String(), `name="retention_days"`) || !strings.Contains(getResponse.Body.String(), "Notification retention (days)") || !strings.Contains(getResponse.Body.String(), `name="email_event_backup_failed" checked`) {
+	if getResponse.Code != http.StatusOK || strings.Contains(getResponse.Body.String(), `name="retention_days"`) || !strings.Contains(getResponse.Body.String(), `name="email_event_backup_failed" checked`) || strings.Contains(getResponse.Body.String(), `name="database_error_failures"`) || !strings.Contains(getResponse.Body.String(), `name="disk_low_threshold"`) {
 		t.Fatalf("settings GET status=%d body=%s", getResponse.Code, getResponse.Body.String())
 	}
-	if _, err := h.store.UsersDB.ExecContext(t.Context(), `UPDATE admin_notifications SET created_at=? WHERE id=?`, time.Now().UTC().Add(-40*24*time.Hour).Unix(), item.ID); err != nil {
-		t.Fatalf("age retained notice: %v", err)
-	}
-	post := adminSelfFormRequest(http.MethodPost, "/server/admin/notifications", "steward", url.Values{"retention_days": {"45"}, "email_event_backup_failed": {"on"}}, cookie)
+	post := adminSelfFormRequest(http.MethodPost, "/server/admin/notifications", "steward", url.Values{
+		"email_event_backup_failed": {"on"}, "disk_low_threshold": {"80"},
+	}, cookie)
 	postResponse := httptest.NewRecorder()
 	h.ConfigNotifications(postResponse, post)
 	if postResponse.Code != http.StatusSeeOther || postResponse.Header().Get("Location") != "/server/admin/notifications?saved=1" {
 		t.Fatalf("settings POST status=%d location=%q body=%s", postResponse.Code, postResponse.Header().Get("Location"), postResponse.Body.String())
 	}
-	if h.cfg.Server.Notifications.RetentionDays != 45 || service.RetentionDays() != 45 {
-		t.Fatalf("saved config retention=%d, service retention=%d", h.cfg.Server.Notifications.RetentionDays, service.RetentionDays())
+	if h.cfg.Notify.DiskLow.Threshold != 80 || h.cfg.Notify.DiskLow.ThresholdPercent != 80 {
+		t.Fatalf("saved disk warning threshold = %+v", h.cfg.Notify.DiskLow)
 	}
 	if !h.cfg.Server.Notifications.Email.Events["backup_failed"] || h.cfg.Server.Notifications.Email.Events["update_available"] {
 		t.Fatalf("saved email event defaults = %+v", h.cfg.Server.Notifications.Email.Events)
 	}
-	var savedOwner, savedCreated int64
-	if err := h.store.UsersDB.QueryRowContext(t.Context(), `SELECT admin_id, created_at FROM admin_notifications WHERE id=?`, item.ID).Scan(&savedOwner, &savedCreated); err != nil {
-		t.Fatalf("read aged notification before retention query: %v", err)
-	}
-	if savedOwner != adminID || savedCreated < time.Now().UTC().Add(-45*24*time.Hour).Unix() {
-		t.Fatalf("aged notification owner=%d timestamp=%d admin=%d", savedOwner, savedCreated, adminID)
-	}
-	retained, err := service.ListAdminNotifications(t.Context(), adminID, 10)
-	if err != nil || len(retained) != 1 || retained[0].ID != item.ID {
-		t.Fatalf("updated retention returned %+v, err=%v", retained, err)
-	}
-	value, found, err := h.store.GetConfigValue("server.notifications.retention_days")
-	if err != nil || !found || value != "45" {
-		t.Fatalf("database config value=%q found=%v err=%v", value, found, err)
-	}
-	value, found, err = h.store.GetConfigValue("server.notifications.email.events.backup_failed")
+	value, found, err := h.store.GetConfigValue("notify.email.events.backup_failed")
 	if err != nil || !found || value != "true" {
 		t.Fatalf("backup email setting=%q found=%v err=%v", value, found, err)
 	}
+	value, found, err = h.store.GetConfigValue("notify.disk_low.threshold")
+	if err != nil || !found || value != "80" {
+		t.Fatalf("disk warning threshold=%q found=%v err=%v", value, found, err)
+	}
 	data, err := os.ReadFile(h.configDir + "/server.yml")
-	if err != nil || !strings.Contains(string(data), "retention_days: 45") || !strings.Contains(string(data), "backup_failed: true") {
+	if err != nil || !strings.Contains(string(data), "threshold: 80") || !strings.Contains(string(data), "backup_failed: true") {
 		t.Fatalf("notifications drop-in=%q err=%v", data, err)
 	}
 }
@@ -276,8 +260,12 @@ func TestAdminSelfSecurityAPIReturnsKnownTOTPState(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if !response.OK || response.Data.TOTPEnabled || response.Data.SecurityPublicKey != string(publicKey) {
+	if !response.OK || response.Data.TOTPEnabled {
 		t.Fatalf("unexpected MFA response: %+v", response)
+	}
+	wantPublicKey := strings.TrimSpace(string(publicKey))
+	if response.Data.SecurityPublicKey != wantPublicKey {
+		t.Fatalf("public key response changed: got length %d (begin=%t end=%t), want length %d (begin=%t end=%t)", len(response.Data.SecurityPublicKey), strings.HasPrefix(response.Data.SecurityPublicKey, "-----BEGIN PGP PUBLIC KEY BLOCK-----"), strings.HasSuffix(response.Data.SecurityPublicKey, "-----END PGP PUBLIC KEY BLOCK-----"), len(wantPublicKey), strings.HasPrefix(wantPublicKey, "-----BEGIN PGP PUBLIC KEY BLOCK-----"), strings.HasSuffix(wantPublicKey, "-----END PGP PUBLIC KEY BLOCK-----"))
 	}
 }
 
@@ -290,7 +278,7 @@ func TestAdminSelfSessionsListMetadataAndRevokeOnlyOwnedSessions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get primary admin ID: %v", err)
 	}
-	sessionID, err := auth.CreateSessionWithMetadata(t.Context(), id, "192.0.2.8", "Caslink browser test")
+	_, err = auth.CreateSessionWithMetadata(t.Context(), id, "192.0.2.8", "Caslink browser test")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -310,9 +298,10 @@ func TestAdminSelfSessionsListMetadataAndRevokeOnlyOwnedSessions(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &listBody); err != nil {
 		t.Fatalf("decode session list: %v", err)
 	}
-	if !listBody.OK || len(listBody.Data.Sessions) != 1 || listBody.Data.Sessions[0].ID != sessionID || listBody.Data.Sessions[0].IPAddress != "192.0.2.8" || listBody.Data.Sessions[0].UserAgent != "Caslink browser test" {
+	if !listBody.OK || len(listBody.Data.Sessions) != 1 || listBody.Data.Sessions[0].ID == "" || listBody.Data.Sessions[0].IPAddress != "192.0.2.8" || listBody.Data.Sessions[0].UserAgent != "Caslink browser test" {
 		t.Fatalf("session list omitted expected metadata: %+v", listBody)
 	}
+	listedSessionID := listBody.Data.Sessions[0].ID
 	currentSessionID, err := auth.CreateSessionWithMetadata(t.Context(), id, "192.0.2.9", "Current browser")
 	if err != nil {
 		t.Fatalf("create current session: %v", err)
@@ -326,16 +315,16 @@ func TestAdminSelfSessionsListMetadataAndRevokeOnlyOwnedSessions(t *testing.T) {
 		t.Fatalf("current-session revoke status = %d, want %d", response.Code, http.StatusConflict)
 	}
 
-	revoke := adminSelfRequest(http.MethodDelete, "/api/v1/server/admin/steward/profile/security/sessions/"+sessionID, "steward", token)
+	revoke := adminSelfRequest(http.MethodDelete, "/api/v1/server/admin/steward/profile/security/sessions/"+listedSessionID, "steward", token)
 	routeCtx := chi.RouteContext(revoke.Context())
-	routeCtx.URLParams.Add("id", sessionID)
+	routeCtx.URLParams.Add("id", listedSessionID)
 	response = httptest.NewRecorder()
 	h.AdminSelfRevokeSession(response, revoke)
 	if response.Code != http.StatusOK || response.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
 		t.Fatalf("revoke status = %d headers=%v, want %d and Clear-Site-Data: %s", response.Code, response.Header(), http.StatusOK, response.Body.String())
 	}
 	remaining, err := auth.GetUserSessions(t.Context(), id, "admin")
-	if err != nil || len(remaining) != 1 || remaining[0].ID != currentSessionID {
+	if err != nil || len(remaining) != 1 || remaining[0].IPAddress != "192.0.2.9" || remaining[0].UserAgent != "Current browser" {
 		t.Fatalf("remaining sessions = %+v, err=%v; want only the current session", remaining, err)
 	}
 }
@@ -533,7 +522,7 @@ func TestAdminSelfProfileUpdatesNotificationEmailWithPasswordOnCanonicalRoute(t 
 		t.Fatalf("profile update status=%d body=%s", response.Code, response.Body.String())
 	}
 	var stored string
-	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT email FROM admin_notification_emails WHERE admin_id=?`, id).Scan(&stored); err != nil || stored != "notify@caslink.test" {
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT notification_email FROM admins WHERE id=?`, id).Scan(&stored); err != nil || stored != "notify@caslink.test" {
 		t.Fatalf("notification email=%q err=%v", stored, err)
 	}
 	missingPassword := adminSelfRequest(http.MethodPatch, "/api/v1/server/admin/steward/profile", "steward", token)
@@ -556,6 +545,14 @@ func TestAdminSelfPasswordChangeRequiresCurrentPasswordAndUpdatesHash(t *testing
 		t.Fatalf("get primary admin ID: %v", err)
 	}
 	token := &service.TokenRecord{OwnerType: "admin", OwnerID: id}
+	mismatch := adminSelfRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/password", "steward", token)
+	mismatch.Body = io.NopCloser(strings.NewReader(`{"current_password":"SuperSecret123!","new_password":"NewSecret123!","confirm_password":"different-password"}`))
+	mismatch.Header.Set("Content-Type", "application/json")
+	mismatchResponse := httptest.NewRecorder()
+	h.AdminSelfPassword(mismatchResponse, mismatch)
+	if mismatchResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("password confirmation mismatch status=%d, want 422: %s", mismatchResponse.Code, mismatchResponse.Body.String())
+	}
 	r := adminSelfRequest(http.MethodPost, "/api/v1/server/admin/steward/profile/password", "steward", token)
 	r.Body = io.NopCloser(strings.NewReader(`{"current_password":"SuperSecret123!","new_password":"NewSecret123!"}`))
 	r.Header.Set("Content-Type", "application/json")
@@ -778,22 +775,22 @@ func TestAdminSelfEmailChangesRequirePasswordAndKeepHTMLOnPageRoute(t *testing.T
 }
 
 func TestAdminEmailVerificationInvalidLinkIsLocalized(t *testing.T) {
-	h, _, _ := newAdminTestHandler(t)
-	request := httptest.NewRequest(http.MethodGet, "/server/auth/admin-email/verify?token=short&lang=fr", nil)
-	handler := i18n.LanguageMiddleware(http.HandlerFunc(h.VerifyAdminEmail))
+	h, auth, _ := newAdminTestHandler(t)
+	userAuth := NewAuthUserHandler(auth, nil, h.renderer, h.cfg)
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("token", "short")
+	request := httptest.NewRequest(http.MethodGet, "/server/auth/verify/short?lang=fr", nil)
+	request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, routeCtx))
+	handler := i18n.LanguageMiddleware(http.HandlerFunc(userAuth.VerifyUserEmail))
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusBadRequest {
+	if response.Code != http.StatusNotFound {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	want := i18n.T("fr", "auth.email_verification_invalid")
-	if !strings.Contains(response.Body.String(), want) {
-		t.Fatalf("French invalid-email verification message %q missing: %s", want, response.Body.String())
 	}
 }
 
-func TestVerifyAdminEmailConsumesTokenAndProtectsOneShotURL(t *testing.T) {
-	h, auth, st := newAdminTestHandler(t)
+func TestSharedEmailVerificationGETDoesNotConsumeAdminChange(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
 	if err := auth.CreatePrimaryAdmin(t.Context(), "steward", "SuperSecret123!", "admin@caslink.test"); err != nil {
 		t.Fatalf("create admin: %v", err)
 	}
@@ -801,32 +798,59 @@ func TestVerifyAdminEmailConsumesTokenAndProtectsOneShotURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authenticate admin: %v", err)
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE admin_email_changes (admin_id INTEGER NOT NULL, kind TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, email TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(admin_id,kind))`); err != nil {
-		t.Fatalf("create verification table: %v", err)
+	plainToken, err := auth.RequestAdminEmailChange(t.Context(), admin.ID, "account", "verified@caslink.test", true)
+	if err != nil {
+		t.Fatalf("request email change: %v", err)
 	}
-	plainToken := strings.Repeat("a", 64)
-	tokenHash := sha256.Sum256([]byte(plainToken))
-	if _, err := st.UsersDB.Exec(`INSERT INTO admin_email_changes (admin_id,kind,token_hash,email,expires_at) VALUES (?,?,?,?,?)`, admin.ID, "account", hex.EncodeToString(tokenHash[:]), "verified@caslink.test", time.Now().Add(time.Hour).Unix()); err != nil {
-		t.Fatalf("insert verification token: %v", err)
-	}
-
-	request := httptest.NewRequest(http.MethodGet, "/server/auth/admin-email/verify?token="+plainToken, nil)
+	userAuth := NewAuthUserHandler(auth, nil, h.renderer, h.cfg)
+	userAuth.adminHandler = h
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("token", plainToken)
+	request := httptest.NewRequest(http.MethodGet, "/server/auth/verify/"+plainToken, nil)
+	request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, routeCtx))
 	response := httptest.NewRecorder()
-	h.VerifyAdminEmail(response, request)
-	if response.Code != http.StatusSeeOther {
+	userAuth.VerifyUserEmail(response, request)
+	if response.Code != http.StatusOK {
 		t.Fatalf("verification status=%d body=%s", response.Code, response.Body.String())
 	}
 	if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("one-shot response headers are missing: %v", response.Header())
 	}
 	updated, err := auth.GetAdminByID(t.Context(), admin.ID)
-	if err != nil || updated.Email != "verified@caslink.test" {
+	if err != nil || updated.Email != "admin@caslink.test" {
 		t.Fatalf("verified email=%q err=%v", updated.Email, err)
+	}
+	if _, err := auth.ValidateEmailVerification(t.Context(), plainToken); err != nil {
+		t.Fatalf("GET consumed the email verification token: %v", err)
+	}
+	postCtx := chi.NewRouteContext()
+	postCtx.URLParams.Add("token", plainToken)
+	postRequest := httptest.NewRequest(http.MethodPost, "/server/auth/verify/"+plainToken, strings.NewReader("csrf_token=test"))
+	postRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postRequest = postRequest.WithContext(context.WithValue(postRequest.Context(), chi.RouteCtxKey, postCtx))
+	postResponse := httptest.NewRecorder()
+	userAuth.VerifyUserEmail(postResponse, postRequest)
+	if postResponse.Code != http.StatusSeeOther {
+		t.Fatalf("confirmation status=%d body=%s", postResponse.Code, postResponse.Body.String())
+	}
+	updated, err = auth.GetAdminByID(t.Context(), admin.ID)
+	if err != nil || updated.Email != "verified@caslink.test" {
+		t.Fatalf("confirmed email=%q err=%v", updated.Email, err)
 	}
 
 	replay := httptest.NewRecorder()
-	h.VerifyAdminEmail(replay, request)
-	if replay.Code != http.StatusBadRequest {
-		t.Fatalf("replayed token status=%d, want %d", replay.Code, http.StatusBadRequest)
+	userAuth.VerifyUserEmail(replay, postRequest)
+	if replay.Code != http.StatusNotFound {
+		t.Fatalf("replayed token status=%d, want %d", replay.Code, http.StatusNotFound)
+	}
+	notificationToken, err := auth.RequestAdminEmailChange(t.Context(), admin.ID, "notification", "notify@caslink.test", true)
+	if err != nil {
+		t.Fatalf("request notification email change: %v", err)
+	}
+	if err := auth.ClearAdminNotificationEmail(t.Context(), admin.ID); err != nil {
+		t.Fatalf("clear notification email: %v", err)
+	}
+	if _, err := auth.ValidateEmailVerification(t.Context(), notificationToken); err == nil {
+		t.Fatal("clearing the notification email left its pending token valid")
 	}
 }

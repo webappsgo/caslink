@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 const (
@@ -345,50 +347,35 @@ func (s *LokiSink) sendBatch(events []LokiLogEvent) error {
 	if err != nil {
 		return errors.New("encode Loki batch")
 	}
-	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
-		request, requestErr := http.NewRequest(http.MethodPost, s.endpoint.String(), bytes.NewReader(payload))
-		if requestErr != nil {
-			return errors.New("create Loki request")
-		}
-		request.Header.Set("Content-Type", "application/json")
-		if s.config.Tenant != "" {
-			request.Header.Set("X-Scope-OrgID", s.config.Tenant)
-		}
-		if s.config.BearerToken != "" {
-			request.Header.Set("Authorization", "Bearer "+s.config.BearerToken)
-		} else if s.config.Username != "" {
-			request.SetBasicAuth(s.config.Username, s.config.Password)
-		}
-		response, requestErr := s.client.Do(request)
-		if requestErr == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-			_ = response.Body.Close()
-			if response.StatusCode >= 200 && response.StatusCode < 300 {
-				s.lastSuccess.Store(time.Now().UTC().UnixNano())
-				s.lastFailure.Store("")
-				return nil
-			}
-			requestErr = fmt.Errorf("remote sink returned HTTP %d", response.StatusCode)
-			if response.StatusCode < 500 && response.StatusCode != http.StatusRequestTimeout && response.StatusCode != http.StatusTooManyRequests && response.StatusCode != http.StatusTooEarly {
-				s.lastFailure.Store(fmt.Sprintf("http_%d", response.StatusCode))
-				return requestErr
-			}
-		}
-		lastErr = requestErr
-		if attempt == 3 {
-			break
-		}
-		timer := time.NewTimer(time.Duration(1<<attempt) * 250 * time.Millisecond)
-		select {
-		case <-s.stop:
-			timer.Stop()
-			return errors.New("remote delivery stopped")
-		case <-timer.C:
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint.String(), bytes.NewReader(payload))
+	if err != nil {
+		return errors.New("create Loki request")
 	}
-	s.lastFailure.Store("delivery_failed")
-	return lastErr
+	request.Header.Set("Content-Type", "application/json")
+	if s.config.Tenant != "" {
+		request.Header.Set("X-Scope-OrgID", s.config.Tenant)
+	}
+	if s.config.BearerToken != "" {
+		request.Header.Set("Authorization", "Bearer "+s.config.BearerToken)
+	} else if s.config.Username != "" {
+		request.SetBasicAuth(s.config.Username, s.config.Password)
+	}
+	response, err := httpretry.DoRequest(s.client, request, 3, time.Second)
+	if err != nil {
+		s.lastFailure.Store("delivery_failed")
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	_ = response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		s.lastFailure.Store(fmt.Sprintf("http_%d", response.StatusCode))
+		return errors.Join(fmt.Errorf("remote sink returned HTTP %d", response.StatusCode), httpretry.StatusError(response))
+	}
+	s.lastSuccess.Store(time.Now().UTC().UnixNano())
+	s.lastFailure.Store("")
+	return nil
 }
 
 func normalizeLokiLevel(level string) string {

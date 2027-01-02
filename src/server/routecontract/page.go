@@ -10,21 +10,33 @@ import (
 
 // PageMetadata describes a rendered page independently from its actions.
 type PageMetadata struct {
-	Method     string
-	Path       string
-	Title      string
-	Summary    string
-	Navigation string
-	Section    string
-	Order      int
-	Exclude    bool
+	Method      string
+	Path        string
+	Title       string
+	Summary     string
+	Navigation  string
+	Section     string
+	Order       int
+	Exclude     bool
+	MountedWhen string
 }
 
 // PageRegistry stores rendered-page metadata and composes child registries.
 type PageRegistry struct {
-	mu       sync.RWMutex
-	pages    map[string]PageMetadata
-	children []*PageRegistry
+	mu                sync.RWMutex
+	pages             map[string]PageMetadata
+	children          []*PageRegistry
+	conditionResolver func() map[string]bool
+}
+
+// SetConditionResolver refreshes conditional page visibility from live config.
+func (registry *PageRegistry) SetConditionResolver(resolve func() map[string]bool) {
+	if registry == nil {
+		return
+	}
+	registry.mu.Lock()
+	registry.conditionResolver = resolve
+	registry.mu.Unlock()
 }
 
 var pageRegistryComposeMu sync.Mutex
@@ -127,7 +139,18 @@ func (registry *PageRegistry) Pages() []PageMetadata {
 		pages = append(pages, page)
 	}
 	children := append([]*PageRegistry(nil), registry.children...)
+	resolve := registry.conditionResolver
 	registry.mu.RUnlock()
+	if resolve != nil {
+		conditions := resolve()
+		filtered := pages[:0]
+		for _, page := range pages {
+			if page.MountedWhen == "" || conditions[page.MountedWhen] {
+				filtered = append(filtered, page)
+			}
+		}
+		pages = filtered
+	}
 	for _, child := range children {
 		pages = append(pages, child.Pages()...)
 	}
@@ -149,10 +172,11 @@ func (registry *PageRegistry) Routes() []Route {
 	routes := make([]Route, 0, len(pages))
 	for _, page := range pages {
 		routes = append(routes, Route{
-			Method:  page.Method,
-			Path:    page.Path,
-			Class:   Page,
-			Summary: page.Summary,
+			Method:      page.Method,
+			Path:        page.Path,
+			Class:       Page,
+			Summary:     page.Summary,
+			MountedWhen: page.MountedWhen,
 		})
 	}
 	return routes

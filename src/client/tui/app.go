@@ -2,9 +2,11 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -19,6 +21,8 @@ import (
 	commonbanner "github.com/webappsgo/caslink/src/common/banner"
 	"github.com/webappsgo/caslink/src/common/display"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httpretry"
+	"github.com/webappsgo/caslink/src/common/urlutil"
 )
 
 // view identifies the active panel.
@@ -146,28 +150,51 @@ func requestJSON(cfg *config.CLIConfig, path string) (json.RawMessage, error) {
 	}
 	bases := append([]string{strings.TrimRight(cfg.Server, "/")}, cfg.Cluster...)
 	var lastErr error
+	retries, retryDelay := cfg.RetryPolicy()
+	client := &http.Client{Timeout: 30 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
+	defer cancel()
 	for _, base := range bases {
-		requestURL := strings.TrimRight(base, "/") + "/api/" + apiVersion + path
-		req, err := http.NewRequest(http.MethodGet, requestURL, nil)
-		if err != nil {
-			return nil, err
-		}
-		if cfg.Token != "" {
-			req.Header.Set("Authorization", "Bearer "+cfg.Token)
-		}
-		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+		var responseStatus int
+		var responseStatusErr *httpretry.HTTPStatusError
+		var envelope apiResponse
+		err := httpretry.DoWithResponse(ctx, client, retries, retryDelay, func(requestCtx context.Context) (*http.Request, error) {
+			requestURL := urlutil.BuildAPIURL(base, "/api/{api_version}"+path, map[string]string{"api_version": apiVersion}, nil)
+			if requestURL == "" {
+				return nil, fmt.Errorf("invalid server URL")
+			}
+			req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			if cfg.Token != "" {
+				req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			}
+			return req, nil
+		}, func(resp *http.Response) error {
+			responseStatus = resp.StatusCode
+			responseStatusErr = httpretry.StatusError(resp)
+			envelope = apiResponse{}
+			body, readErr := io.ReadAll(resp.Body)
+			if readErr != nil {
+				return readErr
+			}
+			if resp.ContentLength > int64(len(body)) {
+				return io.ErrUnexpectedEOF
+			}
+			if httpretry.CanRetry(http.MethodGet, resp.Header, responseStatusErr) {
+				return responseStatusErr
+			}
+			return json.Unmarshal(body, &envelope)
+		})
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil || !httpretry.CanRetry(http.MethodGet, nil, err) {
+				return nil, err
+			}
 			continue
 		}
-		var envelope apiResponse
-		decodeErr := json.NewDecoder(resp.Body).Decode(&envelope)
-		_ = resp.Body.Close()
-		if decodeErr != nil {
-			lastErr = decodeErr
-			continue
-		}
-		if resp.StatusCode == http.StatusUnauthorized && (envelope.Error == "TOKEN_REVOKED" || envelope.Error == "TOKEN_EXPIRED") {
+		if responseStatus == http.StatusUnauthorized && (envelope.Error == "TOKEN_REVOKED" || envelope.Error == "TOKEN_EXPIRED") {
 			rejectedToken := cfg.Token
 			cfg.Token = ""
 			if cfg.CachedToken == rejectedToken {
@@ -181,7 +208,18 @@ func requestJSON(cfg *config.CLIConfig, path string) (json.RawMessage, error) {
 			return nil, revokedTokenError{}
 		}
 		if !envelope.OK {
+			if httpretry.CanRetry(http.MethodGet, nil, responseStatusErr) && ctx.Err() == nil {
+				lastErr = responseStatusErr
+				continue
+			}
 			return nil, fmt.Errorf("[%s] %s", envelope.Error, envelope.Message)
+		}
+		if responseStatus < http.StatusOK || responseStatus >= http.StatusMultipleChoices {
+			lastErr = &httpretry.HTTPStatusError{Status: responseStatus}
+			if httpretry.CanRetry(http.MethodGet, nil, lastErr) && ctx.Err() == nil {
+				continue
+			}
+			return nil, lastErr
 		}
 		return envelope.Data, nil
 	}

@@ -12,7 +12,6 @@ import (
 
 func TestVerifyUserEmailConsumesLinkAndActivatesAccount(t *testing.T) {
 	h, auth, st := newAuthUserTestHandler(t)
-	h.cfg.Server.Users.Enabled = true
 	user, err := auth.RegisterUser(t.Context(), "verify-link-user", "verify-link@example.test", "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/geoip"
 )
@@ -67,14 +69,14 @@ func (h *AdminHandler) renderGeoIPPolicy(w http.ResponseWriter, r *http.Request,
 <section class="section-card"><h2>%s</h2>
 <label for="geoip-deny">%s</label><textarea id="geoip-deny" name="deny_countries" rows="5">%s</textarea>
 <label for="geoip-allow">%s</label><textarea id="geoip-allow" name="allow_countries" rows="5">%s</textarea>
-<label for="geoip-unknown">%s</label><select id="geoip-unknown" name="unknown_behavior"><option value="allow"%s>%s</option><option value="block"%s>%s</option></select>
-<label for="geoip-tor">%s</label><select id="geoip-tor" name="tor_behavior"><option value="allow"%s>%s</option><option value="block"%s>%s</option></select>
+<label for="geoip-unknown">%s</label><select id="geoip-unknown" name="unknown"><option value="allow"%s>%s</option><option value="block"%s>%s</option></select>
+<label for="geoip-tor">%s</label><select id="geoip-tor" name="tor"><option value="allow"%s>%s</option><option value="block"%s>%s</option></select>
 <label for="geoip-restrictions">%s</label><textarea id="geoip-restrictions" name="content_restrictions" rows="6">%s</textarea>
 <label for="geoip-presets">%s</label><textarea id="geoip-presets" name="presets" rows="6">%s</textarea>
-<label for="geoip-apply-preset">%s</label><select id="geoip-apply-preset" name="selected_preset"><option value=""></option>%s</select><select name="preset_apply_source"><option value="deny">%s</option><option value="allow">%s</option></select><button class="btn btn-secondary" type="submit" name="action" value="load_preset">%s</button>
+<label for="geoip-apply-preset">%s</label><select id="geoip-apply-preset" name="selected_preset"><option value=""></option>%s</select><select name="preset_apply_source"><option value="deny">%s</option><option value="allow">%s</option></select><div class="form-actions"><button class="btn btn-secondary" type="submit" name="action" value="load_preset">%s</button></div>
 <label for="geoip-preset-name">%s</label><input id="geoip-preset-name" name="preset_name" maxlength="64">
 <label for="geoip-preset-source">%s</label><select id="geoip-preset-source" name="preset_source"><option value="deny">%s</option><option value="allow">%s</option></select>
-<button class="btn btn-primary" type="submit">%s</button></section></form>`,
+<div class="form-actions"><button class="btn btn-primary" type="submit">%s</button></div></section></form>`,
 		escape(i18n.Tr(r, "admin.geoip_page.title")),
 		escape(i18n.Tr(r, "admin.geoip_page.country_code_help")),
 		escape(h.basePath()), escape(csrfTokenFromRequest(r)),
@@ -93,7 +95,7 @@ func (h *AdminHandler) renderGeoIPPolicy(w http.ResponseWriter, r *http.Request,
 	for _, status := range geoIPDatabaseStatus(h.geoipService) {
 		content += fmt.Sprintf(`<tr><td>%s</td><td>%s</td><td>%v</td><td>%v</td></tr>`, escape(fmt.Sprint(status["file"])), escape(fmt.Sprint(status["database_type"])), status["build_epoch"], status["size"])
 	}
-	content += `</tbody></table></div><form method="post" action="` + escape(h.basePath()+"/network/geoip/update") + `"><input type="hidden" name="csrf_token" value="` + escape(csrfTokenFromRequest(r)) + `"><button class="btn btn-secondary" type="submit">` + escape(i18n.Tr(r, "admin.geoip_page.update_databases")) + `</button></form></section>`
+	content += `</tbody></table></div><form method="post" action="` + escape(h.basePath()+"/network/geoip/update") + `"><input type="hidden" name="csrf_token" value="` + escape(csrfTokenFromRequest(r)) + `"><div class="form-actions"><button class="btn btn-secondary" type="submit">` + escape(i18n.Tr(r, "admin.geoip_page.update_databases")) + `</button></div></form></section>`
 	h.adminLayout(w, r, i18n.Tr(r, "admin.geoip_page.title"), "/network/geoip", template.HTML(content), flash, errorMessage)
 }
 
@@ -151,7 +153,7 @@ func validateGeoIPPolicy(policy config.GeoIPConfig) error {
 	}
 	if len(policy.Presets) > 0 {
 		for name, codes := range policy.Presets {
-			if !geoIPPresetName.MatchString(name) || len(codes) > 250 {
+			if !geoIPPresetName.MatchString(name) || codes == nil || len(codes) > 250 {
 				return fmt.Errorf("invalid preset %q", name)
 			}
 			for _, code := range codes {
@@ -162,7 +164,7 @@ func validateGeoIPPolicy(policy config.GeoIPConfig) error {
 		}
 	}
 	for key, ids := range policy.ContentRestrictions {
-		if key != "UNKNOWN" && key != "TOR" && !validGeoIPCountry(key) {
+		if ids == nil || (key != "UNKNOWN" && key != "TOR" && !validGeoIPCountry(key)) {
 			return fmt.Errorf("invalid restriction country %q", key)
 		}
 		for _, id := range ids {
@@ -183,20 +185,50 @@ func validGeoIPCountry(code string) bool {
 }
 
 func (h *AdminHandler) saveGeoIPPolicy(r *http.Request, policy config.GeoIPConfig) error {
-	if err := config.SetDropInValue(h.configDir, "geoip.yml", []string{"server", "geoip"}, policy); err != nil {
-		return err
-	}
 	admin := h.getAdminFromSession(r)
 	actor := "api"
 	if admin != nil {
 		actor = admin.Username
 	}
-	encoded, err := json.Marshal(policy)
-	if err != nil {
-		return err
+	if policy.DenyCountries == nil {
+		policy.DenyCountries = []string{}
 	}
-	if err := h.store.SetConfigValue("server.geoip.policy", string(encoded), actor); err != nil {
-		return err
+	if policy.AllowCountries == nil {
+		policy.AllowCountries = []string{}
+	}
+	if policy.ContentRestrictions == nil {
+		policy.ContentRestrictions = map[string][]string{}
+	}
+	if policy.Presets == nil {
+		policy.Presets = map[string][]string{}
+	}
+	values := map[string]any{
+		"geoip.deny_countries":       policy.DenyCountries,
+		"geoip.allow_countries":      policy.AllowCountries,
+		"geoip.unknown":              policy.UnknownBehavior,
+		"geoip.tor":                  policy.TorBehavior,
+		"geoip.content_restrictions": policy.ContentRestrictions,
+		"geoip.presets":              policy.Presets,
+	}
+	storeValues := make(map[string]string, len(values))
+	for key, value := range values {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		storeValues[key] = string(encoded)
+	}
+	if h.store == nil {
+		return errors.New("GeoIP configuration store is unavailable")
+	}
+	if h.store.ClusterEnabled() {
+		if err := h.store.SetConfigValues(storeValues, actor); err != nil {
+			return err
+		}
+	} else {
+		if err := config.SetConfigValues(h.configDir, values); err != nil {
+			return err
+		}
 	}
 	h.cfg.Server.GeoIP = policy
 	if h.geoipService != nil {
@@ -223,7 +255,7 @@ func (h *AdminHandler) APIAdminGeoIP(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonAdminOK(w, map[string]any{
 			"deny_countries": policy.DenyCountries, "allow_countries": policy.AllowCountries,
-			"unknown_behavior": policy.UnknownBehavior, "tor_behavior": policy.TorBehavior,
+			"unknown": policy.UnknownBehavior, "tor": policy.TorBehavior,
 			"content_restrictions": policy.ContentRestrictions, "presets": policy.Presets,
 			"databases": geoIPDatabaseStatus(h.geoipService),
 		})
@@ -238,7 +270,7 @@ func (h *AdminHandler) APIAdminGeoIP(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandler) patchGeoIPPolicy(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
-	if decoder.Decode(&body) != nil {
+	if decoder.Decode(&body) != nil || body == nil {
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "admin_config.invalid_json"))
 		return
 	}
@@ -255,9 +287,9 @@ func (h *AdminHandler) patchGeoIPPolicy(w http.ResponseWriter, r *http.Request) 
 			err = json.Unmarshal(raw, &policy.DenyCountries)
 		case "allow_countries":
 			err = json.Unmarshal(raw, &policy.AllowCountries)
-		case "unknown_behavior":
+		case "unknown":
 			err = json.Unmarshal(raw, &policy.UnknownBehavior)
-		case "tor_behavior":
+		case "tor":
 			err = json.Unmarshal(raw, &policy.TorBehavior)
 		case "content_restrictions":
 			err = json.Unmarshal(raw, &policy.ContentRestrictions)
@@ -267,7 +299,7 @@ func (h *AdminHandler) patchGeoIPPolicy(w http.ResponseWriter, r *http.Request) 
 			jsonAdminErr(w, http.StatusBadRequest, "UNKNOWN_FIELD", i18n.Tr(r, "admin_config.invalid_form"))
 			return
 		}
-		if err != nil {
+		if err != nil || string(bytes.TrimSpace(raw)) == "null" {
 			jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", i18n.Tr(r, "admin_config.invalid_form"))
 			return
 		}
@@ -292,7 +324,7 @@ func (h *AdminHandler) patchGeoIPPolicy(w http.ResponseWriter, r *http.Request) 
 	if policy.Presets == nil {
 		policy.Presets = map[string][]string{}
 	}
-	jsonAdminOK(w, map[string]any{"deny_countries": policy.DenyCountries, "allow_countries": policy.AllowCountries, "unknown_behavior": policy.UnknownBehavior, "tor_behavior": policy.TorBehavior, "content_restrictions": policy.ContentRestrictions, "presets": policy.Presets})
+	jsonAdminOK(w, map[string]any{"deny_countries": policy.DenyCountries, "allow_countries": policy.AllowCountries, "unknown": policy.UnknownBehavior, "tor": policy.TorBehavior, "content_restrictions": policy.ContentRestrictions, "presets": policy.Presets})
 }
 
 func (h *AdminHandler) APIAdminGeoIPUpdate(w http.ResponseWriter, r *http.Request) {
@@ -305,7 +337,7 @@ func (h *AdminHandler) APIAdminGeoIPUpdate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": map[string]any{"queued": true}})
+	_ = jsonutil.Write(w, map[string]any{"ok": true, "data": map[string]any{"queued": true}})
 }
 
 func (h *AdminHandler) ConfigNetworkGeoIPUpdate(w http.ResponseWriter, r *http.Request) {

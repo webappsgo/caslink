@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/users"}}">{{t .Lang "admin.user_detail.back"}}</a></nav><h1 class="page-title">{{tf .Lang "admin.user_detail.title" "username" .User.Username}}</h1></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{tf .Lang "admin.user_detail.title" "username" .User.Username}}</h1></header>
 <section class="section-card" aria-labelledby="user-account-details-title"><h2 id="user-account-details-title">{{t .Lang "common.details"}}</h2>
 <dl class="info-list">
   <div><dt class="info-label">{{t .Lang "admin.user_list.id"}}</dt><dd class="info-value">{{.User.ID}}</dd></div>

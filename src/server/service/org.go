@@ -40,6 +40,12 @@ type OrgService struct {
 	defaultAllowInvites bool
 }
 
+func (s *OrgService) execUsersWrite(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWrite()
+	return s.store.UsersDB.ExecContext(writeCtx, query, args...)
+}
+
 // OrgPreferences stores member, visibility, and notification settings for one organization.
 type OrgPreferences struct {
 	OrgID             int64  `json:"-"`
@@ -69,9 +75,11 @@ func (s *OrgService) GetOrgEmailPreferences(ctx context.Context, orgID int64) (*
 		return nil, err
 	}
 	prefs := &OrgEmailPreferences{}
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT use_owner_email, notify_new_member, notify_member_leave, notify_role_change, notify_token_activity, notify_activity_summary, notify_billing FROM org_preferences WHERE org_id = ?`, orgID).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT use_owner_email, notify_new_member, notify_member_leave, notify_role_change, notify_token_activity, notify_activity_summary, notify_billing FROM org_preferences WHERE org_id = ?`, orgID).Scan(
 		&prefs.UseOwnerEmail, &prefs.NotifyNewMember, &prefs.NotifyMemberLeave, &prefs.NotifyRoleChange, &prefs.NotifyTokenActivity, &prefs.NotifyActivitySummary, &prefs.NotifyBilling,
 	)
+	cancelQuery()
 	if err != nil {
 		return nil, fmt.Errorf("load organization email preferences: %w", err)
 	}
@@ -83,7 +91,7 @@ func (s *OrgService) UpdateOrgEmailPreferences(ctx context.Context, orgID int64,
 	if _, err := s.GetOrCreateOrgPreferences(ctx, orgID); err != nil {
 		return err
 	}
-	_, err := s.store.UsersDB.ExecContext(ctx, `UPDATE org_preferences SET use_owner_email = ?, notify_new_member = ?, notify_member_leave = ?, notify_role_change = ?, notify_token_activity = ?, notify_activity_summary = ?, notify_billing = ?, updated_at = CURRENT_TIMESTAMP WHERE org_id = ?`,
+	_, err := s.execUsersWrite(ctx, `UPDATE org_preferences SET use_owner_email = ?, notify_new_member = ?, notify_member_leave = ?, notify_role_change = ?, notify_token_activity = ?, notify_activity_summary = ?, notify_billing = ?, updated_at = CURRENT_TIMESTAMP WHERE org_id = ?`,
 		prefs.UseOwnerEmail, prefs.NotifyNewMember, prefs.NotifyMemberLeave, prefs.NotifyRoleChange, prefs.NotifyTokenActivity, prefs.NotifyActivitySummary, prefs.NotifyBilling, orgID)
 	if err != nil {
 		return fmt.Errorf("update organization email preferences: %w", err)
@@ -107,7 +115,9 @@ func (s *OrgService) SetOrgPreferenceDefaults(role string, require2FA, allowInvi
 func (s *OrgService) GetOrCreateOrgPreferences(ctx context.Context, orgID int64) (*OrgPreferences, error) {
 	read := func() (*OrgPreferences, error) {
 		prefs := &OrgPreferences{OrgID: orgID}
-		err := s.store.UsersDB.QueryRowContext(ctx, `SELECT default_member_role, require_2fa, allow_invites, show_members, show_activity, notify_new_member, notify_member_leave FROM org_preferences WHERE org_id = ?`, orgID).Scan(
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelQuery()
+		err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT default_member_role, require_2fa, allow_invites, show_members, show_activity, notify_new_member, notify_member_leave FROM org_preferences WHERE org_id = ?`, orgID).Scan(
 			&prefs.DefaultMemberRole, &prefs.Require2FA, &prefs.AllowInvites, &prefs.ShowMembers, &prefs.ShowActivity, &prefs.NotifyNewMember, &prefs.NotifyMemberLeave,
 		)
 		if err != nil {
@@ -149,7 +159,7 @@ func (s *OrgService) UpdateOrgPreferences(ctx context.Context, orgID int64, defa
 	if _, err := s.GetOrCreateOrgPreferences(ctx, orgID); err != nil {
 		return err
 	}
-	if _, err := s.store.UsersDB.ExecContext(ctx, `UPDATE org_preferences SET default_member_role = ?, require_2fa = ?, updated_at = CURRENT_TIMESTAMP WHERE org_id = ?`, defaultRole, require2FA, orgID); err != nil {
+	if _, err := s.execUsersWrite(ctx, `UPDATE org_preferences SET default_member_role = ?, require_2fa = ?, updated_at = CURRENT_TIMESTAMP WHERE org_id = ?`, defaultRole, require2FA, orgID); err != nil {
 		return fmt.Errorf("update organization preferences: %w", err)
 	}
 	return nil
@@ -163,6 +173,8 @@ type OrgEmailSettings struct {
 }
 
 func (s *OrgService) GetOrgEmailSettings(ctx context.Context, orgID int64) (OrgEmailSettings, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var settings OrgEmailSettings
 	var email sql.NullString
 	var pending sql.NullString
@@ -176,7 +188,7 @@ func (s *OrgService) GetOrgEmailSettings(ctx context.Context, orgID int64) (OrgE
 }
 
 func (s *OrgService) BeginOrgEmailVerification(ctx context.Context, orgID int64, email, tokenHash string, expiresAt time.Time) error {
-	_, err := s.store.UsersDB.ExecContext(ctx, `UPDATE organizations SET org_email_pending = ?, org_email_token_hash = ?, org_email_token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, email, tokenHash, expiresAt.UTC().Format(time.RFC3339Nano), orgID)
+	_, err := s.execUsersWrite(ctx, `UPDATE organizations SET org_email_pending = ?, org_email_token_hash = ?, org_email_token_expires_at = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, email, tokenHash, expiresAt.UTC().Format(time.RFC3339Nano), orgID)
 	if err != nil {
 		return fmt.Errorf("save organization email verification: %w", err)
 	}
@@ -206,6 +218,8 @@ func (s *OrgService) VerifyOrgEmail(ctx context.Context, tokenHash string, now t
 }
 
 func (s *OrgService) OrgEmailVerificationValid(ctx context.Context, tokenHash string, now time.Time) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var pending, expiry string
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT org_email_pending, org_email_token_expires_at FROM organizations WHERE org_email_token_hash = ?`, tokenHash).Scan(&pending, &expiry)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -364,6 +378,8 @@ func (s *OrgService) CreateOrganization(ctx context.Context, userID int64, name,
 // CountOwnedOrgs returns how many organizations the given user owns. Used to
 // enforce the per-user creation limit (PART 35, max_per_user).
 func (s *OrgService) CountOwnedOrgs(ctx context.Context, userID int64) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int
 	err := s.store.UsersDB.QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM organizations WHERE owner_id = ?", userID).Scan(&count)
@@ -375,6 +391,8 @@ func (s *OrgService) CountOwnedOrgs(ctx context.Context, userID int64) (int, err
 
 // GetUserOrganizations gets all organizations for a user
 func (s *OrgService) GetUserOrganizations(ctx context.Context, userID int64) ([]*Organization, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	query := `SELECT o.id, o.name, o.slug, o.owner_id, o.created_at, o.updated_at
 	          FROM organizations o
 	          JOIN org_members m ON o.id = m.org_id
@@ -417,6 +435,8 @@ type OrgSummary struct {
 // belongs to, along with their role and the org's member count, in a
 // single query (a per-org member-count/role subquery would be N+1).
 func (s *OrgService) GetUserOrganizationsWithSummary(ctx context.Context, userID int64) ([]*OrgSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	query := `SELECT o.id, o.name, o.slug, o.owner_id, o.created_at, o.updated_at, m.role,
 	                 (SELECT COUNT(*) FROM org_members WHERE org_id = o.id) AS member_count
 	          FROM organizations o
@@ -449,6 +469,8 @@ func (s *OrgService) GetUserOrganizationsWithSummary(ctx context.Context, userID
 
 // GetUserPublicOrganizations returns only public memberships for public-profile display.
 func (s *OrgService) GetUserPublicOrganizations(ctx context.Context, userID int64) ([]*OrgSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	query := `SELECT o.id, o.name, o.slug, o.owner_id, o.created_at, o.updated_at, m.role,
 	                 (SELECT COUNT(*) FROM org_members WHERE org_id = o.id) AS member_count
 	          FROM organizations o
@@ -478,6 +500,8 @@ func (s *OrgService) GetUserPublicOrganizations(ctx context.Context, userID int6
 
 // ListForModeration returns safe organization summaries for server-admin views.
 func (s *OrgService) ListForModeration(ctx context.Context, limit int) ([]OrganizationSummary, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 100 {
 		limit = 100
 	}
@@ -507,6 +531,8 @@ func (s *OrgService) ListForModeration(ctx context.Context, limit int) ([]Organi
 
 // ListModerationPage returns cursor-paginated, privacy-filtered organization data.
 func (s *OrgService) ListModerationPage(ctx context.Context, cursorID int64, limit int, status, query string) ([]ModerationOrganization, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
@@ -547,6 +573,8 @@ func (s *OrgService) ListModerationPage(ctx context.Context, cursorID int64, lim
 
 // GetModerationOrganization returns aggregate details without member data.
 func (s *OrgService) GetModerationOrganization(ctx context.Context, slug string) (*ModerationOrganization, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var item ModerationOrganization
 	err := s.store.UsersDB.QueryRowContext(ctx, `
 		SELECT o.id, o.slug, o.name, o.visibility, o.status, o.created_at, o.updated_at,
@@ -569,7 +597,7 @@ func (s *OrgService) SetModerationStatus(ctx context.Context, slug, status strin
 	if status != "active" && status != "disabled" {
 		return fmt.Errorf("invalid organization status")
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `
+	result, err := s.execUsersWrite(ctx, `
 		UPDATE organizations SET status=?,
 		 disabled_at=CASE WHEN ?='disabled' THEN COALESCE(disabled_at, CURRENT_TIMESTAMP) ELSE NULL END,
 		 disabled_by=CASE WHEN ?='disabled' THEN COALESCE(disabled_by, ?) ELSE NULL END,
@@ -580,7 +608,10 @@ func (s *OrgService) SetModerationStatus(ctx context.Context, slug, status strin
 	}
 	if changed, _ := result.RowsAffected(); changed == 0 {
 		var current string
-		if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT status FROM organizations WHERE slug=?`, slug).Scan(&current); err != nil {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT status FROM organizations WHERE slug=?`, slug).Scan(&current)
+		cancelQuery()
+		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrModerationOrgNotFound
 			}
@@ -598,7 +629,10 @@ func (s *OrgService) SetModerationStatus(ctx context.Context, slug, status strin
 func (s *OrgService) SoftDeleteForModeration(ctx context.Context, slug string) (time.Time, error) {
 	var id int64
 	var status string
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id, status FROM organizations WHERE slug=?`, slug).Scan(&id, &status); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id, status FROM organizations WHERE slug=?`, slug).Scan(&id, &status)
+	cancelQuery()
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return time.Time{}, ErrModerationOrgNotFound
 		}
@@ -608,7 +642,7 @@ func (s *OrgService) SoftDeleteForModeration(ctx context.Context, slug string) (
 		return time.Time{}, ErrModerationOrgDeleted
 	}
 	deletedAt := time.Now().UTC()
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE organizations SET status='deleted', deleted_at=?, updated_at=? WHERE id=? AND status!='deleted'`, deletedAt, deletedAt, id)
+	result, err := s.execUsersWrite(ctx, `UPDATE organizations SET status='deleted', deleted_at=?, updated_at=? WHERE id=? AND status!='deleted'`, deletedAt, deletedAt, id)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("mark organization deleted: %w", err)
 	}
@@ -621,7 +655,9 @@ func (s *OrgService) SoftDeleteForModeration(ctx context.Context, slug string) (
 // PurgeDeletedOrganizations permanently removes organization data after its retention period.
 func (s *OrgService) PurgeDeletedOrganizations(ctx context.Context) error {
 	cutoff := time.Now().UTC().Add(-30 * 24 * time.Hour)
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id, slug, deleted_at FROM organizations WHERE status='deleted' AND deleted_at IS NOT NULL ORDER BY deleted_at LIMIT 100`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id, slug, deleted_at FROM organizations WHERE status='deleted' AND deleted_at IS NOT NULL ORDER BY deleted_at LIMIT 100`)
 	if err != nil {
 		return fmt.Errorf("list expired deleted organizations: %w", err)
 	}
@@ -649,23 +685,18 @@ func (s *OrgService) PurgeDeletedOrganizations(ctx context.Context) error {
 		return fmt.Errorf("close expired deleted organization rows: %w", err)
 	}
 	for _, item := range expired {
-		err := s.store.Write(ctx, store.UsersRole, func(tx *sql.Tx) error {
+		err := s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
 			if _, err := tx.ExecContext(ctx, `UPDATE org_audit_log SET slug_snapshot=? WHERE org_id=? AND slug_snapshot=''`, item.slug, item.id); err != nil {
-				return fmt.Errorf("snapshot organization audit slug: %w", err)
+				return nil, fmt.Errorf("snapshot organization audit slug: %w", err)
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM urls WHERE org_id=?`, item.id); err != nil {
-				return fmt.Errorf("delete organization URLs: %w", err)
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM custom_domains WHERE owner_type='org' AND owner_id=?`, item.id); err != nil {
-				return fmt.Errorf("delete organization domains: %w", err)
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='org' AND owner_id=?`, item.id); err != nil {
-				return fmt.Errorf("delete organization tokens: %w", err)
+			changes, err := deleteOrganizationDependentsTx(ctx, s.store, tx, item.id)
+			if err != nil {
+				return nil, err
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM organizations WHERE id=? AND status='deleted' AND deleted_at=?`, item.id, item.deletedAt); err != nil {
-				return fmt.Errorf("delete expired organization: %w", err)
+				return nil, fmt.Errorf("delete expired organization: %w", err)
 			}
-			return nil
+			return changes, nil
 		})
 		if err != nil {
 			return fmt.Errorf("purge expired organization: %w", err)
@@ -676,6 +707,8 @@ func (s *OrgService) PurgeDeletedOrganizations(ctx context.Context) error {
 
 // GetOrganizationBySlug gets an organization by slug
 func (s *OrgService) GetOrganizationBySlug(ctx context.Context, slug string) (*Organization, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	query := `SELECT id, name, slug, owner_id, description, website, location, visibility, avatar_type, avatar_url, created_at, updated_at
 	          FROM organizations
 		          WHERE slug = ? AND status != 'deleted'`
@@ -700,6 +733,8 @@ func (s *OrgService) GetOrganizationBySlug(ctx context.Context, slug string) (*O
 // GetOrganizationByID loads an organization by its numeric id. Used by the
 // invite-acceptance flow, which only knows the org id stored on the invite.
 func (s *OrgService) GetOrganizationByID(ctx context.Context, orgID int64) (*Organization, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	query := `SELECT id, name, slug, owner_id, description, website, location, visibility, avatar_type, avatar_url, created_at, updated_at
 	          FROM organizations
 	          WHERE id = ?`
@@ -766,10 +801,7 @@ func (s *OrgService) UpdateOrganization(ctx context.Context, orgID int64, in Org
 	}
 	visibility := NormalizeOrgVisibility(in.Visibility)
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	res, err := s.store.UsersDB.ExecContext(ctx,
+	res, err := s.execUsersWrite(ctx,
 		`UPDATE organizations
 		 SET name = ?, description = ?, website = ?, location = ?, visibility = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`,
@@ -784,27 +816,70 @@ func (s *OrgService) UpdateOrganization(ctx context.Context, orgID int64, in Org
 	return nil
 }
 
-// DeleteOrganization permanently deletes an organization. Members, org tokens,
-// and any org-owned custom domains are removed via ON DELETE CASCADE foreign
-// keys. Callers must enforce that the actor is the organization owner (PART 35:
-// only the Owner can delete an org).
+// DeleteOrganization explicitly removes an organization's dependent records
+// before the parent row. Callers enforce that the actor is the organization
+// owner (PART 35: only the Owner can delete an org).
 func (s *OrgService) DeleteOrganization(ctx context.Context, orgID int64) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	return s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		changes, err := deleteOrganizationDependentsTx(ctx, s.store, tx, orgID)
+		if err != nil {
+			return nil, err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM organizations WHERE id=?`, orgID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to delete organization: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, fmt.Errorf("organization not found")
+		}
+		return changes, nil
+	})
+}
 
-	res, err := s.store.UsersDB.ExecContext(ctx,
-		`DELETE FROM organizations WHERE id = ?`, orgID)
-	if err != nil {
-		return fmt.Errorf("failed to delete organization: %w", err)
+func deleteOrganizationDependentsTx(ctx context.Context, st *store.Store, tx *sql.Tx, orgID int64) ([]store.RowEvent, error) {
+	var changes []store.RowEvent
+	urlIDs := `SELECT id FROM urls WHERE org_id=?`
+	for _, table := range []string{"clicks", "click_daily_stats", "qr_codes"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE url_id IN (`+urlIDs+`)`, orgID); err != nil {
+			return nil, fmt.Errorf("delete organization URL %s: %w", table, err)
+		}
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("organization not found")
+	if _, err := tx.ExecContext(ctx, `DELETE FROM urls WHERE org_id=?`, orgID); err != nil {
+		return nil, fmt.Errorf("delete organization URLs: %w", err)
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, `UPDATE custom_domain_audit SET domain_id=NULL WHERE domain_id IN (SELECT id FROM custom_domains WHERE owner_type='org' AND owner_id=?)`, orgID); err != nil {
+		return nil, fmt.Errorf("detach organization domain audit history: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM custom_domains WHERE owner_type='org' AND owner_id=?`, orgID); err != nil {
+		return nil, fmt.Errorf("delete organization domains: %w", err)
+	}
+	for _, target := range []struct {
+		table string
+		query string
+	}{
+		{table: "tokens", query: `DELETE FROM tokens WHERE owner_type='org' AND owner_id=?`},
+		{table: "org_members", query: `DELETE FROM org_members WHERE org_id=?`},
+		{table: "org_preferences", query: `DELETE FROM org_preferences WHERE org_id=?`},
+		{table: "invites", query: `DELETE FROM invites WHERE org_id=?`},
+	} {
+		if target.table == "tokens" {
+			events, err := tokenDeleteEvents(ctx, st, tx, `owner_type='org' AND owner_id=?`, orgID)
+			if err != nil {
+				return nil, err
+			}
+			changes = append(changes, events...)
+		}
+		if _, err := tx.ExecContext(ctx, target.query, orgID); err != nil {
+			return nil, fmt.Errorf("delete organization %s: %w", target.table, err)
+		}
+	}
+	return changes, nil
 }
 
 // GetOrgMembers gets all members of an organization
 func (s *OrgService) GetOrgMembers(ctx context.Context, orgID int64) ([]*OrgMember, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	query := `SELECT id, org_id, user_id, role, joined_at
 	          FROM org_members
 	          WHERE org_id = ?
@@ -846,6 +921,8 @@ type OrgMemberDetail struct {
 
 // GetMembersWithUsernames returns org members including their usernames.
 func (s *OrgService) GetMembersWithUsernames(ctx context.Context, orgID int64) ([]*OrgMemberDetail, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	query := `SELECT m.id, m.org_id, m.user_id, u.username, m.role, m.joined_at
 	          FROM org_members m
 	          JOIN users u ON u.id = m.user_id
@@ -891,6 +968,8 @@ func orgSessionHandle(sessionID string) string {
 
 // ListOrgSessions returns one page of active session metadata for organization members.
 func (s *OrgService) ListOrgSessions(ctx context.Context, orgID int64, page, perPage int) ([]OrgSessionInfo, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var total int
 	if err := s.store.UsersDB.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM user_sessions s
@@ -995,6 +1074,8 @@ func (s *OrgService) RevokeOrgSession(ctx context.Context, orgID, actorID int64,
 
 // IsMember checks if a user is a member of an organization
 func (s *OrgService) IsMember(ctx context.Context, orgID, userID int64) (bool, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	query := `SELECT m.role FROM org_members m JOIN organizations o ON o.id=m.org_id WHERE m.org_id = ? AND m.user_id = ? AND o.status='active'`
 
 	var role string
@@ -1055,9 +1136,6 @@ func (s *OrgService) CreateOrgTokenWithExpiry(ctx context.Context, orgID, create
 	if expiresAt != nil && s.maxTokenTTL > 0 && expiresAt.After(time.Now().UTC().Add(s.maxTokenTTL)) {
 		return nil, "", fmt.Errorf("%w of %s", ErrTokenExpiryTooLong, s.maxTokenTTL)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
 	plainToken, tokenHash, displayPrefix, err := generateOrgToken()
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to generate token: %w", err)
@@ -1072,16 +1150,30 @@ func (s *OrgService) CreateOrgTokenWithExpiry(ctx context.Context, orgID, create
 	}
 
 	now := time.Now()
-	res, err := s.store.UsersDB.ExecContext(ctx,
-		`INSERT INTO tokens (owner_type, owner_id, name, token_hash, token_prefix, token_last4, scope, created_at, expires_at)
-		 VALUES ('org', ?, ?, ?, ?, ?, ?, ?, ?)`,
-		orgID, name, tokenHash, displayPrefix, plainToken[len(plainToken)-4:], scope, now, expiresAt,
-	)
+	var id int64
+	err = s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO tokens (owner_type, owner_id, name, token_hash, token_prefix, token_last4, scope, created_at, expires_at)
+			 VALUES ('org', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			orgID, name, tokenHash, displayPrefix, plainToken[len(plainToken)-4:], scope, now, expiresAt,
+		); err != nil {
+			return nil, fmt.Errorf("failed to insert org token: %w", err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM tokens WHERE owner_type='org' AND owner_id=? AND name=?`, orgID, name).Scan(&id); err != nil {
+			return nil, fmt.Errorf("read created org token id: %w", err)
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		event, err := captureTokenUpsert(ctx, s.store, tx, id)
+		if err != nil {
+			return nil, fmt.Errorf("capture created org token: %w", err)
+		}
+		return []store.RowEvent{event}, nil
+	})
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to insert org token: %w", err)
+		return nil, "", err
 	}
-
-	id, _ := res.LastInsertId()
 	tok := &OrgToken{
 		ID:          id,
 		OrgID:       orgID,
@@ -1159,21 +1251,26 @@ func (s *OrgService) ListOrgTokens(ctx context.Context, orgID int64) ([]*OrgToke
 // RevokeOrgToken deletes an org token from the unified tokens table.
 // tokenID must belong to orgID — callers must ensure this to prevent IDOR.
 func (s *OrgService) RevokeOrgToken(ctx context.Context, tokenID, orgID int64) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	res, err := s.store.UsersDB.ExecContext(ctx,
-		`DELETE FROM tokens WHERE id = ? AND owner_type = 'org' AND owner_id = ?`,
-		tokenID, orgID,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to revoke org token: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("token not found")
-	}
-	return nil
+	return s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		res, err := tx.ExecContext(ctx,
+			`DELETE FROM tokens WHERE id = ? AND owner_type = 'org' AND owner_id = ?`,
+			tokenID, orgID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to revoke org token: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("token not found")
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		return []store.RowEvent{{Table: "tokens", Op: "delete", PK: map[string]any{"id": tokenID}}}, nil
+	})
 }
 
 // TransferOwnership transfers organisation ownership from currentOwnerID to
@@ -1181,9 +1278,6 @@ func (s *OrgService) RevokeOrgToken(ctx context.Context, tokenID, orgID int64) e
 // downgraded to 'admin' to preserve their membership. All role changes are
 // performed atomically inside a transaction.
 func (s *OrgService) TransferOwnership(ctx context.Context, orgID, currentOwnerID, newOwnerID int64) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
 	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var ownerID int64
 		if err := tx.QueryRowContext(ctx, `SELECT owner_id FROM organizations WHERE id = ?`, orgID).Scan(&ownerID); err == sql.ErrNoRows {
@@ -1217,13 +1311,13 @@ func (s *OrgService) TransferOwnership(ctx context.Context, orgID, currentOwnerI
 // owner cannot be removed this way — callers must use TransferOwnership
 // first per AI.md PART 35.
 func (s *OrgService) RemoveMember(ctx context.Context, orgID, userID int64) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 	var role string
-	if err := s.store.UsersDB.QueryRowContext(ctx,
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT role FROM org_members WHERE org_id = ? AND user_id = ?`, orgID, userID,
-	).Scan(&role); err == sql.ErrNoRows {
+	).Scan(&role)
+	cancelQuery()
+	if err == sql.ErrNoRows {
 		return fmt.Errorf("member not found")
 	} else if err != nil {
 		return fmt.Errorf("failed to load member: %w", err)
@@ -1232,7 +1326,7 @@ func (s *OrgService) RemoveMember(ctx context.Context, orgID, userID int64) erro
 		return fmt.Errorf("cannot remove the organization owner — transfer ownership first")
 	}
 
-	if _, err := s.store.UsersDB.ExecContext(ctx,
+	if _, err := s.execUsersWrite(ctx,
 		`DELETE FROM org_members WHERE org_id = ? AND user_id = ?`, orgID, userID,
 	); err != nil {
 		return fmt.Errorf("failed to remove member: %w", err)
@@ -1249,13 +1343,13 @@ func (s *OrgService) ChangeMemberRole(ctx context.Context, orgID, userID int64, 
 		return fmt.Errorf("invalid role %q — must be \"member\" or \"admin\"", newRole)
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 	var currentRole string
-	if err := s.store.UsersDB.QueryRowContext(ctx,
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT role FROM org_members WHERE org_id = ? AND user_id = ?`, orgID, userID,
-	).Scan(&currentRole); err == sql.ErrNoRows {
+	).Scan(&currentRole)
+	cancelQuery()
+	if err == sql.ErrNoRows {
 		return fmt.Errorf("member not found")
 	} else if err != nil {
 		return fmt.Errorf("failed to load member: %w", err)
@@ -1264,7 +1358,7 @@ func (s *OrgService) ChangeMemberRole(ctx context.Context, orgID, userID int64, 
 		return fmt.Errorf("cannot change the owner's role — transfer ownership first")
 	}
 
-	if _, err := s.store.UsersDB.ExecContext(ctx,
+	if _, err := s.execUsersWrite(ctx,
 		`UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?`,
 		newRole, orgID, userID,
 	); err != nil {
@@ -1283,29 +1377,31 @@ func (s *OrgService) AddMemberByEmail(ctx context.Context, orgID int64, email, r
 		role = "member"
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 
 	var userID int64
-	if err := s.store.UsersDB.QueryRowContext(ctx,
+	if err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT id FROM users WHERE email = ?`, email,
 	).Scan(&userID); err == sql.ErrNoRows {
+		cancelQuery()
 		return fmt.Errorf("no account found with email %q", email)
 	} else if err != nil {
+		cancelQuery()
 		return fmt.Errorf("failed to look up user: %w", err)
 	}
 
 	var existingRole string
-	err := s.store.UsersDB.QueryRowContext(ctx,
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT role FROM org_members WHERE org_id = ? AND user_id = ?`, orgID, userID,
 	).Scan(&existingRole)
+	cancelQuery()
 	if err == nil {
 		return fmt.Errorf("user is already a member of this organization")
 	} else if err != sql.ErrNoRows {
 		return fmt.Errorf("failed to check existing membership: %w", err)
 	}
 
-	if _, err := s.store.UsersDB.ExecContext(ctx,
+	if _, err := s.execUsersWrite(ctx,
 		`INSERT INTO org_members (org_id, user_id, role, joined_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
 		orgID, userID, role,
 	); err != nil {
@@ -1341,20 +1437,19 @@ func (s *OrgService) AddMemberByUserID(ctx context.Context, orgID, userID int64,
 		role = "member"
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 	var existingRole string
-	err := s.store.UsersDB.QueryRowContext(ctx,
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT role FROM org_members WHERE org_id = ? AND user_id = ?`, orgID, userID,
 	).Scan(&existingRole)
+	cancelQuery()
 	if err == nil {
 		return ErrAlreadyMember
 	} else if err != sql.ErrNoRows {
 		return fmt.Errorf("failed to check existing membership: %w", err)
 	}
 
-	if _, err := s.store.UsersDB.ExecContext(ctx,
+	if _, err := s.execUsersWrite(ctx,
 		`INSERT INTO org_members (org_id, user_id, role, joined_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`,
 		orgID, userID, role,
 	); err != nil {

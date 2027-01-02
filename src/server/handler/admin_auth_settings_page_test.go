@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
+	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
@@ -111,5 +112,72 @@ func TestAdminAuthSettingsPageEnablesMFAWithoutJavaScriptAfterTOTPEnrollment(t *
 	}
 	if !h.cfg.Security.MFA.Enabled || !h.cfg.Server.Security.MFA.Enabled {
 		t.Fatalf("MFA requirement did not update live configuration: security=%t server.security=%t", h.cfg.Security.MFA.Enabled, h.cfg.Server.Security.MFA.Enabled)
+	}
+}
+
+func TestAdminAuthSettingsPageExplainsMFAEnrollmentRequirementWithoutJavaScript(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	form := url.Values{}
+	for _, field := range authPageFields {
+		switch field.kind {
+		case "bool":
+			form.Set(field.key, "0")
+		case "number":
+			form.Set(field.key, field.min)
+		}
+	}
+	form.Del("security.mfa.enabled")
+	form.Add("security.mfa.enabled", "0")
+	form.Add("security.mfa.enabled", "1")
+	form.Set("security.mfa.methods", "totp")
+	form.Set("csrf_token", "csrf-test")
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/security/auth", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.AdminAuthSettingsPage(response, request)
+
+	if response.Code != http.StatusConflict {
+		t.Fatalf("POST status = %d; want the paired API's 409 conflict; body: %s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	if !strings.Contains(body, i18n.T("en", "admin.security.mfa_enrollment_instructions")) {
+		t.Fatal("MFA enrollment rejection must explain how to satisfy the requirement")
+	}
+	if !strings.Contains(body, `href="/server/admin/steward/profile/security"`) {
+		t.Fatal("MFA enrollment rejection must link to the signed-in administrator's security page")
+	}
+	if h.cfg.Server.Security.MFA.Enabled {
+		t.Fatal("MFA enforcement changed despite the administrator lacking an allowed factor")
+	}
+}
+
+func TestAdminAuthSettingsPageReturnsUnprocessableEntityForInvalidSettings(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	minimumBefore := h.cfg.Server.Security.Password.MinLength
+	cookie := seedAdminSession(t, h, auth)
+	form := url.Values{}
+	for _, field := range authPageFields {
+		switch field.kind {
+		case "bool":
+			form.Set(field.key, "0")
+		case "number":
+			form.Set(field.key, field.min)
+		}
+	}
+	form.Set("security.password.min_length", "not-a-number")
+	form.Set("security.mfa.methods", "totp")
+	form.Set("csrf_token", "csrf-test")
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/security/auth", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.AdminAuthSettingsPage(response, request)
+	if response.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST status = %d; want the paired API's 422 validation status; body: %s", response.Code, response.Body.String())
+	}
+	if h.cfg.Server.Security.Password.MinLength != minimumBefore {
+		t.Fatal("invalid authentication settings changed the runtime password policy")
 	}
 }

@@ -434,6 +434,22 @@ func TestMainFastPaths(t *testing.T) {
 	}
 }
 
+func TestMainFastPathsDoNotCreateClientState(t *testing.T) {
+	base := t.TempDir()
+	configHome := filepath.Join(base, "config")
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	t.Setenv("APPDATA", configHome)
+	for _, args := range [][]string{{"--help"}, {"--version"}, {"--shell", "completions", "bash"}} {
+		_, stderr, code := runMainProcess(t, args...)
+		if code != 0 {
+			t.Fatalf("main(%v) exit code = %d; stderr=%q", args, code, stderr)
+		}
+		if _, err := os.Lstat(configHome); !os.IsNotExist(err) {
+			t.Fatalf("main(%v) created client configuration state: %v", args, err)
+		}
+	}
+}
+
 func TestPrintCompletions_UnknownShell(t *testing.T) {
 	if os.Getenv("GO_TEST_HELPER") == "1" {
 		os.Exit(handleShellCommand([]string{"completions", "unknown"}))

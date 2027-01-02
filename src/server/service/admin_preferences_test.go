@@ -38,30 +38,6 @@ func TestAdminPreferencesDefaultSaveAndLoad(t *testing.T) {
 	}
 }
 
-func TestAdminPreferencesLegacyNotificationsAndUnknownKeys(t *testing.T) {
-	ctx := context.Background()
-	st := newFullSchemaStore(t)
-	preferences := NewAdminPreferenceService(st)
-	if _, err := preferences.Get(ctx, 1); err != nil {
-		t.Fatal(err)
-	}
-	_, err := st.UsersDB.ExecContext(ctx, `INSERT INTO admin_preferences(admin_id,preferences_json,updated_at) VALUES(?,?,CURRENT_TIMESTAMP)`, 1, `{"notifications":{"session":false,"updates":false,"not-a-preference":false}}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	got, err := preferences.Get(ctx, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Notifications.WebUI["admin_login"] || got.Notifications.WebUI["update_available"] {
-		t.Fatalf("legacy values were not mapped: %+v", got.Notifications.WebUI)
-	}
-	if !got.Notifications.WebUI["backup_failed"] {
-		t.Fatal("unknown legacy preference changed an unrelated default")
-	}
-}
-
 func TestAdminPreferencesMalformedStoredJSONReturnsError(t *testing.T) {
 	ctx := context.Background()
 	st := newFullSchemaStore(t)

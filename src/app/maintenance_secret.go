@@ -38,7 +38,7 @@ func handleSecretMaintenance(ctx context.Context, args []string, configDir, data
 	}
 	isRoot := os.Geteuid() == 0
 	if isRoot && options.tokenFile != "" {
-		return &exitCodeError{code: 2, err: errors.New("--token-file is only used with server.token authorization")}
+		return &exitCodeError{code: 2, err: errors.New("--token-file is only used with server.operator_token authorization")}
 	}
 	actor := "cli:root"
 	if !isRoot {
@@ -46,11 +46,11 @@ func handleSecretMaintenance(ctx context.Context, args []string, configDir, data
 		if readErr != nil {
 			return &exitCodeError{code: 77, err: readErr}
 		}
-		stored, found, readErr := config.GetSecretValue(configDir, "server.token")
+		stored, found, readErr := config.GetSecretValue(configDir, "server.operator_token")
 		if readErr != nil || !found || !config.ValidOperatorToken(stored) || subtle.ConstantTimeCompare([]byte(token), []byte(stored)) != 1 {
 			return &exitCodeError{code: 77, err: errors.New("operator authorization failed")}
 		}
-		actor = "cli:server.token"
+		actor = "cli:server.operator_token"
 	}
 	if err := confirmSecretRotation(options); err != nil {
 		return &exitCodeError{code: 77, err: err}

@@ -18,8 +18,9 @@ import (
 )
 
 type adminLogSettings struct {
-	Log          adminLogSettingsLog `json:"log"`
-	AllowedTypes map[string][]string `json:"allowed_types"`
+	Logging        config.LogsConfig   `json:"logging"`
+	AllowedFormats map[string][]string `json:"allowed_formats"`
+	Log            adminLogSettingsLog `json:"-"`
 }
 
 type adminLogSettingsLog struct {
@@ -57,6 +58,7 @@ type adminLogSyslog struct {
 }
 
 type AdminLogSettingsPageData struct {
+	Logging              config.LogsConfig
 	Lang                 string
 	BasePath             string
 	CSRFToken            string
@@ -101,8 +103,14 @@ func LogFormatSampleFromRequest(r *http.Request) string {
 // AdminLogSettingsData returns the log format settings used by the log page.
 func (h *AdminHandler) AdminLogSettingsData(r *http.Request) AdminLogSettingsPageData {
 	settings := h.adminLogSettings()
+	if h.cfg != nil {
+		settings.Logging.Dir = h.cfg.Paths.Log
+	}
 	if saved, err := config.LoadServerConfigForReload(h.configDir); err == nil && saved != nil {
 		settings = adminLogSettingsFromConfig(saved.Logs)
+		if h.cfg != nil {
+			settings.Logging.Dir = h.cfg.Paths.Log
+		}
 	}
 	lang := i18n.LangFromContext(r.Context())
 	fieldErrors := map[string]string{}
@@ -131,7 +139,8 @@ func (h *AdminHandler) AdminLogSettingsData(r *http.Request) AdminLogSettingsPag
 		flash = i18n.T(lang, "admin.logs.settings_saved")
 	}
 	page := AdminLogSettingsPageData{
-		Lang: lang, BasePath: h.basePath(), CSRFToken: csrfTokenFromRequest(r), Flash: flash,
+		Logging: settings.Logging,
+		Lang:    lang, BasePath: h.basePath(), CSRFToken: csrfTokenFromRequest(r), Flash: flash,
 		FieldErrors: fieldErrors,
 		AccessType:  settings.Log.Access.Type, AccessCustom: settings.Log.Access.Custom,
 		Custom: settings.Log.Custom, GlobalCustom: settings.Log.Custom, Compress: settings.Log.Compress, ServerType: settings.Log.Server.Type,
@@ -154,32 +163,58 @@ func (h *AdminHandler) AdminLogSettingsData(r *http.Request) AdminLogSettingsPag
 type adminLogSettingsFieldContextKey struct{}
 
 func (page *AdminLogSettingsPageData) applySubmittedForm(r *http.Request) {
-	if values, ok := r.Form["log.access.type"]; ok {
-		page.AccessType = r.Form.Get("log.access.type")
-		_ = values
+	setLogString := func(key string, target *string) {
+		if _, ok := r.Form[key]; ok {
+			*target = r.Form.Get(key)
+		}
 	}
-	if _, ok := r.Form["log.access.custom"]; ok {
-		page.AccessCustom = r.Form.Get("log.access.custom")
+	setLogBool := func(key string, target *bool) {
+		if value, err := config.ParseBool(r.Form.Get(key), *target); err == nil {
+			*target = value
+		}
 	}
-	if _, ok := r.Form["log.custom"]; ok {
-		page.Custom = r.Form.Get("log.custom")
+	setLogString("logging.level", &page.Logging.Level)
+	setLogString("logging.dir", &page.Logging.Dir)
+	setLogString("logging.rotate", &page.Logging.Rotate)
+	setLogString("logging.retention", &page.Logging.Keep)
+	setLogBool("logging.compress", &page.Logging.Compress)
+	setLogString("logging.access_log.file", &page.Logging.Access.File)
+	setLogString("logging.access_log.format", &page.Logging.Access.Type)
+	setLogString("logging.access_log.pattern", &page.Logging.Access.Custom)
+	setLogString("logging.access_log.rotate", &page.Logging.Access.Rotate)
+	setLogString("logging.server_log.file", &page.Logging.Server.File)
+	setLogString("logging.error_log.file", &page.Logging.Error.File)
+	setLogString("logging.debug_log.file", &page.Logging.Debug.File)
+	setLogString("logging.security_log.file", &page.Logging.Security.File)
+	setLogString("logging.security_log.format", &page.Logging.Security.Type)
+	setLogString("logging.audit_log.file", &page.Logging.Audit.Filename)
+	setLogString("logging.audit_log.format", &page.Logging.Audit.Format)
+	setLogString("logging.audit_log.rotate", &page.Logging.Audit.Rotate)
+	setLogString("logging.audit_log.retention", &page.Logging.Audit.Keep)
+	setLogString("logging.audit_log.group", &page.Logging.Audit.Group)
+	setLogBool("logging.audit_log.mask_usernames", &page.Logging.Audit.MaskUsernames)
+	setLogBool("logging.audit_log.include_user_agent", &page.Logging.Audit.IncludeUserAgent)
+	setLogString("logging.syslog.address", &page.Logging.Syslog.Address)
+	setLogString("logging.syslog.transport", &page.Logging.Syslog.Transport)
+	setLogString("logging.syslog.facility", &page.Logging.Syslog.Facility)
+	setLogBool("logging.syslog.debug", &page.Logging.Syslog.ForwardDebug)
+	setLogBool("logging.syslog.tls.verify", &page.Logging.Syslog.TLS.Verify)
+	setLogString("logging.syslog.tls.ca", &page.Logging.Syslog.TLS.CA)
+	setLogString("logging.syslog.tls.cert", &page.Logging.Syslog.TLS.Cert)
+	setLogString("logging.syslog.tls.key", &page.Logging.Syslog.TLS.Key)
+	if _, ok := r.Form["logging.access_log.format"]; ok {
+		page.AccessType = r.Form.Get("logging.access_log.format")
 	}
-	if _, ok := r.Form["log.server.type"]; ok {
-		page.ServerType = r.Form.Get("log.server.type")
+	if _, ok := r.Form["logging.access_log.pattern"]; ok {
+		page.AccessCustom = r.Form.Get("logging.access_log.pattern")
 	}
-	if _, ok := r.Form["log.error.type"]; ok {
-		page.ErrorType = r.Form.Get("log.error.type")
+	if _, ok := r.Form["logging.audit_log.format"]; ok {
+		page.AuditType = r.Form.Get("logging.audit_log.format")
 	}
-	if _, ok := r.Form["log.audit.type"]; ok {
-		page.AuditType = r.Form.Get("log.audit.type")
+	if _, ok := r.Form["logging.security_log.format"]; ok {
+		page.SecurityType = r.Form.Get("logging.security_log.format")
 	}
-	if _, ok := r.Form["log.security.type"]; ok {
-		page.SecurityType = r.Form.Get("log.security.type")
-	}
-	if _, ok := r.Form["log.debug.type"]; ok {
-		page.DebugType = r.Form.Get("log.debug.type")
-	}
-	if value, err := config.ParseBool(r.Form.Get("log.compress"), page.Compress); err == nil {
+	if value, err := config.ParseBool(r.Form.Get("logging.compress"), page.Compress); err == nil {
 		page.Compress = value
 	}
 	setBool := func(key string, target *bool) {
@@ -192,16 +227,14 @@ func (page *AdminLogSettingsPageData) applySubmittedForm(r *http.Request) {
 			*target = r.Form.Get(key)
 		}
 	}
-	setBool("log.syslog.enabled", &page.Syslog.Enabled)
-	setBool("log.syslog.forward_debug", &page.Syslog.ForwardDebug)
-	setString("log.syslog.address", &page.Syslog.Address)
-	setString("log.syslog.transport", &page.Syslog.Transport)
-	setString("log.syslog.app_name", &page.Syslog.AppName)
-	setString("log.syslog.facility", &page.Syslog.Facility)
-	setBool("log.syslog.tls_verify_peer", &page.Syslog.TLSVerifyPeer)
-	setString("log.syslog.tls_ca_file", &page.Syslog.TLSCAFile)
-	setString("log.syslog.tls_client_cert_file", &page.Syslog.TLSClientCertFile)
-	setString("log.syslog.tls_client_key_file", &page.Syslog.TLSClientKeyFile)
+	setBool("logging.syslog.debug", &page.Syslog.ForwardDebug)
+	setString("logging.syslog.address", &page.Syslog.Address)
+	setString("logging.syslog.transport", &page.Syslog.Transport)
+	setString("logging.syslog.facility", &page.Syslog.Facility)
+	setBool("logging.syslog.tls.verify", &page.Syslog.TLSVerifyPeer)
+	setString("logging.syslog.tls.ca", &page.Syslog.TLSCAFile)
+	setString("logging.syslog.tls.cert", &page.Syslog.TLSClientCertFile)
+	setString("logging.syslog.tls.key", &page.Syslog.TLSClientKeyFile)
 	if _, ok := r.Form["kind"]; ok {
 		page.TestKind = r.Form.Get("kind")
 	}
@@ -225,10 +258,20 @@ func adminLogSettingsFromConfig(cfg config.LogsConfig) adminLogSettings {
 	accessType := logSettingOr(cfg.Access.Type, "apache")
 	serverType := logSettingOr(cfg.Server.Type, "text")
 	errorType := logSettingOr(cfg.Error.Type, "text")
-	auditType := logSettingOr(cfg.Audit.Format, "json")
+	auditType := logSettingOr(cfg.Audit.Format, "ocsf")
 	securityType := logSettingOr(cfg.Security.Type, "fail2ban")
 	debugType := logSettingOr(cfg.Debug.Format, "text")
+	public := cfg
+	public.Syslog.TLS.CA = safeLogTLSFilename(public.Syslog.TLS.CA)
+	public.Syslog.TLS.Cert = safeLogTLSFilename(public.Syslog.TLS.Cert)
+	public.Syslog.TLS.Key = safeLogTLSFilename(public.Syslog.TLS.Key)
 	return adminLogSettings{
+		Logging: public,
+		AllowedFormats: map[string][]string{
+			"access_log":   config.LogFormatTypes("access"),
+			"security_log": config.LogFormatTypes("security"),
+			"audit_log":    config.LogFormatTypes("audit"),
+		},
 		Log: adminLogSettingsLog{
 			Access: adminLogAccess{Type: accessType, Custom: cfg.Access.Custom},
 			Custom: cfg.Custom, Compress: cfg.Compress,
@@ -243,11 +286,6 @@ func adminLogSettingsFromConfig(cfg config.LogsConfig) adminLogSettings {
 				TLSClientCertFile: safeLogTLSFilename(cfg.Syslog.TLSClientCertFile),
 				TLSClientKeyFile:  safeLogTLSFilename(cfg.Syslog.TLSClientKeyFile),
 			},
-		},
-		AllowedTypes: map[string][]string{
-			"access": config.LogFormatTypes("access"), "server": config.LogFormatTypes("server"),
-			"error": config.LogFormatTypes("error"), "audit": config.LogFormatTypes("audit"),
-			"security": config.LogFormatTypes("security"), "debug": config.LogFormatTypes("debug"),
 		},
 	}
 }
@@ -283,6 +321,9 @@ func (h *AdminHandler) APIAdminLogSettings(w http.ResponseWriter, r *http.Reques
 			updated = h.cfg.Logs
 		}
 		applyLogSettingsUpdate(&updated, updates)
+		if updated.Access.Type == "custom" && strings.TrimSpace(updated.Access.Custom) == "" {
+			updated.Access.Type = "apache"
+		}
 		jsonAdminOK(w, adminLogSettingsFromConfig(updated))
 	default:
 		jsonAdminErr(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed.")
@@ -306,7 +347,7 @@ func (h *AdminHandler) AdminLogSettingsSave(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	h.recordConfigUpdated(r, keys)
-	http.Redirect(w, r, h.basePath()+"/logs?saved=1", http.StatusSeeOther)
+	http.Redirect(w, r, h.basePath()+"/logs/settings?saved=1", http.StatusSeeOther)
 }
 
 func (h *AdminHandler) AdminLogFormatTestPage(w http.ResponseWriter, r *http.Request) {
@@ -391,17 +432,13 @@ func (h *AdminHandler) saveAdminLogSettings(w http.ResponseWriter, r *http.Reque
 		return nil, nil, err
 	}
 	current := h.adminLogSettings()
-	updatedEnabled := current.Log.Syslog.Enabled
-	updatedAddress := current.Log.Syslog.Address
-	if value, ok := updates["log.syslog.enabled"]; ok {
-		updatedEnabled = value.(bool)
-	}
-	if value, ok := updates["log.syslog.address"]; ok {
+	updatedAddress := current.Logging.Syslog.Address
+	if value, ok := updates["logging.syslog.address"]; ok {
 		updatedAddress = value.(string)
 	}
-	if updatedEnabled {
+	if updatedAddress != "" {
 		if err := config.ValidateSyslogAddress(updatedAddress); err != nil {
-			return nil, nil, &logSettingsValidationError{key: "log.syslog.address", why: err.Error()}
+			return nil, nil, &logSettingsValidationError{key: "logging.syslog.address", why: err.Error()}
 		}
 	}
 	if len(updates) == 0 {
@@ -420,13 +457,14 @@ func (h *AdminHandler) saveAdminLogSettings(w http.ResponseWriter, r *http.Reque
 
 func parseLogSettingsRequest(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
 	allowed := map[string]string{
-		"log.access.type": "string", "log.server.type": "string", "log.error.type": "string",
-		"log.audit.type": "string", "log.security.type": "string", "log.debug.type": "string",
-		"log.custom": "string", "log.access.custom": "string", "log.compress": "bool",
-		"log.syslog.enabled": "bool", "log.syslog.forward_debug": "bool", "log.syslog.address": "string",
-		"log.syslog.transport": "string", "log.syslog.app_name": "string", "log.syslog.facility": "string",
-		"log.syslog.tls_verify_peer": "bool", "log.syslog.tls_ca_file": "filename",
-		"log.syslog.tls_client_cert_file": "filename", "log.syslog.tls_client_key_file": "filename",
+		"logging.dir": "directory", "logging.level": "level", "logging.rotate": "rotation", "logging.retention": "retention", "logging.compress": "bool",
+		"logging.access_log.file": "filename", "logging.access_log.format": "format", "logging.access_log.pattern": "pattern", "logging.access_log.rotate": "rotation",
+		"logging.server_log.file": "filename", "logging.error_log.file": "filename", "logging.debug_log.file": "filename",
+		"logging.security_log.file": "filename", "logging.security_log.format": "format",
+		"logging.audit_log.file": "audit_filename", "logging.audit_log.format": "format", "logging.audit_log.rotate": "rotation", "logging.audit_log.retention": "retention",
+		"logging.audit_log.group": "string", "logging.audit_log.mask_usernames": "bool", "logging.audit_log.include_user_agent": "bool",
+		"logging.syslog.address": "string", "logging.syslog.transport": "transport", "logging.syslog.facility": "facility", "logging.syslog.debug": "bool",
+		"logging.syslog.tls.verify": "bool", "logging.syslog.tls.ca": "filename", "logging.syslog.tls.cert": "filename", "logging.syslog.tls.key": "filename",
 	}
 	var raw map[string]json.RawMessage
 	if r.Method == http.MethodPatch {
@@ -436,16 +474,16 @@ func parseLogSettingsRequest(w http.ResponseWriter, r *http.Request) (map[string
 			return nil, errInvalidLogSettingsJSON
 		}
 		for key := range body {
-			if key != "log" {
+			if key != "logging" {
 				return nil, &logSettingsValidationError{key: key, why: "unknown log setting"}
 			}
 		}
 		var logValues map[string]json.RawMessage
-		if json.Unmarshal(body["log"], &logValues) != nil || logValues == nil {
+		if json.Unmarshal(body["logging"], &logValues) != nil || logValues == nil {
 			return nil, errInvalidLogSettingsJSON
 		}
 		raw = make(map[string]json.RawMessage)
-		if err := flattenLogSettingsJSON("log", logValues, raw); err != nil {
+		if err := flattenLogSettingsJSON("logging", logValues, raw); err != nil {
 			return nil, err
 		}
 	} else {
@@ -484,29 +522,61 @@ func parseLogSettingsRequest(w http.ResponseWriter, r *http.Request) (map[string
 			} else {
 				return nil, &logSettingsValidationError{key: key, why: "must be a boolean"}
 			}
-		case "string", "filename":
+		case "string", "filename", "audit_filename", "directory", "level", "rotation", "retention", "format", "pattern", "transport", "facility":
 			if json.Unmarshal(value, &text) != nil {
 				return nil, &logSettingsValidationError{key: key, why: "must be a string"}
 			}
 			text = strings.TrimSpace(text)
-			if kind == "filename" && !validLogTLSFilename(text) {
-				return nil, &logSettingsValidationError{key: key, why: "must be a filename inside the configured SSL directory"}
+			if kind == "directory" && !config.ValidLogDirectory(text) {
+				return nil, &logSettingsValidationError{key: key, why: "must be a valid directory path"}
 			}
-			if strings.HasSuffix(key, ".type") {
-				logKind := strings.TrimPrefix(strings.TrimSuffix(key, ".type"), "log.")
+			if kind == "filename" && text != "" && !config.ValidLogFileName(text) {
+				return nil, &logSettingsValidationError{key: key, why: "must be a safe log file path"}
+			}
+			if kind == "audit_filename" && !config.ValidAuditLogFilename(text) {
+				return nil, &logSettingsValidationError{key: key, why: "must be a safe audit log filename"}
+			}
+			if key == "logging.syslog.tls.ca" || key == "logging.syslog.tls.cert" || key == "logging.syslog.tls.key" {
+				if !validLogTLSFilename(text) {
+					return nil, &logSettingsValidationError{key: key, why: "must be a filename inside the configured SSL directory"}
+				}
+			}
+			if kind == "format" {
+				logKind := strings.TrimSuffix(strings.TrimPrefix(key, "logging."), ".format")
+				switch logKind {
+				case "access_log":
+					logKind = "access"
+				case "security_log":
+					logKind = "security"
+				case "audit_log":
+					logKind = "audit"
+				}
 				if err := config.ValidateLogFormat(logKind, text); err != nil {
 					return nil, &logSettingsValidationError{key: key, why: err.Error()}
 				}
 			}
-			if key == "log.custom" || key == "log.access.custom" {
+			if kind == "pattern" {
 				if err := config.ValidateCustomLogFormat(text); err != nil {
 					return nil, &logSettingsValidationError{key: key, why: err.Error()}
 				}
 			}
-			if key == "log.syslog.transport" && text != "udp" && text != "tcp" && text != "tls" {
+			if kind == "level" && text != "" && text != "debug" && text != "info" && text != "warn" && text != "error" {
+				return nil, &logSettingsValidationError{key: key, why: "must be debug, info, warn, error, or empty"}
+			}
+			if kind == "rotation" {
+				if err := config.ValidateLogRotationPolicy(text); err != nil {
+					return nil, &logSettingsValidationError{key: key, why: err.Error()}
+				}
+			}
+			if kind == "retention" {
+				if err := config.ValidateLogRetention(text); err != nil {
+					return nil, &logSettingsValidationError{key: key, why: err.Error()}
+				}
+			}
+			if kind == "transport" && text != "udp" && text != "tcp" && text != "tls" {
 				return nil, &logSettingsValidationError{key: key, why: "must be udp, tcp, or tls"}
 			}
-			if key == "log.syslog.facility" && !validSyslogFacility(text) {
+			if kind == "facility" && !validSyslogFacility(text) {
 				return nil, &logSettingsValidationError{key: key, why: "must be a supported syslog facility"}
 			}
 			parsed = text
@@ -539,43 +609,68 @@ func flattenLogSettingsJSON(prefix string, fields map[string]json.RawMessage, ou
 func applyLogSettingsUpdate(logs *config.LogsConfig, updates map[string]any) {
 	for key, value := range updates {
 		switch key {
-		case "log.access.type":
-			logs.Access.Type = value.(string)
-		case "log.access.custom":
-			logs.Access.Custom = value.(string)
-		case "log.custom":
-			logs.Custom = value.(string)
-		case "log.compress":
+		case "logging.dir":
+			logs.Dir = value.(string)
+		case "logging.level":
+			logs.Level = value.(string)
+		case "logging.rotate":
+			logs.Rotate = value.(string)
+		case "logging.retention":
+			logs.Keep = value.(string)
+		case "logging.compress":
 			logs.Compress = value.(bool)
-		case "log.server.type":
-			logs.Server.Type = value.(string)
-		case "log.error.type":
-			logs.Error.Type = value.(string)
-		case "log.audit.type":
-			logs.Audit.Format = value.(string)
-		case "log.security.type":
+		case "logging.access_log.file":
+			logs.Access.File = value.(string)
+		case "logging.access_log.format":
+			logs.Access.Type = value.(string)
+		case "logging.access_log.pattern":
+			logs.Access.Custom = value.(string)
+		case "logging.access_log.rotate":
+			logs.Access.Rotate = value.(string)
+		case "logging.server_log.file":
+			logs.Server.File = value.(string)
+		case "logging.error_log.file":
+			logs.Error.File = value.(string)
+		case "logging.debug_log.file":
+			logs.Debug.File = value.(string)
+		case "logging.security_log.file":
+			logs.Security.File = value.(string)
+		case "logging.security_log.format":
 			logs.Security.Type = value.(string)
-		case "log.debug.type":
-			logs.Debug.Format = value.(string)
-		case "log.syslog.enabled":
-			logs.Syslog.Enabled = value.(bool)
-		case "log.syslog.forward_debug":
+		case "logging.audit_log.file":
+			logs.Audit.Filename = value.(string)
+		case "logging.audit_log.format":
+			logs.Audit.Format = value.(string)
+		case "logging.audit_log.rotate":
+			logs.Audit.Rotate = value.(string)
+		case "logging.audit_log.retention":
+			logs.Audit.Keep = value.(string)
+		case "logging.audit_log.group":
+			logs.Audit.Group = value.(string)
+		case "logging.audit_log.mask_usernames":
+			logs.Audit.MaskUsernames = value.(bool)
+		case "logging.audit_log.include_user_agent":
+			logs.Audit.IncludeUserAgent = value.(bool)
+		case "logging.syslog.debug":
 			logs.Syslog.ForwardDebug = value.(bool)
-		case "log.syslog.address":
+		case "logging.syslog.address":
 			logs.Syslog.Address = value.(string)
-		case "log.syslog.transport":
+			logs.Syslog.Enabled = logs.Syslog.Address != ""
+		case "logging.syslog.transport":
 			logs.Syslog.Transport = value.(string)
-		case "log.syslog.app_name":
-			logs.Syslog.AppName = value.(string)
-		case "log.syslog.facility":
+		case "logging.syslog.facility":
 			logs.Syslog.Facility = value.(string)
-		case "log.syslog.tls_verify_peer":
+		case "logging.syslog.tls.verify":
+			logs.Syslog.TLS.Verify = value.(bool)
 			logs.Syslog.TLSVerifyPeer = value.(bool)
-		case "log.syslog.tls_ca_file":
+		case "logging.syslog.tls.ca":
+			logs.Syslog.TLS.CA = value.(string)
 			logs.Syslog.TLSCAFile = value.(string)
-		case "log.syslog.tls_client_cert_file":
+		case "logging.syslog.tls.cert":
+			logs.Syslog.TLS.Cert = value.(string)
 			logs.Syslog.TLSClientCertFile = value.(string)
-		case "log.syslog.tls_client_key_file":
+		case "logging.syslog.tls.key":
+			logs.Syslog.TLS.Key = value.(string)
 			logs.Syslog.TLSClientKeyFile = value.(string)
 		}
 	}
@@ -611,7 +706,7 @@ func logSettingsAPIError(w http.ResponseWriter, err error) {
 		return
 	}
 	if errors.Is(err, errInvalidLogSettings) {
-		jsonAdminErrWithDetails(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "Log settings are invalid.", map[string]string{"key": "log"})
+		jsonAdminErrWithDetails(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", "Log settings are invalid.", map[string]string{"key": "logging"})
 		return
 	}
 	jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save log settings.")

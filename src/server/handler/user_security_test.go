@@ -46,7 +46,7 @@ func TestAPITOTPStartRejectsMethodExcludedByMFASettings(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "totp-policy", "totp-policy@caslink.test", "correct-horse-battery-staple")
 	f.handler.config.Security.MFA.Methods = []string{"passkey"}
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"current_password":"correct-horse-battery-staple"}`))
 	request = withSecurityAPIOwner(request, user)
 	response := httptest.NewRecorder()
 	f.handler.APITOTPStart(response, request)
@@ -193,8 +193,8 @@ func TestPasswordChangeMismatch(t *testing.T) {
 	w := httptest.NewRecorder()
 	f.handler.Password(w, r)
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422, got %d", w.Code)
 	}
 }
 
@@ -297,7 +297,10 @@ func TestSessionsRevokeMissingID(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/sessions", "session_id="), user)
+	r := withUser(httptest.NewRequest(http.MethodPost, "/users/security/sessions//revoke", nil), user)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("session_id", "")
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
 	w := httptest.NewRecorder()
 	f.handler.Sessions(w, r)
 
@@ -309,12 +312,19 @@ func TestSessionsRevokeMissingID(t *testing.T) {
 func TestSessionsRevokeOwnSession(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
-	sessionID, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
+	sessionToken, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
 	if err != nil {
 		t.Fatalf("CreateUserSession failed: %v", err)
 	}
+	sessionID, err := f.authService.SessionIDFromCookie(context.Background(), "user", sessionToken)
+	if err != nil {
+		t.Fatalf("SessionIDFromCookie failed: %v", err)
+	}
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/sessions", "session_id="+sessionID), user)
+	r := withUser(httptest.NewRequest(http.MethodPost, "/users/security/sessions/"+sessionID+"/revoke", nil), user)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("session_id", sessionID)
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
 	w := httptest.NewRecorder()
 	f.handler.Sessions(w, r)
 
@@ -333,6 +343,35 @@ func TestSessionsRevokeOwnSession(t *testing.T) {
 	}
 }
 
+func TestSessionsRevokeCurrentSessionSignsOut(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+	sessionToken, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
+	if err != nil {
+		t.Fatalf("CreateUserSession failed: %v", err)
+	}
+	sessionID, err := f.authService.SessionIDFromCookie(context.Background(), "user", sessionToken)
+	if err != nil {
+		t.Fatalf("SessionIDFromCookie failed: %v", err)
+	}
+	r := withUser(httptest.NewRequest(http.MethodPost, "/users/security/sessions/"+sessionID+"/revoke", nil), user)
+	r.AddCookie(&http.Cookie{Name: f.authService.SessionCookieName("user"), Value: sessionToken})
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("session_id", sessionID)
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
+	w := httptest.NewRecorder()
+	f.handler.Sessions(w, r)
+	cookieExpired := false
+	for _, cookie := range w.Result().Cookies() {
+		if cookie.Name == f.authService.SessionCookieName("user") && cookie.Value == "" && cookie.MaxAge == -1 {
+			cookieExpired = true
+		}
+	}
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/server/auth/login" || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` || !cookieExpired {
+		t.Fatalf("current-session revoke response = %d headers=%v, want login redirect with logout cleanup", w.Code, w.Header())
+	}
+}
+
 // TestSessionsRevokeAnotherUsersSessionForbidden is a regression test for an
 // IDOR: AuthService.RevokeSession deletes a session by ID alone with no
 // owner check, so the handler itself must verify the session belongs to the
@@ -343,12 +382,19 @@ func TestSessionsRevokeAnotherUsersSessionForbidden(t *testing.T) {
 	victim := f.registerUser(t, "victim", "victim@caslink.test", "correct-horse-battery-staple")
 	attacker := f.registerUser(t, "attacker", "attacker@caslink.test", "correct-horse-battery-staple")
 
-	victimSessionID, err := f.authService.CreateUserSession(context.Background(), victim.ID, false)
+	victimSessionToken, err := f.authService.CreateUserSession(context.Background(), victim.ID, false)
 	if err != nil {
 		t.Fatalf("CreateUserSession failed: %v", err)
 	}
+	victimSessionID, err := f.authService.SessionIDFromCookie(context.Background(), "user", victimSessionToken)
+	if err != nil {
+		t.Fatalf("SessionIDFromCookie failed: %v", err)
+	}
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/sessions", "session_id="+victimSessionID), attacker)
+	r := withUser(httptest.NewRequest(http.MethodPost, "/users/security/sessions/"+victimSessionID+"/revoke", nil), attacker)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("session_id", victimSessionID)
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
 	w := httptest.NewRecorder()
 	f.handler.Sessions(w, r)
 
@@ -404,25 +450,25 @@ func TestTwoFactorInvalidAction(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=bogus"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/unknown", ""), user)
+	w := httptest.NewRecorder()
+	f.handler.TwoFactor(w, r)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", w.Code)
+	}
+}
+
+func TestTwoFactorEnableRequiresCurrentPassword(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
+
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/start", ""), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d", w.Code)
-	}
-}
-
-func TestTwoFactorEnableNoPasswordShowsConfirm(t *testing.T) {
-	f := newUserSecurityTestFixture(t)
-	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
-
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=enable"), user)
-	w := httptest.NewRecorder()
-	f.handler.TwoFactor(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -430,7 +476,7 @@ func TestTwoFactorEnableWrongPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=enable&password=wrong-password"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/start", "current_password=wrong-password"), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -443,7 +489,7 @@ func TestTwoFactorEnableCorrectPasswordShowsQR(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=enable&password=correct-horse-battery-staple"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/start", "current_password=correct-horse-battery-staple"), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -466,7 +512,7 @@ func TestTwoFactorVerifyMissingFields(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=verify"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/verify", ""), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -487,8 +533,8 @@ func TestTwoFactorVerifyInvalidCode(t *testing.T) {
 		t.Fatalf("StorePendingTOTPFor failed: %v", err)
 	}
 
-	body := "action=verify&secret=" + secret + "&code=000000"
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", body), user)
+	body := "secret=" + secret + "&code=000000"
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/verify", body), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -514,8 +560,8 @@ func TestTwoFactorVerifyStagesRecoveryKeysUntilAcknowledged(t *testing.T) {
 	}
 	code := computeTOTPCode(t, secret, time.Now().Unix()/30)
 
-	body := "action=verify&secret=" + secret + "&code=" + code
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", body), user)
+	body := "code=" + code
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/verify", body), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -528,6 +574,9 @@ func TestTwoFactorVerifyStagesRecoveryKeysUntilAcknowledged(t *testing.T) {
 	acknowledgementField := strings.Split(w.Body.String(), `name="acknowledgement_id" value="`)
 	if len(acknowledgementField) != 2 {
 		t.Fatal("recovery-key page omitted the one-time acknowledgement ID")
+	}
+	if !strings.Contains(w.Body.String(), "recovery-key-download.js") || !strings.Contains(w.Body.String(), "data-js-download-text") {
+		t.Fatal("recovery-key page is missing its scoped TXT download enhancement")
 	}
 	acknowledgementID := strings.SplitN(acknowledgementField[1], `"`, 2)[0]
 	if acknowledgementID == "" {
@@ -562,7 +611,7 @@ func TestUserTOTPAIFlowStagesAndAcknowledges(t *testing.T) {
 		return r.WithContext(context.WithValue(r.Context(), BearerContextKey, &service.TokenRecord{OwnerType: "user", OwnerID: user.ID}))
 	}
 	start := httptest.NewRecorder()
-	f.handler.APITOTPStart(start, withAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"password":"correct-horse-battery-staple"}`))))
+	f.handler.APITOTPStart(start, withAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/start", strings.NewReader(`{"current_password":"correct-horse-battery-staple"}`))))
 	if start.Code != http.StatusOK {
 		t.Fatalf("TOTP API start status=%d body=%s", start.Code, start.Body.String())
 	}
@@ -606,7 +655,7 @@ func TestTwoFactorDisableNoPassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "alice", "alice@caslink.test", "correct-horse-battery-staple")
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=disable"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/disable", ""), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -623,7 +672,7 @@ func TestTwoFactorDisableWrongPassword(t *testing.T) {
 		t.Fatalf("EnableTOTP failed: %v", err)
 	}
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=disable&password=wrong-password"), user)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/disable", "current_password=wrong-password"), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -644,7 +693,8 @@ func TestTwoFactorDisableSuccess(t *testing.T) {
 		t.Fatalf("EnableTOTP failed: %v", err)
 	}
 
-	r := withUser(formRequest(http.MethodPost, "/users/security/2fa", "action=disable&password=correct-horse-battery-staple"), user)
+	code := computeTOTPCode(t, secret, time.Now().Unix()/30)
+	r := withUser(formRequest(http.MethodPost, "/users/security/2fa/disable", "current_password=correct-horse-battery-staple&totp_code="+code), user)
 	w := httptest.NewRecorder()
 	f.handler.TwoFactor(w, r)
 
@@ -690,8 +740,8 @@ func TestPasskeysGetRendersWithNoCredentials(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `data-confirm-url="/users/security/recovery-keys/ack"`) {
-		t.Fatalf("passkeys page did not render the base-path-aware recovery URL: %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), `action="/users/security/recovery-keys/ack"`) {
+		t.Fatalf("passkeys page did not render the server-side recovery acknowledgement form: %s", w.Body.String())
 	}
 }
 
@@ -1186,7 +1236,20 @@ func currentTOTPCode(t *testing.T, secret string) string {
 func TestUserSecurityAPIChangePassword(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "api-password", "api-password@caslink.test", "correct-horse-battery-staple")
-	body := `{"current_password":"correct-horse-battery-staple","new_password":"new-password-123","confirm_password":"new-password-123"}`
+	mismatchBody := `{"current_password":"correct-horse-battery-staple","new_password":"new-password-123","confirm_password":"different-password"}`
+	mismatchRequest := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/password", strings.NewReader(mismatchBody)), user)
+	mismatchResponse := httptest.NewRecorder()
+	f.handler.APIChangePassword(mismatchResponse, mismatchRequest)
+	if mismatchResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("password mismatch status=%d, want 422: %s", mismatchResponse.Code, mismatchResponse.Body.String())
+	}
+	nullConfirmation := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/password", strings.NewReader(`{"current_password":"correct-horse-battery-staple","new_password":"new-password-123","confirm_password":null}`)), user)
+	nullResponse := httptest.NewRecorder()
+	f.handler.APIChangePassword(nullResponse, nullConfirmation)
+	if nullResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("explicit null password confirmation status=%d, want 422: %s", nullResponse.Code, nullResponse.Body.String())
+	}
+	body := `{"current_password":"correct-horse-battery-staple","new_password":"new-password-123"}`
 	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/password", strings.NewReader(body)), user)
 	w := httptest.NewRecorder()
 	f.handler.APIChangePassword(w, r)
@@ -1211,15 +1274,62 @@ func TestUserSecurityAPIChangePassword(t *testing.T) {
 func TestUserSecurityAPISessionsAndOwnerScopedRevocation(t *testing.T) {
 	f := newUserSecurityTestFixture(t)
 	user := f.registerUser(t, "api-sessions", "api-sessions@caslink.test", "correct-horse-battery-staple")
-	sessionID, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
+	sessionToken, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodGet, "/api/v1/users/security/sessions", nil), user)
+	sessionID, err := f.authService.SessionIDFromCookie(context.Background(), "user", sessionToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newestBrowserSessionToken, err := f.authService.CreateUserSession(context.Background(), user.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newestBrowserSessionID, err := f.authService.SessionIDFromCookie(context.Background(), "user", newestBrowserSessionToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.UsersDB.Exec(`UPDATE user_sessions SET source='oidc:example', last_active=? WHERE id=?`, time.Now().Add(-time.Minute).Unix(), sessionID); err != nil {
+		t.Fatal(err)
+	}
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodGet, "/api/v1/users/security/sessions?limit=1", nil), user)
 	w := httptest.NewRecorder()
 	f.handler.APISessions(w, r)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), sessionID) {
+	var firstPage struct {
+		OK         bool             `json:"ok"`
+		Data       []map[string]any `json:"data"`
+		Pagination struct {
+			Page  int `json:"page"`
+			Limit int `json:"limit"`
+			Total int `json:"total"`
+			Pages int `json:"pages"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &firstPage); err != nil {
+		t.Fatalf("decode sessions API response: %v; body=%s", err, w.Body.String())
+	}
+	if w.Code != http.StatusOK || !firstPage.OK || len(firstPage.Data) != 1 || firstPage.Pagination.Page != 1 || firstPage.Pagination.Limit != 1 || firstPage.Pagination.Total != 2 || firstPage.Pagination.Pages != 2 {
 		t.Fatalf("sessions API status=%d body=%s", w.Code, w.Body.String())
+	}
+	first := firstPage.Data[0]
+	wantKeys := []string{"session_id", "created_at", "last_seen_at", "ip", "user_agent", "source", "current"}
+	if len(first) != len(wantKeys) || first["session_id"] != newestBrowserSessionID || first["source"] != "local" || first["current"] != false {
+		t.Fatalf("unexpected session item: %#v", first)
+	}
+	for _, key := range wantKeys {
+		if _, exists := first[key]; !exists {
+			t.Errorf("session item missing %q: %#v", key, first)
+		}
+	}
+	secondRequest := withSecurityAPIOwner(httptest.NewRequest(http.MethodGet, "/api/v1/users/security/sessions?page=2&limit=1", nil), user)
+	secondResponse := httptest.NewRecorder()
+	f.handler.APISessions(secondResponse, secondRequest)
+	var secondPage struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(secondResponse.Body.Bytes(), &secondPage); err != nil || secondResponse.Code != http.StatusOK || len(secondPage.Data) != 1 || secondPage.Data[0]["session_id"] != sessionID || secondPage.Data[0]["source"] != "oidc:example" {
+		t.Fatalf("second sessions page status=%d body=%s err=%v", secondResponse.Code, secondResponse.Body.String(), err)
 	}
 
 	routeContext := chi.NewRouteContext()
@@ -1233,7 +1343,7 @@ func TestUserSecurityAPISessionsAndOwnerScopedRevocation(t *testing.T) {
 		t.Fatalf("session revoke API status=%d headers=%v body=%s", w.Code, w.Header(), w.Body.String())
 	}
 	remaining, err := f.authService.GetUserSessions(context.Background(), user.ID, "user")
-	if err != nil || len(remaining) != 0 {
+	if err != nil || len(remaining) != 1 || remaining[0].ID != newestBrowserSessionID {
 		t.Fatalf("revoked session remains: sessions=%v err=%v", remaining, err)
 	}
 }
@@ -1262,7 +1372,12 @@ func TestUserSecurityAPI2FAAndRecovery(t *testing.T) {
 		t.Fatalf("recovery regeneration status=%d body=%s", regenResponse.Code, regenResponse.Body.String())
 	}
 
-	disable := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/disable", strings.NewReader(`{"password":"correct-horse-battery-staple"}`)), user)
+	secret, err = f.totpService.GetTOTPSecretFor("user", user.ID)
+	if err != nil {
+		t.Fatalf("get active TOTP secret: %v", err)
+	}
+	currentCode := computeTOTPCode(t, secret, time.Now().Unix()/30)
+	disable := withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/disable", strings.NewReader(`{"current_password":"correct-horse-battery-staple","totp_code":"`+currentCode+`"}`)), user)
 	disableResponse := httptest.NewRecorder()
 	f.handler.APITOTPDisable(disableResponse, disable)
 	if disableResponse.Code != http.StatusOK || f.totpService.HasTOTP(user.ID) {
@@ -1280,7 +1395,7 @@ func TestUserSecurityAPIPasskeysListAndRegistration(t *testing.T) {
 		t.Fatalf("passkey list status=%d body=%s", w.Code, w.Body.String())
 	}
 
-	body := `{"password":"correct-horse-battery-staple"}`
+	body := `{"current_password":"correct-horse-battery-staple"}`
 	r = withSecurityAPIOwner(httptest.NewRequest(http.MethodPost, "/api/v1/users/security/passkeys/registration/start", strings.NewReader(body)), user)
 	r.Header.Set("Content-Type", "application/json")
 	w = httptest.NewRecorder()
@@ -1304,7 +1419,12 @@ func TestUserCannotDisableRequiredLastTOTPFactor(t *testing.T) {
 	if _, err := f.totpService.EnableTOTP(user.ID, secret); err != nil {
 		t.Fatalf("enable TOTP: %v", err)
 	}
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/disable", strings.NewReader(`{"password":"StrongPassword123!"}`))
+	secret, err = f.totpService.GetTOTPSecretFor("user", user.ID)
+	if err != nil {
+		t.Fatalf("get active TOTP secret: %v", err)
+	}
+	currentCode := computeTOTPCode(t, secret, time.Now().Unix()/30)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/users/security/2fa/disable", strings.NewReader(`{"current_password":"StrongPassword123!","totp_code":"`+currentCode+`"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request = withSecurityAPIOwner(request, user)
 	response := httptest.NewRecorder()
@@ -1314,6 +1434,58 @@ func TestUserCannotDisableRequiredLastTOTPFactor(t *testing.T) {
 	}
 	if !f.totpService.HasTOTP(user.ID) {
 		t.Fatal("TOTP was removed despite MFA_REQUIRED")
+	}
+}
+
+func TestUserAPIRevokePasskeyRejectsLastRequiredFactor(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "passkey-mfa", "passkey-mfa@example.test", "StrongPassword123!")
+	f.handler.SetMFARequirement(func() bool { return true })
+	f.handler.config.Security.MFA.Methods = []string{"passkey"}
+	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkeys (id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES (?,?,?,?,?,?,?,'{}','active')`, "passkey-record", "laptop-key", "user", user.ID, "Laptop", "a2V5", "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := f.webauthnSvc.GetCredentials(strconv.FormatInt(user.ID, 10))
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("GetCredentials() = %d, %v", len(credentials), err)
+	}
+	r := withSecurityAPIOwner(httptest.NewRequest(http.MethodDelete, "/api/v1/users/security/passkeys/"+credentials[0].ID, strings.NewReader(`{"current_password":"StrongPassword123!"}`)), user)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("passkey_id", credentials[0].ID)
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
+	w := httptest.NewRecorder()
+	f.handler.APIRevokePasskey(w, r)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "MFA_REQUIRED") {
+		t.Fatalf("revoke last required passkey status/body = %d %s", w.Code, w.Body.String())
+	}
+	credentials, err = f.webauthnSvc.GetCredentials(strconv.FormatInt(user.ID, 10))
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("credential changed after MFA_REQUIRED: count=%d err=%v", len(credentials), err)
+	}
+}
+
+func TestUserPageRevokePasskeyRejectsLastRequiredFactor(t *testing.T) {
+	f := newUserSecurityTestFixture(t)
+	user := f.registerUser(t, "passkey-page-mfa", "passkey-page-mfa@example.test", "StrongPassword123!")
+	f.handler.SetMFARequirement(func() bool { return true })
+	f.handler.config.Security.MFA.Methods = []string{"passkey"}
+	if _, err := f.store.UsersDB.Exec(`INSERT INTO passkeys (id,credential_id,user_type,user_id,name,public_key,rp_id,credential_json,state) VALUES (?,?,?,?,?,?,?,'{}','active')`, "passkey-record", "laptop-key", "user", user.ID, "Laptop", "a2V5", "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := f.webauthnSvc.GetCredentials(strconv.FormatInt(user.ID, 10))
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("GetCredentials() = %d, %v", len(credentials), err)
+	}
+	body := "action=delete&credential_id=" + credentials[0].ID + "&current_password=StrongPassword123%21"
+	r := withUser(formRequest(http.MethodPost, "/users/security/passkeys", body), user)
+	w := httptest.NewRecorder()
+	f.handler.Passkeys(w, r)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "You cannot remove the last MFA factor while MFA is required.") {
+		t.Fatalf("page revoke last required passkey status/body = %d %s", w.Code, w.Body.String())
+	}
+	credentials, err = f.webauthnSvc.GetCredentials(strconv.FormatInt(user.ID, 10))
+	if err != nil || len(credentials) != 1 {
+		t.Fatalf("credential changed after MFA_REQUIRED: count=%d err=%v", len(credentials), err)
 	}
 }
 

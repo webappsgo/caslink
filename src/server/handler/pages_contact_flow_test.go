@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/mail"
 	"net/textproto"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,8 +19,10 @@ import (
 	"time"
 
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/notify"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/tmpl"
+	_ "modernc.org/sqlite"
 )
 
 func TestAPIContactReviewFlowDeliversOneConfiguredEmail(t *testing.T) {
@@ -65,6 +69,7 @@ func TestAPIContactReviewFlowDeliversOneConfiguredEmail(t *testing.T) {
 	cfg.Server.Pages.Contact.Antispam.MinFillSeconds = 0
 	cfg.Server.Pages.Contact.Antispam.ReviewMinSeconds = 2
 	cfg.Server.Contact.DPO.Email = "privacy@caslink.test"
+	cfg.Server.Contact.General.WebhooksGeneric = "https://hooks.example.test/contact"
 	renderer, err := tmpl.New()
 	if err != nil {
 		t.Fatalf("load templates: %v", err)
@@ -72,6 +77,15 @@ func TestAPIContactReviewFlowDeliversOneConfiguredEmail(t *testing.T) {
 	h := NewPagesHandler(cfg, renderer, "test", "2026-11-29", "", nil)
 	h.SetSecurityStorage(newSchemaTestStore(t), []byte("contact-flow-test-installation-secret"))
 	h.emailService = service.NewEmailService(cfg)
+	webhookDB, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "webhook.db"))
+	if err != nil {
+		t.Fatalf("open webhook queue database: %v", err)
+	}
+	t.Cleanup(func() { _ = webhookDB.Close() })
+	h.webhookDispatcher, err = notify.NewWebhookDispatcher(webhookDB, cfg, t.TempDir(), "test")
+	if err != nil {
+		t.Fatalf("create webhook dispatcher: %v", err)
+	}
 	if !h.emailService.SMTPConfigured() {
 		t.Fatal("local SMTP sink was not available after email service initialization")
 	}
@@ -198,6 +212,15 @@ func TestAPIContactReviewFlowDeliversOneConfiguredEmail(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("confirmed contact request did not deliver a message to the local SMTP sink")
 	}
+	var webhookPayload []byte
+	if err := webhookDB.QueryRow(`SELECT payload FROM webhook_deliveries WHERE role = 'general'`).Scan(&webhookPayload); err != nil {
+		t.Fatalf("load contact webhook summary: %v", err)
+	}
+	for _, sensitive := range []string{"requester@example.test", "Test Privacy Request", "Privacy access request", "Please provide the information held for this test."} {
+		if strings.Contains(string(webhookPayload), sensitive) {
+			t.Fatalf("contact webhook exposed submitted data %q: %s", sensitive, webhookPayload)
+		}
+	}
 }
 
 func TestContactSMTPFailureReleasesDuplicateReservation(t *testing.T) {
@@ -241,6 +264,7 @@ func TestContactSMTPFailureReleasesDuplicateReservation(t *testing.T) {
 	if err := json.Unmarshal(formResponse.Body.Bytes(), &form); err != nil {
 		t.Fatalf("decode contact form: %v", err)
 	}
+	time.Sleep(3 * time.Second)
 	fields := url.Values{
 		"name": {"Test Privacy Request"}, "email": {"retry@example.test"},
 		"type": {"privacy"}, "request_kind": {"access"},

@@ -57,10 +57,11 @@ case "$BIN_DIR" in
   /*) ;;
   *) BIN_DIR="$PROJECT_TMP_DIR/$BIN_DIR" ;;
 esac
-SERVER_CONTAINER="${PROJECT_NAME}-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-CHROME_CONTAINER="${PROJECT_NAME}-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-RUNNER_CONTAINER="${PROJECT_NAME}-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-NETWORK="${PROJECT_NAME}-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+SERVER_CONTAINER="${PROJECT_NAME}-server-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
+CHROME_CONTAINER="${PROJECT_NAME}-browser-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
+RUNNER_CONTAINER="${PROJECT_NAME}-test-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
+DEPENDENCY_CONTAINER="${PROJECT_NAME}-dependency-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
+NETWORK="${PROJECT_NAME}-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)"
 umask 077
 mkdir -p "$PROJECT_TMP_DIR/runs"
 chmod 0700 "$PROJECT_TMP_DIR/runs"
@@ -170,7 +171,7 @@ proxy:
   trusted:
     - "$subnet"
 EOF
-SERVER_START_COMMAND="exec \"/app/$PROJECT_NAME\""
+SERVER_START_COMMAND="if ! id caslink >/dev/null 2>&1; then adduser -S -D -H -h /nonexistent -s /sbin/nologin caslink; fi && chown -R caslink /testdata && exec \"/app/$PROJECT_NAME\""
 SERVER_START_COMMAND="$SERVER_START_COMMAND --config /testdata/config"
 SERVER_START_COMMAND="$SERVER_START_COMMAND --data /testdata/data"
 SERVER_START_COMMAND="$SERVER_START_COMMAND --cache /testdata/cache"
@@ -180,14 +181,16 @@ SERVER_START_COMMAND="$SERVER_START_COMMAND --pid /testdata/server.pid"
 SERVER_START_COMMAND="$SERVER_START_COMMAND --address 0.0.0.0"
 SERVER_START_COMMAND="$SERVER_START_COMMAND --port $SERVER_PORT --debug"
 SERVER_START_COMMAND="$SERVER_START_COMMAND > /testdata/log/server.log 2>&1"
-docker run -d --name "$SERVER_CONTAINER" \
+timeout -k 30s "${CASLINK_E2E_CONTAINER_TIMEOUT:-3600}s" docker run -d --rm --no-healthcheck --name "$SERVER_CONTAINER" \
   --network "$NETWORK" \
+  --memory=8g --cpus=2 --cpu-shares=256 \
   --network-alias "$PROJECT_NAME-server" \
   --network-alias "$TEST_DOMAIN" \
   -e SERVER_PORT="$SERVER_PORT" \
   -e PROJECT_NAME="$PROJECT_NAME" \
   -e MODE=development \
   -e DOMAIN="$TEST_DOMAIN" \
+  -e PROJECT_TMP_DIR=/testdata/cache/tmp/webappsgo/caslink \
   -v "$BIN_DIR:/app:ro" \
   -v "$ARTIFACT_DIR:/testdata" \
   casjaysdev/go:latest sh -c "$SERVER_START_COMMAND" \
@@ -197,7 +200,8 @@ docker exec "$SERVER_CONTAINER" sh -c "echo $SERVER_PORT > /testdata/port"
 SERVER_IP="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$SERVER_CONTAINER")"
 printf '%s %s\n' "$SERVER_IP" "$TEST_DOMAIN" >"$ARTIFACT_DIR/hosts"
 CHROME_IP=""
-docker run -d --name "$CHROME_CONTAINER" --network "$NETWORK" \
+timeout -k 30s "${CASLINK_E2E_CONTAINER_TIMEOUT:-3600}s" docker run -d --rm --no-healthcheck --name "$CHROME_CONTAINER" --network "$NETWORK" \
+  --memory=4g --cpus=2 --cpu-shares=256 \
   --network-alias chromium --add-host "$TEST_DOMAIN:$SERVER_IP" \
   --entrypoint /bin/bash chromedp/headless-shell:latest \
   -c 'exec socat TCP4-LISTEN:9222,fork TCP4:127.0.0.1:9223 &
@@ -211,7 +215,7 @@ if [ -z "$SERVER_IP" ] || [ -z "$CHROME_IP" ]; then
   exit 1
 fi
 chrome_ready=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "${CASLINK_E2E_CHROME_WAIT:-90}"); do
   if docker exec "$SERVER_CONTAINER" curl -q -LSsf --max-time 2 "http://$CHROME_IP:9222/json/version" >/dev/null 2>&1; then
     chrome_ready=1
     break
@@ -275,7 +279,7 @@ docker exec "$SERVER_CONTAINER" sh -c '
     > /testdata/setup-account.json
   printf "%s\n" "{}" > /testdata/setup-config.json
   printf "%s\n" "{\"enable_2fa\":false}" > /testdata/setup-security.json
-  printf "%s\n" "{\"multi_user\":true}" > /testdata/setup-services.json
+  printf "%s\n" "{}" > /testdata/setup-services.json
 '
 __setup_curl --max-time 15 -X POST \
   -H 'Content-Type: application/json' \
@@ -293,6 +297,11 @@ GO_BUILD="${GO_BUILD:-$PROJECT_TMP_DIR/go/build}"
 mkdir -p "$GO_CACHE" "$GO_BUILD"
 mkdir -p "$ARTIFACT_DIR/e2e"
 mkdir -p "$ARTIFACT_DIR/tmp"
+timeout -k 30s "${CASLINK_E2E_DEPENDENCY_TIMEOUT:-600}s" docker run --rm --no-healthcheck --name "$DEPENDENCY_CONTAINER" \
+  --memory=8g --cpus=2 --cpu-shares=256 \
+  -v "$SOURCE_DIR:/app:ro" -v "$GO_CACHE:/usr/local/share/go/pkg/mod" -v "$GO_BUILD:/usr/local/share/go/cache" -w /app \
+  -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \
+  casjaysdev/go:latest go mod download
 if [ -n "${CASLINK_E2E_TEST_BINARY:-}" ]; then
   [ -f "$CASLINK_E2E_TEST_BINARY" ] || {
     echo "ERROR: missing prebuilt E2E test binary $CASLINK_E2E_TEST_BINARY" >&2
@@ -307,7 +316,8 @@ fi
 runner_log="$ARTIFACT_DIR/e2e/runner.log"
 test_status=0
 if [ -n "${CASLINK_E2E_TEST_BINARY:-}" ]; then
-  docker run --rm --no-healthcheck --name "$RUNNER_CONTAINER" --network "$NETWORK" --add-host "$TEST_DOMAIN:$SERVER_IP" \
+  timeout -k 30s "${CASLINK_E2E_TIMEOUT:-7200}s" docker run --rm --no-healthcheck --name "$RUNNER_CONTAINER" --network "$NETWORK" \
+    --memory=8g --cpus=2 --cpu-shares=256 --add-host "$TEST_DOMAIN:$SERVER_IP" \
     -v "$CASLINK_E2E_TEST_BINARY:/e2e.test:ro" -v "$SOURCE_DIR:/app:ro" -v "$ARTIFACT_DIR/hosts:/usr/local/etc/hosts:ro" \
     -v "$ARTIFACT_DIR:/e2e-artifacts" -v "$ARTIFACT_DIR/config:/e2e-config:ro" \
     -w /app/tests/e2e -e TMPDIR=/e2e-artifacts/tmp \
@@ -316,7 +326,8 @@ if [ -n "${CASLINK_E2E_TEST_BINARY:-}" ]; then
     alpine:latest timeout -k 30 "${CASLINK_E2E_TIMEOUT:-7200}s" /e2e.test "$@" \
     >"$runner_log" 2>&1 || test_status=$?
 else
-  docker run --rm --no-healthcheck --name "$RUNNER_CONTAINER" --network "$NETWORK" --add-host "$TEST_DOMAIN:$SERVER_IP" \
+  timeout -k 30s "${CASLINK_E2E_TIMEOUT:-7200}s" docker run --rm --no-healthcheck --name "$RUNNER_CONTAINER" --network "$NETWORK" \
+    --memory=8g --cpus=2 --cpu-shares=256 --add-host "$TEST_DOMAIN:$SERVER_IP" \
     -v "$SOURCE_DIR:/app" -v "$ARTIFACT_DIR/hosts:/usr/local/etc/hosts:ro" -v "$GO_CACHE:/usr/local/share/go/pkg/mod" -v "$GO_BUILD:/usr/local/share/go/cache" \
     -v "$ARTIFACT_DIR:/e2e-artifacts" -v "$ARTIFACT_DIR/config:/e2e-config:ro" -w /app -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e TMPDIR=/e2e-artifacts/tmp \
     -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache \

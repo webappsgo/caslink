@@ -13,7 +13,7 @@ import (
 	"github.com/webappsgo/caslink/src/config"
 )
 
-var announcementIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+var announcementIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 // AdminAnnouncements renders and processes the server-rendered announcement editor.
 func (h *AdminHandler) AdminAnnouncements(w http.ResponseWriter, r *http.Request) {
@@ -34,8 +34,8 @@ func (h *AdminHandler) AdminAnnouncements(w http.ResponseWriter, r *http.Request
 	case "error":
 		message = i18n.T(lang, "announcements.save_error")
 	}
-	views := make([]announcementView, 0, len(h.cfg.Web.Announcements.Messages))
-	for _, item := range h.cfg.Web.Announcements.Messages {
+	views := make([]announcementView, 0, len(h.cfg.Announcements.Messages))
+	for _, item := range h.cfg.Announcements.Messages {
 		views = append(views, announcementView{AnnouncementConfig: item, StartInput: announcementTimeInput(item.Start), EndInput: announcementTimeInput(item.End)})
 	}
 	h.renderer.Render(w, "template/admin/announcements.tmpl", struct {
@@ -43,7 +43,18 @@ func (h *AdminHandler) AdminAnnouncements(w http.ResponseWriter, r *http.Request
 		Config   config.AnnouncementsConfig
 		Messages []announcementView
 		Message  string
-	}{data, h.cfg.Web.Announcements, views, message})
+	}{data, h.cfg.Announcements, views, message})
+}
+
+func (h *AdminHandler) renderAnnouncementError(w http.ResponseWriter, r *http.Request, status string, code int) {
+	u := *r.URL
+	query := u.Query()
+	query.Set("status", status)
+	u.RawQuery = query.Encode()
+	request := r.Clone(r.Context())
+	request.URL = &u
+	w.WriteHeader(code)
+	h.AdminAnnouncements(w, request)
 }
 
 type announcementView struct {
@@ -70,8 +81,9 @@ func (h *AdminHandler) AdminAnnouncementsSave(w http.ResponseWriter, r *http.Req
 		http.Redirect(w, r, h.basePath(), http.StatusFound)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+		h.renderAnnouncementError(w, r, "invalid", http.StatusBadRequest)
 		return
 	}
 	if r.FormValue("action") == "add" {
@@ -83,57 +95,61 @@ func (h *AdminHandler) AdminAnnouncementsSave(w http.ResponseWriter, r *http.Req
 		h.AdminAnnouncementDelete(w, r)
 		return
 	}
-	updated := config.AnnouncementsConfig{Enabled: r.FormValue("enabled") == "true", Messages: []config.AnnouncementConfig{}}
+	updated := config.AnnouncementsConfig{Messages: []config.AnnouncementConfig{}}
 	ids := r.Form["id"]
 	for i, id := range ids {
 		if strings.TrimSpace(id) == "" {
-			continue
+			h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
+			return
 		}
 		if i >= 100 || i >= len(r.Form["type"]) || i >= len(r.Form["title"]) || i >= len(r.Form["message"]) || i >= len(r.Form["start"]) || i >= len(r.Form["end"]) || i >= len(r.Form["dismissible"]) {
-			http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+			h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
 			return
 		}
 		a := config.AnnouncementConfig{ID: strings.TrimSpace(id), Type: r.Form["type"][i], Title: strings.TrimSpace(r.Form["title"][i]), Message: strings.TrimSpace(r.Form["message"][i]), Start: normalizeAnnouncementTime(strings.TrimSpace(r.Form["start"][i])), End: normalizeAnnouncementTime(strings.TrimSpace(r.Form["end"][i])), Dismissible: r.Form["dismissible"][i] == "true"}
 		if !announcementIDPattern.MatchString(a.ID) || a.Title == "" || a.Message == "" || len(a.Title) > 200 || len(a.Message) > 10000 || !validAnnouncementType(a.Type) || !validAnnouncementTime(a.Start) || !validAnnouncementTime(a.End) {
-			http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+			h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
 			return
 		}
 		start, _ := time.Parse(time.RFC3339, a.Start)
 		end, _ := time.Parse(time.RFC3339, a.End)
 		if !end.After(start) {
-			http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+			h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
 			return
 		}
 		for _, old := range updated.Messages {
 			if old.ID == a.ID {
-				http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+				h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
 				return
 			}
 		}
 		updated.Messages = append(updated.Messages, a)
 	}
-	if err := config.SetDropInValue(h.configDir, "announcements.yml", []string{"web", "announcements"}, updated); err != nil {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=error", http.StatusSeeOther)
+	if err := config.SetConfigValues(h.configDir, map[string]any{"announcements.messages": updated.Messages}); err != nil {
+		h.renderAnnouncementError(w, r, "error", http.StatusInternalServerError)
 		return
 	}
-	h.cfg.Web.Announcements = updated
-	h.recordAudit(r, nil, "admin.announcements.updated", "web.announcements", "")
+	h.cfg.Announcements = updated
+	h.recordAudit(r, nil, "config.updated", "announcements.messages", "")
 	http.Redirect(w, r, h.basePath()+"/announcements?status=saved", http.StatusSeeOther)
 }
 
 func (h *AdminHandler) APIAdminAnnouncements(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		jsonAdminOK(w, h.cfg.Web.Announcements)
+		jsonAdminOK(w, map[string]any{"announcements": h.cfg.Announcements})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	var updated config.AnnouncementsConfig
+	var body struct {
+		Announcements *config.AnnouncementsConfig `json:"announcements"`
+	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&updated); err != nil || decoder.Decode(new(any)) != io.EOF {
+	if err := decoder.Decode(&body); err != nil || decoder.Decode(new(any)) != io.EOF || body.Announcements == nil {
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "announcements.invalid"))
 		return
 	}
+	updated := *body.Announcements
 	if len(updated.Messages) > 100 {
 		jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_ANNOUNCEMENT", i18n.Tr(r, "announcements.invalid"))
 		return
@@ -156,13 +172,13 @@ func (h *AdminHandler) APIAdminAnnouncements(w http.ResponseWriter, r *http.Requ
 		}
 		seen[item.ID] = struct{}{}
 	}
-	if err := config.SetDropInValue(h.configDir, "announcements.yml", []string{"web", "announcements"}, updated); err != nil {
+	if err := config.SetConfigValues(h.configDir, map[string]any{"announcements.messages": updated.Messages}); err != nil {
 		jsonAdminErr(w, http.StatusInternalServerError, "CONFIG_WRITE_FAILED", i18n.Tr(r, "announcements.save_error"))
 		return
 	}
-	h.cfg.Web.Announcements = updated
-	h.recordAudit(r, nil, "admin.announcements.updated", "web.announcements", "")
-	jsonAdminOK(w, updated)
+	h.cfg.Announcements = updated
+	h.recordAudit(r, nil, "config.updated", "announcements.messages", "")
+	jsonAdminOK(w, map[string]any{"announcements": updated})
 }
 
 // AdminAnnouncementAdd appends an editable draft notice without JavaScript.
@@ -171,17 +187,18 @@ func (h *AdminHandler) AdminAnnouncementAdd(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, h.basePath(), http.StatusFound)
 		return
 	}
-	if len(h.cfg.Web.Announcements.Messages) >= 100 {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+	if len(h.cfg.Announcements.Messages) >= 100 {
+		h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
 		return
 	}
-	updated := h.cfg.Web.Announcements
+	updated := h.cfg.Announcements
 	updated.Messages = append(append([]config.AnnouncementConfig(nil), updated.Messages...), config.AnnouncementConfig{ID: "notice-" + time.Now().UTC().Format("20060102150405"), Type: "info", Dismissible: true})
-	if err := config.SetDropInValue(h.configDir, "announcements.yml", []string{"web", "announcements"}, updated); err != nil {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=error", http.StatusSeeOther)
+	if err := config.SetConfigValues(h.configDir, map[string]any{"announcements.messages": updated.Messages}); err != nil {
+		h.renderAnnouncementError(w, r, "error", http.StatusInternalServerError)
 		return
 	}
-	h.cfg.Web.Announcements = updated
+	h.cfg.Announcements = updated
+	h.recordAudit(r, nil, "config.updated", "announcements.messages", "")
 	http.Redirect(w, r, h.basePath()+"/announcements", http.StatusSeeOther)
 }
 
@@ -192,11 +209,11 @@ func (h *AdminHandler) AdminAnnouncementDelete(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+		h.renderAnnouncementError(w, r, "invalid", http.StatusBadRequest)
 		return
 	}
 	id := r.FormValue("delete_id")
-	updated := h.cfg.Web.Announcements
+	updated := h.cfg.Announcements
 	filtered := make([]config.AnnouncementConfig, 0, len(updated.Messages))
 	found := false
 	for _, item := range updated.Messages {
@@ -207,15 +224,16 @@ func (h *AdminHandler) AdminAnnouncementDelete(w http.ResponseWriter, r *http.Re
 		filtered = append(filtered, item)
 	}
 	if !found {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=invalid", http.StatusSeeOther)
+		h.renderAnnouncementError(w, r, "invalid", http.StatusUnprocessableEntity)
 		return
 	}
 	updated.Messages = filtered
-	if err := config.SetDropInValue(h.configDir, "announcements.yml", []string{"web", "announcements"}, updated); err != nil {
-		http.Redirect(w, r, h.basePath()+"/announcements?status=error", http.StatusSeeOther)
+	if err := config.SetConfigValues(h.configDir, map[string]any{"announcements.messages": updated.Messages}); err != nil {
+		h.renderAnnouncementError(w, r, "error", http.StatusInternalServerError)
 		return
 	}
-	h.cfg.Web.Announcements = updated
+	h.cfg.Announcements = updated
+	h.recordAudit(r, nil, "config.updated", "announcements.messages", "")
 	http.Redirect(w, r, h.basePath()+"/announcements?status=saved", http.StatusSeeOther)
 }
 

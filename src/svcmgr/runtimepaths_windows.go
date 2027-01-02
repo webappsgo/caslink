@@ -45,27 +45,83 @@ func PrepareRuntimePathsWithAuditGroup(configDir, dataDir, cacheDir, logDir, bac
 	if databaseDir == "" {
 		databaseDir = filepath.Join(dataDir, "db")
 	}
+	for name, path := range map[string]*string{"config": &configDir, "data": &dataDir, "cache": &cacheDir, "log": &logDir, "database": &databaseDir} {
+		resolved, resolveErr := paths.ResolveDirectory(*path)
+		if resolveErr != nil {
+			return false, fmt.Errorf("resolve %s runtime directory: %w", name, resolveErr)
+		}
+		if filepath.Clean(*path) != resolved {
+			fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", *path, resolved)
+		}
+		*path = resolved
+	}
+	cacheTempDir, err := paths.ResolveDirectory(filepath.Join(cacheDir, "tmp"))
+	if err != nil {
+		return false, fmt.Errorf("resolve cache temporary directory: %w", err)
+	}
+	if filepath.Clean(filepath.Join(cacheDir, "tmp")) != cacheTempDir {
+		fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", filepath.Join(cacheDir, "tmp"), cacheTempDir)
+	}
+	if err := os.MkdirAll(cacheTempDir, 0700); err != nil {
+		return false, fmt.Errorf("create cache temporary directory %s: %w", cacheTempDir, err)
+	}
+	if backupDir != "" {
+		resolved, resolveErr := paths.ResolveDirectory(backupDir)
+		if resolveErr == nil {
+			if filepath.Clean(backupDir) != resolved {
+				fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", backupDir, resolved)
+			}
+			backupDir = resolved
+		}
+	}
+	if pidFile != "" {
+		resolved, resolveErr := paths.ResolveRegularFile(pidFile)
+		if resolveErr != nil {
+			return false, fmt.Errorf("resolve PID file %s: %w", pidFile, resolveErr)
+		}
+		pidFile = resolved
+	}
 	privateDirs := []string{
 		filepath.Join(configDir, "ssl"), filepath.Join(configDir, "tor"),
 		filepath.Join(configDir, "server.d"), filepath.Join(configDir, "assets"), filepath.Join(configDir, "i2p"),
-		filepath.Join(dataDir, "security"), filepath.Join(dataDir, "tor"), filepath.Join(dataDir, "tor", "site"),
+		filepath.Join(dataDir, "assets"), filepath.Join(dataDir, "security"), filepath.Join(dataDir, "tor"), filepath.Join(dataDir, "tor", "site"),
 		filepath.Join(dataDir, "i2p"), databaseDir,
 	}
-	for _, path := range privateDirs {
+	resolvedPrivateDirs := make([]string, 0, len(privateDirs))
+	for _, appPath := range privateDirs {
+		path, err := paths.ResolveDirectory(appPath)
+		if err != nil {
+			return false, fmt.Errorf("resolve private runtime directory %s: %w", appPath, err)
+		}
+		if filepath.Clean(appPath) != path {
+			fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", appPath, path)
+		}
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return false, fmt.Errorf("create private runtime directory %s: %w", path, err)
 		}
+		info, err := os.Stat(path)
+		if err != nil || !info.IsDir() {
+			return false, fmt.Errorf("private runtime path %s must be a directory", path)
+		}
+		resolvedPrivateDirs = append(resolvedPrivateDirs, path)
 	}
 	if !paths.IsSystemMode() {
 		return false, nil
 	}
-	for _, path := range append([]string{configDir}, privateDirs...) {
+	for _, path := range append([]string{configDir}, resolvedPrivateDirs...) {
 		if err := setPrivateACL(path, true); err != nil {
 			return false, err
 		}
 	}
-	for _, path := range []string{filepath.Join(configDir, "server.yml"), filepath.Join(configDir, "secrets.yml"), filepath.Join(configDir, "setup_token.txt")} {
-		if _, err := os.Lstat(path); os.IsNotExist(err) {
+	for _, appPath := range []string{filepath.Join(configDir, "server.yml"), filepath.Join(configDir, "secrets.yml"), filepath.Join(configDir, "setup_token.txt")} {
+		path, err := paths.ResolveRegularFile(appPath)
+		if err != nil {
+			return false, fmt.Errorf("resolve private runtime file %s: %w", appPath, err)
+		}
+		if filepath.Clean(appPath) != path {
+			fmt.Fprintf(os.Stderr, "INFO: resolved app path %s -> %s\n", appPath, path)
+		}
+		if _, err := os.Stat(path); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
 			return false, fmt.Errorf("inspect private runtime file %s: %w", path, err)

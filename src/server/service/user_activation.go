@@ -53,8 +53,8 @@ func (s *UserAdminService) CreatePendingUserActivation(ctx context.Context, user
 			return ErrPendingUserConflict
 		}
 		result, err := tx.ExecContext(ctx,
-			`INSERT INTO users (username, email, password_hash, role, role_id, created_at)
-			 VALUES (?, ?, '', ?, ?, ?)`, username, email, role, roleID, time.Now().UTC())
+			`INSERT INTO users (username, email, password_hash, email_verified, role_id, account_status, created_at)
+			 VALUES (?, ?, '', 1, ?, 'pending_activation', ?)`, username, email, roleID, time.Now().UTC())
 		if err != nil {
 			if isUserConflict(err) {
 				return ErrPendingUserConflict
@@ -90,11 +90,13 @@ func (s *AuthService) ValidateUserActivationToken(ctx context.Context, token str
 		return ErrInvalidActivation
 	}
 	var valid int
-	err := s.store.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT 1 FROM user_activations
 		 WHERE token_hash = ? AND expires_at > ? AND used_at IS NULL`,
 		hashToken(token), time.Now().Unix(),
 	).Scan(&valid)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrInvalidActivation
 	}
@@ -131,8 +133,8 @@ func (s *AuthService) ActivateUser(ctx context.Context, token, password string) 
 			return fmt.Errorf("load activation token: %w", err)
 		}
 		result, err := tx.ExecContext(ctx,
-			`UPDATE users SET password_hash = ?, password_changed_at = ?, email_verified = 1
-			 WHERE id = ? AND password_hash = ''`, passwordHash, nowUnix, userID)
+			`UPDATE users SET password_hash = ?, password_changed_at = ?, account_status = 'active'
+			 WHERE id = ? AND password_hash = '' AND account_status = 'pending_activation'`, passwordHash, nowUnix, userID)
 		if err != nil {
 			return fmt.Errorf("set activated user password: %w", err)
 		}

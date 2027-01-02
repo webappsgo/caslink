@@ -15,10 +15,13 @@ func TestCompleteAdminInviteCreatesAdminAndConsumesUse(t *testing.T) {
 	}
 	invites := NewInviteService(st)
 	token, invite, err := invites.CreateInvite(ctx, CreateInviteParams{
-		Kind: InviteKindAdminRegistration, CreatedBy: 1, TTL: time.Hour, MaxUses: 1,
+		Kind: InviteKindAdminRegistration, CreatedBy: 1, MaxUses: 1,
 	})
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
+	}
+	if invite.HasExpiry {
+		t.Fatal("Server Admin invite without an explicit expiry must not expire")
 	}
 	admin, err := auth.CompleteAdminInvite(ctx, invites, token, "BackupAdmin", "backup@caslink.test", "BackupSecret123!")
 	if err != nil {

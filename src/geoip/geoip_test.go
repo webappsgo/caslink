@@ -37,6 +37,25 @@ func TestNew_DefaultDirUsesDataDir(t *testing.T) {
 	}
 }
 
+func TestNeedsInitialDownloadChecksSelectedDatabaseFiles(t *testing.T) {
+	svc := &Service{dir: t.TempDir()}
+	if !svc.NeedsInitialDownload() {
+		t.Fatal("missing GeoIP databases did not require an initial download")
+	}
+	for _, id := range svc.selected() {
+		source := sourceByID(id)
+		if source == nil {
+			t.Fatalf("selected source %q is not registered", id)
+		}
+		if err := os.WriteFile(filepath.Join(svc.dir, source.file), []byte("database"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if svc.NeedsInitialDownload() {
+		t.Fatal("present GeoIP database files still required an initial download")
+	}
+}
+
 // TestNew_UsesFixedDir verifies that GeoIP configuration cannot redirect the databases.
 func TestNew_UsesFixedDir(t *testing.T) {
 	dataDir := t.TempDir()

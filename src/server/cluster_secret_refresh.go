@@ -24,7 +24,10 @@ func (s *Server) refreshRuntimeSecrets(ctx context.Context) (map[string]int64, e
 		return nil, fmt.Errorf("read cluster installation secret: %w", err)
 	}
 	var installationVersion int64
-	if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT version FROM app_secrets WHERE name='installation_secret'`).Scan(&installationVersion); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.ServerDB.QueryRowContext(queryCtx, `SELECT version FROM app_secrets WHERE name='installation_secret'`).Scan(&installationVersion)
+	cancelQuery()
+	if err != nil {
 		return nil, fmt.Errorf("read cluster installation secret version: %w", err)
 	}
 	previousInstallationSecret, previousUntil, err := s.store.InstallationSecretGrace(ctx, time.Now().UTC())
@@ -95,12 +98,15 @@ func (s *Server) refreshRuntimeSecrets(ctx context.Context) (map[string]int64, e
 		s.configReloadMu.Lock()
 		s.config.Server.Security.EncryptionKey = updated.Server.Security.RuntimeEncryptionKey()
 		s.config.Server.Security.EncryptionKeyVersion = version
+		s.config.Server.Security.EncryptionKeyRotatedAt = updated.Server.Security.EncryptionKeyRotatedAt
 		s.config.Server.Security.SetRuntimeEncryptionKey(updated.Server.Security.RuntimeEncryptionKey(), version)
 		s.initialConfig.Server.Security.EncryptionKey = updated.Server.Security.RuntimeEncryptionKey()
 		s.initialConfig.Server.Security.EncryptionKeyVersion = version
+		s.initialConfig.Server.Security.EncryptionKeyRotatedAt = updated.Server.Security.EncryptionKeyRotatedAt
 		if s.lastReloadConfig != nil {
 			s.lastReloadConfig.Server.Security.EncryptionKey = updated.Server.Security.RuntimeEncryptionKey()
 			s.lastReloadConfig.Server.Security.EncryptionKeyVersion = version
+			s.lastReloadConfig.Server.Security.EncryptionKeyRotatedAt = updated.Server.Security.EncryptionKeyRotatedAt
 			s.lastReloadConfig.Server.Security.SetRuntimeEncryptionKey(updated.Server.Security.RuntimeEncryptionKey(), version)
 		}
 		s.configReloadMu.Unlock()

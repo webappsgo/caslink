@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 const stripeAPIBase = "https://api.stripe.com"
@@ -47,24 +49,38 @@ func (p *StripeProvider) ChargeRecurring(ctx context.Context, input BillingRecur
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Idempotency-Key", input.IdempotencyKey)
 	req.SetBasicAuth(key, "")
-	response, err := p.client.Do(req)
-	if err != nil {
-		return "", ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode == http.StatusPaymentRequired {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-		return "", ErrBillingDeclined
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-		return "", ErrBillingProvider
-	}
+	var responseStatus int
 	var result struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) != nil || result.ID == "" {
+	err = httpretry.DoRequestWithResponse(p.client, req, 3, time.Second, func(response *http.Response) error {
+		responseStatus = response.StatusCode
+		if responseStatus == http.StatusPaymentRequired {
+			return nil
+		}
+		if responseStatus < 200 || responseStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if readErr != nil {
+			return readErr
+		}
+		if len(body) > 1<<20 {
+			return fmt.Errorf("stripe response exceeds size limit")
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &result)
+	})
+	if responseStatus == http.StatusPaymentRequired {
+		return "", ErrBillingDeclined
+	}
+	if err != nil || responseStatus < 200 || responseStatus >= 300 {
+		return "", ErrBillingProvider
+	}
+	if result.ID == "" {
 		return "", ErrBillingProvider
 	}
 	if result.Status == "requires_action" {
@@ -86,7 +102,7 @@ func (p *StripeProvider) ValidateCredentials(ctx context.Context, credentials ma
 		return err
 	}
 	request.SetBasicAuth(key, "")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -124,20 +140,32 @@ func (p *StripeProvider) CreateCheckout(ctx context.Context, input BillingChecko
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Idempotency-Key", input.IdempotencyKey)
 	request.SetBasicAuth(key, "")
-	response, err := p.client.Do(request)
-	if err != nil {
-		return BillingCheckout{}, ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-		return BillingCheckout{}, ErrBillingProvider
-	}
+	var responseStatus int
 	var result struct {
 		ID  string `json:"id"`
 		URL string `json:"url"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result); err != nil || result.ID == "" || result.URL == "" {
+	err = httpretry.DoRequestWithResponse(p.client, request, 3, time.Second, func(response *http.Response) error {
+		responseStatus = response.StatusCode
+		if responseStatus < 200 || responseStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if readErr != nil {
+			return readErr
+		}
+		if len(body) > 1<<20 {
+			return fmt.Errorf("stripe response exceeds size limit")
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &result)
+	})
+	if err != nil || responseStatus < 200 || responseStatus >= 300 {
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	if result.ID == "" || result.URL == "" {
 		return BillingCheckout{}, ErrBillingProvider
 	}
 	return BillingCheckout{ProviderReference: result.ID, RedirectURL: result.URL}, nil
@@ -159,19 +187,31 @@ func (p *StripeProvider) CreatePaymentMethodSetup(ctx context.Context, input Bil
 	customerRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	customerRequest.Header.Set("Idempotency-Key", input.IdempotencyKey+":customer")
 	customerRequest.SetBasicAuth(key, "")
-	customerResponse, err := p.client.Do(customerRequest)
-	if err != nil {
-		return BillingCheckout{}, ErrBillingProvider
-	}
-	defer func() { _ = customerResponse.Body.Close() }()
-	if customerResponse.StatusCode < 200 || customerResponse.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(customerResponse.Body, 1<<20))
-		return BillingCheckout{}, ErrBillingProvider
-	}
+	var customerStatus int
 	var customer struct {
 		ID string `json:"id"`
 	}
-	if json.NewDecoder(io.LimitReader(customerResponse.Body, 1<<20)).Decode(&customer) != nil || !strings.HasPrefix(customer.ID, "cus_") {
+	err = httpretry.DoRequestWithResponse(p.client, customerRequest, 3, time.Second, func(response *http.Response) error {
+		customerStatus = response.StatusCode
+		if customerStatus < 200 || customerStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if readErr != nil {
+			return readErr
+		}
+		if len(body) > 1<<20 {
+			return fmt.Errorf("stripe response exceeds size limit")
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &customer)
+	})
+	if err != nil || customerStatus < 200 || customerStatus >= 300 {
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	if !strings.HasPrefix(customer.ID, "cus_") {
 		return BillingCheckout{}, ErrBillingProvider
 	}
 	form := url.Values{"mode": {"setup"}, "customer": {customer.ID}, "success_url": {input.ReturnURL}, "cancel_url": {input.ReturnURL}, "setup_intent_data[metadata][billing_account_id]": {input.AccountID}, "setup_intent_data[metadata][billing_setup_id]": {input.SetupID}, "metadata[billing_account_id]": {input.AccountID}, "metadata[billing_setup_id]": {input.SetupID}}
@@ -182,20 +222,32 @@ func (p *StripeProvider) CreatePaymentMethodSetup(ctx context.Context, input Bil
 	sessionRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	sessionRequest.Header.Set("Idempotency-Key", input.IdempotencyKey)
 	sessionRequest.SetBasicAuth(key, "")
-	sessionResponse, err := p.client.Do(sessionRequest)
-	if err != nil {
-		return BillingCheckout{}, ErrBillingProvider
-	}
-	defer func() { _ = sessionResponse.Body.Close() }()
-	if sessionResponse.StatusCode < 200 || sessionResponse.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(sessionResponse.Body, 1<<20))
-		return BillingCheckout{}, ErrBillingProvider
-	}
+	var sessionStatus int
 	var session struct {
 		ID  string `json:"id"`
 		URL string `json:"url"`
 	}
-	if json.NewDecoder(io.LimitReader(sessionResponse.Body, 1<<20)).Decode(&session) != nil || session.ID == "" || session.URL == "" {
+	err = httpretry.DoRequestWithResponse(p.client, sessionRequest, 3, time.Second, func(response *http.Response) error {
+		sessionStatus = response.StatusCode
+		if sessionStatus < 200 || sessionStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if readErr != nil {
+			return readErr
+		}
+		if len(body) > 1<<20 {
+			return fmt.Errorf("stripe response exceeds size limit")
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &session)
+	})
+	if err != nil || sessionStatus < 200 || sessionStatus >= 300 {
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	if session.ID == "" || session.URL == "" {
 		return BillingCheckout{}, ErrBillingProvider
 	}
 	return BillingCheckout{ProviderReference: session.ID, RedirectURL: session.URL, CustomerReference: customer.ID}, nil
@@ -214,7 +266,7 @@ func (p *StripeProvider) Refund(ctx context.Context, input BillingRefundRequest,
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Idempotency-Key", input.IdempotencyKey)
 	request.SetBasicAuth(key, "")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -262,7 +314,7 @@ func (p *StripeProvider) DeleteBillingPaymentMethod(ctx context.Context, referen
 		return err
 	}
 	request.SetBasicAuth(strings.TrimSpace(credentials["api_key"]), "")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -286,7 +338,7 @@ func (p *StripeProvider) deleteResource(ctx context.Context, path, key string) e
 		return err
 	}
 	request.SetBasicAuth(key, "")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -301,11 +353,11 @@ func (p *StripeProvider) deleteResource(ctx context.Context, path, key string) e
 	return nil
 }
 
-func (p *StripeProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {
+func (p *StripeProvider) ValidateWebhook(ctx context.Context, body []byte, headers httpHeader) (BillingWebhook, error) {
 	if p.credentials == nil || headers == nil {
 		return BillingWebhook{}, ErrBillingInvalid
 	}
-	credentials, err := p.credentials(context.Background())
+	credentials, err := p.credentials(ctx)
 	if err != nil {
 		return BillingWebhook{}, err
 	}

@@ -1,1 +1,1 @@
-{{define "partial/scripts"}}{{.TrackingNoscript}}<script src="{{asset "js/app.js"}}" defer></script>{{end}}
+{{define "partial/scripts"}}{{.TrackingNoscript}}<script src="{{asset "js/app.js"}}" defer></script>{{range .PageScripts}}<script src="{{asset (printf "js/pages/%s.js" .)}}" defer></script>{{end}}{{end}}

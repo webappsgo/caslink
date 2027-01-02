@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"github.com/webappsgo/caslink/src/backup"
 	"github.com/webappsgo/caslink/src/common/display"
 	appformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/logger"
@@ -29,7 +31,9 @@ import (
 	"github.com/webappsgo/caslink/src/paths"
 	"github.com/webappsgo/caslink/src/server"
 	startupbanner "github.com/webappsgo/caslink/src/server/banner"
+	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
+	appssl "github.com/webappsgo/caslink/src/ssl"
 	"github.com/webappsgo/caslink/src/svcmgr"
 	"github.com/webappsgo/caslink/src/updater"
 	"golang.org/x/term"
@@ -82,6 +86,9 @@ func Run(ctx context.Context, cfg config.ServerConfig) error {
 
 func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 	cli := cfg.CLI
+	if cfg.Server.I18n.DefaultLanguage != "" {
+		i18n.SetDefaultLanguage(cfg.Server.I18n.DefaultLanguage)
+	}
 	binaryName := cli.BinaryName
 	if binaryName == "" {
 		binaryName = filepath.Base(os.Args[0])
@@ -135,8 +142,26 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 		}
 		return showServerStatus(binaryName, &statusConfig, mode.Detect(cli.AppMode, statusConfig.Server.Mode), cfg.Paths.PID)
 	}
-	updateAttempt, err := prepareElevatedUpdate(ctx, cfg.Paths.Data, cfg.Paths.Config)
+	if cli.EarlyLoad && !cli.StartupReady {
+		return prepareNormalStartup(ctx, cfg)
+	}
+	if !cli.StartupReady {
+		if err := checkServerPID(cfg); err != nil {
+			return err
+		}
+		didReset, configurationReset, resetVersion, resetErr := resetStaleInstallation(ctx, cfg)
+		if resetErr != nil {
+			return resetErr
+		}
+		if didReset {
+			fmt.Fprintln(os.Stderr, resetWarning(resetVersion, configurationReset))
+		}
+	}
+	updateAttempt, err := prepareElevatedUpdate(ctx, cfg.Paths.Data, cfg.Paths.Config, cfg.Paths.Log)
 	if err != nil {
+		if reportErr := reportRollbackRestoreFailure(context.Background(), cfg.Paths.Config, cfg.Paths.Data, cfg.Paths.Log); reportErr != nil && !errors.Is(reportErr, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "report failed update rollback: %v\n", reportErr)
+		}
 		return fmt.Errorf("prepare staged update: %w", err)
 	}
 	updatePreviousVersion := ""
@@ -166,6 +191,7 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 	}
 
 	configDir, dataDir, cacheDir := cfg.Paths.Config, cfg.Paths.Data, cfg.Paths.Cache
+	cacheTempDir := cfg.Paths.TemporaryDirectory()
 	backupDir, logDir, pidFile, databaseDir := cfg.Paths.Backup, cfg.Paths.Log, cfg.Paths.PID, cfg.Paths.Database
 	peek := config.PeekStartupConfig(configDir)
 	unixSystemMode := runtime.GOOS != "windows" && os.Geteuid() == 0
@@ -177,7 +203,7 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 	if unixSystemMode {
 		auditGroupName, auditFilename = config.PeekAuditLogSettings(configDir)
 	}
-	for _, path := range []string{configDir, dataDir, cacheDir, logDir, backupDir} {
+	for _, path := range []string{configDir, dataDir, cacheDir, cacheTempDir, logDir} {
 		if err := paths.EnsureDir(path); err != nil {
 			return fmt.Errorf("create runtime directory %s: %w", path, err)
 		}
@@ -279,8 +305,22 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 		closeListeners(listeners)
 		return errors.New("privilege drop did not change the effective identity")
 	}
-	if err := svcmgr.CheckBackupWritable(backupDir); err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: backup directory %s is not writable by caslink: %v\n", backupDir, err)
+	if _, err := paths.CleanupApplicationTempFiles(cacheTempDir, time.Now().UTC()); err != nil {
+		fmt.Fprintf(os.Stderr, "WARN: application temporary-file cleanup failed: %v\n", err)
+	}
+	fallbackDir, primaryBackupErr, fallbackBackupErr := prepareBackupDirectories(backupDir, dataDir)
+	if primaryBackupErr != nil {
+		runningUser := "unknown"
+		if account, userErr := user.Current(); userErr == nil {
+			runningUser = account.Username
+		}
+		if fallbackBackupErr != nil {
+			fmt.Fprintf(os.Stderr, "WARN: backup directory %s and fallback %s are unavailable to user %s; scheduled backups will report failure until either is writable: primary: %v; fallback: %v\n", backupDir, fallbackDir, runningUser, primaryBackupErr, fallbackBackupErr)
+		} else {
+			fmt.Fprintf(os.Stderr, "WARN: backup directory %s is unavailable to user %s; backups can use data fallback %s: %v\n", backupDir, runningUser, fallbackDir, primaryBackupErr)
+		}
+	} else if syncErr := backup.SyncFallbackBackups(backupDir, dataDir); syncErr != nil {
+		fmt.Fprintf(os.Stderr, "WARN: backup fallback sync from %s to %s failed; local backups are retained: %v\n", fallbackDir, backupDir, syncErr)
 	}
 	detectedMode := mode.Detect(cli.AppMode, cfg.Server.Mode)
 	initialLogDevelopment := detectedMode.IsDevelopment()
@@ -327,15 +367,16 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 	serverConfig.Server.Mode = detectedMode.String()
 	auditGroupConfig := strings.TrimSpace(serverConfig.Logs.Audit.Group)
 	if runtime.GOOS != "windows" && !unixSystemMode && auditGroupConfig != "" {
-		fmt.Fprintln(os.Stderr, "WARN: log.audit.group is ignored in user mode")
+		fmt.Fprintln(os.Stderr, "WARN: logging.audit_log.group is ignored in user mode")
 	} else if unixSystemMode && auditGroupConfig != "" && auditGroupConfig != auditGroupName {
-		fmt.Fprintf(os.Stderr, "WARN: log.audit.group was not applied before startup; keeping %s private\n", serverConfig.Logs.Audit.Filename)
+		fmt.Fprintf(os.Stderr, "WARN: logging.audit_log.group was not applied before startup; keeping %s private\n", serverConfig.Logs.Audit.Filename)
 	}
 	serverConfig.Server.Address = address
 	serverConfig.Server.Port, serverConfig.Server.HTTPSPort = portConfig.Port, portConfig.HTTPSPort
 	if serverConfig.Server.Port == 0 {
 		serverConfig.Server.Port = portConfig.Port
 	}
+	resolveSSLEnabled(serverConfig, configDir)
 	if !peek.PortSet && cli.ListenPort == "" {
 		if err := config.SetServerValue(configDir, []string{"server", "port"}, serverConfig.Server.Port); err != nil {
 			closeListeners(listeners)
@@ -384,7 +425,7 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 		closeListeners(listeners)
 		return fmt.Errorf("configure Loki logging: %w", err)
 	}
-	configureAuditLogger(appLogger, serverConfig.Logs.Audit, serverConfig.Logs.Compress)
+	configureAuditLogger(appLogger, serverConfig.Logs.Audit, serverConfig.Logs.Compress, serverConfig.Server.Compliance)
 	appLogger.Server.Printf("Server starting, version %s", Version)
 	stopRuntimeSignals := monitorRuntimeSignals(ctx, appLogger)
 	defer stopRuntimeSignals()
@@ -401,6 +442,33 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 		}
 	} else if !errors.Is(rollbackErr, os.ErrNotExist) {
 		fmt.Fprintf(os.Stderr, "read staged update rollback result: %v\n", rollbackErr)
+	}
+	if failure, failureErr := updater.ReadStagedUpdateFailure(dataDir); failureErr == nil {
+		if !failure.AuditRecorded {
+			if err := srv.RecordUpdateFailedAudit(context.Background(), failure.Version, failure.FailureStage, failure.Reason); err != nil {
+				fmt.Fprintf(os.Stderr, "record staged update failure: %v\n", err)
+			} else if err := updater.UpdateStagedUpdateFailureDelivery(dataDir, true, false); err != nil {
+				fmt.Fprintf(os.Stderr, "persist staged update failure audit delivery: %v\n", err)
+			} else {
+				failure.AuditRecorded = true
+			}
+		}
+		if !failure.NotificationSent {
+			if err := srv.NotifyUpdateFailedNotification(context.Background(), failure.Version, failure.FailureStage, failure.Reason); err != nil {
+				fmt.Fprintf(os.Stderr, "notify Server Admins about staged update failure: %v\n", err)
+			} else if err := updater.UpdateStagedUpdateFailureDelivery(dataDir, false, true); err != nil {
+				fmt.Fprintf(os.Stderr, "persist staged update failure notification delivery: %v\n", err)
+			} else {
+				failure.NotificationSent = true
+			}
+		}
+		if failure.AuditRecorded && failure.NotificationSent {
+			if err := os.Remove(updater.StagedUpdateFailurePath(dataDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "clear staged update failure record: %v\n", err)
+			}
+		}
+	} else if !errors.Is(failureErr, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "read staged update failure record: %v\n", failureErr)
 	}
 	if runtime.GOOS == "windows" {
 		rollbackMarkers, markerErr := updater.ReadWindowsRollbackMarkers(dataDir)
@@ -450,6 +518,47 @@ func runProcess(ctx context.Context, cfg config.ServerConfig) error {
 	})
 }
 
+func resolveSSLEnabled(cfg *config.ServerConfig, configDir string) {
+	if cfg == nil {
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.Server.SSL.EnabledMode))
+	switch mode {
+	case "true":
+		cfg.Server.SSL.Enabled = true
+	case "false":
+		cfg.Server.SSL.Enabled = false
+	default:
+		enabled := cfg.Server.SSL.LetsEncrypt.Enabled || cfg.Server.Port == 443 || cfg.Server.HTTPSPort > 0
+		if !enabled {
+			host := config.StartupFQDN(cfg.Server.Domains, cfg.Server.Mode)
+			if host != "" {
+				_, enabled = appssl.DiscoverCertificate(host, configDir)
+			}
+		}
+		cfg.Server.SSL.Enabled = enabled
+	}
+	cfg.SSL = cfg.Server.SSL
+}
+
+func prepareBackupDirectories(primaryDir, dataDir string) (fallbackDir string, primaryErr, fallbackErr error) {
+	fallbackDir = filepath.Join(dataDir, "backup")
+	if primaryDir == "" {
+		primaryErr = errors.New("backup directory is not configured")
+	} else {
+		primaryErr = svcmgr.CheckBackupWritable(primaryDir)
+	}
+	if primaryErr == nil {
+		return fallbackDir, nil, nil
+	}
+	resolvedFallback, fallbackErr := paths.EnsureDirectory(fallbackDir)
+	if fallbackErr == nil {
+		fallbackDir = resolvedFallback
+		fallbackErr = svcmgr.CheckBackupWritable(fallbackDir)
+	}
+	return fallbackDir, primaryErr, fallbackErr
+}
+
 func configureOutputPreferences(cfg *config.ServerConfig) error {
 	color, emoji, err := resolveOutputPreferences(cfg)
 	if err != nil {
@@ -491,16 +600,19 @@ func resolveOutputPreferences(cfg *config.ServerConfig) (*bool, *bool, error) {
 	return color, emoji, nil
 }
 
-func configureAuditLogger(appLogger *logger.Logger, audit config.AuditLogConfig, globalCompress bool) {
+func configureAuditLogger(appLogger *logger.Logger, audit config.AuditLogConfig, globalCompress bool, compliance config.ComplianceConfig) {
 	appLogger.ConfigureAudit(logger.AuditConfig{
-		Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
+		Enabled: audit.Enabled, Format: audit.Format, ProductVersion: Version, PCIEnabled: compliance.PCIDSS, Compliance: compliance, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
 		IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.AuditCompression(globalCompress),
 	})
 }
 
 // prepareElevatedUpdate recovers Unix system updates and consumes Windows
 // attempt markers before runtime setup. It returns only a matching candidate.
-func prepareElevatedUpdate(ctx context.Context, dataDir, configDir string) (string, error) {
+func prepareElevatedUpdate(ctx context.Context, dataDir, configDir, logDir string) (string, error) {
+	if err := validateUpdateRecoveryAuditIfNeeded(dataDir, configDir, logDir); err != nil {
+		return "", err
+	}
 	if runtime.GOOS == "windows" {
 		attempt, err := windowsPendingUpdateAttempt(dataDir)
 		if err != nil || attempt != "" {
@@ -508,9 +620,7 @@ func prepareElevatedUpdate(ctx context.Context, dataDir, configDir string) (stri
 		}
 		return "", nil
 	}
-	if !paths.IsSystemMode() {
-		return "", nil
-	}
+	systemMode := paths.IsSystemMode()
 	executable, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("resolve installed binary: %w", err)
@@ -519,14 +629,40 @@ func prepareElevatedUpdate(ctx context.Context, dataDir, configDir string) (stri
 	if err != nil {
 		return "", fmt.Errorf("resolve installed binary symlink: %w", err)
 	}
+	expectedUID := updater.CurrentUpdateUserID()
+	resolveExpectedUID := func() error {
+		if !systemMode {
+			return nil
+		}
+		serviceAccount, lookupErr := user.Lookup("caslink")
+		if lookupErr != nil {
+			return fmt.Errorf("resolve expected update staging user: %w", lookupErr)
+		}
+		serviceUID, parseErr := strconv.ParseUint(serviceAccount.Uid, 10, 32)
+		if parseErr != nil {
+			return fmt.Errorf("parse expected update staging user id: %w", parseErr)
+		}
+		expectedUID = uint32(serviceUID)
+		return nil
+	}
 	if _, err := os.Lstat(updater.PendingUpdatePath(executable)); err == nil {
+		if err := resolveExpectedUID(); err != nil {
+			return "", err
+		}
 		record, err := updater.ReadPendingUpdate(updater.PendingUpdatePath(executable))
 		if err != nil {
 			return "", err
 		}
 		attempt := os.Getenv("CASLINK_UPDATE_ATTEMPT")
-		if attempt == record.AttemptedVersion {
+		if attempt == record.Attempt && attempt == record.AttemptedVersion {
 			return attempt, nil
+		}
+		consumed, err := updater.ConsumeUpdateAttemptMarker(dataDir, record.Attempt, expectedUID)
+		if err != nil {
+			return "", fmt.Errorf("consume update attempt marker: %w", err)
+		}
+		if consumed {
+			return record.Attempt, nil
 		}
 		ready, err := updater.HasReadyMarker(dataDir, record.AttemptedVersion)
 		if err != nil {
@@ -546,48 +682,73 @@ func prepareElevatedUpdate(ctx context.Context, dataDir, configDir string) (stri
 		return "", fmt.Errorf("inspect pending update: %w", err)
 	}
 	if _, err := os.Lstat(updater.StagedBinaryPath(dataDir)); errors.Is(err, os.ErrNotExist) {
+		if err := removeStagedUpdate(dataDir); err != nil {
+			return "", fmt.Errorf("remove orphaned staged update files: %w", err)
+		}
 		return "", nil
 	} else if err != nil {
 		return "", fmt.Errorf("inspect staged update: %w", err)
 	}
+	if err := resolveExpectedUID(); err != nil {
+		return "", err
+	}
 	verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	release, err := updater.LoadAndVerifyStagedUpdate(verifyCtx, dataDir)
+	version, versionErr := updater.ReadStagedVersionSelector(dataDir, expectedUID)
+	if versionErr != nil {
+		version = "unknown"
+	}
+	release, protectedPath, err := updater.PrepareStagedUpdate(verifyCtx, dataDir, filepath.Dir(executable), currentBranch(configDir), expectedUID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "staged update verification failed; continuing with the installed version: %v\n", err)
-		removeStagedUpdate(dataDir)
+		if failureErr := failStagedUpdate(dataDir, version, "verification", "staged update failed verification"); failureErr != nil {
+			return "", failureErr
+		}
 		return "", nil
 	}
+	defer func() { _ = os.Remove(protectedPath) }()
 	latest, err := updater.CheckForUpdateWithBuildEpoch(verifyCtx, Version, BuildEpoch, currentBranch(configDir))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "could not confirm staged release is current; continuing with the installed version: %v\n", err)
-		removeStagedUpdate(dataDir)
+		if failureErr := failStagedUpdate(dataDir, release.TagName, "release_check", "official release could not be confirmed"); failureErr != nil {
+			return "", failureErr
+		}
 		return "", nil
 	}
 	if latest == nil || latest.TagName != release.TagName {
 		fmt.Fprintf(os.Stderr, "staged update %s is no longer the newest eligible release; discarding it\n", release.TagName)
-		removeStagedUpdate(dataDir)
+		if err := removeStagedUpdate(dataDir); err != nil {
+			return "", fmt.Errorf("discard outdated staged update: %w", err)
+		}
 		return "", nil
 	}
 	if release.PublishedAt.IsZero() || release.TagName == Version || release.TagName == "v"+Version || "v"+release.TagName == Version {
 		fmt.Fprintf(os.Stderr, "staged update %s is not newer than installed version %s; discarding it\n", release.TagName, Version)
-		removeStagedUpdate(dataDir)
+		if err := removeStagedUpdate(dataDir); err != nil {
+			return "", fmt.Errorf("discard non-newer staged update: %w", err)
+		}
 		return "", nil
 	}
 	if epoch, parseErr := strconv.ParseInt(BuildEpoch, 10, 64); parseErr == nil && epoch > 0 && !release.PublishedAt.After(time.Unix(epoch, 0)) {
 		fmt.Fprintf(os.Stderr, "staged update %s was published before the installed build; discarding it\n", release.TagName)
-		removeStagedUpdate(dataDir)
+		if err := removeStagedUpdate(dataDir); err != nil {
+			return "", fmt.Errorf("discard stale staged update: %w", err)
+		}
 		return "", nil
 	}
-	if err := updater.ApplyStagedUpdate(executable, updater.StagedBinaryPath(dataDir), dataDir, Version, release.TagName); err != nil {
+	if err := updater.ApplyStagedUpdate(executable, protectedPath, dataDir, Version, release.TagName); err != nil {
 		if _, pendingErr := os.Lstat(updater.PendingUpdatePath(executable)); pendingErr == nil {
 			return "", fmt.Errorf("apply staged update left a pending transaction: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "staged update could not be applied; continuing with the installed version: %v\n", err)
-		removeStagedUpdate(dataDir)
+		if failureErr := failStagedUpdate(dataDir, release.TagName, "replacement", "staged update could not be applied"); failureErr != nil {
+			return "", failureErr
+		}
 		return "", nil
 	}
-	_ = os.Remove(updater.StagedUpdateMetadataPath(dataDir))
+	if err := removeStagedUpdate(dataDir); err != nil {
+		return "", fmt.Errorf("remove staged update metadata after replacement: %w", err)
+	}
 	if runtime.GOOS == "windows" {
 		if err := updater.WriteWindowsUpdateAttemptMarker(dataDir, release.TagName, svcmgr.New().ServiceName); err != nil {
 			return "", fmt.Errorf("write Windows update attempt marker: %w", err)
@@ -598,9 +759,59 @@ func prepareElevatedUpdate(ctx context.Context, dataDir, configDir string) (stri
 	return "", updater.RestartSelf()
 }
 
-func removeStagedUpdate(dataDir string) {
-	_ = os.Remove(updater.StagedBinaryPath(dataDir))
-	_ = os.Remove(updater.StagedUpdateMetadataPath(dataDir))
+func validateUpdateAuditFile(configDir, logDir string) error {
+	_, auditFilename := config.PeekAuditLogSettings(configDir)
+	if auditFilename == "" {
+		auditFilename = "audit.log"
+	}
+	return updater.ValidateAuditAppend(filepath.Join(logDir, auditFilename))
+}
+
+func validateUpdateRecoveryAuditIfNeeded(dataDir, configDir, logDir string) error {
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable for update audit prerequisite: %w", err)
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return fmt.Errorf("resolve executable symlink for update audit prerequisite: %w", err)
+	}
+	_, pendingErr := os.Lstat(updater.PendingUpdatePath(executable))
+	_, stagedErr := os.Lstat(updater.StagedBinaryPath(dataDir))
+	if pendingErr != nil && !errors.Is(pendingErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect pending update for audit prerequisite: %w", pendingErr)
+	}
+	if stagedErr != nil && !errors.Is(stagedErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect staged update for audit prerequisite: %w", stagedErr)
+	}
+	if errors.Is(pendingErr, os.ErrNotExist) && errors.Is(stagedErr, os.ErrNotExist) {
+		return nil
+	}
+	if err := validateUpdateAuditFile(configDir, logDir); err != nil {
+		return fmt.Errorf("update recovery audit prerequisite: %w", err)
+	}
+	return nil
+}
+
+func removeStagedUpdate(dataDir string) error {
+	for _, path := range []string{updater.StagedBinaryPath(dataDir), updater.StagedDigestPath(dataDir), updater.StagedUpdateMetadataPath(dataDir)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove staged update file %s: %w", filepath.Base(path), err)
+		}
+	}
+	return nil
+}
+
+func failStagedUpdate(dataDir, version, stage, safeReason string) error {
+	if err := updater.WriteStagedUpdateFailure(dataDir, updater.StagedUpdateFailure{
+		Version: version, FailureStage: stage, Reason: safeReason,
+	}); err != nil {
+		return fmt.Errorf("persist staged update failure: %w", err)
+	}
+	if err := removeStagedUpdate(dataDir); err != nil {
+		return fmt.Errorf("remove failed staged update: %w", err)
+	}
+	return nil
 }
 
 func readinessEndpoint(cfg config.ServerSettings) (string, int) {
@@ -743,7 +954,25 @@ func showServerStatus(binaryName string, cfg *config.ServerConfig, appMode mode.
 	}
 	healthURL := statusHealthURL(proto, port, cfg.Server.BaseURL)
 	client := statusHTTPClient(cfg.Server.FQDN)
-	response, err := client.Get(healthURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var body []byte
+	err := httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, healthURL, nil)
+	}, func(response *http.Response) error {
+		if response.StatusCode != http.StatusOK {
+			return httpretry.StatusError(response)
+		}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if readErr != nil {
+			return readErr
+		}
+		if len(body) > 1<<20 {
+			return errors.New("health response exceeds size limit")
+		}
+		return nil
+	})
 	if err != nil {
 		pid, _ := paths.CheckPIDFile(pidFile, binaryName)
 		if pid > 0 {
@@ -753,12 +982,6 @@ func showServerStatus(binaryName string, cfg *config.ServerConfig, appMode mode.
 		}
 		return &exitCodeError{code: 1, err: err}
 	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		err := fmt.Errorf("health endpoint returned HTTP %d", response.StatusCode)
-		return &exitCodeError{code: 1, err: err}
-	}
-	body, _ := io.ReadAll(response.Body)
 	pid, _ := paths.CheckPIDFile(pidFile, binaryName)
 	if pid > 0 {
 		fmt.Printf("%s is running (PID %d)\n", binaryName, pid)
@@ -767,11 +990,7 @@ func showServerStatus(binaryName string, cfg *config.ServerConfig, appMode mode.
 	}
 	fmt.Printf("  Version: %s\n  Mode:    %s\n  Port:    %d\n  Health:  %s\n", Version, appMode, port, strings.TrimSpace(string(body)))
 	fmt.Printf("  Update:  %s\n", readPersistedUpdateStatus(cfg.Paths.Config, cfg.Paths.Data, Version, time.Now().UTC()))
-	apiResponse, apiErr := client.Get(fmt.Sprintf("%s://127.0.0.1:%d/api/healthz", proto, port))
-	if apiErr != nil {
-		return nil
-	}
-	defer func() { _ = apiResponse.Body.Close() }()
+	apiURL := fmt.Sprintf("%s://127.0.0.1:%d/api/healthz", proto, port)
 	var health struct {
 		Data struct {
 			Features struct {
@@ -782,7 +1001,29 @@ func showServerStatus(binaryName string, cfg *config.ServerConfig, appMode mode.
 			} `json:"features"`
 		} `json:"data"`
 	}
-	if json.NewDecoder(apiResponse.Body).Decode(&health) == nil {
+	apiErr := httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, apiURL, nil)
+	}, func(response *http.Response) error {
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return httpretry.StatusError(response)
+		}
+		var attemptHealth struct {
+			Data struct {
+				Features struct {
+					I2P struct {
+						State, Status, Hostname, Provider string
+						Enabled, Running                  bool
+					} `json:"i2p"`
+				} `json:"features"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&attemptHealth); err != nil {
+			return err
+		}
+		health = attemptHealth
+		return nil
+	})
+	if apiErr == nil {
 		i2p := health.Data.Features.I2P
 		if !i2p.Enabled {
 			fmt.Printf("  I2P Eepsite: %s\n", strings.ReplaceAll(i2p.State, "_", " "))
@@ -841,6 +1082,7 @@ func formatPersistedUpdateStatus(statusStore *store.Store, runningVersion string
 
 func runServiceCommand(command, configDir, dataDir, cacheDir, logDir, backupDir, pidFile string) error {
 	manager := svcmgr.New()
+	manager.DataDir = dataDir
 	switch command {
 	case "--help", "help":
 		manager.PrintHelp()
@@ -984,7 +1226,7 @@ func statusHTTPClient(fqdn string) *http.Client {
 
 func clusterRestartEnvironment() []string {
 	blocked := map[string]struct{}{
-		"DATABASE_URL": {}, "DATABASE_DRIVER": {}, "DATABASE_HOST": {}, "DATABASE_PORT": {}, "DATABASE_NAME": {}, "DATABASE_USERNAME": {}, "DATABASE_PASSWORD": {}, "DATABASE_SSL_MODE": {},
+		"DATABASE_URL": {}, "DB_PASSWORD": {}, "DB_TOKEN": {},
 		"CACHE_URL": {}, "CACHE_TYPE": {}, "CACHE_HOST": {}, "CACHE_PORT": {}, "CACHE_USERNAME": {}, "CACHE_PASSWORD": {}, "CACHE_DB": {},
 	}
 	env := os.Environ()
@@ -1022,7 +1264,7 @@ func handleMaintenance(ctx context.Context, cmd string, args []string, configDir
   setup             Run interactive setup wizard
   setup-token       Rotate a pending setup token (root + interactive TTY)
   secret rotate     Rotate installation_secret or encryption_key
-                    Requires root or server.token, typed confirmation, and --reason
+                    Requires root or server.operator_token, typed confirmation, and --reason
 
 Examples:
   %s --maintenance backup
@@ -1087,7 +1329,7 @@ Examples:
 			IncludeSSL:         includeSSL,
 			IncludeData:        includeData,
 		}
-		if err := runOfflineBackup(configDir, dataDir, backupDir, dst, opts); err != nil {
+		if err := runOfflineBackup(configDir, dataDir, cacheDir, backupDir, dst, opts); err != nil {
 			if errors.Is(err, backup.ErrCompliancePasswordRequired) {
 				fmt.Fprintf(os.Stderr, "Backup failed: %v\nSet a backup encryption password first (admin panel: /server/{admin_path}/backup) or pass --password.\n", err)
 			} else {
@@ -1182,7 +1424,7 @@ func saveBranch(configDir, branch string) error {
 	if !ok {
 		return fmt.Errorf("unknown update channel %q", branch)
 	}
-	return config.SetDropInValue(configDir, "maintenance.yml", []string{"server", "update", "branch"}, canonical)
+	return config.SetDropInValue(configDir, "maintenance.yml", []string{"update", "branch"}, canonical)
 }
 
 func handleUpdate(ctx context.Context, cmd string, args []string, binaryName, configDir, dataDir, logDir string) error {
@@ -1263,12 +1505,9 @@ Examples:
 		fmt.Printf("Downloading update %s...\n", release.TagName)
 		if !paths.IsSystemMode() || runtime.GOOS == "windows" {
 			if err := updater.CanUpdateUserBinary(); err == nil {
-				if err := updater.DoUpdate(ctx, release); err != nil {
+				if err := applyUserServerUpdate(ctx, release, configDir, dataDir, logDir); err != nil {
 					fmt.Fprintf(os.Stderr, "Update failed: %v\n", err)
 					return &exitCodeError{code: 1, err: err}
-				}
-				if err := updater.RestartSelf(); err != nil {
-					return &exitCodeError{code: 1, err: fmt.Errorf("update installed but restart failed: %w", err)}
 				}
 				return nil
 			} else if !paths.IsSystemMode() {
@@ -1281,6 +1520,90 @@ Examples:
 		fmt.Fprintf(os.Stderr, "Unknown update command: %s\nRun '%s --update --help' for usage.\n", cmd, binaryName)
 		return &exitCodeError{code: 2, err: fmt.Errorf("unknown update command %q", cmd)}
 	}
+}
+
+func applyUserServerUpdate(ctx context.Context, release *updater.Release, configDir, dataDir, logDir string) error {
+	if err := updater.CanUpdateUserBinary(); err != nil {
+		return fmt.Errorf("validate per-user installation: %w", err)
+	}
+	if err := validateUpdateAuditFile(configDir, logDir); err != nil {
+		return fmt.Errorf("validate audit file before per-user update: %w", err)
+	}
+	if err := updater.StageUpdate(ctx, release, dataDir); err != nil {
+		return fmt.Errorf("stage per-user update: %w", err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve per-user executable: %w", err)
+	}
+	executable, err = filepath.EvalSymlinks(executable)
+	if err != nil {
+		return fmt.Errorf("resolve per-user executable symlink: %w", err)
+	}
+	verified, protectedPath, err := updater.PrepareStagedUpdate(ctx, dataDir, filepath.Dir(executable), currentBranch(configDir), updater.CurrentUpdateUserID())
+	if err != nil {
+		if failureErr := failStagedUpdate(dataDir, release.TagName, "verification", "staged update failed verification"); failureErr != nil {
+			return errors.Join(fmt.Errorf("verify per-user update: %w", err), failureErr)
+		}
+		return fmt.Errorf("verify per-user update: %w", err)
+	}
+	defer func() { _ = os.Remove(protectedPath) }()
+	if verified.TagName != release.TagName {
+		if err := removeStagedUpdate(dataDir); err != nil {
+			return err
+		}
+		return errors.New("verified per-user update version changed")
+	}
+	if err := updater.ApplyStagedUpdate(executable, protectedPath, dataDir, Version, verified.TagName); err != nil {
+		if _, pendingErr := os.Lstat(updater.PendingUpdatePath(executable)); pendingErr != nil {
+			if failureErr := failStagedUpdate(dataDir, verified.TagName, "replacement", "staged update could not be applied"); failureErr != nil {
+				return errors.Join(fmt.Errorf("apply per-user update: %w", err), failureErr)
+			}
+		}
+		return fmt.Errorf("apply per-user update: %w", err)
+	}
+	if err := removeStagedUpdate(dataDir); err != nil {
+		return fmt.Errorf("remove staged per-user update metadata: %w", err)
+	}
+	if err := updater.WriteUpdateAttemptMarker(dataDir, verified.TagName, updater.CurrentUpdateUserID()); err != nil {
+		return fmt.Errorf("write per-user update attempt marker: %w", err)
+	}
+	manager := svcmgr.New()
+	if !manager.HasUserService() {
+		fmt.Printf("Update %s is installed; start the server to complete readiness verification.\n", verified.TagName)
+		return nil
+	}
+	if err := manager.Restart(); err != nil {
+		return rollbackUserServerUpdate(manager, executable, configDir, dataDir, logDir, "service_restart", err)
+	}
+	readyCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := waitForWindowsUpdateReady(readyCtx, dataDir, verified.TagName); err != nil {
+		if ready, markerErr := updater.HasReadyMarker(dataDir, verified.TagName); markerErr == nil && ready {
+			return updater.FinalizePendingUpdate(executable, dataDir)
+		}
+		return rollbackUserServerUpdate(manager, executable, configDir, dataDir, logDir, "readiness", err)
+	}
+	return updater.FinalizePendingUpdate(executable, dataDir)
+}
+
+func rollbackUserServerUpdate(manager *svcmgr.Manager, executable, configDir, dataDir, logDir, failureStage string, cause error) error {
+	if _, err := os.Lstat(updater.PendingUpdatePath(executable)); errors.Is(err, os.ErrNotExist) {
+		return cause
+	} else if err != nil {
+		return fmt.Errorf("inspect per-user pending update after %s failure: %w", failureStage, err)
+	}
+	if err := manager.Stop(); err != nil {
+		return fmt.Errorf("%v; stop unhealthy per-user server: %w", cause, err)
+	}
+	if _, err := updater.RollbackPendingUpdate(executable, dataDir); err != nil {
+		reportErr := reportRollbackRestoreFailure(context.Background(), configDir, dataDir, logDir)
+		return errors.Join(fmt.Errorf("%v; roll back per-user update: %w", cause, err), reportErr)
+	}
+	if err := manager.Start(); err != nil {
+		return fmt.Errorf("%v; restart restored per-user server after %s failure: %w", cause, failureStage, err)
+	}
+	return cause
 }
 
 func persistManualUpdateCheck(ctx context.Context, statusStore *store.Store, channel, current string, release *updater.Release, checkedAt time.Time) error {
@@ -1296,6 +1619,9 @@ func stageAndRestartServerUpdate(ctx context.Context, release *updater.Release, 
 		err := errors.New("installing a server update requires starting the command as root or Administrator")
 		fmt.Fprintf(os.Stderr, "Update failed: %v\n", err)
 		return &exitCodeError{code: 1, err: err}
+	}
+	if err := validateUpdateAuditFile(configDir, logDir); err != nil {
+		return &exitCodeError{code: 1, err: fmt.Errorf("validate audit file before server update: %w", err)}
 	}
 	if err := stage(ctx, release, dataDir); err != nil {
 		fmt.Fprintf(os.Stderr, "Update failed: %v\n", err)
@@ -1330,14 +1656,33 @@ func windowsPendingUpdateAttempt(dataDir string) (string, error) {
 	if filepath.Clean(record.InstallPath) != filepath.Clean(executable) {
 		return "", errors.New("pending Windows update path does not match installed binary")
 	}
-	if updateVersionsMatch(Version, record.AttemptedVersion) {
-		consumed, err := updater.ConsumeWindowsUpdateAttemptMarker(dataDir, record.AttemptedVersion)
+	if record.Attempt != record.AttemptedVersion {
+		return "", errors.New("pending Windows update attempt does not match candidate version")
+	}
+	if updateVersionsMatch(Version, record.Attempt) {
+		consumed, err := updater.ConsumeWindowsUpdateAttemptMarker(dataDir, record.Attempt)
 		if err != nil {
 			return "", fmt.Errorf("consume Windows update attempt marker: %w", err)
 		}
 		if consumed {
 			return record.AttemptedVersion, nil
 		}
+	}
+	if !paths.IsSystemMode() && updater.CanUpdateUserBinary() == nil {
+		ready, err := updater.HasReadyMarker(dataDir, record.AttemptedVersion)
+		if err != nil {
+			return "", fmt.Errorf("check per-user Windows update readiness: %w", err)
+		}
+		if ready {
+			if err := updater.FinalizePendingUpdate(executable, dataDir); err != nil {
+				return "", fmt.Errorf("finalize per-user Windows update: %w", err)
+			}
+			return "", nil
+		}
+		if _, err := updater.RollbackPendingUpdate(executable, dataDir); err != nil {
+			return "", fmt.Errorf("roll back per-user Windows update: %w", err)
+		}
+		return "", updater.RestartSelf()
 	}
 	return "", nil
 }
@@ -1416,30 +1761,20 @@ func rollbackWindowsManualServerUpdate(manager *svcmgr.Manager, executable, conf
 	stopErr := manager.Stop()
 	record, rollbackErr := updater.RollbackPendingUpdate(executable, dataDir)
 	if rollbackErr != nil {
+		reportErr := reportRollbackRestoreFailure(context.Background(), configDir, dataDir, logDir)
 		if stopErr != nil {
-			_ = appendWindowsRollbackAudit(configDir, logDir, "update.rollback_started", record, failureStage, "candidate did not reach readiness", "success")
-			_ = appendWindowsRollbackAudit(configDir, logDir, "update.rollback_failed", record, failureStage, "previous binary could not be restored", "failure")
-			return &exitCodeError{code: 1, err: fmt.Errorf("%v; stop unhealthy Windows service: %v; roll back update: %w", cause, stopErr, rollbackErr)}
+			return &exitCodeError{code: 1, err: errors.Join(fmt.Errorf("%v; stop unhealthy Windows service: %v; roll back update: %w", cause, stopErr, rollbackErr), reportErr)}
 		}
-		_ = appendWindowsRollbackAudit(configDir, logDir, "update.rollback_started", record, failureStage, "candidate did not reach readiness", "success")
-		_ = appendWindowsRollbackAudit(configDir, logDir, "update.rollback_failed", record, failureStage, "previous binary could not be restored", "failure")
-		return &exitCodeError{code: 1, err: fmt.Errorf("%v; roll back Windows update: %w", cause, rollbackErr)}
+		return &exitCodeError{code: 1, err: errors.Join(fmt.Errorf("%v; roll back Windows update: %w", cause, rollbackErr), reportErr)}
 	}
 	if err := os.Remove(updater.RollbackUpdateResultPath(dataDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return &exitCodeError{code: 1, err: fmt.Errorf("%v; clear Windows rollback result: %w", cause, err)}
 	}
-	startErr := manager.Start()
 	reason := "candidate did not reach local readiness before rollback"
-	event, result := "update.rolled_back", "success"
-	if startErr != nil {
-		failureStage = "rollback_restart"
-		reason = "restored service did not start after rollback"
-		event, result = "update.rollback_failed", "failure"
-	}
 	if err := appendWindowsRollbackAudit(configDir, logDir, "update.rollback_started", record, failureStage, reason, "success"); err != nil {
 		fmt.Fprintf(os.Stderr, "record Windows update rollback start: %v\n", err)
 	}
-	if err := appendWindowsRollbackAudit(configDir, logDir, event, record, failureStage, reason, result); err != nil {
+	if err := appendWindowsRollbackAudit(configDir, logDir, "update.rolled_back", record, failureStage, reason, "success"); err != nil {
 		fmt.Fprintf(os.Stderr, "record Windows update rollback result: %v\n", err)
 	}
 	if err := updater.WriteWindowsRollbackMarker(dataDir, record.AttemptedVersion, manager.ServiceName, updater.RollbackUpdateResult{
@@ -1448,6 +1783,7 @@ func rollbackWindowsManualServerUpdate(manager *svcmgr.Manager, executable, conf
 	}); err != nil {
 		return &exitCodeError{code: 1, err: fmt.Errorf("%v; write Windows rollback notification marker: %w", cause, err)}
 	}
+	startErr := manager.Start()
 	if startErr != nil {
 		return &exitCodeError{code: 1, err: fmt.Errorf("%v; restart restored Windows service: %w", cause, startErr)}
 	}
@@ -1469,7 +1805,7 @@ func appendWindowsRollbackAudit(configDir, logDir, event string, record updater.
 		return fmt.Errorf("open audit log for Windows update event: %w", err)
 	}
 	defer appLogger.Close()
-	configureAuditLogger(appLogger, serverConfig.Logs.Audit, serverConfig.Logs.Compress)
+	configureAuditLogger(appLogger, serverConfig.Logs.Audit, serverConfig.Logs.Compress, serverConfig.Server.Compliance)
 	details := map[string]string{
 		"previous_version":  record.PreviousVersion,
 		"attempted_version": record.AttemptedVersion,
@@ -1482,6 +1818,62 @@ func appendWindowsRollbackAudit(configDir, logDir, event string, record updater.
 	})
 	if err != nil {
 		return fmt.Errorf("append Windows update event %s: %w", event, err)
+	}
+	return nil
+}
+
+func reportRollbackRestoreFailure(ctx context.Context, configDir, dataDir, logDir string) error {
+	failure, err := updater.ReadRollbackRestoreFailure(dataDir)
+	if err != nil {
+		return err
+	}
+	record := updater.PendingUpdateRecord{
+		PreviousVersion: failure.PreviousVersion, AttemptedVersion: failure.AttemptedVersion,
+	}
+	if !failure.RollbackStartedAudit {
+		if err := appendWindowsRollbackAudit(configDir, logDir, "update.rollback_started", record, failure.FailureStage, failure.Reason, "success"); err != nil {
+			return err
+		}
+		if err := updater.UpdateRollbackRestoreFailureDelivery(dataDir, true, false, false); err != nil {
+			return err
+		}
+		failure.RollbackStartedAudit = true
+	}
+	if !failure.RollbackFailedAudit {
+		if err := appendWindowsRollbackAudit(configDir, logDir, "update.rollback_failed", record, failure.FailureStage, failure.Reason, "failure"); err != nil {
+			return err
+		}
+		if err := updater.UpdateRollbackRestoreFailureDelivery(dataDir, false, true, false); err != nil {
+			return err
+		}
+		failure.RollbackFailedAudit = true
+	}
+	if !failure.NotificationSent {
+		serverConfig, err := config.LoadServerConfigFromDir(configDir)
+		if err != nil {
+			return fmt.Errorf("load configuration for update rollback notification: %w", err)
+		}
+		st, err := store.OpenStoreWithRuntimeConfig(serverConfig.Server.Database, serverConfig.Server.Cache, configDir, dataDir, serverConfig.Paths.Backup)
+		if err != nil {
+			return fmt.Errorf("open store for update rollback notification: %w", err)
+		}
+		notifications := service.NewNotificationService(st)
+		notifyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		notifyErr := notifications.NotifyAdminsEvent(notifyCtx, "update_failed", "error", "Update failed: "+failure.AttemptedVersion, fmt.Sprintf("Update %s failed during %s; restoring %s failed: %s", failure.AttemptedVersion, failure.FailureStage, failure.PreviousVersion, failure.Reason))
+		cancel()
+		closeErr := st.Close()
+		if err := errors.Join(notifyErr, closeErr); err != nil {
+			return fmt.Errorf("notify Server Admins about failed update rollback: %w", err)
+		}
+		if err := updater.UpdateRollbackRestoreFailureDelivery(dataDir, false, false, true); err != nil {
+			return err
+		}
+		failure.NotificationSent = true
+	}
+	if failure.RollbackStartedAudit && failure.RollbackFailedAudit && failure.NotificationSent {
+		if err := os.Remove(updater.RollbackRestoreFailurePath(dataDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("clear reported rollback restore failure: %w", err)
+		}
 	}
 	return nil
 }

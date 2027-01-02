@@ -2,15 +2,15 @@ package handler
 
 import (
 	"context"
-	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/mail"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +36,11 @@ type setupAPIState struct {
 	servicesSaved         bool
 	totpRecoveryKeys      []string
 	totpAcknowledgementID string
+}
+
+// SetupStatusResponse is the data object for the authenticated setup status route.
+type SetupStatusResponse struct {
+	Steps map[string]string `json:"steps"`
 }
 
 type setupTOTPContextKey struct{}
@@ -116,9 +121,11 @@ func (h *SetupAPIHandler) loadSetupState(ctx context.Context) (*setupAPIState, e
 	if h.store == nil {
 		return nil, nil
 	}
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	state := &setupAPIState{}
-	err := h.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		return q.QueryRowContext(ctx, `SELECT admin_id,account_created,token_created,token_id,token_acknowledged,config_saved,security_saved,services_saved FROM setup_progress WHERE id='server'`).Scan(
+	err := h.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		return q.QueryRowContext(queryCtx, `SELECT admin_id,account_created,token_created,token_id,token_acknowledged,config_saved,security_saved,services_saved FROM setup_progress WHERE id='server'`).Scan(
 			&state.adminID, &state.accountCreated, &state.tokenCreated, &state.tokenID, &state.tokenAcknowledged, &state.configSaved, &state.securitySaved, &state.servicesSaved)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -146,16 +153,10 @@ func (h *SetupAPIHandler) Status(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "setup.api.token_invalid"))
 		return
 	}
-	needed, err := h.auth.NeedsSetup(r.Context())
+	_, err := h.auth.NeedsSetup(r.Context())
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.status_unavailable"))
 		return
-	}
-	required := needed
-	isComplete := !needed
-	currentStep := "complete"
-	if needed {
-		currentStep = "verify"
 	}
 	h.mu.Lock()
 	state := h.state
@@ -167,15 +168,7 @@ func (h *SetupAPIHandler) Status(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if state != nil {
-		required = true
-		isComplete = false
-		currentStep = setupStateStep(state)
-	}
-	steps := map[string]string{"verify": "pending", "account": "pending", "token": "pending", "config": "pending", "security": "pending", "services": "pending", "complete": "pending"}
-	if !needed || state != nil {
-		steps["verify"] = "done"
-	}
+	steps := map[string]string{"account": "pending", "token": "pending", "config": "pending", "security": "pending", "services": "pending"}
 	if state != nil {
 		for step, done := range map[string]bool{"account": state.accountCreated, "token": state.tokenCreated, "config": state.configSaved, "security": state.securitySaved, "services": state.servicesSaved} {
 			if done {
@@ -183,10 +176,7 @@ func (h *SetupAPIHandler) Status(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if isComplete {
-		steps["complete"] = "done"
-	}
-	respondJSON(w, http.StatusOK, map[string]any{"required": required, "is_complete": isComplete, "current_step": currentStep, "steps": steps})
+	respondJSON(w, http.StatusOK, SetupStatusResponse{Steps: steps})
 }
 
 func setupStateStep(state *setupAPIState) string {
@@ -292,12 +282,17 @@ func (h *SetupAPIHandler) Recover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Password string `json:"password"`
+		Password        string          `json:"password"`
+		ConfirmPassword json.RawMessage `json:"confirm_password"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&in) != nil || in.Password == "" || decoder.Decode(&struct{}{}) != io.EOF {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.invalid_request"))
+		return
+	}
+	if in.ConfirmPassword != nil && !passwordConfirmationMatches(in.ConfirmPassword, in.Password) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "auth.password_mismatch"))
 		return
 	}
 	if reason := NewSetupHandler(h.auth, h.cfg, "").validatePassword(in.Password, i18n.LangFromContext(r.Context())); reason != "" {
@@ -370,10 +365,10 @@ func (h *SetupAPIHandler) Account(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Unlock()
 	var in struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		Confirm  string `json:"confirm_password"`
-		Email    string `json:"email"`
+		Username        string          `json:"username"`
+		Password        string          `json:"password"`
+		ConfirmPassword json.RawMessage `json:"confirm_password"`
+		Email           string          `json:"email"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in) != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.invalid_request"))
@@ -381,8 +376,12 @@ func (h *SetupAPIHandler) Account(w http.ResponseWriter, r *http.Request) {
 	}
 	in.Username = strings.TrimSpace(in.Username)
 	in.Email = strings.TrimSpace(in.Email)
-	if len(in.Username) < 3 || len(in.Username) > 64 || in.Password == "" || in.Password != in.Confirm {
+	if len(in.Username) < 3 || len(in.Username) > 64 || in.Password == "" {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.username_password_required"))
+		return
+	}
+	if in.ConfirmPassword != nil && !passwordConfirmationMatches(in.ConfirmPassword, in.Password) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "auth.password_mismatch"))
 		return
 	}
 	if _, err := mail.ParseAddress(in.Email); err != nil {
@@ -393,7 +392,24 @@ func (h *SetupAPIHandler) Account(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, reason)
 		return
 	}
+	persistContactEmail := func(value string) error {
+		if h.store != nil && h.store.ClusterEnabled() {
+			return h.store.SetConfigValue("contact.admin.email", value, "setup")
+		}
+		return config.SetConfigValues(h.configDir, map[string]any{"contact.admin.email": value})
+	}
+	previousContactEmail, contactEmailSeeded, seedErr := seedFirstAdminContactEmail(h.cfg, in.Email, persistContactEmail)
+	if seedErr != nil {
+		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.service_settings_save_failed"))
+		return
+	}
 	if err := h.auth.CreatePrimaryAdmin(r.Context(), in.Username, in.Password, in.Email); err != nil {
+		if contactEmailSeeded {
+			if restoreErr := restoreFirstAdminContactEmail(h.cfg, previousContactEmail, persistContactEmail); restoreErr != nil {
+				respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.service_settings_save_failed"))
+				return
+			}
+		}
 		respondError(w, http.StatusConflict, i18n.Tr(r, "setup.api.primary_admin_create_failed"))
 		return
 	}
@@ -471,9 +487,9 @@ func (h *SetupAPIHandler) SaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Name   string `json:"app_name"`
-		Domain string `json:"domain"`
-		Mode   string `json:"mode"`
+		Name         string `json:"app_name"`
+		PublicOrigin string `json:"public_origin"`
+		Mode         string `json:"mode"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	decoder.DisallowUnknownFields()
@@ -481,28 +497,36 @@ func (h *SetupAPIHandler) SaveConfig(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.invalid_request"))
 		return
 	}
-	if len(in.Name) > 100 || len(in.Domain) > 253 || (in.Mode != "" && in.Mode != "production" && in.Mode != "development") {
+	in.Name = strings.TrimSpace(in.Name)
+	in.PublicOrigin = strings.TrimSpace(in.PublicOrigin)
+	if len(in.Name) > 100 || len(in.PublicOrigin) > 512 || (in.PublicOrigin != "" && !config.IsValidPublicOrigin(in.PublicOrigin)) || (in.Mode != "" && in.Mode != "production" && in.Mode != "development") {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.server_config_invalid"))
 		return
 	}
 	configValues := make(map[string]any, 3)
 	if in.Name != "" {
-		h.cfg.Server.Branding.Title = strings.TrimSpace(in.Name)
-		configValues["server.branding.title"] = h.cfg.Server.Branding.Title
+		configValues["branding.title"] = in.Name
 	}
-	if in.Domain != "" {
-		h.cfg.Server.FQDN = strings.TrimSpace(in.Domain)
-		configValues["server.fqdn"] = h.cfg.Server.FQDN
+	if in.PublicOrigin != "" {
+		configValues["server.public_origin"] = in.PublicOrigin
 	}
 	if in.Mode != "" {
-		h.cfg.Server.Mode = in.Mode
-		configValues["server.mode"] = h.cfg.Server.Mode
+		configValues["server.mode"] = in.Mode
 	}
 	if len(configValues) > 0 {
 		if err := config.SetConfigValues(h.configDir, configValues); err != nil {
 			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.config_save_failed"))
 			return
 		}
+	}
+	if value, ok := configValues["branding.title"].(string); ok {
+		h.cfg.Server.Branding.Title = value
+	}
+	if value, ok := configValues["server.public_origin"].(string); ok {
+		h.cfg.Server.PublicOrigin = value
+	}
+	if value, ok := configValues["server.mode"].(string); ok {
+		h.cfg.Server.Mode = value
 	}
 	h.mu.Lock()
 	state.configSaved, state.tokenAcknowledged = true, true
@@ -528,11 +552,16 @@ func (h *SetupAPIHandler) Security(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		BackupPassword string `json:"backup_encryption_password"`
-		Enable2FA      bool   `json:"enable_2fa"`
+		BackupPassword  string          `json:"backup_password"`
+		ConfirmPassword json.RawMessage `json:"confirm_password"`
+		Enable2FA       bool            `json:"two_factor"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in) != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.invalid_request"))
+		return
+	}
+	if in.ConfirmPassword != nil && !passwordConfirmationMatches(in.ConfirmPassword, in.BackupPassword) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "auth.password_mismatch"))
 		return
 	}
 	if in.Enable2FA {
@@ -558,12 +587,7 @@ func (h *SetupAPIHandler) Security(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.cfg.Server.Backup.Encryption.Enabled = true
-		if err := config.SetConfigValues(h.configDir, map[string]any{
-			"server.backup.encryption.enabled": true,
-		}); err != nil {
-			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.security_save_failed"))
-			return
-		}
+		h.cfg.Backup = h.cfg.Server.Backup
 	}
 	h.mu.Lock()
 	state.securitySaved = true
@@ -589,33 +613,73 @@ func (h *SetupAPIHandler) Services(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		MultiUser            *bool  `json:"multi_user"`
-		HTTPSEnabled         bool   `json:"https_enabled"`
-		CertificateSource    string `json:"certificate_source"`
-		CertificateEmail     string `json:"certificate_email"`
-		CertificateChallenge string `json:"certificate_challenge"`
-		CertificateStaging   bool   `json:"certificate_staging"`
-		CertificatePath      string `json:"certificate_path"`
-		PrivateKeyPath       string `json:"private_key_path"`
+		HTTPSEnabled *bool   `json:"https_enabled"`
+		LEEnabled    *bool   `json:"letsencrypt_enabled"`
+		LEEmail      *string `json:"letsencrypt_email"`
+		LEChallenge  *string `json:"letsencrypt_challenge"`
+		LEStaging    *bool   `json:"letsencrypt_staging"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&in) != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&in) != nil || decoder.Decode(new(any)) != io.EOF {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.invalid_request"))
 		return
 	}
-	if in.MultiUser != nil {
-		h.cfg.Server.Users.Enabled = *in.MultiUser
+	currentSSL := h.cfg.Server.SSL
+	updatedSSL := currentSSL
+	if in.HTTPSEnabled != nil {
+		updatedSSL.Enabled = *in.HTTPSEnabled
+		updatedSSL.EnabledMode = strconv.FormatBool(*in.HTTPSEnabled)
 	}
-	if err := h.applySetupHTTPS(in.HTTPSEnabled, in.CertificateSource, in.CertificateEmail, in.CertificateChallenge, in.CertificateStaging, in.CertificatePath, in.PrivateKeyPath); err != nil {
-		respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.https_certificate_invalid"))
-		return
+	if in.LEEnabled != nil {
+		updatedSSL.LetsEncrypt.Enabled = *in.LEEnabled
 	}
-	configValues := map[string]any{"ssl": h.cfg.Server.SSL}
-	if in.MultiUser != nil {
-		configValues["server.users.enabled"] = h.cfg.Server.Users.Enabled
+	if in.LEEmail != nil {
+		updatedSSL.LetsEncrypt.Email = strings.TrimSpace(*in.LEEmail)
 	}
-	if err := config.SetConfigValues(h.configDir, configValues); err != nil {
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.service_settings_save_failed"))
-		return
+	if in.LEChallenge != nil {
+		updatedSSL.LetsEncrypt.Challenge = strings.TrimSpace(*in.LEChallenge)
+	}
+	if in.LEStaging != nil {
+		updatedSSL.LetsEncrypt.Staging = *in.LEStaging
+	}
+	configValues := make(map[string]any)
+	if in.HTTPSEnabled != nil && updatedSSL.EnabledMode != currentSSL.EnabledMode {
+		configValues["ssl.enabled"] = updatedSSL.EnabledMode
+	}
+	if in.LEEnabled != nil && updatedSSL.LetsEncrypt.Enabled != currentSSL.LetsEncrypt.Enabled {
+		configValues["ssl.letsencrypt.enabled"] = updatedSSL.LetsEncrypt.Enabled
+	}
+	if in.LEEmail != nil && updatedSSL.LetsEncrypt.Email != currentSSL.LetsEncrypt.Email {
+		configValues["ssl.letsencrypt.email"] = updatedSSL.LetsEncrypt.Email
+	}
+	if in.LEChallenge != nil && updatedSSL.LetsEncrypt.Challenge != currentSSL.LetsEncrypt.Challenge {
+		configValues["ssl.letsencrypt.challenge"] = updatedSSL.LetsEncrypt.Challenge
+	}
+	if in.LEStaging != nil && updatedSSL.LetsEncrypt.Staging != currentSSL.LetsEncrypt.Staging {
+		configValues["ssl.letsencrypt.staging"] = updatedSSL.LetsEncrypt.Staging
+	}
+	if len(configValues) > 0 {
+		if err := validateAdminSSLConfig(updatedSSL, h.cfg.Server.Mode); err != nil {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "setup.api.https_certificate_invalid"))
+			return
+		}
+		if h.store != nil && h.store.ClusterEnabled() {
+			for key, value := range configValues {
+				if err := h.store.SetConfigValue(key, fmt.Sprint(value), "setup"); err != nil {
+					respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.service_settings_save_failed"))
+					return
+				}
+			}
+			if h.adminHandler == nil || h.adminHandler.regenerateClusterConfig(r.Context()) != nil {
+				respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.service_settings_save_failed"))
+				return
+			}
+		} else if err := config.SetConfigValues(h.configDir, configValues); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.service_settings_save_failed"))
+			return
+		}
+		h.cfg.Server.SSL = updatedSSL
 	}
 	h.mu.Lock()
 	state.servicesSaved = true
@@ -625,63 +689,7 @@ func (h *SetupAPIHandler) Services(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Unlock()
-	respondJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_required": in.HTTPSEnabled})
-}
-
-func (h *SetupAPIHandler) applySetupHTTPS(enabled bool, source, email, challenge string, staging bool, certPath, keyPath string) error {
-	ssl := &h.cfg.Server.SSL
-	if !enabled {
-		ssl.Enabled = false
-		ssl.LetsEncrypt.Enabled = false
-		return nil
-	}
-	source = strings.ToLower(strings.TrimSpace(source))
-	switch source {
-	case "letsencrypt":
-		email = strings.TrimSpace(email)
-		parsedEmail, err := mail.ParseAddress(email)
-		if err != nil || parsedEmail.Address != email || !validSetupDomain(strings.TrimSpace(h.cfg.Server.FQDN)) {
-			return errors.New("invalid Let's Encrypt setup")
-		}
-		challenge = strings.ToLower(strings.TrimSpace(challenge))
-		if challenge != "http-01" && challenge != "tls-alpn-01" {
-			return errors.New("invalid Let's Encrypt challenge")
-		}
-		ssl.Enabled = true
-		ssl.Cert, ssl.Key = "", ""
-		ssl.LetsEncrypt = config.LetsEncryptConfig{Enabled: true, Email: email, Challenge: challenge, Staging: staging, Domains: []string{strings.TrimSpace(h.cfg.Server.FQDN)}}
-	case "manual":
-		certPath, keyPath = strings.TrimSpace(certPath), strings.TrimSpace(keyPath)
-		if certPath == "" || keyPath == "" {
-			return errors.New("manual TLS certificate and key paths are required")
-		}
-		if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
-			return errors.New("manual TLS certificate and key pair are invalid")
-		}
-		ssl.Enabled = true
-		ssl.Cert, ssl.Key = certPath, keyPath
-		ssl.LetsEncrypt.Enabled = false
-	default:
-		return errors.New("unsupported certificate source")
-	}
-	return nil
-}
-
-func validSetupDomain(domain string) bool {
-	if len(domain) < 4 || len(domain) > 253 || net.ParseIP(domain) != nil || !strings.Contains(domain, ".") {
-		return false
-	}
-	for _, label := range strings.Split(domain, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
-				return false
-			}
-		}
-	}
-	return true
+	respondJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_required": updatedSSL.EnabledMode != currentSSL.EnabledMode})
 }
 
 func (h *SetupAPIHandler) Complete(w http.ResponseWriter, r *http.Request) {
@@ -695,23 +703,13 @@ func (h *SetupAPIHandler) Complete(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusConflict, i18n.Tr(r, "setup.api.steps_incomplete"))
 		return
 	}
-	adminID := state.adminID
 	h.mu.Unlock()
-	admin, err := h.auth.GetAdminByID(r.Context(), adminID)
-	if err != nil || h.createAdminSession == nil {
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.primary_admin_signin_failed"))
-		return
-	}
-	if err := h.createAdminSession(w, r, admin); err != nil {
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.admin_session_create_failed"))
-		return
-	}
 	if _, err := config.EnsureSetupToken(h.configDir, false); err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "setup.api.finalize_failed"))
 		return
 	}
 	if h.store != nil {
-		if err := h.store.Write(r.Context(), store.ServerRole, func(tx *sql.Tx) error {
+		if err := h.store.WriteWithTimeout(r.Context(), store.ServerRole, 10*time.Second, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(r.Context(), `DELETE FROM setup_progress WHERE id='server'`)
 			return err
 		}); err != nil {
@@ -722,11 +720,7 @@ func (h *SetupAPIHandler) Complete(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	h.state = nil
 	h.mu.Unlock()
-	adminPath := h.cfg.Server.AdminPath
-	if adminPath == "" {
-		adminPath = "administration"
-	}
-	respondJSON(w, http.StatusOK, map[string]any{"complete": true, "admin_path": config.PathWithBaseURL(r, h.cfg.Server.BaseURL, "/server/"+adminPath)})
+	respondJSON(w, http.StatusOK, map[string]any{"complete": true, "login_path": config.PathWithBaseURL(r, h.cfg.Server.BaseURL, "/server/auth/login")})
 }
 
 // TOTPSetup starts TOTP enrollment after the setup Bearer token is validated.

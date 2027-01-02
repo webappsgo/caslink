@@ -49,7 +49,7 @@
           <tr>
             <td>
               <a href="{{path "/" .ShortCode}}" target="_blank" class="break-anywhere copy-value">{{path "/" .ShortCode}}</a>
-              <button type="button" class="btn copy-btn" data-js-copy data-copy="{{path "/" .ShortCode}}" data-copied-label="{{t $.Lang "common.copied"}}" aria-label="{{t $.Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t $.Lang "common.copy"}}</span></button>
+              <button type="button" class="btn copy-btn" data-js-copy data-copy="{{path "/" .ShortCode}}" data-copied-label="{{t $.Lang "common.copied"}}" aria-label="{{t $.Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t $.Lang "common.copy"}}</span></button>
             </td>
             <td class="break-anywhere text-muted">{{.LongURL}}</td>
             <td class="text-muted">{{timestamp $.Lang $.Timezone $.DateFormat $.TimeFormat .CreatedAt}}</td>

@@ -68,10 +68,10 @@ func TestSAMLSessionIdentityRevokesMatchingSessions(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
 	ctx := context.Background()
-	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,admin_id,expires_at) VALUES('saml-admin-session',1,?)`, time.Now().Add(time.Hour).Unix()); err != nil {
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,token_hash,admin_id,expires_at) VALUES('saml-admin-session',?,1,?)`, hashToken("saml-admin-token"), time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatalf("insert admin SAML session: %v", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_sessions(id,user_id,expires_at) VALUES('saml-user-session',1,?)`, time.Now().Add(time.Hour).Unix()); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_sessions(id,token_hash,user_id,expires_at) VALUES('saml-user-session',?,1,?)`, hashToken("saml-user-token"), time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatalf("insert user SAML session: %v", err)
 	}
 	for _, session := range []struct{ kind, id string }{{"admin", "saml-admin-session"}, {"user", "saml-user-session"}} {
@@ -135,6 +135,18 @@ func TestAuthenticateAdmin_Success(t *testing.T) {
 	}
 }
 
+func TestAuthServiceCustomReservedUsernamesApplyOnlyToRegularUsers(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	svc.SetReservedUsernames([]string{"Custom-Name"})
+	if _, err := svc.RegisterUser(context.Background(), "custom-name", "user@example.test", "correct-horse-battery-staple"); err == nil {
+		t.Fatal("regular-user registration accepted a configured reserved username")
+	}
+	if err := svc.CreatePrimaryAdmin(context.Background(), "custom-name", "correct-horse-battery-staple", "admin@example.test"); err != nil {
+		t.Fatalf("custom regular-user name blocked Server Admin account: %v", err)
+	}
+}
+
 // CreatePrimaryAdmin must refuse to create a second admin once one exists.
 func TestCreatePrimaryAdmin_AlreadyExists(t *testing.T) {
 	st := newFullSchemaStore(t)
@@ -165,7 +177,7 @@ func TestRecoverPrimaryAdminCredentialsRotatesPasswordAndProfileToken(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,admin_id,expires_at) VALUES('old-session',?,?)`, adminID, time.Now().Add(time.Hour).Unix()); err != nil {
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO admin_sessions(id,token_hash,admin_id,expires_at) VALUES('old-session',?,?,?)`, hashToken("old-session-token"), adminID, time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
 	}
 	recoveredID, newToken, err := auth.RecoverPrimaryAdminCredentials(ctx, "replacement-password")
@@ -281,6 +293,57 @@ func TestAdminSession_CreateValidateDelete(t *testing.T) {
 	}
 }
 
+func TestAdminSession_PasskeyAuthenticationProvenance(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	if err := svc.CreatePrimaryAdmin(ctx, "passkey-admin", "passkey-password", "passkey-admin@caslink.test"); err != nil {
+		t.Fatalf("CreatePrimaryAdmin: %v", err)
+	}
+	adminID, err := svc.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatalf("PrimaryAdminID: %v", err)
+	}
+	sessionID, err := svc.CreateSessionWithAuthMethod(ctx, adminID, "192.0.2.3", "test-agent", "passkey")
+	if err != nil {
+		t.Fatalf("CreateSessionWithAuthMethod(passkey): %v", err)
+	}
+	method, err := svc.AdminSessionAuthMethod(ctx, sessionID)
+	if err != nil || method != "passkey" {
+		t.Fatalf("AdminSessionAuthMethod = %q, %v; want passkey", method, err)
+	}
+}
+
+func TestSessionCookieResolutionRequiresStoredTokenOrSessionID(t *testing.T) {
+	st := newFullSchemaStore(t)
+	svc := NewAuthService(st)
+	ctx := context.Background()
+	if err := svc.CreatePrimaryAdmin(ctx, "cookie-admin", "cookie-password", "cookie-admin@caslink.test"); err != nil {
+		t.Fatalf("CreatePrimaryAdmin: %v", err)
+	}
+	adminID, err := svc.PrimaryAdminID(ctx)
+	if err != nil {
+		t.Fatalf("PrimaryAdminID: %v", err)
+	}
+	token, err := svc.CreateSession(ctx, adminID, false)
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	var sessionID string
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT id FROM admin_sessions WHERE token_hash=?`, hashToken(token)).Scan(&sessionID); err != nil {
+		t.Fatalf("resolve persisted session ID: %v", err)
+	}
+	if got, err := svc.SessionIDFromCookie(ctx, "admin", token); err != nil || got != sessionID {
+		t.Fatalf("SessionIDFromCookie(token) = %q, %v; want %q", got, err, sessionID)
+	}
+	if got, err := svc.SessionIDFromCookie(ctx, "admin", sessionID); err != nil || got != sessionID {
+		t.Fatalf("SessionIDFromCookie(session ID) = %q, %v; want %q", got, err, sessionID)
+	}
+	if got, err := svc.SessionIDFromCookie(ctx, "admin", "unknown-session"); !errors.Is(err, ErrInvalidWebSession) || got != "" {
+		t.Fatalf("SessionIDFromCookie(unknown) = %q, %v; want invalid session", got, err)
+	}
+}
+
 func TestSessionCreatedAtReturnsBothSessionTypes(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewAuthService(st)
@@ -296,6 +359,10 @@ func TestSessionCreatedAtReturnsBothSessionTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
+	adminRowID, err := svc.SessionIDFromCookie(ctx, "admin", adminSession)
+	if err != nil {
+		t.Fatalf("resolve admin session row ID: %v", err)
+	}
 	user, err := svc.RegisterUser(ctx, "session-user", "session-user@caslink.test", "correct-password")
 	if err != nil {
 		t.Fatalf("RegisterUser: %v", err)
@@ -304,6 +371,10 @@ func TestSessionCreatedAtReturnsBothSessionTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserSession: %v", err)
 	}
+	userRowID, err := svc.SessionIDFromCookie(ctx, "user", userSession)
+	if err != nil {
+		t.Fatalf("resolve user session row ID: %v", err)
+	}
 	want := time.Now().Add(-10 * time.Minute).Unix()
 	for _, tc := range []struct {
 		kind string
@@ -311,8 +382,8 @@ func TestSessionCreatedAtReturnsBothSessionTypes(t *testing.T) {
 		db   store.DatabaseAccess
 		tbl  string
 	}{
-		{kind: "admin", id: adminSession, db: st.ServerDB, tbl: "admin_sessions"},
-		{kind: "user", id: userSession, db: st.UsersDB, tbl: "user_sessions"},
+		{kind: "admin", id: adminRowID, db: st.ServerDB, tbl: "admin_sessions"},
+		{kind: "user", id: userRowID, db: st.UsersDB, tbl: "user_sessions"},
 	} {
 		if _, err := tc.db.ExecContext(ctx, `UPDATE `+tc.tbl+` SET created_at=? WHERE id=?`, want, tc.id); err != nil {
 			t.Fatalf("set %s session creation time: %v", tc.kind, err)
@@ -360,8 +431,8 @@ func TestAdminSession_Expired(t *testing.T) {
 	expiredSessionID := "expired-admin-session"
 	pastExpiry := time.Now().Add(-1 * time.Hour).Unix()
 	_, err = st.ServerDB.ExecContext(ctx,
-		`INSERT INTO admin_sessions (id, admin_id, expires_at) VALUES (?, ?, ?)`,
-		expiredSessionID, admin.ID, pastExpiry)
+		`INSERT INTO admin_sessions (id, token_hash, admin_id, expires_at) VALUES (?, ?, ?, ?)`,
+		expiredSessionID, hashToken(expiredSessionID), admin.ID, pastExpiry)
 	if err != nil {
 		t.Fatalf("failed to insert expired session: %v", err)
 	}
@@ -404,14 +475,22 @@ func TestAdminSessionUsesFixedAbsoluteLifetime(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession with legacy remember flag failed: %v", err)
 	}
+	shortRowID, err := svc.SessionIDFromCookie(ctx, "admin", shortID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longRowID, err := svc.SessionIDFromCookie(ctx, "admin", longID)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var shortExpiry, longExpiry int64
 	if err := st.ServerDB.QueryRowContext(ctx,
-		`SELECT expires_at FROM admin_sessions WHERE id = ?`, shortID).Scan(&shortExpiry); err != nil {
+		`SELECT expires_at FROM admin_sessions WHERE id = ?`, shortRowID).Scan(&shortExpiry); err != nil {
 		t.Fatalf("failed to read short session expiry: %v", err)
 	}
 	if err := st.ServerDB.QueryRowContext(ctx,
-		`SELECT expires_at FROM admin_sessions WHERE id = ?`, longID).Scan(&longExpiry); err != nil {
+		`SELECT expires_at FROM admin_sessions WHERE id = ?`, longRowID).Scan(&longExpiry); err != nil {
 		t.Fatalf("failed to read long session expiry: %v", err)
 	}
 
@@ -559,8 +638,8 @@ func TestUserSession_CreateValidateExpiry(t *testing.T) {
 	expiredSessionID := "expired-user-session"
 	pastExpiry := time.Now().Add(-1 * time.Hour).Unix()
 	_, err = st.UsersDB.ExecContext(ctx,
-		`INSERT INTO user_sessions (id, user_id, expires_at) VALUES (?, ?, ?)`,
-		expiredSessionID, user.ID, pastExpiry)
+		`INSERT INTO user_sessions (id, token_hash, user_id, expires_at) VALUES (?, ?, ?, ?)`,
+		expiredSessionID, hashToken(expiredSessionID), user.ID, pastExpiry)
 	if err != nil {
 		t.Fatalf("failed to insert expired user session: %v", err)
 	}
@@ -582,8 +661,12 @@ func TestUserSessionMetadataDetectsNewAddressOrBrowser(t *testing.T) {
 	if err != nil || isNew {
 		t.Fatalf("first session = (%q, %v, %v), want no novelty", first, isNew, err)
 	}
+	firstRowID, err := svc.SessionIDFromCookie(ctx, "user", first)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var ip, agent string
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT ip_address,user_agent FROM user_sessions WHERE id=?`, first).Scan(&ip, &agent); err != nil {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT ip_address,user_agent FROM user_sessions WHERE id=?`, firstRowID).Scan(&ip, &agent); err != nil {
 		t.Fatal(err)
 	}
 	if ip != "192.0.2.1" || agent != "Browser A" {
@@ -969,7 +1052,11 @@ func TestSessionMustChangePasswordTreatsDeletedSessionsAsInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSession: %v", err)
 	}
-	if _, err := st.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE id=?`, adminSession); err != nil {
+	adminRowID, err := svc.SessionIDFromCookie(ctx, "admin", adminSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE id=?`, adminRowID); err != nil {
 		t.Fatalf("delete admin session: %v", err)
 	}
 	if _, err := svc.SessionMustChangePassword(ctx, "admin", adminSession); !errors.Is(err, ErrInvalidWebSession) {
@@ -984,7 +1071,11 @@ func TestSessionMustChangePasswordTreatsDeletedSessionsAsInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUserSession: %v", err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `DELETE FROM user_sessions WHERE id=?`, userSession); err != nil {
+	userRowID, err := svc.SessionIDFromCookie(ctx, "user", userSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `DELETE FROM user_sessions WHERE id=?`, userRowID); err != nil {
 		t.Fatalf("delete user session: %v", err)
 	}
 	if _, err := svc.SessionMustChangePassword(ctx, "user", userSession); !errors.Is(err, ErrInvalidWebSession) {

@@ -59,14 +59,12 @@ func TestSAMLMetadataPublishesGeneratedCertificateWithoutPrivateKey(t *testing.T
 		t.Fatal(err)
 	}
 	var persisted struct {
-		Server struct {
-			Auth config.AuthConfig `yaml:"auth"`
-		} `yaml:"server"`
+		Auth config.AuthConfig `yaml:"auth"`
 	}
 	if err := yaml.Unmarshal(configBytes, &persisted); err != nil {
 		t.Fatal(err)
 	}
-	if got := persisted.Server.Auth.SAML.Providers[0]; got.SPCertificate != provider.SPCertificate || got.SPPrivateKey != "" {
+	if got := persisted.Auth.SAML.Providers[0]; got.SPCertificate != provider.SPCertificate || got.SPPrivateKey != "" {
 		t.Fatal("persisted SAML configuration did not retain only the public certificate")
 	}
 	request := withChiParam(httptest.NewRequest(http.MethodGet, "/server/auth/saml/saml-test/metadata", nil), "provider", "saml-test")

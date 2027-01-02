@@ -11,9 +11,42 @@ import (
 	"time"
 )
 
+func TestAPIUserDetailIncludesAssignedRoleWithoutUnspecifiedActivityShape(t *testing.T) {
+	h, auth, st := newAdminTestHandler(t)
+	user, err := auth.RegisterUser(t.Context(), "detail-contract-user", "detail-contract@example.test", "correct-horse-battery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.userRoleService.Create(t.Context(), "detail-reviewer", []string{"read"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.userAdminService.AssignUserRole(t.Context(), user.ID, "detail-reviewer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO user_activity(user_id,event_type,result) VALUES(?,'login','success')`, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `INSERT INTO user_api_daily_counts(user_id,day,requests) VALUES(?,?,1)`, user.ID, time.Now().UTC().Format("2006-01-02")); err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(user.ID, 10)
+	request := withChiParam(httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/moderation/users/"+id, nil), "id", id)
+	response := httptest.NewRecorder()
+	h.APIUserDetail(response, request)
+	body := compactJSONForTest(t, response.Body.String())
+	if response.Code != http.StatusOK || !strings.Contains(body, `"role":"detail-reviewer"`) {
+		t.Fatalf("detail response status=%d body=%s", response.Code, body)
+	}
+	for _, forbidden := range []string{"login_events", "api_requests_daily", "user_activity", "user_api_daily_counts", "192.0.2."} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("detail response exposed unspecified activity shape or private data %q: %s", forbidden, body)
+		}
+	}
+}
+
 func TestAPIDisableAndEnableUserModeration(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
-	user, err := auth.RegisterUser(t.Context(), "moderated-user", "moderated@example.test", "correct-horse-battery")
+	user, err := auth.RegisterUser(t.Context(), "mira-north", "moderated@example.test", "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -90,6 +90,37 @@ func TestCreateAndValidateToken(t *testing.T) {
 	}
 }
 
+func TestTokenRowEventCaptureUsesPersistedTokenFields(t *testing.T) {
+	st := newTestStore(t)
+	svc := NewTokenService(st)
+	ctx := context.Background()
+	plaintext, err := svc.CreateToken(ctx, 41, "user", "replication-test", []string{"read"}, nil)
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	record, err := svc.ValidateToken(ctx, plaintext)
+	if err != nil {
+		t.Fatalf("load token: %v", err)
+	}
+	var event store.RowEvent
+	if err := st.Write(ctx, store.UsersRole, func(tx *sql.Tx) error {
+		var err error
+		event, err = captureTokenUpsert(ctx, st, tx, record.ID)
+		return err
+	}); err != nil {
+		t.Fatalf("capture token row: %v", err)
+	}
+	if event.Table != "tokens" || event.Op != "upsert" || event.PK["id"] != record.ID {
+		t.Fatalf("token event identity = %+v", event)
+	}
+	if event.Row["owner_type"] != "user" || event.Row["owner_id"] != int64(41) || event.Row["name"] != "replication-test" {
+		t.Fatalf("token event owner fields = %#v", event.Row)
+	}
+	if event.Row["token_hash"] == plaintext || event.Row["token_prefix"] != plaintext[:8] || event.Row["token_last4"] != plaintext[len(plaintext)-4:] {
+		t.Fatalf("token event exposes unexpected token fields: %#v", event.Row)
+	}
+}
+
 func TestGenerateTokenRandomUsesBase62(t *testing.T) {
 	token, err := generateTokenRandom()
 	if err != nil {

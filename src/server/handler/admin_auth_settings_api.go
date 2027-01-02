@@ -157,7 +157,18 @@ func (h *AdminHandler) patchAdminAuthSettings(w http.ResponseWriter, r *http.Req
 	if configured, ok := values["security.mfa.methods"].([]string); ok {
 		methods = configured
 	}
-	if enabled, ok := values["security.mfa.enabled"].(bool); ok && enabled && !h.authenticatedAdminHasAllowedFactor(r, methods) {
+	mfaEnabled := h.cfg.Server.Security.MFA.Enabled
+	if enabled, ok := values["security.mfa.enabled"].(bool); ok {
+		mfaEnabled = enabled
+	}
+	_, enabledChanged := values["security.mfa.enabled"]
+	_, methodsChanged := values["security.mfa.methods"]
+	mfaPolicyChanged := enabledChanged || methodsChanged
+	operatorToken := false
+	if bearer, ok := getBearerFromRequest(r); ok {
+		operatorToken = bearer.Operator
+	}
+	if mfaEnabled && mfaPolicyChanged && !operatorToken && !h.authenticatedAdminHasAllowedFactor(r, methods) {
 		jsonAdminErr(w, http.StatusConflict, "OWN_2FA_REQUIRED", "Set up TOTP or a passkey on this administrator account before requiring MFA")
 		return
 	}

@@ -17,6 +17,7 @@ type httpRouteMount interface {
 	Handle(string, http.Handler)
 	Method(string, string, http.Handler)
 	Mount(string, http.Handler)
+	Find(*chi.Context, string, string) string
 }
 
 type headRequestContextKey struct{}
@@ -37,13 +38,14 @@ func IsHeadRequest(ctx context.Context) bool {
 // Its chi-compatible router adapter makes existing route declarations register
 // through Add while preserving chi middleware and matching behavior.
 type Registry struct {
-	mu         sync.RWMutex
-	routes     map[string]Route
-	mounted    map[string]bool
-	rootRouter httpRouteMount
-	options    Options
-	conditions map[string]bool
-	pages      *PageRegistry
+	mu                sync.RWMutex
+	routes            map[string]Route
+	mounted           map[string]bool
+	rootRouter        httpRouteMount
+	options           Options
+	conditions        map[string]bool
+	conditionResolver func() map[string]bool
+	pages             *PageRegistry
 }
 
 // NewRegistry creates an empty route registry. A named condition is enabled
@@ -60,6 +62,16 @@ func NewRegistry(options Options, conditions map[string]bool) *Registry {
 		conditions: copiedConditions,
 		pages:      NewPageRegistry(),
 	}
+}
+
+// SetConditionResolver refreshes runtime route availability from live config.
+func (registry *Registry) SetConditionResolver(resolve func() map[string]bool) {
+	if registry == nil {
+		return
+	}
+	registry.mu.Lock()
+	registry.conditionResolver = resolve
+	registry.mu.Unlock()
 }
 
 // Add records and mounts one route when its condition is enabled.
@@ -132,7 +144,7 @@ func (registry *Registry) add(route Route) error {
 	}
 	key := routeKey(route)
 	mounted := route.MountedWhen == "" || registry.conditions[route.MountedWhen]
-	if mounted {
+	if mounted || route.AlwaysMount {
 		mountRouter := route.mountRouter
 		if mountRouter == nil {
 			registry.mu.RLock()
@@ -183,7 +195,7 @@ func supportedRouteMethod(method string) bool {
 	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions, "CONNECT", "TRACE", "ALL":
 		return true
 	default:
-		return false
+		return protocolMethodRE.MatchString(method)
 	}
 }
 
@@ -276,6 +288,7 @@ func (registry *Registry) AllRoutes() []Route {
 func (registry *Registry) MountedRoutes() []Route {
 	routes := registry.AllRoutes()
 	mounted := make([]Route, 0, len(routes))
+	registry.refreshMountedConditions(routes)
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
 	for _, route := range routes {
@@ -284,6 +297,73 @@ func (registry *Registry) MountedRoutes() []Route {
 		}
 	}
 	return mounted
+}
+
+// RouteForRequest returns the registered metadata for the route selected by
+// the router, including response-format metadata attached to its declaration.
+func (registry *Registry) RouteForRequest(method, path string) (Route, bool) {
+	if registry == nil {
+		return Route{}, false
+	}
+	registry.mu.RLock()
+	root := registry.rootRouter
+	registry.mu.RUnlock()
+	if root == nil {
+		return Route{}, false
+	}
+	pattern := root.Find(chi.NewRouteContext(), strings.ToUpper(method), path)
+	if pattern == "" {
+		return Route{}, false
+	}
+	key := routeKey(Route{Method: strings.ToUpper(method), Path: pattern})
+	registry.mu.RLock()
+	route, ok := registry.routes[key]
+	registry.mu.RUnlock()
+	return route, ok
+}
+
+// SetResponseContract attaches the response model and text rules to an
+// already registered route without changing its handler or mount state.
+func (registry *Registry) SetResponseContract(method, path string, response any, primary, message, binary string, status ...int) error {
+	if registry == nil {
+		return errors.New("route registry is required")
+	}
+	if len(status) > 1 || (len(status) == 1 && (status[0] < 200 || status[0] > 599)) {
+		return errors.New("route response status must be one HTTP status from 200 through 599")
+	}
+	key := routeKey(Route{Method: strings.ToUpper(strings.TrimSpace(method)), Path: strings.TrimSpace(path)})
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	route, ok := registry.routes[key]
+	if !ok {
+		return fmt.Errorf("route %s is not registered", key)
+	}
+	route.Response = response
+	if len(status) > 0 {
+		route.ResponseStatus = status[0]
+	}
+	route.Primary = primary
+	route.Message = message
+	route.Binary = binary
+	registry.routes[key] = route
+	return nil
+}
+
+func (registry *Registry) refreshMountedConditions(routes []Route) {
+	registry.mu.RLock()
+	resolve := registry.conditionResolver
+	registry.mu.RUnlock()
+	if resolve == nil {
+		return
+	}
+	conditions := resolve()
+	registry.mu.Lock()
+	for _, route := range routes {
+		if route.MountedWhen != "" {
+			registry.mounted[routeKey(route)] = conditions[route.MountedWhen]
+		}
+	}
+	registry.mu.Unlock()
 }
 
 // PageRegistry returns the global page metadata registry owned by the route
@@ -528,8 +608,18 @@ func routeForRegistration(method, path string, handler http.HandlerFunc, options
 		Internal:    class == Internal,
 		Auth:        auth,
 		Listed:      class == API && auth != "operator" && auth != "service",
+		MountedWhen: ConditionForPath(path),
+		AlwaysMount: ConditionForPath(path) != "",
 		Handler:     handler,
 	}
+}
+
+// ConditionForPath returns the runtime provider condition for an external-auth route.
+func ConditionForPath(path string) string {
+	if path == "/healthz" {
+		return "healthz.root_alias"
+	}
+	return providerRouteCondition(path)
 }
 
 func joinRoutePath(prefix, pattern string) string {

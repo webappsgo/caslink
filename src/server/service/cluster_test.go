@@ -39,7 +39,7 @@ func newClusterTestStore(t *testing.T) *ClusterService {
 	}
 	for _, schema := range []string{
 		`CREATE TABLE IF NOT EXISTS srv_cluster_state (key TEXT NOT NULL,node_id TEXT NOT NULL DEFAULT '',value TEXT NOT NULL,updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(key,node_id))`,
-		`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS learned_origins (host TEXT PRIMARY KEY, observed_at INTEGER NOT NULL)`,
 	} {
 		if _, err := st.ServerDB.Exec(schema); err != nil {
@@ -51,10 +51,11 @@ func newClusterTestStore(t *testing.T) *ClusterService {
 
 func TestClusterAPIKeyStorageAndAutomatedIdentity(t *testing.T) {
 	svc := newClusterTestStore(t)
+	key := strings.Repeat("k", 64)
+	t.Setenv("CLUSTER_API_KEY", key)
 	if _, err := svc.store.ServerDB.Exec(`CREATE TABLE IF NOT EXISTS srv_cluster_state (key TEXT NOT NULL,node_id TEXT NOT NULL DEFAULT '',value TEXT NOT NULL,updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(key,node_id))`); err != nil {
 		t.Fatalf("create cluster state: %v", err)
 	}
-	key := strings.Repeat("k", 64)
 	created, err := svc.InitializeClusterAPIKey(context.Background(), key)
 	if err != nil || !created {
 		t.Fatalf("initialize cluster key = %t, err=%v", created, err)
@@ -89,7 +90,13 @@ func TestClusterAPIKeyStorageAndAutomatedIdentity(t *testing.T) {
 	if err != nil || standalone.Role != "standalone" || standalone.ClusterID != nil || standalone.InstanceID == "" {
 		t.Fatalf("standalone identity = %+v, err=%v", standalone, err)
 	}
-	if _, err := svc.store.ServerDB.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES('cluster_id','','cluster-a'),('primary_node_id','','node-a')`); err != nil {
+	if _, err := svc.store.ServerDB.Exec(`CREATE TABLE srv_nodes (id TEXT PRIMARY KEY,status TEXT NOT NULL,public_url TEXT NOT NULL DEFAULT '')`); err != nil {
+		t.Fatalf("create cluster node table: %v", err)
+	}
+	if _, err := svc.store.ServerDB.Exec(`INSERT INTO srv_nodes(id,status,public_url) VALUES('node-a','healthy','https://node-a.example.test')`); err != nil {
+		t.Fatalf("insert primary node: %v", err)
+	}
+	if _, err := svc.store.ServerDB.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES('cluster.id','','cluster-a'),('cluster.primary','','{"node_id":"node-a","epoch":1}')`); err != nil {
 		t.Fatalf("insert cluster identity: %v", err)
 	}
 	primary, err := svc.AutomatedIdentity(context.Background(), "/api/v1", "admin")
@@ -104,6 +111,33 @@ func TestClusterAPIKeyStorageAndAutomatedIdentity(t *testing.T) {
 	}
 	if svc.ValidateClusterAPIKey(context.Background(), key) {
 		t.Fatal("removed cluster API key remained valid")
+	}
+}
+
+func TestAutomatedIdentityAuthenticatesUninitializedSelfWithConfiguredKey(t *testing.T) {
+	svc := newClusterTestStore(t)
+	key := strings.Repeat("k", 64)
+	t.Setenv("CLUSTER_API_KEY", key)
+	t.Setenv("CLUSTER_API_SERVER", "https://primary.example.test")
+	svc.SetLocalIdentity(NodeIdentity{ID: "node-a", DisplayName: "Node A", PublicURL: "https://node-a.example.test"})
+	if svc.ValidateClusterAPIKey(context.Background(), key) || !svc.ValidateConfiguredClusterAPIKeyForIdentity(context.Background(), key) || svc.ValidateConfiguredClusterAPIKeyForIdentity(context.Background(), strings.Repeat("x", 64)) {
+		t.Fatal("uninitialized identity authentication did not stay limited to the configured key")
+	}
+	identity, err := svc.AutomatedIdentity(context.Background(), "/api/v1", "admin")
+	if err != nil || identity.Role != "standalone" || identity.ClusterID != nil || identity.InstanceID == "" {
+		t.Fatalf("self identity = %+v, err=%v", identity, err)
+	}
+	if _, err := svc.InitializeClusterState(context.Background(), "Caslink", key); err != nil {
+		t.Fatalf("initialize cluster state: %v", err)
+	}
+	if svc.ValidateConfiguredClusterAPIKeyForIdentity(context.Background(), key) {
+		t.Fatal("identity-only environment key remained valid after cluster initialization")
+	}
+	if err := svc.RemoveClusterAPIKey(context.Background()); err != nil {
+		t.Fatalf("remove initialized cluster key: %v", err)
+	}
+	if svc.ValidateClusterAPIKey(context.Background(), key) || svc.ValidateConfiguredClusterAPIKeyForIdentity(context.Background(), key) {
+		t.Fatal("removed environment key remained valid after the stored key was revoked")
 	}
 }
 
@@ -142,7 +176,7 @@ func TestClusterSystemInfoContainsNodeDetailTelemetry(t *testing.T) {
 func TestHeartbeatVersionsReportSharedAndLocalVersions(t *testing.T) {
 	svc := newClusterTestStore(t)
 	for name, version := range map[string]int{"installation_secret": 4, "cookie_signing_key": 3, "csrf_token_secret": 2} {
-		if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version) VALUES(?,?,?)`, name, "value", version); err != nil {
+		if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, name, "value", version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -165,11 +199,11 @@ func TestHeartbeatVersionsReportSharedAndLocalVersions(t *testing.T) {
 		t.Fatalf("heartbeatVersions() error = %v", err)
 	}
 	if installation != 3 || encryption != 6 || cookie != 3 || csrf != 2 || origins != "123" {
-		t.Fatalf("heartbeatVersions() = (%d,%d,%d,%d,%q), want loaded versions (3,6,3,2,\"123\")", installation, encryption, cookie, csrf, origins)
+		t.Fatalf("heartbeatVersions() = (%d,%d,%d,%d,%q), want loaded versions (3,6,3,2,%q)", installation, encryption, cookie, csrf, origins, "123")
 	}
 }
 
-func TestPrimaryNodeIDUsesLowestHealthyNodeID(t *testing.T) {
+func TestPrimaryNodeIDUsesRecordedPrimaryAndHealthyFallback(t *testing.T) {
 	svc := newClusterTestStore(t)
 	_, err := svc.store.ServerDB.Exec(`CREATE TABLE srv_nodes (
 		id TEXT PRIMARY KEY, status TEXT NOT NULL, last_heartbeat DATETIME NOT NULL
@@ -188,26 +222,131 @@ func TestPrimaryNodeIDUsesLowestHealthyNodeID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	primaryValue, err := encodeClusterPrimary(clusterPrimaryRecord{NodeID: "node-a", Epoch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.ServerDB.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES(?,?,?)`, clusterPrimaryStateKey, "", primaryValue); err != nil {
+		t.Fatal(err)
+	}
 	got, err := svc.primaryNodeID(context.Background())
 	if err != nil {
 		t.Fatalf("primaryNodeID() error = %v", err)
 	}
 	if got != "node-a" {
-		t.Fatalf("primaryNodeID() = %q, want lowest healthy ID node-a", got)
+		t.Fatalf("primaryNodeID() = %q, want recorded primary node-a", got)
 	}
 	if _, err := svc.store.ServerDB.Exec(`UPDATE srv_nodes SET status='offline' WHERE id='node-a'`); err != nil {
 		t.Fatal(err)
 	}
 	got, err = svc.primaryNodeID(context.Background())
 	if err != nil || got != "node-z" {
-		t.Fatalf("primaryNodeID() after primary failure = %q, err=%v; want node-z", got, err)
+		t.Fatalf("primaryNodeID() after primary failure = %q, err=%v; want lowest healthy node-z", got, err)
 	}
 	if _, err := svc.store.ServerDB.Exec(`UPDATE srv_nodes SET status='healthy' WHERE id='node-a'`); err != nil {
 		t.Fatal(err)
 	}
 	got, err = svc.primaryNodeID(context.Background())
-	if err != nil || got != "node-z" {
-		t.Fatalf("primaryNodeID() after former primary returns = %q, err=%v; want sticky node-z", got, err)
+	if err != nil || got != "node-a" {
+		t.Fatalf("primaryNodeID() after former primary returns = %q, err=%v; want recorded primary node-a", got, err)
+	}
+}
+
+func TestIsPrimaryTransitionsByCASAndReturningPrimaryDoesNotPreempt(t *testing.T) {
+	svc := newClusterTestStore(t)
+	base := svc.store
+	cache := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	defer func() { _ = cache.Close() }()
+	svc.store = store.NewTestClusterStoreFromStore(base, "postgres", "redis", cache)
+	db := svc.store.ServerDB
+	if _, err := db.Exec(`CREATE TABLE srv_nodes (id TEXT PRIMARY KEY,status TEXT NOT NULL,last_heartbeat DATETIME NOT NULL,installation_secret_version INTEGER NOT NULL DEFAULT 0,cookie_signing_key_version INTEGER NOT NULL DEFAULT 0,csrf_token_secret_version INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, node := range []struct {
+		id  string
+		age time.Duration
+	}{{"node-a", 6 * time.Minute}, {"node-b", 10 * time.Second}, {"node-c", 10 * time.Second}} {
+		if _, err := db.Exec(`INSERT INTO srv_nodes(id,status,last_heartbeat) VALUES(?,'healthy',?)`, node.id, now.Add(-node.age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initial, err := encodeClusterPrimary(clusterPrimaryRecord{NodeID: "node-a", Epoch: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES(?,?,?)`, clusterPrimaryStateKey, "", initial); err != nil {
+		t.Fatal(err)
+	}
+	primary, err := svc.IsPrimary(context.Background(), "node-b")
+	if err != nil || !primary {
+		t.Fatalf("IsPrimary(node-b) = %t, err=%v; want elected primary", primary, err)
+	}
+	primary, err = svc.IsPrimary(context.Background(), "node-c")
+	if err != nil || primary {
+		t.Fatalf("IsPrimary(node-c) = %t, err=%v; want secondary", primary, err)
+	}
+	var value string
+	if err := db.QueryRow(`SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, clusterPrimaryStateKey).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	want := clusterPrimaryRecord{NodeID: "node-b", Epoch: 5}
+	if record, err := parseClusterPrimary(value); err != nil || record != want {
+		t.Fatalf("elected primary = %+v, err=%v; want %+v", record, err, want)
+	}
+	if _, err := db.Exec(`UPDATE srv_nodes SET last_heartbeat=?,status='healthy' WHERE id='node-a'`, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	primary, err = svc.IsPrimary(context.Background(), "node-a")
+	if err != nil || primary {
+		t.Fatalf("returning former primary = %t, err=%v; want secondary", primary, err)
+	}
+	if err := db.QueryRow(`SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, clusterPrimaryStateKey).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	if record, err := parseClusterPrimary(value); err != nil || record != want {
+		t.Fatalf("returning former primary preempted election: %+v, err=%v; want %+v", record, err, want)
+	}
+}
+
+func TestInitializeClusterStateStoresIDNameAPIKeyHashAndPrimaryTogether(t *testing.T) {
+	svc := newClusterTestStore(t)
+	svc.SetLocalIdentity(NodeIdentity{ID: "node-init"})
+	key := strings.Repeat("k", 64)
+	id, err := svc.InitializeClusterState(context.Background(), "Caslink", key)
+	if err != nil {
+		t.Fatalf("InitializeClusterState() error = %v", err)
+	}
+	if len(id) != len("cluster_")+12 || !strings.HasPrefix(id, "cluster_") {
+		t.Fatalf("cluster ID = %q; want cluster_ plus 12 lowercase hex characters", id)
+	}
+	var name, keyHash, primaryValue string
+	for _, item := range []struct {
+		key string
+		out *string
+	}{{"cluster.name", &name}, {clusterAPIKeyStateName, &keyHash}, {clusterPrimaryStateKey, &primaryValue}} {
+		if err := svc.store.ServerDB.QueryRow(`SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, item.key).Scan(item.out); err != nil {
+			t.Fatalf("read initialized %s: %v", item.key, err)
+		}
+	}
+	if name != "Caslink cluster" {
+		t.Fatalf("cluster name = %q, want Caslink cluster", name)
+	}
+	if len(keyHash) != 64 || keyHash == key {
+		t.Fatal("cluster API key was not stored as a SHA-256 hash")
+	}
+	primary, err := parseClusterPrimary(primaryValue)
+	if err != nil || primary != (clusterPrimaryRecord{NodeID: "node-init", Epoch: 1}) {
+		t.Fatalf("cluster primary = %+v, err=%v", primary, err)
+	}
+	svc.SetLocalIdentity(NodeIdentity{ID: "node-later"})
+	secondID, err := svc.InitializeClusterState(context.Background(), "Other Name", strings.Repeat("z", 64))
+	if err != nil || secondID != id {
+		t.Fatalf("second InitializeClusterState() = %q, %v; want original ID %q", secondID, err, id)
+	}
+	var currentPrimary string
+	if err := svc.store.ServerDB.QueryRow(`SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, clusterPrimaryStateKey).Scan(&currentPrimary); err != nil || currentPrimary != primaryValue {
+		t.Fatalf("second initializer changed primary to %q, err=%v", currentPrimary, err)
 	}
 }
 
@@ -415,6 +554,43 @@ func TestValidateAndConsumeRejectsDuplicateHostnameWithoutConsumingToken(t *test
 	}
 }
 
+func TestReadNodeAppSecretVersionsUsesCurrentValuesWithoutHeartbeat(t *testing.T) {
+	svc := newClusterTestStore(t)
+	db := svc.store.ServerDB
+	if _, err := db.Exec(`CREATE TABLE srv_nodes (id TEXT PRIMARY KEY,installation_secret_version INTEGER NOT NULL DEFAULT 0,cookie_signing_key_version INTEGER NOT NULL DEFAULT 0,csrf_token_secret_version INTEGER NOT NULL DEFAULT 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO srv_nodes(id) VALUES('node-no-heartbeat')`); err != nil {
+		t.Fatal(err)
+	}
+	for name, version := range map[string]int64{"installation_secret": 5, "cookie_signing_key": 7, "csrf_token_secret": 9} {
+		if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, name, "encoded", version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []nodeAppSecretVersion
+	if err := svc.store.WriteServer(context.Background(), func(tx *sql.Tx) error {
+		var err error
+		got, err = readNodeAppSecretVersions(context.Background(), tx, "node-no-heartbeat")
+		return err
+	}); err != nil {
+		t.Fatalf("read secret versions for node without heartbeat: %v", err)
+	}
+	want := []nodeAppSecretVersion{
+		{name: "installation_secret", version: 5},
+		{name: "cookie_signing_key", version: 7},
+		{name: "csrf_token_secret", version: 9},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("secret versions = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("secret version[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
 func TestRemoveSelfDeletesOnlyCurrentNodeAndRecordsSecretVersions(t *testing.T) {
 	svc := newClusterTestStore(t)
 	db := svc.store.ServerDB
@@ -426,8 +602,10 @@ func TestRemoveSelfDeletesOnlyCurrentNodeAndRecordsSecretVersions(t *testing.T) 
 			joined_at DATETIME NOT NULL, last_heartbeat DATETIME NOT NULL,
 			system_info TEXT NOT NULL DEFAULT '{}', installation_secret_version INTEGER NOT NULL DEFAULT 0,
 			cookie_signing_key_version INTEGER NOT NULL DEFAULT 0, csrf_token_secret_version INTEGER NOT NULL DEFAULT 0)`,
-		`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1)`,
-		`CREATE TABLE app_secret_revocations (name TEXT NOT NULL, version INTEGER NOT NULL, node_id TEXT NOT NULL, revoked_at DATETIME NOT NULL, PRIMARY KEY(name,version,node_id))`,
+		`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE app_secret_revocations (name TEXT NOT NULL, version INTEGER NOT NULL, node_id TEXT NOT NULL, revoked_at TEXT NOT NULL, PRIMARY KEY(name,version,node_id))`,
+		`CREATE TABLE srv_replica_acks (node_id TEXT NOT NULL, replica TEXT NOT NULL, acked_seq INTEGER, updated_at TEXT NOT NULL, PRIMARY KEY(node_id,replica))`,
+		`CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp INTEGER NOT NULL DEFAULT 0,level TEXT NOT NULL DEFAULT 'info',category TEXT NOT NULL,action TEXT NOT NULL,actor_type TEXT,actor_id TEXT,actor_ip TEXT,target_type TEXT,target_id TEXT,details TEXT,success INTEGER NOT NULL DEFAULT 1)`,
 	} {
 		if _, err := db.Exec(schema); err != nil {
 			t.Fatal(err)
@@ -443,14 +621,17 @@ func TestRemoveSelfDeletesOnlyCurrentNodeAndRecordsSecretVersions(t *testing.T) 
 		}
 	}
 	for name, version := range map[string]int{"installation_secret": 3, "cookie_signing_key": 2} {
-		if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version) VALUES(?,?,?)`, name, "encoded", version); err != nil {
+		if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, name, "encoded", version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.Exec(`INSERT INTO srv_replica_acks(node_id,replica,acked_seq,updated_at) VALUES('node-a','mysql-east',4,'now')`); err != nil {
+		t.Fatal(err)
 	}
 	if err := svc.RemoveSelf(context.Background(), "node-a"); err != nil {
 		t.Fatalf("RemoveSelf() error = %v", err)
 	}
-	var ownNodes, remainingNodes, revocations int
+	var ownNodes, remainingNodes, revocations, acknowledgements int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM srv_nodes WHERE id='node-a'`).Scan(&ownNodes); err != nil {
 		t.Fatal(err)
 	}
@@ -460,18 +641,71 @@ func TestRemoveSelfDeletesOnlyCurrentNodeAndRecordsSecretVersions(t *testing.T) 
 	if err := db.QueryRow(`SELECT COUNT(*) FROM app_secret_revocations WHERE node_id='node-a'`).Scan(&revocations); err != nil {
 		t.Fatal(err)
 	}
-	if ownNodes != 0 || remainingNodes != 1 || revocations != 2 {
-		t.Fatalf("RemoveSelf() results: own=%d remaining=%d revocations=%d; want 0, 1, 2", ownNodes, remainingNodes, revocations)
-	}
-	var installationVersion, cookieVersion int
-	if err := db.QueryRow(`SELECT version FROM app_secret_revocations WHERE node_id='node-a' AND name='installation_secret'`).Scan(&installationVersion); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*) FROM srv_replica_acks WHERE node_id='node-a'`).Scan(&acknowledgements); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRow(`SELECT version FROM app_secret_revocations WHERE node_id='node-a' AND name='cookie_signing_key'`).Scan(&cookieVersion); err != nil {
+	if ownNodes != 0 || remainingNodes != 1 || revocations != 4 || acknowledgements != 0 {
+		t.Fatalf("RemoveSelf() results: own=%d remaining=%d revocations=%d acknowledgements=%d; want 0, 1, 4, 0", ownNodes, remainingNodes, revocations, acknowledgements)
+	}
+	var removalEvents int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='cluster.node_removed'`).Scan(&removalEvents); err != nil || removalEvents != 1 {
+		t.Fatalf("self-removal audit event count = %d, err=%v; want 1", removalEvents, err)
+	}
+	for _, expected := range []struct {
+		name    string
+		version int
+	}{
+		{name: "installation_secret", version: 2},
+		{name: "installation_secret", version: 3},
+		{name: "cookie_signing_key", version: 1},
+		{name: "cookie_signing_key", version: 2},
+	} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM app_secret_revocations WHERE node_id='node-a' AND name=? AND version=?`, expected.name, expected.version).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("RemoveSelf() revocation %s version %d count=%d, err=%v; want 1", expected.name, expected.version, count, err)
+		}
+	}
+}
+
+func TestRemoveSelfHandsPrimaryToLowestHealthyPeerBeforeDeletingNode(t *testing.T) {
+	svc := newClusterTestStore(t)
+	db := svc.store.ServerDB
+	for _, schema := range []string{
+		`CREATE TABLE srv_nodes (id TEXT PRIMARY KEY,status TEXT NOT NULL,last_heartbeat DATETIME NOT NULL,installation_secret_version INTEGER NOT NULL DEFAULT 0,cookie_signing_key_version INTEGER NOT NULL DEFAULT 0,csrf_token_secret_version INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE app_secret_revocations (name TEXT NOT NULL,version INTEGER NOT NULL,node_id TEXT NOT NULL,revoked_at TEXT NOT NULL,PRIMARY KEY(name,version,node_id))`,
+		`CREATE TABLE srv_replica_acks (node_id TEXT NOT NULL,replica TEXT NOT NULL,acked_seq INTEGER,updated_at TEXT NOT NULL,PRIMARY KEY(node_id,replica))`,
+		`CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp INTEGER NOT NULL DEFAULT 0,level TEXT NOT NULL DEFAULT 'info',category TEXT NOT NULL,action TEXT NOT NULL,actor_type TEXT,actor_id TEXT,actor_ip TEXT,target_type TEXT,target_id TEXT,details TEXT,success INTEGER NOT NULL DEFAULT 1)`,
+	} {
+		if _, err := db.Exec(schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, node := range []struct{ id, status string }{{"node-self", "healthy"}, {"node-z", "healthy"}, {"node-a", "healthy"}} {
+		if _, err := db.Exec(`INSERT INTO srv_nodes(id,status,last_heartbeat) VALUES(?,?,?)`, node.id, node.status, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primaryValue, err := encodeClusterPrimary(clusterPrimaryRecord{NodeID: "node-self", Epoch: 8})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if installationVersion != 2 || cookieVersion != 1 {
-		t.Fatalf("RemoveSelf() revocations = installation:%d cookie:%d; want held versions 2 and 1", installationVersion, cookieVersion)
+	if _, err := db.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES(?,?,?)`, clusterPrimaryStateKey, "", primaryValue); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RemoveSelf(context.Background(), "node-self"); err != nil {
+		t.Fatalf("RemoveSelf() error = %v", err)
+	}
+	var value string
+	if err := db.QueryRow(`SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, clusterPrimaryStateKey).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	primary, err := parseClusterPrimary(value)
+	if err != nil || primary != (clusterPrimaryRecord{NodeID: "node-a", Epoch: 9}) {
+		t.Fatalf("handed-over primary = %+v, err=%v; want node-a at epoch 9", primary, err)
+	}
+	var selfCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM srv_nodes WHERE id='node-self'`).Scan(&selfCount); err != nil || selfCount != 0 {
+		t.Fatalf("self node count after removal = %d, err=%v; want zero", selfCount, err)
 	}
 }
 
@@ -485,7 +719,8 @@ func TestPruneStaleNodesRemovesOnlyStaleNonPrimaryAndAudits(t *testing.T) {
 	for _, schema := range []string{
 		`CREATE TABLE srv_nodes (id TEXT PRIMARY KEY, hostname TEXT NOT NULL, ip_address TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', commit_hash TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'healthy', joined_at DATETIME NOT NULL, last_heartbeat DATETIME NOT NULL, system_info TEXT NOT NULL DEFAULT '{}', installation_secret_version INTEGER NOT NULL DEFAULT 0, cookie_signing_key_version INTEGER NOT NULL DEFAULT 0, csrf_token_secret_version INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS srv_cluster_state (key TEXT NOT NULL,node_id TEXT NOT NULL DEFAULT '',value TEXT NOT NULL,updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(key,node_id))`,
-		`CREATE TABLE app_secret_revocations (name TEXT NOT NULL, version INTEGER NOT NULL, node_id TEXT NOT NULL, revoked_at DATETIME NOT NULL, PRIMARY KEY(name,version,node_id))`,
+		`CREATE TABLE app_secret_revocations (name TEXT NOT NULL, version INTEGER NOT NULL, node_id TEXT NOT NULL, revoked_at TEXT NOT NULL, PRIMARY KEY(name,version,node_id))`,
+		`CREATE TABLE srv_replica_acks (node_id TEXT NOT NULL, replica TEXT NOT NULL, acked_seq INTEGER, updated_at TEXT NOT NULL, PRIMARY KEY(node_id,replica))`,
 		`CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT,timestamp INTEGER NOT NULL DEFAULT 0,level TEXT NOT NULL DEFAULT 'info',category TEXT NOT NULL,action TEXT NOT NULL,actor_type TEXT,actor_id TEXT,actor_ip TEXT,target_type TEXT,target_id TEXT,details TEXT,success INTEGER NOT NULL DEFAULT 1)`,
 	} {
 		if _, err := db.Exec(schema); err != nil {
@@ -498,20 +733,31 @@ func TestPruneStaleNodesRemovesOnlyStaleNonPrimaryAndAudits(t *testing.T) {
 		age                time.Duration
 		installation, csrf int
 		cookie             int
-	}{{"node-primary", time.Minute, 3, 2, 2}, {"node-fresh", time.Minute, 3, 2, 2}, {"node-stale", 2 * time.Hour, 2, 0, 1}} {
+	}{{"node-primary", 30 * time.Second, 3, 2, 2}, {"node-fresh", 30 * time.Second, 3, 2, 2}, {"node-stale", 2 * time.Hour, 2, 0, 1}} {
 		if _, err := db.Exec(`INSERT INTO srv_nodes (id,hostname,status,joined_at,last_heartbeat,installation_secret_version,cookie_signing_key_version,csrf_token_secret_version) VALUES(?,?,'healthy',?,?,?,?,?)`, node.id, node.id, now, now.Add(-node.age), node.installation, node.cookie, node.csrf); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES('primary_node_id','','node-primary')`); err != nil {
+	if _, err := db.Exec(`INSERT INTO srv_cluster_state(key,node_id,value) VALUES('cluster.primary','','{"node_id":"node-primary","epoch":1}')`); err != nil {
 		t.Fatal(err)
 	}
 	for name, version := range map[string]int{"installation_secret": 3, "cookie_signing_key": 2} {
-		if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version) VALUES(?,?,?)`, name, "encoded", version); err != nil {
+		if _, err := db.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,?,?)`, name, "encoded", version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	if _, err := db.Exec(`INSERT INTO srv_replica_acks(node_id,replica,acked_seq,updated_at) VALUES('node-stale','mysql-east',4,'now')`); err != nil {
+		t.Fatal(err)
+	}
 	svc.SetLocalIdentity(NodeIdentity{ID: "node-primary"})
+	primary, err := svc.IsPrimary(context.Background(), "node-primary")
+	if err != nil || !primary {
+		var state, status string
+		_ = db.QueryRow(`SELECT value FROM srv_cluster_state WHERE key=? AND node_id=''`, clusterPrimaryStateKey).Scan(&state)
+		_ = db.QueryRow(`SELECT status FROM srv_nodes WHERE id='node-primary'`).Scan(&status)
+		record, parseErr := parseClusterPrimary(state)
+		t.Fatalf("IsPrimary(node-primary) = %t, err=%v, state=%q, record=%#v, equal=%t, status=%q, identity=%#v, parseErr=%v", primary, err, state, record, record.NodeID == "node-primary", status, svc.LocalIdentity(), parseErr)
+	}
 	removed, err := svc.PruneStaleNodes(context.Background(), time.Hour, NewAuditService(svc.store))
 	if err != nil {
 		t.Fatalf("PruneStaleNodes() error = %v", err)
@@ -523,18 +769,25 @@ func TestPruneStaleNodesRemovesOnlyStaleNonPrimaryAndAudits(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM srv_nodes WHERE id IN ('node-primary','node-fresh')`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("primary/fresh nodes remaining = %d, err=%v; want 2", count, err)
 	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM app_secret_revocations WHERE node_id='node-stale'`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("stale-node secret revocations = %d, err=%v; want 2", count, err)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM app_secret_revocations WHERE node_id='node-stale'`).Scan(&count); err != nil || count != 4 {
+		t.Fatalf("stale-node secret revocations = %d, err=%v; want 4", count, err)
 	}
-	var staleInstallationVersion, staleCookieVersion int
-	if err := db.QueryRow(`SELECT version FROM app_secret_revocations WHERE node_id='node-stale' AND name='installation_secret'`).Scan(&staleInstallationVersion); err != nil {
-		t.Fatal(err)
+	if err := db.QueryRow(`SELECT COUNT(*) FROM srv_replica_acks WHERE node_id='node-stale'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale-node replica acknowledgements = %d, err=%v; want 0", count, err)
 	}
-	if err := db.QueryRow(`SELECT version FROM app_secret_revocations WHERE node_id='node-stale' AND name='cookie_signing_key'`).Scan(&staleCookieVersion); err != nil {
-		t.Fatal(err)
-	}
-	if staleInstallationVersion != 2 || staleCookieVersion != 1 {
-		t.Fatalf("prune revocations = installation:%d cookie:%d; want held versions 2 and 1", staleInstallationVersion, staleCookieVersion)
+	for _, expected := range []struct {
+		name    string
+		version int
+	}{
+		{name: "installation_secret", version: 2},
+		{name: "installation_secret", version: 3},
+		{name: "cookie_signing_key", version: 1},
+		{name: "cookie_signing_key", version: 2},
+	} {
+		var versionCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM app_secret_revocations WHERE node_id='node-stale' AND name=? AND version=?`, expected.name, expected.version).Scan(&versionCount); err != nil || versionCount != 1 {
+			t.Fatalf("prune revocation %s version %d count=%d, err=%v; want 1", expected.name, expected.version, versionCount, err)
+		}
 	}
 	if err := db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='cluster.node_pruned' AND target_type='cluster_node' AND target_id='node-stale'`).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("prune audit events = %d, err=%v; want 1", count, err)

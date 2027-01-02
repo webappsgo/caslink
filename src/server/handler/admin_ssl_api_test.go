@@ -29,6 +29,7 @@ func TestAPIAdminSSLGetReturnsSettingsWithoutCredentials(t *testing.T) {
 	cfg.Server.SSL.LetsEncrypt.Enabled = true
 	cfg.Server.SSL.LetsEncrypt.Email = "admin@example.com"
 	cfg.Server.SSL.LetsEncrypt.Challenge = "dns-01"
+	cfg.Server.SSL.LetsEncrypt.DNS.Provider = "cloudflare"
 	cfg.Server.SSL.LetsEncrypt.DNSProvider = "cloudflare"
 	configDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(configDir, "ssl"), 0700); err != nil {
@@ -50,7 +51,7 @@ func TestAPIAdminSSLGetReturnsSettingsWithoutCredentials(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
-	if !envelope.Data.LetsEncrypt.Enabled || envelope.Data.LetsEncrypt.Provider != "cloudflare" || len(envelope.Data.Domains) != 1 || envelope.Data.Source != "none" {
+	if envelope.Data.Enabled != "auto" || !envelope.Data.LetsEncrypt.Enabled || envelope.Data.LetsEncrypt.DNS.Provider != "cloudflare" || len(envelope.Data.Domains) != 1 || envelope.Data.Source != "none" {
 		t.Fatalf("SSL settings = %+v", envelope.Data)
 	}
 	if strings.Contains(w.Body.String(), "super-secret-value") || strings.Contains(w.Body.String(), "dns_credentials") {
@@ -67,20 +68,20 @@ func TestAPIAdminSSLUpdateValidatesAndAtomicallyPersists(t *testing.T) {
 	cfg.Server.Domains = []string{"caslink.example.com"}
 	configDir := t.TempDir()
 	h := &AdminHandler{cfg: cfg, configDir: configDir}
-	body := `{"enabled":true,"domains":["caslink.example.com","www.caslink.example.com"],"letsencrypt":{"enabled":true,"email":"admin@example.com","challenge":"dns-01","dns_provider":"cloudflare"}}`
+	body := `{"enabled":"true","domains":["caslink.example.com","www.caslink.example.com"],"letsencrypt":{"enabled":true,"email":"admin@example.com","challenge":"dns-01","dns":{"provider":"cloudflare"}}}`
 	w := httptest.NewRecorder()
 	h.APIAdminSSL(w, httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/ssl", strings.NewReader(body)))
 	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"restart_required": true`) {
 		t.Fatalf("PATCH status = %d, body = %s", w.Code, w.Body.String())
 	}
-	if !cfg.Server.SSL.Enabled || !cfg.Server.SSL.LetsEncrypt.Enabled || cfg.Server.SSL.LetsEncrypt.DNSProvider != "cloudflare" || len(cfg.Server.SSL.LetsEncrypt.Domains) != 2 {
+	if !cfg.Server.SSL.Enabled || cfg.Server.SSL.EnabledMode != "true" || !cfg.Server.SSL.LetsEncrypt.Enabled || cfg.Server.SSL.LetsEncrypt.DNS.Provider != "cloudflare" || cfg.Server.SSL.LetsEncrypt.DNSProvider != "cloudflare" || len(cfg.Server.SSL.LetsEncrypt.Domains) != 2 {
 		t.Fatalf("active SSL settings were not updated: %+v", cfg.Server.SSL)
 	}
 	stored, err := os.ReadFile(filepath.Join(configDir, "server.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(stored), "dns_provider: cloudflare") || strings.Contains(string(stored), "letsencrypt:\n      provider:") {
+	if !strings.Contains(string(stored), "provider: cloudflare") || strings.Contains(string(stored), "dns_provider:") {
 		t.Fatalf("canonical SSL YAML was not persisted: %s", stored)
 	}
 	info, err := os.Stat(filepath.Join(configDir, "server.yml"))
@@ -93,6 +94,32 @@ func TestAPIAdminSSLUpdateValidatesAndAtomicallyPersists(t *testing.T) {
 	if badRequest.Code != http.StatusBadRequest || strings.Contains(badRequest.Body.String(), "CF_DNS_API_TOKEN") || strings.Contains(badRequest.Body.String(), "super-secret-value") {
 		t.Fatalf("secret-field PATCH status/body = %d/%s", badRequest.Code, badRequest.Body.String())
 	}
+	legacyProvider := httptest.NewRecorder()
+	h.APIAdminSSL(legacyProvider, httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/ssl", strings.NewReader(`{"letsencrypt":{"dns_provider":"cloudflare"}}`)))
+	if legacyProvider.Code != http.StatusBadRequest {
+		t.Fatalf("legacy DNS provider field status/body = %d/%s", legacyProvider.Code, legacyProvider.Body.String())
+	}
+}
+
+func TestAPIAdminSSLUpdatePersistsAutomaticListenerMode(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.SSL.EnabledMode = "false"
+	h := &AdminHandler{cfg: cfg, configDir: t.TempDir()}
+	w := httptest.NewRecorder()
+	h.APIAdminSSL(w, httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/ssl", strings.NewReader(`{"enabled":"auto"}`)))
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"restart_required": true`) {
+		t.Fatalf("PATCH status/body = %d/%s", w.Code, w.Body.String())
+	}
+	if cfg.Server.SSL.EnabledMode != "auto" {
+		t.Fatalf("active SSL mode = %q, want auto", cfg.Server.SSL.EnabledMode)
+	}
+	stored, err := os.ReadFile(filepath.Join(h.configDir, "server.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stored), "enabled: auto") {
+		t.Fatalf("automatic TLS listener mode was not persisted: %s", stored)
+	}
 }
 
 func TestAPIAdminSSLUpdateRejectsInvalidMergedSettingsWithoutMutation(t *testing.T) {
@@ -104,6 +131,7 @@ func TestAPIAdminSSLUpdateRejectsInvalidMergedSettingsWithoutMutation(t *testing
 	for _, body := range []string{
 		`{"letsencrypt":{"challenge":"unsupported"}}`,
 		`{"domains":["invalid_domain"]}`,
+		`{"enabled":"automatic"}`,
 		`{"certificate_source":"app"}`,
 	} {
 		w := httptest.NewRecorder()

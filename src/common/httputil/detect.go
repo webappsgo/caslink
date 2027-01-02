@@ -2,6 +2,7 @@
 package httputil
 
 import (
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -67,25 +68,16 @@ func AcceptsMediaType(header, mediaType string) bool {
 		return false
 	}
 	for _, item := range strings.Split(header, ",") {
-		parts := strings.Split(item, ";")
-		if !strings.EqualFold(strings.TrimSpace(parts[0]), target) {
+		mediaType, parameters, err := mime.ParseMediaType(strings.TrimSpace(item))
+		if err != nil || !strings.EqualFold(mediaType, target) {
 			continue
 		}
-		quality := 1.0
-		valid := true
-		for _, parameter := range parts[1:] {
-			name, value, ok := strings.Cut(strings.TrimSpace(parameter), "=")
-			if !ok || !strings.EqualFold(strings.TrimSpace(name), "q") {
-				continue
-			}
-			parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-			if err != nil || parsed <= 0 || parsed > 1 {
-				valid = false
-				break
-			}
-			quality = parsed
+		quality, ok := parameters["q"]
+		if !ok {
+			return true
 		}
-		if valid && quality > 0 {
+		parsed, err := strconv.ParseFloat(quality, 64)
+		if err == nil && parsed > 0 && parsed <= 1 {
 			return true
 		}
 	}

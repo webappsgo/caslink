@@ -198,7 +198,9 @@ func (s *Store) acquireSQLiteRotationLease(ctx context.Context, name, owner stri
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+			rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 10*time.Second)
+			_, _ = conn.ExecContext(rollbackCtx, `ROLLBACK`)
+			cancelRollback()
 		}
 	}()
 	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS cluster_locks (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL)`); err != nil {

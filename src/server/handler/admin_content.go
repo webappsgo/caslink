@@ -121,6 +121,77 @@ func conformAdminContent(content template.HTML, r *http.Request, title, flash, e
 	return template.HTML(result.String())
 }
 
+func applyAdminBreadcrumb(content template.HTML, breadcrumb []adminBreadcrumbItem, lang string) template.HTML {
+	root := &xhtml.Node{Type: xhtml.ElementNode, Data: "div", DataAtom: atom.Div}
+	children, err := xhtml.ParseFragment(strings.NewReader(string(content)), root)
+	if err != nil {
+		return content
+	}
+	for _, child := range children {
+		root.AppendChild(child)
+	}
+	var oldBreadcrumbs []*xhtml.Node
+	var pageHeader *xhtml.Node
+	walkHTMLNodes(root, func(node *xhtml.Node) {
+		if node.Type != xhtml.ElementNode {
+			return
+		}
+		if hasClass(node, "breadcrumb") {
+			oldBreadcrumbs = append(oldBreadcrumbs, node)
+		}
+		if pageHeader == nil && node.Data == "header" && hasClass(node, "page-header") {
+			pageHeader = node
+		}
+	})
+	for _, old := range oldBreadcrumbs {
+		if old.Parent != nil {
+			old.Parent.RemoveChild(old)
+		}
+	}
+	if pageHeader != nil && len(breadcrumb) > 0 {
+		nav := &xhtml.Node{Type: xhtml.ElementNode, Data: "nav", DataAtom: atom.Nav, Attr: []xhtml.Attribute{
+			{Key: "class", Val: "breadcrumb"}, {Key: "aria-label", Val: i18n.T(lang, "nav.breadcrumb")},
+		}}
+		for index, item := range breadcrumb {
+			if index > 0 {
+				nav.AppendChild(&xhtml.Node{Type: xhtml.TextNode, Data: " > "})
+			}
+			if item.URL != "" {
+				link := &xhtml.Node{Type: xhtml.ElementNode, Data: "a", DataAtom: atom.A, Attr: []xhtml.Attribute{{Key: "href", Val: item.URL}}, FirstChild: &xhtml.Node{Type: xhtml.TextNode, Data: item.Label}}
+				link.FirstChild.Parent = link
+				nav.AppendChild(link)
+				continue
+			}
+			attrs := []xhtml.Attribute{}
+			if index == len(breadcrumb)-1 {
+				attrs = append(attrs, xhtml.Attribute{Key: "aria-current", Val: "page"})
+			}
+			label := &xhtml.Node{Type: xhtml.ElementNode, Data: "span", DataAtom: atom.Span, Attr: attrs, FirstChild: &xhtml.Node{Type: xhtml.TextNode, Data: item.Label}}
+			label.FirstChild.Parent = label
+			nav.AppendChild(label)
+		}
+		var heading *xhtml.Node
+		for child := pageHeader.FirstChild; child != nil; child = child.NextSibling {
+			if child.Type == xhtml.ElementNode && child.Data == "h1" {
+				heading = child
+				break
+			}
+		}
+		if heading == nil {
+			pageHeader.AppendChild(nav)
+		} else {
+			pageHeader.InsertBefore(nav, heading)
+		}
+	}
+	var result strings.Builder
+	for child := root.FirstChild; child != nil; child = child.NextSibling {
+		if err := xhtml.Render(&result, child); err != nil {
+			return content
+		}
+	}
+	return template.HTML(result.String())
+}
+
 func adminFeedbackCard(headingID, headingText, alertClass, role, live, message string) *xhtml.Node {
 	card := &xhtml.Node{Type: xhtml.ElementNode, Data: "section", DataAtom: atom.Section, Attr: []xhtml.Attribute{
 		{Key: "class", Val: "section-card"},

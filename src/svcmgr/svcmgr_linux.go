@@ -64,9 +64,16 @@ func RestartsAfterExit75() bool {
 func checkStatus(name string) string {
 	switch detectInitSystem() {
 	case "systemd":
-		out, err := exec.Command("systemctl", "is-active", name).Output()
+		args := []string{"is-active", name}
+		if hasUserSystemdUnit(name) {
+			args = append([]string{"--user"}, args...)
+		}
+		out, err := exec.Command("systemctl", args...).Output()
 		if err == nil {
 			return strings.TrimSpace(string(out))
+		}
+		if hasUserSystemdUnit(name) {
+			return "stopped"
 		}
 	case "openrc":
 		out, err := exec.Command("rc-service", name, "status").Output()
@@ -93,6 +100,79 @@ func checkStatus(name string) string {
 	return "unknown"
 }
 
+func serviceHelpStatusFor(name string) helpStatus {
+	status := helpStatus{state: "stopped", autoStart: "disabled", pid: "not_running"}
+	if detectInitSystem() != "systemd" {
+		state := checkStatus(name)
+		if state == "unknown" || state == "not installed" {
+			return status
+		}
+		status.installed = true
+		if state == "running" || state == "active" || strings.HasPrefix(state, "run:") {
+			status.state = "running"
+			if output, pidErr := exec.Command("pgrep", "-x", "caslink").Output(); pidErr == nil && strings.TrimSpace(string(output)) != "" {
+				status.pid = strings.Fields(string(output))[0]
+			} else {
+				status.pid = "unknown"
+			}
+		}
+		switch detectInitSystem() {
+		case "runit":
+			if _, err := os.Lstat(filepath.Join(runitServiceDir, name)); err == nil {
+				status.autoStart = "enabled"
+			}
+		case "s6":
+			if _, err := os.Lstat(filepath.Join(s6ScanDirectory(), name)); err == nil {
+				status.autoStart = "enabled"
+			}
+		case "openrc":
+			if output, err := exec.Command("rc-update", "show", "default").Output(); err == nil && strings.Contains(string(output), name) {
+				status.autoStart = "enabled"
+			}
+		case "sysvinit-update-rc.d":
+			if _, err := os.Stat("/etc/rc2.d/S01" + name); err == nil {
+				status.autoStart = "enabled"
+			}
+		case "sysvinit-chkconfig":
+			if output, err := exec.Command("chkconfig", "--list", name).Output(); err == nil && strings.Contains(string(output), "3:on") {
+				status.autoStart = "enabled"
+			}
+		}
+		return status
+	}
+	args := []string{"show", name, "--property=LoadState,ActiveState,UnitFileState,MainPID"}
+	if hasUserSystemdUnit(name) {
+		args = append([]string{"--user"}, args...)
+	}
+	out, err := exec.Command("systemctl", args...).Output()
+	if err != nil {
+		return status
+	}
+	values := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if ok {
+			values[key] = strings.TrimSpace(value)
+		}
+	}
+	if values["LoadState"] != "loaded" && values["LoadState"] != "masked" {
+		return status
+	}
+	status.installed = true
+	if values["ActiveState"] == "active" || values["ActiveState"] == "activating" {
+		status.state = "running"
+		if values["MainPID"] != "" && values["MainPID"] != "0" {
+			status.pid = values["MainPID"]
+		} else {
+			status.pid = "unknown"
+		}
+	}
+	if values["UnitFileState"] == "enabled" || values["UnitFileState"] == "enabled-runtime" {
+		status.autoStart = "enabled"
+	}
+	return status
+}
+
 func writeExecutable(path string, content []byte) error {
 	if err := os.WriteFile(path, content, 0755); err != nil {
 		return err
@@ -116,6 +196,7 @@ Restart=on-failure
 RestartSec=5
 StandardOutput=journal
 StandardError=journal
+Environment="HOME=@DATA_DIR@"
 ProtectSystem=true
 ProtectHome=yes
 PrivateTmp=yes
@@ -138,6 +219,7 @@ name="caslink"
 description="Caslink URL Shortener"
 command="/usr/local/bin/caslink"
 command_args=""
+export HOME='@DATA_DIR@'
 pidfile="/var/run/webappsgo-caslink.pid"
 command_background=true
 output_log="/var/log/webappsgo/caslink/server.log"
@@ -156,6 +238,16 @@ start_pre() {
     checkpath -d -m 0755 -o caslink:caslink /var/log/webappsgo/caslink
 }
 `
+
+func systemdUnitFor(dataDir string) string {
+	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`).Replace(dataDir)
+	return strings.ReplaceAll(systemdUnit, "@DATA_DIR@", escaped)
+}
+
+func openRCServiceFor(dataDir string) string {
+	escaped := strings.ReplaceAll(dataDir, "'", `'\''`)
+	return strings.ReplaceAll(openRCService, "@DATA_DIR@", escaped)
+}
 
 const sysVInitService = `#!/bin/sh
 ### BEGIN INIT INFO
@@ -291,7 +383,7 @@ func findAvailableSystemID(avail idAvailability) (int, error) {
 
 // ensureServiceUser creates the caslink system user and group if they do not
 // exist, per AI.md PART 24: a matching UID == GID allocated from the safe range
-// (skipping reserved and in-use ids), nologin shell, and the config dir as
+// (skipping reserved and in-use ids), nologin shell, and the data dir as
 // home. Requires root. Called by install() before writing the unit file.
 func ensureServiceUser() error {
 	return ensureServiceUserAt("/var/lib/webappsgo/caslink")
@@ -361,10 +453,13 @@ func escalateIfNeeded() error {
 	if os.Getuid() == 0 {
 		return nil
 	}
+	if !canEscalate() {
+		return fmt.Errorf("privilege escalation is unavailable")
+	}
 	// sudo, pkexec and doas all take the command and its args directly.
 	// su is different: it needs `su root -c "<command>"`, so it is handled
 	// separately below.
-	for _, escalator := range []string{"sudo", "su", "pkexec", "doas"} {
+	for _, escalator := range []string{"sudo", "doas", "pkexec", "su"} {
 		path, err := exec.LookPath(escalator)
 		if err != nil {
 			continue
@@ -387,6 +482,106 @@ func escalateIfNeeded() error {
 	return fmt.Errorf("root privileges required; install sudo, su, pkexec, or doas, or run as root")
 }
 
+func canEscalate() bool {
+	if os.Getuid() == 0 {
+		return true
+	}
+	if path, err := exec.LookPath("sudo"); err == nil && exec.Command(path, "-n", "true").Run() == nil {
+		return true
+	}
+	if current, err := user.Current(); err == nil {
+		if groups, err := current.GroupIds(); err == nil {
+			for _, groupID := range groups {
+				group, lookupErr := user.LookupGroupId(groupID)
+				if lookupErr == nil && (group.Name == "sudo" || group.Name == "wheel" || group.Name == "admin") {
+					return true
+				}
+			}
+		}
+	}
+	if path, err := exec.LookPath("doas"); err == nil {
+		if exec.Command(path, "-n", "true").Run() == nil || exec.Command(path, "-C", "/etc/doas.conf", "true").Run() == nil {
+			return true
+		}
+	}
+	if _, err := exec.LookPath("pkexec"); err == nil && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "") {
+		return true
+	}
+	return false
+}
+
+func userSystemdUnitPath(name string) string {
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if configHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		configHome = filepath.Join(home, ".config")
+	}
+	return filepath.Join(configHome, "systemd", "user", name+".service")
+}
+
+func hasUserSystemdUnit(name string) bool {
+	path := userSystemdUnitPath(name)
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func hasUserService(name string) bool {
+	return hasUserSystemdUnit(name)
+}
+
+func systemctlCommand(name string, args ...string) *exec.Cmd {
+	if hasUserSystemdUnit(name) {
+		return exec.Command("systemctl", append([]string{"--user"}, args...)...)
+	}
+	return exec.Command("systemctl", args...)
+}
+
+func systemdUserUnitFor(m *Manager) string {
+	path := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%").Replace(m.BinaryPath)
+	return `[Unit]
+Description=Caslink URL Shortener
+After=default.target
+
+[Service]
+Type=simple
+ExecStart="` + path + `"
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+`
+}
+
+func installUserSystemd(m *Manager) error {
+	unitPath := userSystemdUnitPath(m.ServiceName)
+	if unitPath == "" {
+		return fmt.Errorf("cannot determine the current user's systemd unit directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0700); err != nil {
+		return fmt.Errorf("create user systemd directory: %w", err)
+	}
+	if err := os.WriteFile(unitPath, []byte(systemdUserUnitFor(m)), 0600); err != nil {
+		return fmt.Errorf("write user systemd unit: %w", err)
+	}
+	if err := exec.Command("systemctl", "--user", "daemon-reload").Run(); err != nil {
+		return fmt.Errorf("user daemon-reload failed: %w", err)
+	}
+	if err := exec.Command("systemctl", "--user", "enable", "--now", m.ServiceName).Run(); err != nil {
+		return fmt.Errorf("enable and start user service failed: %w", err)
+	}
+	fmt.Println("caslink user service installed and started (systemd --user)")
+	return nil
+}
+
 // suCommandLine builds the shell command string passed to `su root -c`,
 // re-executing this binary with the original arguments. Each argument is
 // single-quoted so paths or values containing spaces survive the shell.
@@ -403,14 +598,21 @@ func suCommandLine() string {
 func install(m *Manager) error {
 	switch detectInitSystem() {
 	case "systemd":
+		if os.Getuid() != 0 && !canEscalate() {
+			return installUserSystemd(m)
+		}
 		if err := escalateIfNeeded(); err != nil {
 			return err
 		}
-		if err := ensureServiceUser(); err != nil {
+		dataDir := m.DataDir
+		if dataDir == "" {
+			dataDir = "/var/lib/webappsgo/caslink"
+		}
+		if err := ensureServiceUserAt(dataDir); err != nil {
 			return fmt.Errorf("create service user: %w", err)
 		}
 		unitPath := "/etc/systemd/system/caslink.service"
-		if err := os.WriteFile(unitPath, []byte(systemdUnit), 0644); err != nil {
+		if err := os.WriteFile(unitPath, []byte(systemdUnitFor(dataDir)), 0644); err != nil {
 			return fmt.Errorf("failed to write unit file: %w", err)
 		}
 		if err := exec.Command("systemctl", "daemon-reload").Run(); err != nil {
@@ -425,14 +627,21 @@ func install(m *Manager) error {
 		fmt.Println("caslink service installed and started (systemd) — runtime drops to caslink")
 		return nil
 	case "openrc":
+		if os.Getuid() != 0 && !canEscalate() {
+			return fmt.Errorf("this init system has no user-service path and privilege escalation is unavailable")
+		}
 		if err := escalateIfNeeded(); err != nil {
 			return err
 		}
-		if err := ensureServiceUser(); err != nil {
+		dataDir := m.DataDir
+		if dataDir == "" {
+			dataDir = "/var/lib/webappsgo/caslink"
+		}
+		if err := ensureServiceUserAt(dataDir); err != nil {
 			return fmt.Errorf("create service user: %w", err)
 		}
 		servicePath := "/etc/init.d/caslink"
-		if err := writeExecutable(servicePath, []byte(openRCService)); err != nil {
+		if err := writeExecutable(servicePath, []byte(openRCServiceFor(dataDir))); err != nil {
 			return fmt.Errorf("failed to write OpenRC script: %w", err)
 		}
 		if err := exec.Command("rc-update", "add", "caslink", "default").Run(); err != nil {
@@ -444,6 +653,9 @@ func install(m *Manager) error {
 		fmt.Println("caslink service installed and started (OpenRC) — runtime drops to caslink")
 		return nil
 	case "sysvinit-update-rc.d", "sysvinit-chkconfig":
+		if os.Getuid() != 0 && !canEscalate() {
+			return fmt.Errorf("this init system has no user-service path and privilege escalation is unavailable")
+		}
 		if err := escalateIfNeeded(); err != nil {
 			return err
 		}
@@ -472,6 +684,9 @@ func install(m *Manager) error {
 		fmt.Println("caslink service installed and started (SysVinit) — runtime drops to caslink")
 		return nil
 	case "runit":
+		if os.Getuid() != 0 && !canEscalate() {
+			return fmt.Errorf("this init system has no user-service path and privilege escalation is unavailable")
+		}
 		if err := escalateIfNeeded(); err != nil {
 			return err
 		}
@@ -504,6 +719,9 @@ func install(m *Manager) error {
 		fmt.Println("caslink service installed and started (runit) — runtime drops to caslink")
 		return nil
 	case "s6":
+		if os.Getuid() != 0 && !canEscalate() {
+			return fmt.Errorf("this init system has no user-service path and privilege escalation is unavailable")
+		}
 		if err := escalateIfNeeded(); err != nil {
 			return err
 		}
@@ -561,8 +779,13 @@ func uninstall(m *Manager, configDir, dataDir, cacheDir, logDir, backupDir, pidF
 
 	switch detectInitSystem() {
 	case "systemd":
-		_ = os.Remove("/etc/systemd/system/caslink.service")
-		_ = exec.Command("systemctl", "daemon-reload").Run()
+		if hasUserSystemdUnit(m.ServiceName) {
+			_ = os.Remove(userSystemdUnitPath(m.ServiceName))
+			_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+		} else {
+			_ = os.Remove("/etc/systemd/system/caslink.service")
+			_ = exec.Command("systemctl", "daemon-reload").Run()
+		}
 	case "openrc":
 		_ = os.Remove("/etc/init.d/caslink")
 	case "sysvinit-update-rc.d":
@@ -598,8 +821,8 @@ func uninstall(m *Manager, configDir, dataDir, cacheDir, logDir, backupDir, pidF
 func disable(name string) error {
 	switch detectInitSystem() {
 	case "systemd":
-		_ = exec.Command("systemctl", "stop", name).Run()
-		return exec.Command("systemctl", "disable", name).Run()
+		_ = systemctlCommand(name, "stop", name).Run()
+		return systemctlCommand(name, "disable", name).Run()
 	case "openrc":
 		_ = exec.Command("rc-service", name, "stop").Run()
 		return exec.Command("rc-update", "del", name, "default").Run()
@@ -633,7 +856,7 @@ func disable(name string) error {
 func startSvc(name string) error {
 	switch detectInitSystem() {
 	case "systemd":
-		return exec.Command("systemctl", "start", name).Run()
+		return systemctlCommand(name, "start", name).Run()
 	case "openrc":
 		return exec.Command("rc-service", name, "start").Run()
 	case "runit":
@@ -649,7 +872,7 @@ func startSvc(name string) error {
 func stopSvc(name string) error {
 	switch detectInitSystem() {
 	case "systemd":
-		return exec.Command("systemctl", "stop", name).Run()
+		return systemctlCommand(name, "stop", name).Run()
 	case "openrc":
 		return exec.Command("rc-service", name, "stop").Run()
 	case "runit":
@@ -665,7 +888,7 @@ func stopSvc(name string) error {
 func restartSvc(name string) error {
 	switch detectInitSystem() {
 	case "systemd":
-		return exec.Command("systemctl", "restart", name).Run()
+		return systemctlCommand(name, "restart", name).Run()
 	case "openrc":
 		return exec.Command("rc-service", name, "restart").Run()
 	case "runit":
@@ -682,7 +905,7 @@ func restartSvc(name string) error {
 func reloadSvc(name string) error {
 	switch detectInitSystem() {
 	case "systemd":
-		return exec.Command("systemctl", "reload", name).Run()
+		return systemctlCommand(name, "reload", name).Run()
 	case "openrc":
 		return exec.Command("rc-service", name, "reload").Run()
 	}

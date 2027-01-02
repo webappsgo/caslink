@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httputil"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
@@ -170,6 +171,10 @@ func (h *UserHandler) Notifications(w http.ResponseWriter, r *http.Request) {
 	unread, err := h.notificationService.UserUnreadCount(r.Context(), user.ID)
 	if err != nil {
 		writeNotificationError(w, r, err)
+		return
+	}
+	if httputil.AcceptsMediaType(r.Header.Get("Accept"), "application/json") {
+		respondJSON(w, http.StatusOK, map[string]any{"items": items, "unread_count": unread})
 		return
 	}
 	base := newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "notifications.title"), user)
@@ -361,7 +366,7 @@ func (h *AdminHandler) AdminSelfNotificationHistory(w http.ResponseWriter, r *ht
 			}
 			return
 		}
-		if isAPI {
+		if isAPI || httputil.AcceptsMediaType(r.Header.Get("Accept"), "application/json") {
 			jsonAdminOK(w, map[string]any{"items": items, "unread_count": unread})
 			return
 		}

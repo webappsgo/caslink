@@ -221,9 +221,11 @@ func opaqueBreachID() (string, error) {
 }
 
 func (s *BreachService) List(ctx context.Context) ([]Breach, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	var out []Breach
-	err := s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		rows, err := q.QueryContext(ctx, `SELECT id,status,severity,type,summary,description,occurred_at,discovered_at,detected_by,detection_method,affected_data,affected_count,compliance,notify_deadline,containment,root_cause,remediation,contained_at,notified_at,resolved_at,created_at,updated_at FROM compliance_breaches ORDER BY discovered_at DESC,id`)
+	err := s.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		rows, err := q.QueryContext(queryCtx, `SELECT id,status,severity,type,summary,description,occurred_at,discovered_at,detected_by,detection_method,affected_data,affected_count,compliance,notify_deadline,containment,root_cause,remediation,contained_at,notified_at,resolved_at,created_at,updated_at FROM compliance_breaches ORDER BY discovered_at DESC,id`)
 		if err != nil {
 			return err
 		}
@@ -241,13 +243,15 @@ func (s *BreachService) List(ctx context.Context) ([]Breach, error) {
 }
 
 func (s *BreachService) Get(ctx context.Context, id string) (Breach, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 	var item Breach
-	err := s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		row := q.QueryRowContext(ctx, `SELECT id,status,severity,type,summary,description,occurred_at,discovered_at,detected_by,detection_method,affected_data,affected_count,compliance,notify_deadline,containment,root_cause,remediation,contained_at,notified_at,resolved_at,created_at,updated_at FROM compliance_breaches WHERE id=?`, id)
+	err := s.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		row := q.QueryRowContext(queryCtx, `SELECT id,status,severity,type,summary,description,occurred_at,discovered_at,detected_by,detection_method,affected_data,affected_count,compliance,notify_deadline,containment,root_cause,remediation,contained_at,notified_at,resolved_at,created_at,updated_at FROM compliance_breaches WHERE id=?`, id)
 		var err error
 		item, err = scanBreach(row)
 		return err
 	})
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return Breach{}, ErrBreachNotFound
 	}
@@ -396,9 +400,11 @@ func (s *BreachService) appendEvent(ctx context.Context, tx *sql.Tx, breachID, e
 }
 
 func (s *BreachService) Timeline(ctx context.Context, id string) ([]BreachEvent, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	var events []BreachEvent
-	err := s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		rows, err := q.QueryContext(ctx, `SELECT id,event,old_status,new_status,details,actor,created_at FROM compliance_breach_events WHERE breach_id=? ORDER BY created_at,id`, id)
+	err := s.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		rows, err := q.QueryContext(queryCtx, `SELECT id,event,old_status,new_status,details,actor,created_at FROM compliance_breach_events WHERE breach_id=? ORDER BY created_at,id`, id)
 		if err != nil {
 			return err
 		}
@@ -428,9 +434,11 @@ func (s *BreachService) Affected(ctx context.Context, id string) (int, []string,
 		return 0, nil, BreachNotificationCounts{}, err
 	}
 	counts := BreachNotificationCounts{}
-	err = s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		return q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) FROM breach_notifications WHERE breach_id=?`, id).Scan(&counts.Queued, &counts.Sent, &counts.Failed)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 2*time.Minute)
+	err = s.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		return q.QueryRowContext(queryCtx, `SELECT COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) FROM breach_notifications WHERE breach_id=?`, id).Scan(&counts.Queued, &counts.Sent, &counts.Failed)
 	})
+	cancelQuery()
 	return b.AffectedCount, b.AffectedData, counts, err
 }
 
@@ -441,8 +449,9 @@ func (s *BreachService) QueueRecipients(ctx context.Context, id string) (int, er
 	}
 	added := 0
 	var recipients []int64
-	err := s.store.ReadUsers(ctx, func(q store.ReadQuerier) error {
-		rows, err := q.QueryContext(ctx, `SELECT id FROM users WHERE suspended=0 AND ((use_account_email=1 AND email_verified=1 AND COALESCE(email,'')<>'') OR (use_account_email=0 AND notification_email_verified=1 AND COALESCE(notification_email,'')<>''))`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, time.Minute)
+	err := s.store.ReadUsers(queryCtx, func(q store.ReadQuerier) error {
+		rows, err := q.QueryContext(queryCtx, `SELECT id FROM users WHERE suspended=0 AND ((use_account_email=1 AND email_verified=1 AND COALESCE(email,'')<>'') OR (use_account_email=0 AND notification_email_verified=1 AND COALESCE(notification_email,'')<>''))`)
 		if err != nil {
 			return err
 		}
@@ -456,6 +465,7 @@ func (s *BreachService) QueueRecipients(ctx context.Context, id string) (int, er
 		}
 		return rows.Err()
 	})
+	cancelQuery()
 	if err != nil {
 		return 0, err
 	}
@@ -487,8 +497,9 @@ func (s *BreachService) ProcessQueuedNotifications(ctx context.Context, id strin
 		return BreachNotificationCounts{}, err
 	}
 	var recipients []int64
-	err = s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		rows, err := q.QueryContext(ctx, `SELECT user_id FROM breach_notifications WHERE breach_id=? AND status='queued' ORDER BY queued_at,user_id`, id)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, time.Minute)
+	err = s.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		rows, err := q.QueryContext(queryCtx, `SELECT user_id FROM breach_notifications WHERE breach_id=? AND status='queued' ORDER BY queued_at,user_id`, id)
 		if err != nil {
 			return err
 		}
@@ -502,14 +513,17 @@ func (s *BreachService) ProcessQueuedNotifications(ctx context.Context, id strin
 		}
 		return rows.Err()
 	})
+	cancelQuery()
 	if err != nil {
 		return BreachNotificationCounts{}, err
 	}
 	for _, userID := range recipients {
 		var username, email string
-		lookupErr := s.store.ReadUsers(ctx, func(q store.ReadQuerier) error {
-			return q.QueryRowContext(ctx, `SELECT username,CASE WHEN use_account_email=1 AND email_verified=1 THEN email WHEN use_account_email=0 AND notification_email_verified=1 THEN notification_email ELSE '' END FROM users WHERE id=? AND suspended=0`, userID).Scan(&username, &email)
+		lookupCtx, cancelLookup := context.WithTimeout(ctx, 5*time.Second)
+		lookupErr := s.store.ReadUsers(lookupCtx, func(q store.ReadQuerier) error {
+			return q.QueryRowContext(lookupCtx, `SELECT username,CASE WHEN use_account_email=1 AND email_verified=1 THEN email WHEN use_account_email=0 AND notification_email_verified=1 THEN notification_email ELSE '' END FROM users WHERE id=? AND suspended=0`, userID).Scan(&username, &email)
 		})
+		cancelLookup()
 		if lookupErr == nil && strings.TrimSpace(email) == "" {
 			lookupErr = errors.New("no verified delivery address")
 		}
@@ -532,8 +546,10 @@ func (s *BreachService) ProcessQueuedNotifications(ctx context.Context, id strin
 
 func (s *BreachService) NotificationCounts(ctx context.Context, id string) (BreachNotificationCounts, error) {
 	var c BreachNotificationCounts
-	err := s.store.ReadServer(ctx, func(q store.ReadQuerier) error {
-		return q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) FROM breach_notifications WHERE breach_id=?`, id).Scan(&c.Queued, &c.Sent, &c.Failed)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelQuery()
+	err := s.store.ReadServer(queryCtx, func(q store.ReadQuerier) error {
+		return q.QueryRowContext(queryCtx, `SELECT COALESCE(SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='sent' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0) FROM breach_notifications WHERE breach_id=?`, id).Scan(&c.Queued, &c.Sent, &c.Failed)
 	})
 	return c, err
 }

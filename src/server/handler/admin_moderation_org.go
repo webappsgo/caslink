@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"html/template"
@@ -121,7 +122,9 @@ func (h *AdminHandler) ConfigModerationOrgCreate(w http.ResponseWriter, r *http.
 	}
 	var suspended bool
 	var deletedAt *time.Time
-	if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT suspended, deleted_at FROM users WHERE id=?`, owner.ID).Scan(&suspended, &deletedAt); err != nil || suspended || deletedAt != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := h.store.UsersDB.QueryRowContext(ctx, `SELECT suspended, deleted_at FROM users WHERE id=?`, owner.ID).Scan(&suspended, &deletedAt); err != nil || suspended || deletedAt != nil {
 		http.Error(w, i18n.Tr(r, "errors.not_found"), http.StatusNotFound)
 		return
 	}
@@ -254,13 +257,14 @@ func (h *AdminHandler) ConfigModerationOrgInvites(w http.ResponseWriter, r *http
 		}
 		fmt.Fprintf(&rows, `<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td><form method="post" action="%s/moderation/orgs/invites/%d/revoke"><input type="hidden" name="csrf_token" value="%s"><button class="btn btn-danger" type="submit">%s</button></form></td></tr>`, invite.ID, template.HTMLEscapeString(invite.Label), template.HTMLEscapeString(requestTimestamp(r, invite.ExpiresAt)), status, h.basePath(), invite.ID, template.HTMLEscapeString(csrfTokenFromRequest(r)), i18n.Tr(r, "admin.org_creation_codes.revoke"))
 	}
-	h.creationCodeMu.Lock()
-	disclosure := h.creationCodeDisclosures[admin.ID]
-	delete(h.creationCodeDisclosures, admin.ID)
-	h.creationCodeMu.Unlock()
+	disclosure, _, deliveryErr := h.consumeDeliveryView(w, r, "admin", admin.ID, h.basePath()+"/moderation/orgs/invites")
+	if deliveryErr != nil {
+		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.moderation"), "/moderation/orgs", "", "", i18n.Tr(r, "errors.server_error"))
+		return
+	}
 	shownCode := ""
 	if disclosure != "" {
-		shownCode = `<section class="section-card"><h2>` + i18n.Tr(r, "admin.org_creation_codes.issued") + `</h2><p>` + i18n.Tr(r, "admin.org_creation_codes.one_time_notice") + `</p><div class="copy-value break-anywhere">` + template.HTMLEscapeString(disclosure) + `</div></section>`
+		shownCode = `<section class="section-card"><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin.org_creation_codes.issued")) + `</h2><p>` + template.HTMLEscapeString(i18n.Tr(r, "admin.org_creation_codes.one_time_notice")) + `</p><div class="code-block break-anywhere"><code class="copy-value" id="creation-code-value">` + template.HTMLEscapeString(disclosure) + `</code><button class="btn copy-btn" type="button" data-js-copy aria-controls="creation-code-value" data-copied-label="` + template.HTMLEscapeString(i18n.Tr(r, "common.copied")) + `" aria-label="` + template.HTMLEscapeString(i18n.Tr(r, "common.copy_to_clipboard")) + `"><span class="copy-text" aria-live="polite">` + template.HTMLEscapeString(i18n.Tr(r, "common.copy")) + `</span></button></div></section>`
 	}
 	historyTitle := template.HTMLEscapeString(i18n.Tr(r, "admin.org_creation_codes.history"))
 	historyView := `<section class="section-card" aria-labelledby="creation-code-history-title"><h2 id="creation-code-history-title">` + historyTitle + `</h2><div class="empty-state" aria-labelledby="creation-code-empty-title"><svg class="empty-state-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 2 21h20L12 2zm0 5.2 6.1 11.3H5.9L12 7.2zm-1 3.3v4h2v-4h-2zm0 5v2h2v-2h-2z"/></svg><h3 class="empty-state-title" id="creation-code-empty-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.org_creation_codes.empty_title")) + `</h3><p class="empty-state-message">` + template.HTMLEscapeString(i18n.Tr(r, "admin.org_creation_codes.empty_message")) + `</p><a class="btn btn-secondary" href="#creation-code-form">` + template.HTMLEscapeString(i18n.Tr(r, "admin.org_creation_codes.issue")) + `</a></div></section>`
@@ -298,13 +302,13 @@ func (h *AdminHandler) ConfigModerationOrgInviteCreate(w http.ResponseWriter, r 
 		return
 	}
 	h.recordAudit(r, &admin.ID, "org.creation_code_issued", "invite:"+strconv.FormatInt(invite.ID, 10), "organization creation code issued")
-	h.creationCodeMu.Lock()
-	if h.creationCodeDisclosures == nil {
-		h.creationCodeDisclosures = make(map[int64]string)
+	pagePath := h.basePath() + "/moderation/orgs/invites"
+	if err := h.createDeliveryView(w, r, "admin", admin.ID, pagePath, code); err != nil {
+		_ = h.inviteService.RevokeInvite(r.Context(), invite.ID)
+		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
+		return
 	}
-	h.creationCodeDisclosures[admin.ID] = code
-	h.creationCodeMu.Unlock()
-	http.Redirect(w, r, h.basePath()+"/moderation/orgs/invites", http.StatusSeeOther)
+	http.Redirect(w, r, pagePath, http.StatusSeeOther)
 }
 
 func (h *AdminHandler) ConfigModerationOrgInviteRevoke(w http.ResponseWriter, r *http.Request) {

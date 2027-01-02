@@ -34,7 +34,7 @@ func ConfigComplianceEvidence(cfg config.ServerConfig) map[string]ComplianceEvid
 			check = configuredEvidence(true, "GET /server/privacy", "/server/privacy")
 		case "dpo contact", "dpo requirement":
 			ready := cfg.Server.Contact.DPO.Email != "" || cfg.Server.Contact.General.Email != ""
-			check = configuredEvidence(ready, "server.contact.dpo.email", "/server/dpo")
+			check = configuredEvidence(ready, "contact.dpo.email", "/server/dpo")
 		case "phi encryption", "data encryption at rest", "encryption at rest":
 			check = configuredEvidence(encryptionReady, "security.encryption_key", "/server/administration/security/encryption")
 		case "data encryption in transit", "encryption in transit":

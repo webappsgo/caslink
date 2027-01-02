@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 // PayPalProvider uses Orders v2 with server-side OAuth credentials and signed webhooks.
@@ -47,7 +49,7 @@ func (p *PayPalProvider) accessToken(ctx context.Context, credentials map[string
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.SetBasicAuth(clientID, secret)
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return "", ErrBillingProvider
 	}
@@ -103,15 +105,7 @@ func (p *PayPalProvider) CreateCheckout(ctx context.Context, input BillingChecko
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("PayPal-Request-Id", providerIdempotencyKey("paypal", input.IdempotencyKey))
-	response, err := p.client.Do(request)
-	if err != nil {
-		return BillingCheckout{}, ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-		return BillingCheckout{}, ErrBillingProvider
-	}
+	var responseStatus int
 	var result struct {
 		ID    string `json:"id"`
 		Links []struct {
@@ -119,7 +113,27 @@ func (p *PayPalProvider) CreateCheckout(ctx context.Context, input BillingChecko
 			Href string `json:"href"`
 		} `json:"links"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) != nil || result.ID == "" {
+	err = httpretry.DoRequestWithResponse(p.client, request, 3, time.Second, func(response *http.Response) error {
+		responseStatus = response.StatusCode
+		if responseStatus < 200 || responseStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if readErr != nil {
+			return readErr
+		}
+		if len(body) > 1<<20 {
+			return fmt.Errorf("paypal response exceeds size limit")
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &result)
+	})
+	if err != nil || responseStatus < 200 || responseStatus >= 300 {
+		return BillingCheckout{}, ErrBillingProvider
+	}
+	if result.ID == "" {
 		return BillingCheckout{}, ErrBillingProvider
 	}
 	for _, link := range result.Links {
@@ -150,7 +164,7 @@ func (p *PayPalProvider) Refund(ctx context.Context, input BillingRefundRequest,
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("PayPal-Request-Id", providerIdempotencyKey("paypal", input.IdempotencyKey))
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -184,25 +198,34 @@ func (p *PayPalProvider) CancelProviderSubscription(ctx context.Context, referen
 		return err
 	}
 	lookup.Header.Set("Authorization", "Bearer "+token)
-	lookupResponse, err := p.client.Do(lookup)
-	if err != nil {
-		return ErrBillingProvider
-	}
-	if lookupResponse.StatusCode == http.StatusNotFound {
-		_ = lookupResponse.Body.Close()
-		return nil
-	}
-	if lookupResponse.StatusCode < 200 || lookupResponse.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(lookupResponse.Body, 1<<20))
-		_ = lookupResponse.Body.Close()
-		return ErrBillingProvider
-	}
+	var lookupStatus int
 	var subscription struct {
 		Status string `json:"status"`
 	}
-	decodeErr := json.NewDecoder(io.LimitReader(lookupResponse.Body, 1<<20)).Decode(&subscription)
-	_ = lookupResponse.Body.Close()
-	if decodeErr != nil || subscription.Status == "" {
+	err = httpretry.DoRequestWithResponse(p.client, lookup, 3, time.Second, func(response *http.Response) error {
+		lookupStatus = response.StatusCode
+		if lookupStatus == http.StatusNotFound {
+			return nil
+		}
+		if lookupStatus < 200 || lookupStatus >= 300 {
+			return httpretry.StatusError(response)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		if readErr != nil {
+			return readErr
+		}
+		if response.ContentLength > int64(len(body)) {
+			return io.ErrUnexpectedEOF
+		}
+		return json.Unmarshal(body, &subscription)
+	})
+	if lookupStatus == http.StatusNotFound {
+		return nil
+	}
+	if err != nil || lookupStatus < 200 || lookupStatus >= 300 {
+		return ErrBillingProvider
+	}
+	if subscription.Status == "" {
 		return ErrBillingProvider
 	}
 	if strings.EqualFold(subscription.Status, "CANCELLED") || strings.EqualFold(subscription.Status, "EXPIRED") {
@@ -215,7 +238,7 @@ func (p *PayPalProvider) CancelProviderSubscription(ctx context.Context, referen
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -253,7 +276,7 @@ func (p *PayPalProvider) DeleteBillingPaymentMethod(ctx context.Context, referen
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return ErrBillingProvider
 	}
@@ -268,22 +291,22 @@ func (p *PayPalProvider) DeleteBillingPaymentMethod(ctx context.Context, referen
 	return nil
 }
 
-func (p *PayPalProvider) ValidateWebhook(body []byte, headers httpHeader) (BillingWebhook, error) {
+func (p *PayPalProvider) ValidateWebhook(ctx context.Context, body []byte, headers httpHeader) (BillingWebhook, error) {
 	if p.credentials == nil || headers == nil || len(body) == 0 || len(body) > 1<<20 {
 		return BillingWebhook{}, ErrBillingInvalid
 	}
-	credentials, err := p.credentials(context.Background())
+	credentials, err := p.credentials(ctx)
 	if err != nil {
 		return BillingWebhook{}, err
 	}
 	testMode := false
 	if p.testMode != nil {
-		testMode, err = p.testMode(context.Background())
+		testMode, err = p.testMode(ctx)
 		if err != nil {
 			return BillingWebhook{}, err
 		}
 	}
-	token, err := p.accessToken(context.Background(), credentials, testMode)
+	token, err := p.accessToken(ctx, credentials, testMode)
 	if err != nil {
 		return BillingWebhook{}, err
 	}
@@ -311,13 +334,13 @@ func (p *PayPalProvider) ValidateWebhook(body []byte, headers httpHeader) (Billi
 		"webhook_event":     json.RawMessage(body),
 	}
 	payload, _ := json.Marshal(verification)
-	request, err := http.NewRequestWithContext(context.Background(), http.MethodPost, p.apiBase(testMode)+"/v1/notifications/verify-webhook-signature", bytes.NewReader(payload))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, p.apiBase(testMode)+"/v1/notifications/verify-webhook-signature", bytes.NewReader(payload))
 	if err != nil {
 		return BillingWebhook{}, err
 	}
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
-	response, err := p.client.Do(request)
+	response, err := httpretry.DoRequest(p.client, request, 3, time.Second)
 	if err != nil {
 		return BillingWebhook{}, ErrBillingProvider
 	}

@@ -12,80 +12,19 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func TestEnsureMetricsTokensUsesCanonicalSecretPathsAndMigratesLegacyTokens(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.yml")
-	original := "server:\n  metrics:\n    auth:\n      tokens:\n        prometheus: old-prom\n        grafana: old-graf\n        loki: old-loki\n"
-	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
-		t.Fatal(err)
-	}
-	tokens, generated, err := EnsureMetricsServiceTokens(dir)
-	if err != nil {
-		t.Fatalf("ensure metrics tokens: %v", err)
-	}
-	if tokens.Prometheus != "old-prom" || tokens.Grafana != "old-graf" || tokens.Loki != "old-loki" {
-		t.Fatalf("tokens = %+v", tokens)
-	}
-	if len(generated) != 0 {
-		t.Fatalf("legacy tokens unexpectedly regenerated: %v", generated)
-	}
-	var root map[string]any
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		t.Fatal(err)
-	}
-	metrics := root["metrics"].(map[string]any)
-	if metrics["prometheus"].(map[string]any)["token"] != "old-prom" || metrics["grafana"].(map[string]any)["token"] != "old-graf" || metrics["loki"].(map[string]any)["token"].(map[string]any)["pull"] != "old-loki" {
-		t.Fatalf("canonical metrics secrets = %#v", metrics)
-	}
-	if _, exists := nestedValue(root, []string{"server", "metrics", "auth", "tokens"}).(map[string]any); exists {
-		t.Fatal("legacy token namespace remains")
-	}
-}
-
-func TestEnsureMetricsTokensMigratesRootLegacyNamespace(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "secrets.yml")
-	original := "metrics:\n  auth:\n    tokens:\n      prometheus: root-prom\n      grafana: root-graf\n      loki: root-loki\n"
-	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
-		t.Fatal(err)
-	}
-	tokens, generated, err := EnsureMetricsServiceTokens(dir)
-	if err != nil {
-		t.Fatalf("ensure metrics tokens: %v", err)
-	}
-	if tokens.Prometheus != "root-prom" || tokens.Grafana != "root-graf" || tokens.Loki != "root-loki" || len(generated) != 0 {
-		t.Fatalf("tokens=%+v generated=%v", tokens, generated)
-	}
-	var root map[string]any
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := nestedValue(root, []string{"metrics", "auth", "tokens"}).(map[string]any); exists {
-		t.Fatal("root legacy metrics token namespace remains")
-	}
-}
-
 func TestSetSecretValueAcceptsCanonicalMetricsRoot(t *testing.T) {
 	dir := t.TempDir()
-	if err := SetSecretValue(dir, "metrics.loki.token.pull", "pull-token"); err != nil {
+	if err := SetSecretValue(dir, "metric.loki.push_token", "push-token"); err != nil {
 		t.Fatalf("write metrics token: %v", err)
 	}
-	value, exists, err := GetSecretValue(dir, "metrics.loki.token.pull")
-	if err != nil || !exists || value != "pull-token" {
+	value, exists, err := GetSecretValue(dir, "metric.loki.push_token")
+	if err != nil || !exists || value != "push-token" {
 		t.Fatalf("read metrics token = (%q,%v,%v)", value, exists, err)
 	}
-	if err := RemoveSecretValue(dir, "metrics.loki.token.pull"); err != nil {
+	if err := RemoveSecretValue(dir, "metric.loki.push_token"); err != nil {
 		t.Fatalf("remove metrics token: %v", err)
 	}
-	if _, exists, err := GetSecretValue(dir, "metrics.loki.token.pull"); err != nil || exists {
+	if _, exists, err := GetSecretValue(dir, "metric.loki.push_token"); err != nil || exists {
 		t.Fatalf("removed metrics token still exists: exists=%v err=%v", exists, err)
 	}
 }
@@ -95,6 +34,12 @@ func TestSetBackupEncryptionPasswordEncryptsAndEnables(t *testing.T) {
 	cfg := DefaultConfig()
 	if err := ensureEncryptionKey(cfg); err != nil {
 		t.Fatal(err)
+	}
+	if err := SetSecretConfigValues(dir, map[string]any{
+		"security.encryption_key":         cfg.Server.Security.EncryptionKey,
+		"security.encryption_key_version": cfg.Server.Security.EncryptionKeyVersion,
+	}); err != nil {
+		t.Fatalf("persist encryption key for password load: %v", err)
 	}
 	if err := SetBackupEncryptionPassword(dir, cfg, "scheduled-secret"); err != nil {
 		t.Fatalf("SetBackupEncryptionPassword: %v", err)
@@ -112,48 +57,27 @@ func TestSetBackupEncryptionPasswordEncryptsAndEnables(t *testing.T) {
 		t.Fatalf("decrypted scheduled password=%q err=%v", plaintext, err)
 	}
 	loaded, err := LoadServerConfigFromDir(dir)
-	if err != nil || !loaded.Server.Backup.Encryption.Enabled {
-		t.Fatalf("loaded backup encryption enabled=%t err=%v", loaded.Server.Backup.Encryption.Enabled, err)
-	}
-}
-
-func TestCVEAPIKeyUsesRootDataNamespaceInSecrets(t *testing.T) {
-	dir := t.TempDir()
-	if err := SetSecretConfigValues(dir, map[string]any{"data.cve.api_key": "nvd-secret"}); err != nil {
-		t.Fatalf("save NVD API key: %v", err)
-	}
-	got, found, err := GetSecretValue(dir, "data.cve.api_key")
-	if err != nil || !found || got != "nvd-secret" {
-		t.Fatalf("read NVD API key = %q, found=%t, err=%v", got, found, err)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "secrets.yml"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("load encrypted backup config: %v", err)
 	}
-	if strings.Contains(string(data), "server:") || !strings.Contains(string(data), "data:") {
-		t.Fatalf("NVD API key stored under wrong namespace: %s", data)
-	}
-	if err := DeleteSecretConfigValue(dir, "data.cve.api_key"); err != nil {
-		t.Fatalf("delete NVD API key: %v", err)
-	}
-	if _, found, err := GetSecretValue(dir, "data.cve.api_key"); err != nil || found {
-		t.Fatalf("NVD API key remains after delete: found=%t err=%v", found, err)
+	if !loaded.Server.Backup.Encryption.Enabled {
+		t.Fatal("loaded backup encryption is disabled despite the saved password")
 	}
 }
 
 func TestSSLSecretUsesRootNamespaceInSecrets(t *testing.T) {
 	dir := t.TempDir()
-	if err := SetSecretConfigValues(dir, map[string]any{"ssl.letsencrypt.dns_credentials": map[string]string{"CF_DNS_API_TOKEN": "enc:v1:value"}}); err != nil {
+	if err := SetSecretConfigValues(dir, map[string]any{"ssl.letsencrypt.dns.credentials": map[string]string{"CF_DNS_API_TOKEN": "enc:v1:value"}}); err != nil {
 		t.Fatalf("save DNS credentials: %v", err)
 	}
-	value, found, err := GetSecretValue(dir, "ssl.letsencrypt.dns_credentials.CF_DNS_API_TOKEN")
+	value, found, err := GetSecretValue(dir, "ssl.letsencrypt.dns.credentials.CF_DNS_API_TOKEN")
 	if err != nil || !found || value != "enc:v1:value" {
 		t.Fatalf("read DNS credential = %q, found=%t, err=%v", value, found, err)
 	}
-	if err := DeleteSecretConfigValue(dir, "ssl.letsencrypt.dns_credentials"); err != nil {
+	if err := DeleteSecretConfigValue(dir, "ssl.letsencrypt.dns.credentials"); err != nil {
 		t.Fatalf("delete DNS credentials: %v", err)
 	}
-	if _, found, err := GetSecretValue(dir, "ssl.letsencrypt.dns_credentials.CF_DNS_API_TOKEN"); err != nil || found {
+	if _, found, err := GetSecretValue(dir, "ssl.letsencrypt.dns.credentials.CF_DNS_API_TOKEN"); err != nil || found {
 		t.Fatalf("DNS credential remains after delete: found=%t err=%v", found, err)
 	}
 }
@@ -175,9 +99,6 @@ func TestGetSecretValueReadsIntegerVersion(t *testing.T) {
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrateLegacySecurityConfig([]string{path}); err != nil {
-		t.Fatal(err)
-	}
 	value, found, err := GetSecretValue(dir, "security.encryption_key_version")
 	if err != nil {
 		t.Fatalf("GetSecretValue() error = %v", err)
@@ -186,7 +107,7 @@ func TestGetSecretValueReadsIntegerVersion(t *testing.T) {
 		t.Fatalf("GetSecretValue() = (%q, %v), want (7, true)", value, found)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != string(data) {
-		t.Fatalf("security migration changed secrets.yml: err=%v", err)
+		t.Fatalf("security-version read changed secrets.yml: err=%v", err)
 	}
 }
 
@@ -247,7 +168,7 @@ func TestSecretsFileStatusAndMalformedOperatorTokenArePreserved(t *testing.T) {
 		t.Fatalf("malformed secrets file changed: data=%q err=%v", data, err)
 	}
 
-	if err := os.WriteFile(path, []byte("server:\n  token: 42\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("server:\n  operator_token: 42\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	token, disclosed, err := EnsureOperatorToken(dir)
@@ -255,10 +176,10 @@ func TestSecretsFileStatusAndMalformedOperatorTokenArePreserved(t *testing.T) {
 		t.Fatalf("malformed typed token = (%q, %t, %v), want empty, undisclosed, nil", token, disclosed, err)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || string(data) != "server:\n  token: 42\n" {
+	if err != nil || string(data) != "server:\n  operator_token: 42\n" {
 		t.Fatalf("malformed typed token was replaced: data=%q err=%v", data, err)
 	}
-	if err := os.WriteFile(path, []byte("server:\n  token: adm_bad\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("server:\n  operator_token: adm_bad\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	token, disclosed, err = EnsureOperatorToken(dir)
@@ -266,7 +187,7 @@ func TestSecretsFileStatusAndMalformedOperatorTokenArePreserved(t *testing.T) {
 		t.Fatalf("invalid string token = (%q, %t, %v), want preserved and invalid", token, disclosed, err)
 	}
 	data, err = os.ReadFile(path)
-	if err != nil || string(data) != "server:\n  token: adm_bad\n" {
+	if err != nil || string(data) != "server:\n  operator_token: adm_bad\n" {
 		t.Fatalf("invalid string token was replaced: data=%q err=%v", data, err)
 	}
 }
@@ -285,7 +206,7 @@ func TestLoadServerConfigWithMalformedSecretsDoesNotWriteSecrets(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !firstRun {
-				if err := os.WriteFile(filepath.Join(dir, "server.yml"), []byte("server:\n  port: 8443\n  database:\n    password: enc:v1:unreadable\n"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(dir, "server.yml"), []byte("server:\n  port: 8443\ndb:\n  password: enc:v1:unreadable\n"), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -525,6 +446,7 @@ func TestClusterRemovalPendingState(t *testing.T) {
 
 func TestApplyClusterConfigurationWritesSharedSettingsAndPrivateFiles(t *testing.T) {
 	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
 	configPath := filepath.Join(dir, "server.yml")
 	if err := os.WriteFile(configPath, []byte("server:\n  address: 127.0.0.1\n  port: 8080\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -533,10 +455,10 @@ func TestApplyClusterConfigurationWritesSharedSettingsAndPrivateFiles(t *testing
 		t.Fatal(err)
 	}
 	tlsCert := []byte("certificate")
-	err := ApplyClusterConfigurationWithFiles(dir,
+	err := ApplyClusterConfigurationWithDirectories(dir, dataDir,
 		map[string]any{"driver": "postgres", "host": "db.internal"},
 		map[string]any{"type": "valkey", "host": "cache.internal"},
-		map[string]any{"server": map[string]any{"token": "shared-token"}},
+		map[string]any{"server": map[string]any{"operator_token": "shared-token"}},
 		map[string][]byte{"db-ca.pem": tlsCert},
 		map[string][]byte{"server.d/branding.yml": []byte("server:\n  branding: {}\n"), "server.d/app.yml": []byte("caslink: {}\n"), "assets/logo.svg": []byte("<svg></svg>")},
 	)
@@ -569,8 +491,8 @@ func TestApplyClusterConfigurationWritesSharedSettingsAndPrivateFiles(t *testing
 	}
 	var secrets struct {
 		Server struct {
-			LocalKey string `yaml:"local_key"`
-			Token    string `yaml:"token"`
+			LocalKey      string `yaml:"local_key"`
+			OperatorToken string `yaml:"operator_token"`
 		} `yaml:"server"`
 	}
 	data, err = os.ReadFile(filepath.Join(dir, "secrets.yml"))
@@ -580,7 +502,7 @@ func TestApplyClusterConfigurationWritesSharedSettingsAndPrivateFiles(t *testing
 	if err := yaml.Unmarshal(data, &secrets); err != nil {
 		t.Fatal(err)
 	}
-	if secrets.Server.LocalKey != "keep-me" || secrets.Server.Token != "shared-token" {
+	if secrets.Server.LocalKey != "keep-me" || secrets.Server.OperatorToken != "shared-token" {
 		t.Fatalf("cluster secrets = %+v, want local and shared values", secrets.Server)
 	}
 	tlsPath := filepath.Join(dir, "ssl", "db-ca.pem")
@@ -594,10 +516,14 @@ func TestApplyClusterConfigurationWritesSharedSettingsAndPrivateFiles(t *testing
 		t.Fatalf("cluster-state = %q, err=%v", data, err)
 	}
 	for name, want := range map[string]string{"server.d/branding.yml": "server:\n  branding: {}\n", "server.d/app.yml": "caslink: {}\n", "assets/logo.svg": "<svg></svg>"} {
-		if data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name))); err != nil || string(data) != want {
+		root := dir
+		if strings.HasPrefix(name, "assets/") {
+			root = dataDir
+		}
+		if data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name))); err != nil || string(data) != want {
 			t.Errorf("shared file %s = %q, err=%v", name, data, err)
 		}
-		if info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(name))); err != nil || info.Mode().Perm() != 0600 {
+		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(name))); err != nil || info.Mode().Perm() != 0600 {
 			t.Errorf("shared file %s mode=%v err=%v; want 0600", name, info, err)
 		}
 	}
@@ -647,7 +573,7 @@ func TestApplyStandaloneConfigurationWipesClusterSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	secretsPath := filepath.Join(dir, "secrets.yml")
-	secretsYAML := []byte("server:\n  cluster:\n    joined: true\n  database:\n    password: db-secret\n  cache:\n    password: cache-secret\n  token: shared-token\n  metrics:\n    auth:\n      tokens:\n        metrics: token\n  security:\n    encryption_key: shared-key\n    encryption_key_version: 4\n  contact:\n    general:\n      email: admin@example.test\n      webhooks:\n        telegram:\n          secret: webhook-secret\n  local_secret: keep-me\napp_secrets:\n  installation_secret: shared\n")
+	secretsYAML := []byte("server:\n  cluster:\n    joined: true\n  database:\n    password: db-secret\n  cache:\n    password: cache-secret\n  operator_token: shared-token\n  metrics:\n    auth:\n      tokens:\n        metrics: token\n  security:\n    encryption_key: shared-key\n    encryption_key_version: 4\n  contact:\n    general:\n      email: admin@example.test\n      webhooks:\n        telegram:\n          secret: webhook-secret\n  local_secret: keep-me\napp_secrets:\n  installation_secret: shared\n")
 	if err := os.WriteFile(secretsPath, secretsYAML, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -721,7 +647,7 @@ func TestApplyStandaloneConfigurationMarksRemovalBeforeConfigFailure(t *testing.
 	if err := os.WriteFile(filepath.Join(dir, "server.yml"), []byte("server: ["), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "secrets.yml"), []byte("server:\n  token: retained\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "secrets.yml"), []byte("server:\n  operator_token: retained\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := ApplyStandaloneConfiguration(dir); err == nil {
@@ -731,7 +657,7 @@ func TestApplyStandaloneConfigurationMarksRemovalBeforeConfigFailure(t *testing.
 		t.Fatal("failed cleanup did not leave the node gated for rejoining")
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "secrets.yml"))
-	if err != nil || string(data) != "server:\n  token: retained\n" {
+	if err != nil || string(data) != "server:\n  operator_token: retained\n" {
 		t.Fatalf("secrets changed before standalone config succeeded: %q, err=%v", data, err)
 	}
 }

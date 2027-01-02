@@ -1,13 +1,13 @@
 package binaries
 
 import (
-	"encoding/json"
 	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 )
 
 type AuditEvent struct {
@@ -82,5 +82,5 @@ func (h *DownloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func notFound(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusNotFound)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "NOT_FOUND", "message": "Binary not found"})
+	_ = jsonutil.Write(w, map[string]any{"ok": false, "error": "NOT_FOUND", "message": "Binary not found"})
 }

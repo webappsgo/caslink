@@ -7,12 +7,21 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/server/service"
 )
+
+// AdminStatusChangeResponse reports the result of an administrator lifecycle action.
+type AdminStatusChangeResponse struct {
+	Username              string `json:"username"`
+	Status                string `json:"status"`
+	Changed               bool   `json:"changed"`
+	ActiveSessionsRevoked int    `json:"active_sessions_revoked"`
+}
 
 func (h *AdminHandler) APIDeleteAdmin(w http.ResponseWriter, r *http.Request) {
 	actorID, ok := adminTokenOwner(w, r)
@@ -40,7 +49,7 @@ func (h *AdminHandler) APIDeleteAdmin(w http.ResponseWriter, r *http.Request) {
 	if sessionCount > 0 {
 		h.recordAudit(r, &actorID, "admin.session_revoked", "admin:"+admin.Username, "admin_username="+admin.Username+";revoked_by="+actor+";session_count="+strconv.Itoa(sessionCount))
 	}
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataAccountDeletion)
+	setClearSiteDataHeader(w, clearSiteDataAccountDeletion)
 	respondJSON(w, http.StatusOK, map[string]any{"username": admin.Username, "deleted": true})
 }
 
@@ -87,7 +96,7 @@ func (h *AdminHandler) apiSetAdminDisabled(w http.ResponseWriter, r *http.Reques
 	status := "enabled"
 	if disabled {
 		status = "disabled"
-		setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataAccountDeletion)
+		setClearSiteDataHeader(w, clearSiteDataAccountDeletion)
 		if changed && revoked > 0 {
 			actor := h.auditAdminUsername(r, &actorID)
 			details := "admin_username=" + admin.Username + ";revoked_by=" + actor + ";session_count=" + strconv.Itoa(revoked)
@@ -100,10 +109,12 @@ func (h *AdminHandler) apiSetAdminDisabled(w http.ResponseWriter, r *http.Reques
 	}
 	actor := h.auditAdminUsername(r, &actorID)
 	h.recordAudit(r, &actorID, action, "admin:"+admin.Username, "admin_username="+admin.Username+";changed="+strconv.FormatBool(changed)+";reason="+input.Reason+";changed_by="+actor)
-	respondJSON(w, http.StatusOK, map[string]any{"username": admin.Username, "status": status, "changed": changed, "active_sessions_revoked": revoked})
+	respondJSON(w, http.StatusOK, AdminStatusChangeResponse{Username: admin.Username, Status: status, Changed: changed, ActiveSessionsRevoked: revoked})
 }
 
 func (h *AdminHandler) adminSessionCount(ctx context.Context, adminID int64) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int
 	err := h.store.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE admin_id=?`, adminID).Scan(&count)
 	return count, err

@@ -30,7 +30,7 @@
     <section class="section-card" aria-labelledby="help-tor-access">
       <h2 id="help-tor-access">{{t .Lang "pages.tor_onion_access"}}</h2>
       <p>{{t .Lang "pages.tor_reachable"}}</p>
-      <div class="code-block break-anywhere onion-address"><pre tabindex="0"><code>http://{{.TorAddress}}</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="http://{{.TorAddress}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <div class="code-block"><pre tabindex="0"><code class="onion-address">http://{{.TorAddress}}</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="http://{{.TorAddress}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
       <p class="text-muted"><a href="https://www.torproject.org/download/" target="_blank" rel="noopener noreferrer">{{t .Lang "help.download_tor"}}</a> {{t .Lang "pages.tor_proxy_hint"}}</p>
     </section>
     {{end}}
@@ -39,7 +39,7 @@
     <section class="section-card" aria-labelledby="help-i2p-access">
       <h2 id="help-i2p-access">{{t .Lang "help.i2p_access"}}</h2>
       <p>{{t .Lang "help.i2p_reachable"}}</p>
-      <div class="code-block break-anywhere"><a href="http://{{.I2PAddress}}">http://{{.I2PAddress}}</a><button class="btn copy-btn" type="button" data-js-copy data-copy="http://{{.I2PAddress}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
+      <div class="code-block"><pre tabindex="0"><code class="i2p-address">http://{{.I2PAddress}}</code></pre><button class="btn copy-btn" type="button" data-js-copy data-copy="http://{{.I2PAddress}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></div>
     </section>
     {{end}}
 

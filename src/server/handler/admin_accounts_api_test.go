@@ -1,11 +1,40 @@
 package handler
 
 import (
+	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/webappsgo/caslink/src/server/store"
 )
+
+type deadlineRecordingHandlerDB struct {
+	store.DatabaseAccess
+	deadline    time.Time
+	hasDeadline bool
+}
+
+func (db *deadlineRecordingHandlerDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	db.deadline, db.hasDeadline = ctx.Deadline()
+	return db.DatabaseAccess.QueryRowContext(ctx, query, args...)
+}
+
+func TestAdminSessionCountUsesFiveSecondDeadline(t *testing.T) {
+	h, _, st := newAdminTestHandler(t)
+	db := &deadlineRecordingHandlerDB{DatabaseAccess: st.ServerDB}
+	st.ServerDB = db
+	if _, err := h.adminSessionCount(context.Background(), 1); err != nil {
+		t.Fatalf("adminSessionCount: %v", err)
+	}
+	remaining := time.Until(db.deadline)
+	if !db.hasDeadline || remaining < 4*time.Second || remaining > 5*time.Second {
+		t.Fatalf("query deadline present=%v remaining=%s, want within 1s of 5s", db.hasDeadline, remaining)
+	}
+}
 
 func TestAdminAccountAPIDisableEnableDeleteLifecycle(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
@@ -62,17 +91,13 @@ func TestAdminAccountAPIDisableEnableDeleteLifecycle(t *testing.T) {
 		t.Fatal("revoked administrator API token was restored after enabling")
 	}
 
-	h.cfg.Web.Headers.ClearSiteDataOnAccountDelete = false
 	deleted := httptest.NewRecorder()
 	h.APIDeleteAdmin(deleted, adminRequest(http.MethodDelete, "/api/v1/server/admin/admins/additional", "additional"))
 	if deleted.Code != http.StatusOK || !strings.Contains(compactJSONForTest(t, deleted.Body.String()), `"deleted":true`) {
 		t.Fatalf("delete status=%d body=%s", deleted.Code, deleted.Body.String())
 	}
-	if got := deleted.Header().Get("Clear-Site-Data"); got != "" {
-		t.Fatalf("delete Clear-Site-Data=%q, want omitted when account-delete policy is disabled", got)
-	}
-	if !h.cfg.Web.Headers.ClearSiteDataOnLogout {
-		t.Fatal("disabling account-delete Clear-Site-Data also disabled the logout policy")
+	if got := deleted.Header().Get("Clear-Site-Data"); got != `"cache", "storage"` {
+		t.Fatalf("delete Clear-Site-Data=%q, want enabled project constant", got)
 	}
 	if _, err := auth.GetAdminByUsername(t.Context(), "additional"); err == nil {
 		t.Fatal("deleted administrator remained in the account table")

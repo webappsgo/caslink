@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/webappsgo/caslink/src/server/store"
@@ -58,7 +57,9 @@ func (s *NotificationService) UserPreferences(ctx context.Context, userID int64)
 		return UserNotificationPreferences{}, ErrNotificationPrincipal
 	}
 	var raw string
-	err := s.store.UsersDB.QueryRowContext(ctx, "SELECT preferences FROM user_preferences WHERE user_id=?", userID).Scan(&raw)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, "SELECT preferences FROM user_preferences WHERE user_id=?", userID).Scan(&raw)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return defaultUserNotificationPreferences(), nil
 	}
@@ -129,41 +130,15 @@ func (s *NotificationService) SaveUserPreferences(ctx context.Context, userID in
 // NotificationService persists independently scoped regular-user and admin
 // notification centers in the shared users database.
 type NotificationService struct {
-	store         *store.Store
-	retentionDays atomic.Int64
+	store *store.Store
 }
 
 func NewNotificationService(st *store.Store) *NotificationService {
-	service := &NotificationService{store: st}
-	service.retentionDays.Store(int64(NotificationRetention / (24 * time.Hour)))
-	return service
-}
-
-// SetRetentionDays applies server.notifications.retention_days.
-func (s *NotificationService) SetRetentionDays(days int) {
-	if s == nil {
-		return
-	}
-	if days < 1 || days > 3650 {
-		days = int(NotificationRetention / (24 * time.Hour))
-	}
-	s.retentionDays.Store(int64(days))
-}
-
-// RetentionDays returns the active notification-center retention in days.
-func (s *NotificationService) RetentionDays() int {
-	if s == nil {
-		return int(NotificationRetention / (24 * time.Hour))
-	}
-	days := s.retentionDays.Load()
-	if days < 1 || days > 3650 {
-		return int(NotificationRetention / (24 * time.Hour))
-	}
-	return int(days)
+	return &NotificationService{store: st}
 }
 
 func (s *NotificationService) retentionPeriod() time.Duration {
-	return time.Duration(s.RetentionDays()) * 24 * time.Hour
+	return NotificationRetention
 }
 
 func (s *NotificationService) CreateUserNotification(ctx context.Context, userID int64, kind, title, message, link string) (Notification, error) {
@@ -205,7 +180,9 @@ func (s *NotificationService) NotifyOtherAdminsLogin(ctx context.Context, adminI
 	if s == nil || s.store == nil || s.store.UsersDB == nil || adminID <= 0 {
 		return ErrNotificationPrincipal
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id FROM admins WHERE id<>?`, adminID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id FROM admins WHERE id<>?`, adminID)
 	if err != nil {
 		return err
 	}
@@ -239,18 +216,20 @@ func (s *NotificationService) NotifyOtherAdminsLogin(ctx context.Context, adminI
 }
 
 // NotifyAdminsEvent emits a configured operational event to each Server Admin.
-// Informational update and SSL lifecycle events honor each admin's WebUI choice;
-// update staging, installation, and failure records are always stored.
+// Informational update, SSL lifecycle, and scheduler failure events honor each
+// admin's WebUI choice; update staging, installation, and failure records are always stored.
 func (s *NotificationService) NotifyAdminsEvent(ctx context.Context, event, kind, title, message string) error {
 	if s == nil || s.store == nil || s.store.UsersDB == nil {
 		return ErrNotificationInvalid
 	}
 	switch event {
-	case "update_available", "update_staged", "update_installed", "update_failed", "ssl_expiring", "ssl_renewed", "ssl_renewal_failed", "configuration_error":
+	case "update_available", "update_staged", "update_installed", "update_failed", "ssl_expiring", "ssl_renewed", "ssl_renewal_failed", "backup_failed", "configuration_error", "disk_low", "scheduler_error", "database_error", "database_recovered":
 	default:
 		return ErrNotificationInvalid
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id FROM admins`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id FROM admins`)
 	if err != nil {
 		return err
 	}
@@ -272,7 +251,7 @@ func (s *NotificationService) NotifyAdminsEvent(ctx context.Context, event, kind
 	}
 	preferences := NewAdminPreferenceService(s.store)
 	for _, adminID := range admins {
-		if event == "update_available" || event == "ssl_expiring" || event == "ssl_renewed" || event == "ssl_renewal_failed" {
+		if event == "update_available" || event == "ssl_expiring" || event == "ssl_renewed" || event == "ssl_renewal_failed" || event == "backup_failed" || event == "disk_low" || event == "scheduler_error" {
 			settings, err := preferences.Get(ctx, adminID)
 			if err != nil {
 				return err
@@ -282,7 +261,9 @@ func (s *NotificationService) NotifyAdminsEvent(ctx context.Context, event, kind
 			}
 		}
 		var exists int
-		err := s.store.UsersDB.QueryRowContext(ctx, `SELECT 1 FROM admin_notifications WHERE admin_id=? AND title=? LIMIT 1`, adminID, title).Scan(&exists)
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT 1 FROM admin_notifications WHERE admin_id=? AND title=? LIMIT 1`, adminID, title).Scan(&exists)
+		cancelQuery()
 		if err == nil {
 			continue
 		}
@@ -381,7 +362,10 @@ func (s *NotificationService) list(ctx context.Context, ownerType string, ownerI
 		limit = NotificationMaxList
 	}
 	cutoff := time.Now().UTC().Add(-s.retentionPeriod()).Unix()
-	if _, err := s.store.UsersDB.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+ownerColumn+"=? AND created_at<?", ownerID, cutoff); err != nil {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	_, err = s.store.UsersDB.ExecContext(writeCtx, "DELETE FROM "+table+" WHERE "+ownerColumn+"=? AND created_at<?", ownerID, cutoff)
+	cancelWrite()
+	if err != nil {
 		return nil, err
 	}
 	query := "SELECT id,type,title,message,link,is_read,created_at FROM " + table + " WHERE " + ownerColumn + "=? AND created_at>=?"
@@ -389,7 +373,9 @@ func (s *NotificationService) list(ctx context.Context, ownerType string, ownerI
 		query += " AND is_read=0"
 	}
 	query += " ORDER BY created_at DESC,id DESC LIMIT ?"
-	rows, err := s.store.UsersDB.QueryContext(ctx, query, ownerID, cutoff, limit)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, query, ownerID, cutoff, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -432,10 +418,15 @@ func (s *NotificationService) unreadCount(ctx context.Context, ownerType string,
 	}
 	var count int64
 	cutoff := time.Now().UTC().Add(-s.retentionPeriod()).Unix()
-	if _, err := s.store.UsersDB.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+ownerColumn+"=? AND created_at<?", ownerID, cutoff); err != nil {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	_, err = s.store.UsersDB.ExecContext(writeCtx, "DELETE FROM "+table+" WHERE "+ownerColumn+"=? AND created_at<?", ownerID, cutoff)
+	cancelWrite()
+	if err != nil {
 		return 0, err
 	}
-	err = s.store.UsersDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE "+ownerColumn+"=? AND is_read=0 AND created_at>=?", ownerID, cutoff).Scan(&count)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, "SELECT COUNT(*) FROM "+table+" WHERE "+ownerColumn+"=? AND is_read=0 AND created_at>=?", ownerID, cutoff).Scan(&count)
+	cancelQuery()
 	return count, err
 }
 
@@ -455,7 +446,9 @@ func (s *NotificationService) markRead(ctx context.Context, ownerType string, ow
 	if s == nil || s.store == nil || s.store.UsersDB == nil || strings.TrimSpace(id) == "" {
 		return ErrNotificationInvalid
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, "UPDATE "+table+" SET is_read=1 WHERE "+ownerColumn+"=? AND id=?", ownerID, id)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	result, err := s.store.UsersDB.ExecContext(writeCtx, "UPDATE "+table+" SET is_read=1 WHERE "+ownerColumn+"=? AND id=?", ownerID, id)
+	cancelWrite()
 	if err != nil {
 		return err
 	}
@@ -497,7 +490,9 @@ func (s *NotificationService) clearNotifications(ctx context.Context, ownerType 
 	if s == nil || s.store == nil || s.store.UsersDB == nil {
 		return ErrNotificationInvalid
 	}
-	_, err = s.store.UsersDB.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+ownerColumn+"=?", ownerID)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	_, err = s.store.UsersDB.ExecContext(writeCtx, "DELETE FROM "+table+" WHERE "+ownerColumn+"=?", ownerID)
+	cancelWrite()
 	return err
 }
 
@@ -509,7 +504,9 @@ func (s *NotificationService) markAllRead(ctx context.Context, ownerType string,
 	if s == nil || s.store == nil || s.store.UsersDB == nil {
 		return 0, ErrNotificationInvalid
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, "UPDATE "+table+" SET is_read=1 WHERE "+ownerColumn+"=? AND is_read=0", ownerID)
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	result, err := s.store.UsersDB.ExecContext(writeCtx, "UPDATE "+table+" SET is_read=1 WHERE "+ownerColumn+"=? AND is_read=0", ownerID)
+	cancelWrite()
 	if err != nil {
 		return 0, err
 	}

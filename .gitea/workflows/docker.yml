@@ -96,7 +96,7 @@ jobs:
           if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${SECRET_OFFICIAL_SITE}"; fi
           # One line, empty or an http(s) URL without quotes, spaces or shell characters: it is data for build arguments and environment files, never shell source
           case "$SITE" in ''|http://*|https://*) ;; *) echo "::error::OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-          if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+          if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
           OFFICIAL_SITE="$SITE"
           BUILD_EPOCH=$(date -u +%s)
           BUILD_DATE=$(date -u -d "@$BUILD_EPOCH" +"%Y-%m-%dT%H:%M:%SZ")
@@ -153,8 +153,8 @@ jobs:
             org.opencontainers.image.revision=${{ env.COMMIT_ID }}
             org.opencontainers.image.url=${{ gitea.server_url }}/${{ gitea.repository }}
             org.opencontainers.image.source=${{ gitea.server_url }}/${{ gitea.repository }}
-            org.opencontainers.image.documentation=${{ gitea.server_url }}/${{ gitea.repository }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.documentation=${{ vars.DOCS_URL || format('{0}/{1}/src/branch/main/docs', gitea.server_url, gitea.repository) }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
           annotations: |
             manifest:org.opencontainers.image.vendor=webappsgo
             manifest:org.opencontainers.image.authors=webappsgo
@@ -166,8 +166,8 @@ jobs:
             manifest:org.opencontainers.image.revision=${{ env.COMMIT_ID }}
             manifest:org.opencontainers.image.url=${{ gitea.server_url }}/${{ gitea.repository }}
             manifest:org.opencontainers.image.source=${{ gitea.server_url }}/${{ gitea.repository }}
-            manifest:org.opencontainers.image.documentation=${{ gitea.server_url }}/${{ gitea.repository }}
-            manifest:org.opencontainers.image.licenses=MIT
+            manifest:org.opencontainers.image.documentation=${{ vars.DOCS_URL || format('{0}/{1}/src/branch/main/docs', gitea.server_url, gitea.repository) }}
+            manifest:org.opencontainers.image.licenses=GPL-3.0-or-later
 
       - name: Verify published standard image
         env:
@@ -212,7 +212,7 @@ jobs:
           if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${SECRET_OFFICIAL_SITE}"; fi
           # One line, empty or an http(s) URL without quotes, spaces or shell characters: it is data for build arguments and environment files, never shell source
           case "$SITE" in ''|http://*|https://*) ;; *) echo "::error::OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-          if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+          if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
           OFFICIAL_SITE="$SITE"
           BUILD_EPOCH=$(date -u +%s)
           BUILD_DATE=$(date -u -d "@$BUILD_EPOCH" +"%Y-%m-%dT%H:%M:%SZ")
@@ -252,8 +252,8 @@ jobs:
             org.opencontainers.image.revision=${{ env.COMMIT_ID }}
             org.opencontainers.image.url=${{ gitea.server_url }}/${{ gitea.repository }}
             org.opencontainers.image.source=${{ gitea.server_url }}/${{ gitea.repository }}
-            org.opencontainers.image.documentation=${{ gitea.server_url }}/${{ gitea.repository }}
-            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.documentation=${{ vars.DOCS_URL || format('{0}/{1}/src/branch/main/docs', gitea.server_url, gitea.repository) }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
           annotations: |
             manifest:org.opencontainers.image.vendor=webappsgo
             manifest:org.opencontainers.image.authors=webappsgo
@@ -265,8 +265,8 @@ jobs:
             manifest:org.opencontainers.image.revision=${{ env.COMMIT_ID }}
             manifest:org.opencontainers.image.url=${{ gitea.server_url }}/${{ gitea.repository }}
             manifest:org.opencontainers.image.source=${{ gitea.server_url }}/${{ gitea.repository }}
-            manifest:org.opencontainers.image.documentation=${{ gitea.server_url }}/${{ gitea.repository }}
-            manifest:org.opencontainers.image.licenses=MIT
+            manifest:org.opencontainers.image.documentation=${{ vars.DOCS_URL || format('{0}/{1}/src/branch/main/docs', gitea.server_url, gitea.repository) }}
+            manifest:org.opencontainers.image.licenses=GPL-3.0-or-later
       - name: Verify published development image
         env:
           IMAGE: ${{ steps.registry.outputs.registry }}/${{ gitea.repository }}:devel

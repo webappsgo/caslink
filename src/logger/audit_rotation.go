@@ -2,10 +2,12 @@ package logger
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -100,6 +102,11 @@ func (l *Logger) rotateAuditLocked(now time.Time) error {
 	if err := writeAuditAnchor(l.logDir, l.auditFilename, closedHash); err != nil {
 		return fmt.Errorf("write audit anchor before rotation: %w", err)
 	}
+	if strings.TrimSpace(l.auditConfig.Keep) != "0" {
+		if err := os.MkdirAll(l.auditArchiveDir(), 0700); err != nil {
+			return fmt.Errorf("create audit archive directory: %w", err)
+		}
+	}
 	archivePath, discard := l.auditArchivePath(now)
 	if err := l.auditFile.Close(); err != nil {
 		l.auditFile, _ = os.OpenFile(l.auditPath(), os.O_CREATE|os.O_APPEND|os.O_RDWR, l.auditFileMode)
@@ -158,7 +165,7 @@ func (l *Logger) rotateAuditLocked(now time.Time) error {
 }
 
 func (l *Logger) auditArchivePath(now time.Time) (string, bool) {
-	if strings.EqualFold(strings.TrimSpace(l.auditConfig.Keep), "none") || l.auditConfig.Keep == "" {
+	if strings.TrimSpace(l.auditConfig.Keep) == "0" || l.auditConfig.Keep == "" {
 		return filepath.Join(l.logDir, fmt.Sprintf("%s.rotating.%d", l.auditFilename, now.UnixNano())), true
 	}
 	base := l.auditFilename + "." + now.UTC().Format("2006-01-02")
@@ -167,7 +174,7 @@ func (l *Logger) auditArchivePath(now time.Time) (string, bool) {
 		if suffix > 0 {
 			name += "." + strconv.Itoa(suffix)
 		}
-		path := filepath.Join(l.logDir, name)
+		path := filepath.Join(l.auditArchiveDir(), name)
 		checkPath := path
 		if l.auditConfig.Compress {
 			checkPath += ".gz"
@@ -178,6 +185,10 @@ func (l *Logger) auditArchivePath(now time.Time) (string, bool) {
 			return path, false
 		}
 	}
+}
+
+func (l *Logger) auditArchiveDir() string {
+	return filepath.Join(l.logDir, "audit")
 }
 
 func compressAuditArchive(path string) error {
@@ -222,27 +233,56 @@ func compressAuditArchive(path string) error {
 
 func (l *Logger) pruneAuditArchives(now time.Time) error {
 	keep := strings.ToLower(strings.TrimSpace(l.auditConfig.Keep))
-	if keep == "none" || keep == "forever" || keep == "" {
+	if keep == "forever" || keep == "" {
 		return nil
 	}
-	retention, err := auditRetention(keep)
-	if err != nil {
-		return fmt.Errorf("invalid audit retention %q: %w", keep, err)
+	archiveDir := l.auditArchiveDir()
+	entries, err := os.ReadDir(archiveDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	entries, err := os.ReadDir(l.logDir)
 	if err != nil {
 		return err
 	}
+	type archive struct {
+		path string
+		info os.FileInfo
+	}
+	archives := make([]archive, 0)
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), l.auditFilename+".") || strings.Contains(entry.Name(), "rotating") {
+		if !strings.HasPrefix(entry.Name(), filepath.Base(l.auditFilename)+".") || strings.Contains(entry.Name(), "rotating") {
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
-		if now.Sub(info.ModTime()) > retention {
-			if err := os.Remove(filepath.Join(l.logDir, entry.Name())); err != nil {
+		archives = append(archives, archive{path: filepath.Join(archiveDir, entry.Name()), info: info})
+	}
+	if keep == "0" || keep == "none" {
+		for _, item := range archives {
+			if err := os.Remove(item.path); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	sort.Slice(archives, func(i, j int) bool { return archives[i].info.ModTime().After(archives[j].info.ModTime()) })
+	if count, parseErr := strconv.Atoi(keep); parseErr == nil && count > 0 {
+		for index := count; index < len(archives); index++ {
+			if err := os.Remove(archives[index].path); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	retention, parseErr := auditRetention(keep)
+	if parseErr != nil {
+		return fmt.Errorf("invalid audit retention %q: %w", keep, parseErr)
+	}
+	for _, item := range archives {
+		if now.Sub(item.info.ModTime()) > retention {
+			if err := os.Remove(item.path); err != nil {
 				return err
 			}
 		}
@@ -252,12 +292,14 @@ func (l *Logger) pruneAuditArchives(now time.Time) error {
 
 func auditRetention(value string) (time.Duration, error) {
 	unit := time.Hour * 24
-	if strings.HasSuffix(value, "w") {
-		unit, value = 7*24*time.Hour, strings.TrimSuffix(value, "w")
-	} else if strings.HasSuffix(value, "m") {
-		unit, value = 365*24*time.Hour/12, strings.TrimSuffix(value, "m")
-	} else {
-		value = strings.TrimSuffix(value, "d")
+	for _, item := range []struct {
+		suffix string
+		unit   time.Duration
+	}{{"mo", 30 * 24 * time.Hour}, {"d", 24 * time.Hour}, {"w", 7 * 24 * time.Hour}, {"y", 365 * 24 * time.Hour}, {"m", time.Minute}} {
+		if strings.HasSuffix(value, item.suffix) {
+			unit, value = item.unit, strings.TrimSuffix(value, item.suffix)
+			break
+		}
 	}
 	amount, err := strconv.Atoi(value)
 	if err != nil || amount < 1 {

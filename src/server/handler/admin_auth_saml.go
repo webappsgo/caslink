@@ -265,6 +265,10 @@ func (h *AdminHandler) writeSAMLMetadata(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return
 	}
+	if !admin && !h.cfg.Server.Auth.SAML.Providers[idx].IsEnabled() {
+		http.NotFound(w, r)
+		return
+	}
 	key, err := h.authKey()
 	if err != nil {
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusServiceUnavailable)

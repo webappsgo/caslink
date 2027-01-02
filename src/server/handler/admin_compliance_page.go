@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"html/template"
 	"net/http"
@@ -390,7 +391,9 @@ func (h *AdminHandler) ConfigCompliance(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *AdminHandler) loadCompliancePrivacyRequests(r *http.Request, view *complianceDashboardView) bool {
-	rows, err := h.store.UsersDB.QueryContext(r.Context(), `SELECT id,kind,status,COALESCE(error_code,''),created_at FROM privacy_requests WHERE status IN ('queued','processing') ORDER BY created_at DESC,id DESC LIMIT 100`)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	rows, err := h.store.UsersDB.QueryContext(ctx, `SELECT id,kind,status,COALESCE(error_code,''),created_at FROM privacy_requests WHERE status IN ('queued','processing') ORDER BY created_at DESC,id DESC LIMIT 100`)
 	if err != nil {
 		return false
 	}

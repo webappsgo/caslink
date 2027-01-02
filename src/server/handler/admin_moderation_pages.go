@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -35,11 +36,12 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 		http.NotFound(w, r)
 		return
 	}
-	currentRole := "user"
-	if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT COALESCE(r.name, 'user') FROM users u LEFT JOIN server_roles r ON r.id=u.role_id WHERE u.id=?`, id).Scan(&currentRole); err != nil {
+	moderationActivity, err := h.userAdminService.GetModerationUserActivity(r.Context(), id, time.Now())
+	if err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.moderation"), "/moderation/users", "", "", i18n.Tr(r, "admin_config.ui.request_failed"))
 		return
 	}
+	currentRole := moderationActivity.Role
 	roles, err := h.userRoleService.List(r.Context())
 	if err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.moderation"), "/moderation/users", "", "", i18n.Tr(r, "admin_config.ui.request_failed"))
@@ -75,6 +77,28 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 	if len(sessions) == 0 {
 		sessionRows.WriteString(`<tr><td colspan="2">` + template.HTMLEscapeString(i18n.Tr(r, "pages.no_sessions")) + `</td></tr>`)
 	}
+	var loginRows strings.Builder
+	for _, event := range moderationActivity.LoginEvents {
+		resultKey := "admin.user_detail.login_failure"
+		if event.Result == "success" {
+			resultKey = "admin.user_detail.login_success"
+		}
+		_, _ = fmt.Fprintf(&loginRows, `<tr><td>%s</td><td><time datetime="%s">%s</time></td></tr>`,
+			template.HTMLEscapeString(i18n.Tr(r, resultKey)),
+			template.HTMLEscapeString(event.CreatedAt.UTC().Format(time.RFC3339)),
+			template.HTMLEscapeString(requestTimestamp(r, event.CreatedAt)))
+	}
+	if len(moderationActivity.LoginEvents) == 0 {
+		loginRows.WriteString(`<tr><td colspan="2">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.no_login_activity")) + `</td></tr>`)
+	}
+	var apiRequestRows strings.Builder
+	for _, count := range moderationActivity.APIRequests {
+		_, _ = fmt.Fprintf(&apiRequestRows, `<tr><td>%s</td><td>%d</td></tr>`,
+			template.HTMLEscapeString(count.Day), count.Requests)
+	}
+	if len(moderationActivity.APIRequests) == 0 {
+		apiRequestRows.WriteString(`<tr><td colspan="2">` + template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.no_api_requests")) + `</td></tr>`)
+	}
 	status := i18n.Tr(r, "admin.user_list.active")
 	action := "disable"
 	actionLabel := i18n.Tr(r, "admin.user_list.suspend")
@@ -84,7 +108,9 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 		actionLabel = i18n.Tr(r, "admin.user_list.activate")
 	}
 	var deletedAt sql.NullTime
-	if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT deleted_at FROM users WHERE id=?`, id).Scan(&deletedAt); err != nil {
+	deletedCtx, cancelDeleted := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancelDeleted()
+	if err := h.store.UsersDB.QueryRowContext(deletedCtx, `SELECT deleted_at FROM users WHERE id=?`, id).Scan(&deletedAt); err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -119,6 +145,8 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 </dl></section>
 <section class="card"><h2>%s</h2><p>%s: %s</p>
 <h3>%s</h3><div class="table-wrapper"><table><thead><tr><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div></section>
+<section class="card"><h2>%s</h2><div class="table-wrapper"><table><thead><tr><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div></section>
+<section class="card"><h2>%s</h2><div class="table-wrapper"><table><thead><tr><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table></div></section>
 %s`,
 		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.title")), template.HTMLEscapeString(user.Username),
 		h.basePath(), template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.back")),
@@ -134,7 +162,12 @@ func (h *AdminHandler) ConfigModerationUserDetail(w http.ResponseWriter, r *http
 		template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.created")), template.HTMLEscapeString(requestTimestamp(r, user.CreatedAt)),
 		template.HTMLEscapeString(i18n.Tr(r, "users.profile.security")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.totp_enabled")), template.HTMLEscapeString(i18n.Tr(r, map[bool]string{true: "common.yes", false: "common.no"}[user.TOTPEnabled])),
 		template.HTMLEscapeString(i18n.Tr(r, "pages.active_sessions")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.created")), template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.expires")),
-		sessionRows.String(), actionControls)
+		sessionRows.String(),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.login_history")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.login_result")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_list.created")), loginRows.String(),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.api_requests_daily")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.api_request_day")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.api_request_count")), apiRequestRows.String(),
+		actionControls)
 	if !deletedAt.Valid {
 		content += fmt.Sprintf(`<section class="card"><h2>%s</h2><form method="post" action="%s/moderation/users/%d/password-reset"><input type="hidden" name="csrf_token" value="%s"><label for="password-reset-reason">%s</label><textarea id="password-reset-reason" name="reason" minlength="10" maxlength="500" required></textarea><button class="btn btn-secondary" type="submit">%s</button></form></section>`, template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.password_reset_title")), template.HTMLEscapeString(h.basePath()), user.ID, template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.reason")), template.HTMLEscapeString(i18n.Tr(r, "admin.user_detail.send_reset_link")))
 		content += fmt.Sprintf(`<section class="card"><h2>%s</h2><p>%s</p><form method="post" action="%s/moderation/users/%d/delete"><input type="hidden" name="csrf_token" value="%s"><label for="delete-user-confirm">%s</label><input id="delete-user-confirm" name="confirm" required autocomplete="off" placeholder="%s"><label for="delete-user-reason">%s</label><textarea id="delete-user-reason" name="reason" minlength="10" maxlength="500" required></textarea><button class="btn btn-danger" type="submit">%s</button></form></section>`,
@@ -237,7 +270,7 @@ func (h *AdminHandler) ConfigModerationUserSessionsRevoke(w http.ResponseWriter,
 		return
 	}
 	h.recordAudit(r, &admin.ID, "user.sessions_revoked", "user:"+strconv.FormatInt(id, 10), "revoked="+strconv.FormatInt(revoked, 10))
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	http.Redirect(w, r, fmt.Sprintf("%s/moderation/users/%d", h.basePath(), id), http.StatusSeeOther)
 }
 
@@ -296,7 +329,7 @@ func (h *AdminHandler) ConfigModerationUserDisableTOTP(w http.ResponseWriter, r 
 		return
 	}
 	h.recordAudit(r, &admin.ID, "user.mfa_disabled", "user:"+strconv.FormatInt(id, 10), "reason="+reason+";disabled_by=admin;revoked_sessions="+strconv.FormatInt(revoked, 10))
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	if h.emailService != nil && email != "" {
 		if err := h.emailService.SendTwoFactorDisabled(email, username, "admin", realClientIP(r), requestTimestamp(r, time.Now())); err != nil {
 			log.Print("admin moderation two-factor disable notification failed")
@@ -390,7 +423,7 @@ func (h *AdminHandler) ConfigModerationUserDelete(w http.ResponseWriter, r *http
 		return
 	}
 	h.recordAudit(r, &admin.ID, "user.deleted", "user:"+strconv.FormatInt(id, 10), "reason="+reason)
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataAccountDeletion)
+	setClearSiteDataHeader(w, clearSiteDataAccountDeletion)
 	http.Redirect(w, r, fmt.Sprintf("%s/moderation/users/%d?deleted=1&purge_after=%s", h.basePath(), id, url.QueryEscape(purgeAfter.UTC().Format(time.RFC3339))), http.StatusSeeOther)
 }
 
@@ -422,7 +455,7 @@ func (h *AdminHandler) configModerationUserState(w http.ResponseWriter, r *http.
 	}
 	h.recordAudit(r, &admin.ID, action, "user:"+strconv.FormatInt(id, 10), details)
 	if !enable {
-		setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+		setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	}
 	http.Redirect(w, r, fmt.Sprintf("%s/moderation/users/%d", h.basePath(), id), http.StatusSeeOther)
 }

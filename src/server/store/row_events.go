@@ -60,6 +60,8 @@ func (s *Store) AppendRowEventBatch(ctx context.Context, tx *sql.Tx, schemaVersi
 	result := make([]RowEvent, len(changes))
 	for idx, change := range changes {
 		change.Seq, change.Idx, change.SchemaVersion = seq, idx, schemaVersion
+		change.PK = cloneRowEventValues(change.PK)
+		change.Row = cloneRowEventValues(change.Row)
 		if err := validateRowEvent(change); err != nil {
 			return nil, fmt.Errorf("row event %d: %w", idx, err)
 		}
@@ -83,7 +85,7 @@ func (s *Store) AppendRowEventBatch(ctx context.Context, tx *sql.Tx, schemaVersi
 		if err != nil {
 			return nil, fmt.Errorf("marshal row event %d: %w", idx, err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO srv_replication_outbox(seq,idx,event_json) VALUES(?,?,?)`, seq, idx, string(payload)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO srv_outbox(seq,idx,event,created_at) VALUES(?,?,?,?)`, seq, idx, string(payload), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			return nil, fmt.Errorf("insert row event %d into outbox: %w", idx, err)
 		}
 		result[idx] = change
@@ -91,12 +93,176 @@ func (s *Store) AppendRowEventBatch(ctx context.Context, tx *sql.Tx, schemaVersi
 	return result, nil
 }
 
+// MixedModeReplicationEnabled reports whether this store currently has local
+// replicas consuming the primary's transactional outbox.
+func (s *Store) MixedModeReplicationEnabled() bool {
+	return s != nil && s.replication != nil && len(s.replication.targets) > 0
+}
+
+// AppendConfiguredRowEvents records changes with this store's active schema
+// version inside the caller's primary write transaction.
+func (s *Store) AppendConfiguredRowEvents(ctx context.Context, tx *sql.Tx, changes []RowEvent) error {
+	if len(changes) == 0 || !s.MixedModeReplicationEnabled() {
+		return nil
+	}
+	if tx == nil || strings.TrimSpace(s.replication.schemaVersion) == "" {
+		return errors.New("configured row events require a transaction and schema version")
+	}
+	if _, err := s.AppendRowEventBatch(ctx, tx, s.replication.schemaVersion, changes); err != nil {
+		return fmt.Errorf("append configured row events: %w", err)
+	}
+	return nil
+}
+
+// CaptureRowEventFromTx reads the complete post-write row from the same
+// transaction that changed it. Delete events carry only their primary key.
+func (s *Store) CaptureRowEventFromTx(ctx context.Context, tx *sql.Tx, role DBRole, table, operation string, primaryKey map[string]any) (RowEvent, error) {
+	if s == nil || tx == nil || !rowEventIdentifier.MatchString(table) || len(primaryKey) == 0 {
+		return RowEvent{}, errors.New("row event capture requires a transaction, table and primary key")
+	}
+	if operation != "upsert" && operation != "delete" {
+		return RowEvent{}, errors.New("row event capture operation must be upsert or delete")
+	}
+	event := RowEvent{Table: table, Op: operation, PK: cloneRowEventValues(primaryKey)}
+	for key := range event.PK {
+		if !rowEventIdentifier.MatchString(key) {
+			return RowEvent{}, fmt.Errorf("primary key column %q is invalid", key)
+		}
+	}
+	if operation == "delete" {
+		return event, nil
+	}
+	physicalTable := s.rowEventTableForRole(role, table)
+	columnTypes, err := rowEventColumnTypes(ctx, tx, s.driver, physicalTable)
+	if err != nil {
+		return RowEvent{}, fmt.Errorf("read changed row schema: %w", err)
+	}
+	keys := sortedMapKeys(primaryKey)
+	where := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for idx, key := range keys {
+		where[idx] = quoteRowEventIdentifier(s.driver, key) + "=?"
+		args[idx] = primaryKey[key]
+	}
+	query := `SELECT * FROM ` + quoteRowEventIdentifier(s.driver, physicalTable) + ` WHERE ` + strings.Join(where, " AND ")
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return RowEvent{}, fmt.Errorf("read changed row: %w", err)
+	}
+	columns, err := rows.Columns()
+	if err != nil {
+		_ = rows.Close()
+		return RowEvent{}, err
+	}
+	if !rows.Next() {
+		err := rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return RowEvent{}, err
+		}
+		return RowEvent{}, sql.ErrNoRows
+	}
+	values := make([]any, len(columns))
+	destinations := make([]any, len(columns))
+	for idx := range values {
+		destinations[idx] = &values[idx]
+	}
+	if err := rows.Scan(destinations...); err != nil {
+		_ = rows.Close()
+		return RowEvent{}, err
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		return RowEvent{}, errors.New("row event primary key matched multiple rows")
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return RowEvent{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return RowEvent{}, err
+	}
+	event.Row = make(map[string]any, len(columns))
+	for idx, column := range columns {
+		value, err := normalizeCapturedRowEventValue(values[idx], columnTypes[column])
+		if err != nil {
+			return RowEvent{}, fmt.Errorf("normalize changed row column %q: %w", column, err)
+		}
+		event.Row[column] = value
+	}
+	return event, nil
+}
+
+func normalizeCapturedRowEventValue(value any, dataType string) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if strings.Contains(dataType, "bool") || dataType == "bit" {
+		switch typed := value.(type) {
+		case int64:
+			return typed != 0, nil
+		case int:
+			return typed != 0, nil
+		case bool:
+			return typed, nil
+		}
+	}
+	if timestamp, ok := value.(time.Time); ok {
+		return timestamp.UTC(), nil
+	}
+	if bytes, ok := value.([]byte); ok {
+		text := string(bytes)
+		if isRowEventBinaryType(dataType) {
+			return append([]byte(nil), bytes...), nil
+		}
+		if isRowEventIntegerType(dataType) {
+			if strings.Contains(dataType, "unsigned") {
+				return strconv.ParseUint(text, 10, 64)
+			}
+			return strconv.ParseInt(text, 10, 64)
+		}
+		if strings.Contains(dataType, "bool") || dataType == "bit" {
+			switch strings.ToLower(text) {
+			case "1", "t", "true":
+				return true, nil
+			case "0", "f", "false":
+				return false, nil
+			default:
+				return nil, fmt.Errorf("invalid boolean value")
+			}
+		}
+		if strings.Contains(dataType, "date") || strings.Contains(dataType, "time") {
+			for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
+				if parsed, err := time.Parse(layout, text); err == nil {
+					return parsed.UTC(), nil
+				}
+			}
+			return nil, errors.New("invalid timestamp value")
+		}
+		return text, nil
+	}
+	return value, nil
+}
+
+func cloneRowEventValues(values map[string]any) map[string]any {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]any, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
+}
+
 // RowEventBatch reads a committed batch from the primary outbox in idx order.
 func (s *Store) RowEventBatch(ctx context.Context, seq int64) (events []RowEvent, err error) {
 	if s == nil || s.ServerDB == nil {
 		return nil, errors.New("primary store is unavailable")
 	}
-	rows, err := s.ServerDB.QueryContext(ctx, `SELECT event_json FROM `+serverPhysicalTable(s.driver, "replication_outbox")+` WHERE seq=? ORDER BY idx`, seq)
+	queryCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	rows, err := s.ServerDB.QueryContext(queryCtx, `SELECT event FROM srv_outbox WHERE seq=? ORDER BY idx`, seq)
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +324,9 @@ func (s *Store) ApplyRowEventBatch(ctx context.Context, role DBRole, events []Ro
 		return fmt.Errorf("replication sequence gap: got %d after %d", first.Seq, lastSeq)
 	}
 	for _, event := range events {
-		if err := applyRowEvent(ctx, tx, s.driver, event); err != nil {
+		applyEvent := event
+		applyEvent.Table = s.rowEventTableForRole(role, event.Table)
+		if err := applyRowEvent(ctx, tx, s.driver, applyEvent); err != nil {
 			return &RowEventApplyError{Event: event, Err: err}
 		}
 	}
@@ -166,6 +334,18 @@ func (s *Store) ApplyRowEventBatch(ctx context.Context, role DBRole, events []Ro
 		return fmt.Errorf("advance replica sequence: %w", err)
 	}
 	return tx.Commit()
+}
+
+func (s *Store) rowEventTableForRole(role DBRole, table string) string {
+	table = strings.TrimPrefix(strings.TrimPrefix(table, "srv_"), "usr_")
+	if !s.usesRemoteClusterDatabase() {
+		return table
+	}
+	prefix := "usr_"
+	if role == ServerRole {
+		prefix = "srv_"
+	}
+	return prefix + table
 }
 
 func validateRowEvent(event RowEvent) error {
@@ -266,6 +446,13 @@ func applyRowEvent(ctx context.Context, tx *sql.Tx, dialect string, event RowEve
 	if err != nil {
 		return fmt.Errorf("read replica table shape: %w", err)
 	}
+	var identityColumns map[string]bool
+	if (dialect == "sqlserver" || dialect == "mssql") && event.Op == "upsert" {
+		identityColumns, err = sqlServerIdentityColumns(ctx, tx, event.Table)
+		if err != nil {
+			return fmt.Errorf("read SQL Server identity columns: %w", err)
+		}
+	}
 	if event.Op == "delete" {
 		columns := sortedMapKeys(event.PK)
 		where := make([]string, len(columns))
@@ -292,7 +479,7 @@ func applyRowEvent(ctx context.Context, tx *sql.Tx, dialect string, event RowEve
 		quoted[idx], placeholders[idx], args[idx] = quoteRowEventIdentifier(dialect, column), "?", value
 	}
 	if dialect == "sqlserver" || dialect == "mssql" {
-		return applySQLServerRowEvent(ctx, tx, event, columns, quoted, placeholders, args)
+		return applySQLServerRowEvent(ctx, tx, event, columns, quoted, placeholders, args, identityColumns)
 	}
 	query := `INSERT INTO ` + quoteRowEventIdentifier(dialect, event.Table) + ` (` + strings.Join(quoted, ",") + `) VALUES (` + strings.Join(placeholders, ",") + `)`
 	if dialect == "mysql" || dialect == "mariadb" {
@@ -323,16 +510,42 @@ func applyRowEvent(ctx context.Context, tx *sql.Tx, dialect string, event RowEve
 	return err
 }
 
-func applySQLServerRowEvent(ctx context.Context, tx *sql.Tx, event RowEvent, columns, quoted, placeholders []string, args []any) (err error) {
-	table := quoteRowEventIdentifier("sqlserver", event.Table)
-	if _, err := tx.ExecContext(ctx, `SET IDENTITY_INSERT `+table+` ON`); err != nil {
-		return err
+func sqlServerIdentityColumns(ctx context.Context, tx *sql.Tx, table string) (columns map[string]bool, resultErr error) {
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM sys.identity_columns WHERE object_id=OBJECT_ID(?)`, table)
+	if err != nil {
+		return nil, err
 	}
-	defer func() {
-		if _, disableErr := tx.ExecContext(context.WithoutCancel(ctx), `SET IDENTITY_INSERT `+table+` OFF`); disableErr != nil {
-			err = errors.Join(err, disableErr)
+	defer func() { resultErr = errors.Join(resultErr, rows.Close()) }()
+	columns = make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
 		}
-	}()
+		columns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return columns, nil
+}
+
+func applySQLServerRowEvent(ctx context.Context, tx *sql.Tx, event RowEvent, columns, quoted, placeholders []string, args []any, identityColumns map[string]bool) (err error) {
+	table := quoteRowEventIdentifier("sqlserver", event.Table)
+	identityInsert := false
+	for _, column := range columns {
+		identityInsert = identityInsert || identityColumns[column]
+	}
+	if identityInsert {
+		if _, err := tx.ExecContext(ctx, `SET IDENTITY_INSERT `+table+` ON`); err != nil {
+			return err
+		}
+		defer func() {
+			if _, disableErr := tx.ExecContext(context.WithoutCancel(ctx), `SET IDENTITY_INSERT `+table+` OFF`); disableErr != nil {
+				err = errors.Join(err, disableErr)
+			}
+		}()
+	}
 	keys := sortedMapKeys(event.PK)
 	match := make([]string, len(keys))
 	for idx, key := range keys {
@@ -344,7 +557,7 @@ func applySQLServerRowEvent(ctx context.Context, tx *sql.Tx, event RowEvent, col
 	}
 	updates := make([]string, 0, len(columns)-len(keys))
 	for idx, col := range columns {
-		if _, key := event.PK[col]; !key {
+		if _, key := event.PK[col]; !key && !identityColumns[col] {
 			updates = append(updates, `target.`+quoted[idx]+`=source.`+quoted[idx])
 		}
 	}
@@ -439,6 +652,13 @@ func decodeRowEventValue(value any, dataType string) (any, error) {
 		}
 		return value, nil
 	}
+	if strings.Contains(dataType, "date") || strings.Contains(dataType, "time") {
+		parsed, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil {
+			return nil, fmt.Errorf("invalid RFC 3339 timestamp value: %w", err)
+		}
+		return parsed.UTC(), nil
+	}
 	return text, nil
 }
 
@@ -477,13 +697,4 @@ func quoteRowEventIdentifier(dialect, identifier string) string {
 		return "[" + identifier + "]"
 	}
 	return `"` + identifier + `"`
-}
-
-func serverPhysicalTable(dialect, table string) string {
-	switch dialect {
-	case "postgres", "postgresql", "mysql", "mariadb", "sqlserver", "mssql":
-		return "srv_" + table
-	default:
-		return table
-	}
 }

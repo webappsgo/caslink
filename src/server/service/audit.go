@@ -144,6 +144,9 @@ func (a *AuditService) RecordEventTx(ctx context.Context, tx *sql.Tx, userID *in
 
 func (a *AuditService) writeMirror(ctx context.Context, tx *sql.Tx, userID *int64, userType, action, resource, details, ipAddress, userAgent, auditID string) error {
 	actorType, actorID := auditActorIdentity(userID, userType)
+	if a.auditLogger == nil || !a.auditLogger.AuditPCIEnabled() {
+		ipAddress = ""
+	}
 	if a.auditLogger != nil && !a.auditLogger.IncludeAuditUserAgent() {
 		userAgent = ""
 	}
@@ -171,17 +174,15 @@ func (a *AuditService) appendAuthoritative(ctx context.Context, userID *int64, u
 		return "", nil
 	}
 	actorType, actorID := auditActorIdentity(userID, userType)
+	targetType, targetID := auditTargetIdentity(resource)
 	result := auditEventResult(action)
 	id, err := a.auditLogger.AppendAudit(logger.AuditEvent{
-		Action:    action,
-		ActorType: actorType,
-		ActorID:   actorID,
-		Resource:  resource,
-		IP:        ipAddress,
-		Actor:     logger.AuditActor{Type: actorType, ID: actorID, IP: ipAddress, UserAgent: userAgent},
-		Details:   details,
-		Result:    result,
-		Source:    AuditSourceFromContext(ctx),
+		Event:   action,
+		Actor:   logger.AuditActor{Type: actorType, ID: actorID, IP: ipAddress, UserAgent: userAgent},
+		Target:  &logger.AuditTarget{Type: targetType, ID: targetID},
+		Details: details,
+		Result:  result,
+		Source:  AuditSourceFromContext(ctx),
 	})
 	return id, err
 }

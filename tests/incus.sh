@@ -70,7 +70,8 @@ BIN_DIR="${BINDIR:-$CASLINK_PROJECT_TMP_DIR/go/bin}"
 [[ "$BIN_DIR" = /* ]] || BIN_DIR="$CASLINK_PROJECT_TMP_DIR/$BIN_DIR"
 CASLINK_GO_CACHE="${CASLINK_GO_CACHE:-$CASLINK_PROJECT_TMP_DIR/go/mod}"
 CASLINK_GO_BUILD="${CASLINK_GO_BUILD:-$CASLINK_PROJECT_TMP_DIR/go/build}"
-PREFIX="${PROJECT_NAME}-$(od -An -N4 -tx4 /dev/urandom | tr -d '[:space:]')"
+__name_suffix() { head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8; }
+BUILD_CONTAINER="${PROJECT_NAME}-build-$(__name_suffix)"
 CONTAINERS=()
 CASLINK_INCUS_OP_TIMEOUT="${CASLINK_INCUS_OP_TIMEOUT:-60}"
 CASLINK_INCUS_INSTALL_TIMEOUT="${CASLINK_INCUS_INSTALL_TIMEOUT:-900}"
@@ -91,14 +92,14 @@ __cleanup() {
 trap __cleanup EXIT INT TERM
 
 mkdir -p "$BIN_DIR" "$CASLINK_GO_CACHE" "$CASLINK_GO_BUILD"
-build_args=(--rm --no-healthcheck --name "${PREFIX}-build" -v "$SOURCE_DIR:/app" -v "$BIN_DIR:/out" -v "$CASLINK_GO_CACHE:/usr/local/share/go/pkg/mod" -v "$CASLINK_GO_BUILD:/usr/local/share/go/cache" -w /app -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache)
-__build_binary() {
-  local output="$1" package="$2"
-  docker run "${build_args[@]}" casjaysdev/go:latest go build -buildvcs=false -gcflags 'all=-N -l' -o "/out/$output" "$package"
-}
-__build_binary "$PROJECT_NAME" ./src
-if [ -d "$SOURCE_DIR/src/client" ]; then __build_binary "$PROJECT_NAME-cli" ./src/client; fi
-if [ -d "$SOURCE_DIR/src/agent" ]; then __build_binary "$PROJECT_NAME-agent" ./src/agent; fi
+build_args=(--rm --no-healthcheck --name "$BUILD_CONTAINER" --memory=8g --cpus=2 --cpu-shares=256 -v "$SOURCE_DIR:/app" -v "$BIN_DIR:/out" -v "$CASLINK_GO_CACHE:/usr/local/share/go/pkg/mod" -v "$CASLINK_GO_BUILD:/usr/local/share/go/cache" -w /app -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false -e GOMODCACHE=/usr/local/share/go/pkg/mod -e GOCACHE=/usr/local/share/go/cache)
+# shellcheck disable=SC2016
+timeout -k 30 "$CASLINK_INCUS_RUN_TIMEOUT" docker run "${build_args[@]}" casjaysdev/go:latest sh -c '
+set -e
+go build -buildvcs=false -gcflags "all=-N -l" -o "/out/$1" ./src
+if [ -d src/client ]; then go build -buildvcs=false -gcflags "all=-N -l" -o "/out/$1-cli" ./src/client; fi
+if [ -d src/agent ]; then go build -buildvcs=false -gcflags "all=-N -l" -o "/out/$1-agent" ./src/agent; fi
+' sh "$PROJECT_NAME"
 SERVER="$BIN_DIR/$PROJECT_NAME"
 [ -x "$SERVER" ] || {
   echo "ERROR: missing built server $SERVER" >&2
@@ -125,7 +126,7 @@ __wait_boot() {
 __run_mode() {
   local mode="$1" image container
   if [ "$mode" = systemd ]; then image=images:debian/trixie; else image=images:alpine/3.24; fi
-  container="${PREFIX}-${mode}"
+  container="${PROJECT_NAME}-$(__name_suffix)"
   CONTAINERS+=("$container")
   timeout "$CASLINK_INCUS_OP_TIMEOUT" incus launch "$image" "$container" -c limits.cpu="${CASLINK_INCUS_CPUS:-2}" -c limits.memory="${CASLINK_INCUS_MEM:-4GiB}" -c limits.cpu.priority="${CASLINK_INCUS_CPU_PRIORITY:-2}"
   __wait_boot "$container" "$mode"
@@ -181,8 +182,59 @@ __port(){ awk '
     }
 ' "/etc/$PROJECT_ORG/$INTERNAL_NAME/server.yml"; }
 __health(){ curl -q -LSsf --max-time 8 -H 'Accept: application/json' "http://127.0.0.1:$(__port)/api/v1/server/healthz"; }
-__healthup(){ __health | jq -e '.status' >/dev/null; }
+__health_state_matches_checks(){
+    local allow_unavailable_overlay="${REQUIRE_OVERLAY:-0}" response
+    response="$(__health)" || return 1
+    printf '%s\n' "$response" | jq -e --arg allow_unavailable_overlay "$allow_unavailable_overlay" '
+        def overlay_matches($name):
+            if .features[$name].enabled then
+                ((.features[$name].status == "starting" or .features[$name].status == "healthy") and .checks[$name] == "ok") or
+                (.features[$name].status == "unavailable" and .checks[$name] == "degraded")
+            else
+                .features[$name].status == "disabled" and (.checks | has($name) | not)
+            end;
+        . as $health
+        | ($health.features.tor.status == "unavailable" or $health.features.i2p.status == "unavailable") as $overlay_degraded
+        | overlay_matches("tor") and overlay_matches("i2p")
+        and all($health.checks | to_entries[];
+            if .key == "tor" then
+                (.value == "ok" or (.value == "degraded" and $health.features.tor.status == "unavailable"))
+            elif .key == "i2p" then
+                (.value == "ok" or (.value == "degraded" and $health.features.i2p.status == "unavailable"))
+            elif (.key | startswith("geoip_")) then
+                (.value == "ok" or .value == "degraded")
+            elif .key == "blocklist_firehol_level1" then
+                (.value == "ok" or .value == "degraded")
+            elif .key == "cve_nvd" then
+                (.value == "ok" or .value == "degraded" or .value == "error")
+            else
+                .value == "ok"
+            end
+        )
+        and ($health.checks | has("geoip_country") and has("geoip_city_ipv4") and has("geoip_city_ipv6") and has("geoip_asn") and has("blocklist_firehol_level1") and has("cve_nvd"))
+        and ($health.checks.geoip_country != "error")
+        and ($health.checks.geoip_city_ipv4 != "error")
+        and ($health.checks.geoip_city_ipv6 != "error")
+        and ($health.checks.geoip_asn != "error")
+        and (
+            if $overlay_degraded or
+                any($health.checks | to_entries[];
+                    ((.key | startswith("geoip_")) and .value == "degraded") or
+                    (.key == "blocklist_firehol_level1" and .value == "degraded") or
+                    (.key == "cve_nvd" and .value != "ok")) then
+                ($overlay_degraded | not or $allow_unavailable_overlay == "0")
+                and $health.status == "degraded"
+                and (($health.degraded_reasons // []) | length) == 0
+            else
+                $health.status == "healthy"
+                and (($health.degraded_reasons // []) | length) == 0
+            end
+        )
+    ' >/dev/null
+}
 __overlay(){ __health | jq -r ".features.$1.$2"; }
+__overlay_enabled(){ test "$( __overlay "$1" enabled )" = true; }
+__overlay_provider(){ test "$( __overlay "$1" provider )" = "$2"; }
 __overlay_contract(){
     local network="$1" state __enabled running hostname __check
     state="$(__overlay "$network" status)"
@@ -193,7 +245,7 @@ __overlay_contract(){
     case "$state" in
         disabled) test "$__enabled" = false && test "$running" = false && test -z "$hostname" && test "$__check" = omitted ;;
         starting) test "$__enabled" = true && test "$running" = false && test -z "$hostname" && test "$__check" = ok ;;
-        healthy) test "$__enabled" = true && test "$running" = true && test -n "$hostname" && test "$__check" = ok ;;
+        healthy) test "$__enabled" = true && test "$running" = true && test -z "$hostname" && test "$__check" = ok ;;
         unavailable) test "$__enabled" = true && test "$running" = false && test -z "$hostname" && test "$__check" = degraded ;;
         *) return 1 ;;
     esac
@@ -221,30 +273,42 @@ exit "$result"
 __check 'service file installed' test -f "$unit"
 __check 'service enabled' __enabled
 __check 'service active' __wait_for 30 __active
-__check 'health after install' __wait_for 60 __healthup
+__check 'health state matches checks after install' __wait_for 60 __health_state_matches_checks
+if __health | jq -e '
+  any(.checks | to_entries[];
+    ((.key | startswith("geoip_")) and .value == "degraded") or
+    (.key == "blocklist_firehol_level1" and .value == "degraded") or
+    (.key == "cve_nvd" and .value != "ok"))
+' >/dev/null; then
+  echo 'SKIP: full-health assertion; clean Incus fixture lacks external data, and degraded status/checks were verified'
+fi
 config="/etc/$PROJECT_ORG/$INTERNAL_NAME"; data="/var/lib/$PROJECT_ORG/$INTERNAL_NAME"
 __check_private_dir(){ __check "$1 private mode and owner" sh -c 'test "$(stat -c %a "$1")" = 700 && test "$(stat -c %U:%G "$1")" = "$2:$2"' _ "$1" "$INTERNAL_NAME"; }
 __check_private_file(){ __check "$1 private mode and owner" sh -c 'test "$(stat -c %a "$1")" = 600 && test "$(stat -c %U:%G "$1")" = "$2:$2"' _ "$1" "$INTERNAL_NAME"; }
 for path in "$config/server.d" "$config/assets" "$config/ssl" "$config/tor" "$config/i2p" "$data/security" "$data/tor" "$data/tor/site" "$data/i2p" "$data/db"; do __check_private_dir "$path"; done
 __check_private_file "$config/server.yml"
 __check_private_file "$config/secrets.yml"
-old="$(__pid)"; /usr/local/bin/$PROJECT_NAME --service restart
+old="$(__pid)"
+if ! /usr/local/bin/$PROJECT_NAME --service restart; then
+    echo 'FAIL: service restart command returned nonzero' >&2
+    if [ "$INIT_MODE" = openrc ]; then rc-service "$INTERNAL_NAME" status >&2 || true; fi
+    exit 1
+fi
 __check 'service active after restart' __wait_for 30 __active
-__check 'health after restart' __wait_for 60 __healthup
+__check 'health state matches checks after restart' __wait_for 60 __health_state_matches_checks
 __check 'restart changes PID' test "$(__pid)" != "$old"
 /usr/local/bin/$PROJECT_NAME --service stop
 __check 'service stopped' __wait_for 30 sh -c '! __active'
 __check 'port closes on stop' sh -c '! curl -q -LSsf --max-time 3 "http://127.0.0.1:$(__port)/api/v1/server/healthz"'
 /usr/local/bin/$PROJECT_NAME --service start
 __check 'service starts' __wait_for 30 __active
-__check 'health after start' __wait_for 60 __healthup
+__check 'health state matches checks after start' __wait_for 60 __health_state_matches_checks
 __check 'API health text negotiation' sh -c 'curl -q -LSsf --max-time 8 -H "Accept: text/plain" -o /dev/null -w "%{content_type}" "http://127.0.0.1:'"$(__port)"'/api/v1/server/healthz" | grep -- "^text/plain" >/dev/null'
 __check 'frontend health text negotiation' sh -c 'curl -q -LSsf --max-time 8 -H "Accept: text/plain" -o /dev/null -w "%{content_type}" "http://127.0.0.1:'"$(__port)"'/server/healthz" | grep -- "^text/plain" >/dev/null'
 __check 'Tor installed' command -v tor
-__check 'Tor enabled' test "$(__overlay tor enabled)" = true
 for i in $(seq 1 "$TOR_WAIT"); do [ "$(__overlay tor status)" = healthy ] && break; sleep 1; done
 __check 'Tor health contract' __overlay_contract tor
-if [ "$(__overlay tor status)" = healthy ]; then __check 'Tor hostname format' sh -c '[[ "$(__overlay tor hostname)" =~ ^[a-z2-7]{56}\.onion$ ]]'; __check 'Tor key persisted' test -s "$data/tor/site/hs_ed25519_secret_key"; for d in "$config/tor" "$data/tor" "$data/tor/site"; do __check "$d mode 700" test "$(stat -c %a "$d")" = 700; done; elif [ "$REQUIRE_OVERLAY" = 1 ]; then __fail 'Tor bootstrap required but unavailable'; else echo 'SKIP: Tor did not bootstrap (network unavailable); contract checks continue'; fi
+if [ "$(__overlay tor status)" = healthy ]; then __check 'Tor hostname withheld while exposure is disabled' test -z "$(__overlay tor hostname)"; __check 'Tor key persisted' test -s "$data/tor/site/hs_ed25519_secret_key"; for d in "$config/tor" "$data/tor" "$data/tor/site"; do __check "$d mode 700" test "$(stat -c %a "$d")" = 700; done; elif [ "$REQUIRE_OVERLAY" = 1 ]; then __fail 'Tor bootstrap required but unavailable'; else echo 'SKIP: Tor did not bootstrap (network unavailable); contract checks continue'; fi
 TOR_CANDIDATES=()
 __hide_tor_binaries(){
     for candidate in /usr/sbin/tor /usr/local/bin/tor /usr/bin/tor; do
@@ -264,35 +328,37 @@ __restore_tor_binaries(){
 __hide_tor_binaries
 trap '__restore_tor_binaries' EXIT
 /usr/local/bin/$PROJECT_NAME --service restart
-__check 'health after disabling missing Tor provider' __wait_for 60 __healthup
+__check 'health state matches checks after disabling missing Tor provider' __wait_for 60 __health_state_matches_checks
 __check 'Tor missing-provider contract' __overlay_contract tor
 __check 'Tor disabled without binary' test "$(__overlay tor enabled)" = false
 __check 'Tor status disabled without binary' test "$(__overlay tor status)" = disabled
 __check 'Tor hostname empty without binary' test -z "$(__overlay tor hostname)"
 __check 'Tor checks omitted without binary' test "$(__health | jq '(.checks | has("tor"))')" = false
 __restore_tor_binaries; trap - EXIT
-/usr/local/bin/$PROJECT_NAME --service restart; __check 'health after restoring Tor provider' __wait_for 60 __healthup
+/usr/local/bin/$PROJECT_NAME --service restart; __check 'health state matches checks after restoring Tor provider' __wait_for 60 __health_state_matches_checks
 __check 'i2pd installed' command -v i2pd
 __check 'I2P disabled contract by default' __overlay_contract i2p
 __check 'I2P off by default in system container' test "$(__overlay i2p enabled)" = false
 __check 'I2P omitted from checks by default' test "$(__health | jq '(.checks | has("i2p"))')" = false
-mkdir -p "$config/server.d"; printf 'server:\n  i2p:\n    enabled: true\n' > "$config/server.d/50-i2p.yml"; chown "$INTERNAL_NAME:$INTERNAL_NAME" "$config/server.d" "$config/server.d/50-i2p.yml"; chmod 0700 "$config/server.d"; chmod 0600 "$config/server.d/50-i2p.yml"
-/usr/local/bin/$PROJECT_NAME --service restart; __check 'health with I2P enabled' __wait_for 60 __healthup; __check 'I2P enabled by drop-in' test "$(__overlay i2p enabled)" = true; __check 'I2P provider' test "$(__overlay i2p provider)" = i2pd
-for i in $(seq 1 "$I2P_WAIT"); do [ "$(__overlay i2p status)" = healthy ] && break; sleep 1; done
+mkdir -p "$config/server.d"; printf 'i2p:\n  enabled: true\n' > "$config/server.d/50-i2p.yml"; chown "$INTERNAL_NAME:$INTERNAL_NAME" "$config/server.d" "$config/server.d/50-i2p.yml"; chmod 0700 "$config/server.d"; chmod 0600 "$config/server.d/50-i2p.yml"
+/usr/local/bin/$PROJECT_NAME --service restart; __check 'health state matches checks with I2P enabled' __wait_for 60 __health_state_matches_checks; __check 'I2P enabled by drop-in' __wait_for 60 __overlay_enabled i2p; __check 'I2P provider' __wait_for 60 __overlay_provider i2p i2pd
+__i2p_health_resolved(){ local status; status="$(__overlay i2p status)"; [ "$status" = healthy ] || { [ "$REQUIRE_OVERLAY" != 1 ] && [ "$status" = unavailable ]; }; }
+__wait_for "$I2P_WAIT" __i2p_health_resolved
 __check 'I2P enabled health contract' __overlay_contract i2p
-if [ "$(__overlay i2p status)" = healthy ]; then __check 'I2P hostname format' sh -c '[[ "$(__overlay i2p hostname)" =~ ^[a-z2-7]{52}\.b32\.i2p$ ]]'; elif [ "$REQUIRE_OVERLAY" = 1 ]; then __fail 'I2P bootstrap required but unavailable'; else echo 'SKIP: I2P did not bootstrap (network unavailable); contract checks continue'; fi
+if [ "$(__overlay i2p status)" = healthy ]; then __check 'I2P hostname withheld while exposure is disabled' test -z "$(__overlay i2p hostname)"; elif [ "$REQUIRE_OVERLAY" = 1 ]; then __fail 'I2P bootstrap required but unavailable'; else echo 'SKIP: I2P did not bootstrap (network unavailable); contract checks continue'; fi
+__check 'health state matches checks after overlay readiness' __health_state_matches_checks
 __check 'health does not leak paths' sh -c '! __health | grep -Eq "/(etc|var|home|config|data)/"'
 I2PD_BIN="$(command -v i2pd)"
 mv "$I2PD_BIN" "${I2PD_BIN}.e2e-hidden"; trap 'mv "${I2PD_BIN}.e2e-hidden" "$I2PD_BIN" 2>/dev/null || true' EXIT
 /usr/local/bin/$PROJECT_NAME --service restart
-__check 'health without I2P provider' __wait_for 60 __healthup
+__check 'health state matches checks without I2P provider' __wait_for 60 __health_state_matches_checks
 __check 'I2P missing-provider contract' __overlay_contract i2p
 __check 'I2P disabled without provider' test "$(__overlay i2p enabled)" = false
 __check 'I2P provider none without binary' test "$(__overlay i2p provider)" = none
 __check 'I2P checks omitted without provider' test "$(__health | jq '(.checks | has("i2p"))')" = false
 mv "${I2PD_BIN}.e2e-hidden" "$I2PD_BIN"; trap - EXIT
 rm -f "$config/server.d/50-i2p.yml"; /usr/local/bin/$PROJECT_NAME --service restart
-__check 'health after removing I2P opt-in' __wait_for 60 __healthup
+__check 'health state matches checks after removing I2P opt-in' __wait_for 60 __health_state_matches_checks
 __check 'I2P disabled health contract after opt-out' __overlay_contract i2p
 __check 'I2P disabled after removing opt-in' test "$(__overlay i2p enabled)" = false
 if [ "$failures" -gt 0 ]; then
@@ -325,7 +391,7 @@ __port(){ awk '
         }
     }
 ' "/etc/$PROJECT_ORG/$INTERNAL_NAME/server.yml"; }
-__health(){ curl -q -LSsf --max-time 8 -H 'Accept: application/json' "http://127.0.0.1:$(__port)/api/v1/server/healthz" | jq -e '.status' >/dev/null; }
+__health(){ curl -q -LSsf --max-time 8 -H 'Accept: application/json' "http://127.0.0.1:$(__port)/api/v1/server/healthz" | jq -e '.status | IN("healthy", "degraded", "restart_required", "unhealthy", "maintenance", "shutting_down")' >/dev/null; }
 __wait_for 120 __enabled; __wait_for 120 __active; __wait_for 120 __health
 /usr/local/bin/$PROJECT_NAME --service --disable
 ! __enabled && ! __active

@@ -25,6 +25,71 @@ import (
 var fixtureStore *store.Store
 var fixtureAdminToken string
 
+type browserPageTransport struct {
+	base http.RoundTripper
+	host string
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return fn(request)
+}
+
+func (transport browserPageTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	path := request.URL.Path
+	if strings.EqualFold(request.URL.Host, transport.host) && request.Header.Get("Accept") == "" {
+		request = request.Clone(request.Context())
+		request.Header = request.Header.Clone()
+		switch {
+		case strings.HasPrefix(path, "/api/") && !strings.HasSuffix(path, ".txt"):
+			request.Header.Set("Accept", "application/json")
+		case !strings.HasPrefix(path, "/api/") && !strings.HasPrefix(path, "/.well-known/") &&
+			!strings.HasSuffix(path, ".txt") && path != "/robots.txt" && path != "/sitemap.xml":
+			request.Header.Set("Accept", "text/html")
+		}
+	}
+	return transport.base.RoundTrip(request)
+}
+
+func TestBrowserPageTransportSelectsExpectedDefaultRepresentations(t *testing.T) {
+	tests := []struct {
+		name   string
+		host   string
+		path   string
+		accept string
+		want   string
+	}{
+		{name: "browser page", host: "caslink.localhost:8080", path: "/", want: "text/html"},
+		{name: "API client", host: "caslink.localhost:8080", path: "/api/v1/users", want: "application/json"},
+		{name: "text API resource", host: "caslink.localhost:8080", path: "/api/v1/server/healthz.txt"},
+		{name: "explicit preference", host: "caslink.localhost:8080", path: "/api/v1/users", accept: "text/plain", want: "text/plain"},
+		{name: "external host", host: "other.example:8080", path: "/", want: ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got string
+			base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				got = request.Header.Get("Accept")
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: request}, nil
+			})
+			request, err := http.NewRequest(http.MethodGet, "http://"+test.host+test.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.accept != "" {
+				request.Header.Set("Accept", test.accept)
+			}
+			if _, err := (browserPageTransport{base: base, host: "caslink.localhost:8080"}).RoundTrip(request); err != nil {
+				t.Fatal(err)
+			}
+			if got != test.want {
+				t.Errorf("Accept = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func stubGravatarRequests(ctx context.Context) error {
 	png, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j2ioAAAAASUVORK5CYII=")
 	if err != nil {
@@ -49,6 +114,11 @@ func stubGravatarRequests(ctx context.Context) error {
 }
 
 func TestMain(m *testing.M) {
+	if rawBaseURL := os.Getenv("E2E_BASE_URL"); rawBaseURL != "" {
+		if baseURL, err := url.Parse(rawBaseURL); err == nil && baseURL.Host != "" {
+			http.DefaultTransport = browserPageTransport{base: http.DefaultTransport, host: baseURL.Host}
+		}
+	}
 	dataDir := os.Getenv("E2E_DATA_DIR")
 	if dataDir == "" {
 		os.Exit(m.Run())

@@ -77,13 +77,14 @@ type notificationSocketClientMessage struct {
 }
 
 type notificationSocketServerMessage struct {
-	Type      string     `json:"type"`
-	ID        string     `json:"id,omitempty"`
-	Level     string     `json:"level,omitempty"`
-	Title     string     `json:"title,omitempty"`
-	Body      string     `json:"body,omitempty"`
-	CreatedAt *time.Time `json:"created_at,omitempty"`
-	Count     *int64     `json:"count,omitempty"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	Level     string          `json:"level,omitempty"`
+	Title     string          `json:"title,omitempty"`
+	Body      string          `json:"body,omitempty"`
+	Link      json.RawMessage `json:"link,omitempty"`
+	CreatedAt *time.Time      `json:"created_at,omitempty"`
+	Count     *int64          `json:"count,omitempty"`
 }
 
 func (h *UserHandler) UserNotificationWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -246,7 +247,11 @@ func (h *UserHandler) runNotificationWebSocket(conn *websocket.Conn, ownerType s
 					continue
 				}
 				seen[item.ID] = struct{}{}
-				if err := writeNotificationSocketJSON(conn, notificationSocketServerMessage{Type: "notification", ID: item.ID, Level: item.Type, Title: item.Title, Body: item.Message, CreatedAt: &item.CreatedAt}); err != nil {
+				link, err := notificationSocketLink(item.Link)
+				if err != nil {
+					return
+				}
+				if err := writeNotificationSocketJSON(conn, notificationSocketServerMessage{Type: "notification", ID: item.ID, Level: item.Type, Title: item.Title, Body: item.Message, Link: link, CreatedAt: &item.CreatedAt}); err != nil {
 					return
 				}
 			}
@@ -263,6 +268,14 @@ func (h *UserHandler) runNotificationWebSocket(conn *websocket.Conn, ownerType s
 			}
 		}
 	}
+}
+
+func notificationSocketLink(link string) (json.RawMessage, error) {
+	if link == "" {
+		return json.RawMessage("null"), nil
+	}
+	encoded, err := json.Marshal(link)
+	return json.RawMessage(encoded), err
 }
 
 func (h *UserHandler) listSocketNotifications(ctx context.Context, ownerType string, ownerID int64) ([]service.Notification, error) {

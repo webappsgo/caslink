@@ -33,6 +33,7 @@ import (
 	"github.com/microcosm-cc/bluemonday"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/logger"
@@ -59,6 +60,7 @@ type PagesHandler struct {
 	version                         string
 	buildDate                       string
 	officialSite                    string
+	healthStatusProvider            func() string
 	getTorManager                   func() *apktor.TorManager
 	getI2PManager                   func() *i2psvc.Manager
 	store                           *store.Store
@@ -81,6 +83,11 @@ type PagesHandler struct {
 	securityLogger                  *logger.Logger
 	auditService                    *service.AuditService
 	captchaWarned                   bool
+}
+
+// SetHealthStatusProvider supplies a live server status for shared page chrome.
+func (h *PagesHandler) SetHealthStatusProvider(provider func() string) {
+	h.healthStatusProvider = provider
 }
 
 // SetSecurityStorage attaches persistent storage and the cluster-wide secret used by security reports.
@@ -176,6 +183,9 @@ func (h *PagesHandler) pageData(r *http.Request, title string, user *service.Use
 	data := notificationPageData(h.cfg, r, title, user, h.notificationService)
 	data.OperatorContent = func(name string) template.HTML { return h.operatorHTML(r, name) }
 	data.Version = h.version
+	if h.healthStatusProvider != nil {
+		data.ServerStatus = h.healthStatusProvider()
+	}
 	data.BuildDateTime = h.buildDate
 	if parsed, err := time.Parse(time.RFC3339, h.buildDate); err == nil {
 		data.BuildDateTime = requestTimestamp(r, parsed)
@@ -410,7 +420,7 @@ func resolveOperatorBody(value any, language string) (string, bool) {
 
 func (h *PagesHandler) warnOperatorContent(name, reason string) {
 	if _, loaded := operatorContentWarnings.LoadOrStore(name, struct{}{}); !loaded {
-		log.Printf("WARN operator content server.branding.content.%s ignored: %s", name, reason)
+		log.Printf("WARN operator content branding.content.%s ignored: %s", name, reason)
 	}
 }
 
@@ -445,14 +455,6 @@ func (h *PagesHandler) replaceOperatorVariables(r *http.Request, body string) st
 		"{onion_address}", torAddress,
 		"{i2p_address}", i2pAddress,
 	).Replace(body)
-}
-
-func (h *PagesHandler) operatorSourceValue(r *http.Request, name string) map[string]string {
-	body, format, ok := h.operatorSource(r, name)
-	if !ok {
-		return nil
-	}
-	return map[string]string{"content": body, "format": operatorAPIFormat(format)}
 }
 
 func operatorAPIFormat(format string) string {
@@ -862,8 +864,7 @@ type hubPageDefinition struct {
 }
 
 var hubPageRegistry = []hubPageDefinition{
-	{Hub: "preferences", Path: "/server/preferences/tokens", TitleKey: "preferences.tokens_title", DescriptionKey: "preferences.tokens_description", Order: 0, Enabled: func(cfg *config.ServerConfig) bool { return cfg != nil && cfg.Server.Users.Enabled }},
-	{Hub: "preferences", Path: "/server/preferences/sync", TitleKey: "preferences.sync_title", DescriptionKey: "preferences.sync_description", Order: 1, Enabled: func(*config.ServerConfig) bool { return true }},
+	{Hub: "preferences", Path: "/server/preferences/sync", TitleKey: "preferences.sync_title", DescriptionKey: "preferences.sync_description", Order: 0, Enabled: func(*config.ServerConfig) bool { return true }},
 	{Hub: "help", Path: "/server/help/mcp", TitleKey: "help.mcp.page_title", DescriptionKey: "help.mcp.page_intro", Order: 0, Enabled: func(*config.ServerConfig) bool { return true }},
 }
 
@@ -950,11 +951,9 @@ func PublicPageMetadata(cfg *config.ServerConfig) []routecontract.PageMetadata {
 		{Method: http.MethodGet, Path: "/server/security/report/{tracking_id}", Title: "pages.security_report_status", Navigation: "public", Section: "security", Exclude: true},
 		{Method: http.MethodGet, Path: "/server/dpo", Title: "security.dpo_title", Navigation: "public", Section: "privacy"},
 		{Method: http.MethodGet, Path: "/server/healthz", Title: "health.title", Navigation: "public", Section: "health"},
+		{Method: http.MethodGet, Path: "/healthz", Title: "health.title", Navigation: "public", Section: "health", MountedWhen: "healthz.root_alias"},
 		{Method: http.MethodGet, Path: "/server/docs/swagger", Title: "swagger.title", Navigation: "public", Section: "documentation"},
 		{Method: http.MethodGet, Path: "/server/docs/graphql", Title: "graphql.title", Navigation: "public", Section: "documentation"},
-	}
-	if cfg != nil && cfg.Server.Healthz.Root.Enabled {
-		pages = append(pages, routecontract.PageMetadata{Method: http.MethodGet, Path: "/healthz", Title: "health.title", Navigation: "public", Section: "health"})
 	}
 	pages = append(pages, routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/federation", Title: "federation.public_title", Navigation: "public", Section: "federation"})
 	if cfg != nil && cfg.Server.Pages.Contact.Enabled {
@@ -964,7 +963,7 @@ func PublicPageMetadata(cfg *config.ServerConfig) []routecontract.PageMetadata {
 }
 
 // AuthPageMetadata returns rendered authentication pages enabled by config.
-func AuthPageMetadata(cfg *config.ServerConfig, oidcEnabled bool) []routecontract.PageMetadata {
+func AuthPageMetadata(_ *config.ServerConfig, _ bool) []routecontract.PageMetadata {
 	pages := []routecontract.PageMetadata{
 		{Method: http.MethodGet, Path: "/server/auth/login", Title: "auth.login", Navigation: "auth", Section: "login"},
 		{Method: http.MethodGet, Path: "/server/auth/password/change-required", Title: "auth.login", Navigation: "auth", Section: "password"},
@@ -975,17 +974,16 @@ func AuthPageMetadata(cfg *config.ServerConfig, oidcEnabled bool) []routecontrac
 		{Method: http.MethodGet, Path: "/server/auth/password/reset/{token}", Title: "auth.set_new_password", Navigation: "auth", Section: "password"},
 		{Method: http.MethodGet, Path: "/server/auth/2fa", Title: "auth.2fa_required", Navigation: "auth", Section: "two_factor"},
 	}
-	if cfg != nil && cfg.Server.Users.Enabled {
-		pages = append(pages,
-			routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/register", Title: "auth.register", Navigation: "auth", Section: "registration"},
-			routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/verify/{token}", Title: "auth.verify_email", Navigation: "auth", Section: "registration", Exclude: true},
-			routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/invite/user/{token}", Title: "auth.invite_title", Navigation: "auth", Section: "registration", Exclude: true},
-			routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/activate/{token}", Title: "auth.set_new_password", Navigation: "auth", Section: "registration", Exclude: true},
-		)
-	}
-	if oidcEnabled {
-		pages = append(pages, routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/external/username", Title: "auth.register", Navigation: "auth", Section: "registration"})
-	}
+	pages = append(pages,
+		routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/register", Title: "auth.register", Navigation: "auth", Section: "registration"},
+		routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/verify/{token}", Title: "auth.verify_email", Navigation: "auth", Section: "registration", Exclude: true},
+		routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/invite/user/{token}", Title: "auth.invite_title", Navigation: "auth", Section: "registration", Exclude: true},
+		routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/activate/{token}", Title: "auth.set_new_password", Navigation: "auth", Section: "registration", Exclude: true},
+	)
+	pages = append(pages,
+		routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/external/username", Title: "auth.register", Navigation: "auth", Section: "registration", MountedWhen: routecontract.ConditionForPath("/server/auth/external/username")},
+		routecontract.PageMetadata{Method: http.MethodGet, Path: "/server/auth/saml", Title: "auth.saml_choose_provider", Navigation: "auth", Section: "login", MountedWhen: routecontract.ConditionForPath("/server/auth/saml")},
+	)
 	return pages
 }
 
@@ -1004,13 +1002,18 @@ func AdminPageMetadata(cfg *config.ServerConfig, adminPath string) []routecontra
 		{"/users/roles/{id}", "admin.roles.title", "roles"},
 		{"/{admin_username}/profile", "admin.profile.title", "profile"},
 		{"/{admin_username}/profile/security", "admin.nav.security", "profile"},
+		{"/{admin_username}/profile/security/totp/setup", "admin.nav.security", "profile"},
+		{"/{admin_username}/profile/security/passkey/setup", "admin.nav.security", "profile"},
 		{"/{admin_username}/preferences", "admin.preferences.title", "preferences"},
 		{"/{admin_username}/notifications", "admin.notifications.title", "notifications"},
 		{"/{admin_username}/notifications/preferences", "notifications.preferences_title", "notifications"},
 		{"/settings", "admin.nav.settings", "settings"},
 		{"/url", "admin.nav.settings", "settings"},
 		{"/notifications", "admin.notifications.title", "notifications"},
+		{"/contact", "admin.contact.title", "contact"},
+		{"/announcements", "announcements.title", "announcements"},
 		{"/branding", "admin.nav.branding", "branding"},
+		{"/footer", "admin.operator_pages.title", "pages"},
 		{"/web", "admin_config.ui.web_title", "web"},
 		{"/web/robots", "admin_config.ui.web_robots_title", "web"},
 		{"/web/security", "admin_config.ui.web_security_title", "web"},
@@ -1020,11 +1023,10 @@ func AdminPageMetadata(cfg *config.ServerConfig, adminPath string) []routecontra
 		{"/compliance/breaches", "Breach Management", "compliance"},
 		{"/compliance/breaches/{breach_id}", "Breach details", "compliance"},
 		{"/compliance/breaches/{breach_id}/investigate", "Investigate breach", "compliance"},
-		{"/compliance/breaches/{breach_id}/report", "Authority report", "compliance"},
 		{"/tracking", "admin.tracking.title", "tracking"},
 		{"/pages", "admin.operator_pages.title", "pages"},
 		{"/pages/contact", "admin.operator_pages.contact", "pages"},
-		{"/pages/{page:header|about|privacy|terms|footer}", "admin.operator_pages.title", "pages"},
+		{"/pages/{page:about|privacy|terms}", "admin.operator_pages.title", "pages"},
 		{"/pages/help", "admin.nav.help", "pages"},
 		{"/email/templates", "admin.email_templates.title", "email"},
 		{"/ssl", "admin.nav.ssl_tls", "ssl"},
@@ -1033,7 +1035,9 @@ func AdminPageMetadata(cfg *config.ServerConfig, adminPath string) []routecontra
 		{"/security/settings", "admin.nav.security", "security"},
 		{"/scheduler", "admin.nav.scheduler", "scheduler"},
 		{"/email", "admin.nav.email", "email"},
+		{"/email/templates/{name}", "admin.email_templates.title", "email"},
 		{"/logs", "admin.nav.logs", "logs"},
+		{"/logs/settings", "admin.nav.logs", "logs"},
 		{"/logs/security/fail2ban", "admin.logs.fail2ban.title", "logs"},
 		{"/database", "admin.database_settings.title", "settings"},
 		{"/logs/audit", "admin.logs.audit", "logs"},
@@ -1057,6 +1061,7 @@ func AdminPageMetadata(cfg *config.ServerConfig, adminPath string) []routecontra
 		{"/security/ratelimit", "admin.nav.rate_limiting", "security"},
 		{"/security/firewall", "admin.nav.firewall", "security"},
 		{"/security/blocked-ips", "admin.nav.firewall", "security"},
+		{"/security/blocked-ips/{ip}", "admin.nav.firewall", "security"},
 		{"/security/allowlist", "admin.nav.allowlist", "security"},
 		{"/security/locked-accounts", "admin.nav.security", "security"},
 		{"/security/keypair", "admin.security_keypair.title", "security"},
@@ -1120,15 +1125,6 @@ func AdminPageMetadata(cfg *config.ServerConfig, adminPath string) []routecontra
 	return metadata
 }
 
-func PreferenceTokensEnabled(cfg *config.ServerConfig) bool {
-	for _, page := range hubPageRegistry {
-		if page.Path == "/server/preferences/tokens" {
-			return page.Enabled != nil && page.Enabled(cfg)
-		}
-	}
-	return false
-}
-
 type preferencesSyncData struct {
 	tmpl.Data
 	ExportURL  string
@@ -1141,7 +1137,7 @@ type securityPageData struct {
 	ReportURL          string
 	PolicyURL          string
 	ContactEmail       string
-	Expires            string
+	Expires            time.Time
 	SecurityContactURL string
 	PGPAvailable       bool
 }
@@ -1169,9 +1165,13 @@ type securityReportStatusData struct {
 // About renders the /server/about page.
 func (h *PagesHandler) About(w http.ResponseWriter, r *http.Request) {
 	lang := i18n.LangFromContext(r.Context())
+	tagline := ""
+	if h.cfg != nil {
+		tagline = h.cfg.Server.Branding.Tagline
+	}
 	data := aboutData{
 		Data:            h.pageData(r, i18n.T(lang, "about.title"), nil),
-		Tagline:         i18n.T(lang, "about.tagline"),
+		Tagline:         tagline,
 		Description:     i18n.T(lang, "about.description"),
 		Features:        translatedAboutFeatures(lang),
 		GitHubURL:       caslinkGitHub,
@@ -1331,7 +1331,7 @@ func (h *PagesHandler) renderPrivacy(w http.ResponseWriter, r *http.Request, dat
 		GeoIPEnabled:       true,
 		AnonymizeIPs:       h.cfg.Caslink.Analytics.AnonymizeIPs,
 		RetentionDays:      h.cfg.Caslink.Analytics.RetentionDays,
-		AccountsEnabled:    h.cfg.Server.Users.Enabled,
+		AccountsEnabled:    true,
 		OperatorContent:    func(name string) template.HTML { return h.operatorHTML(r, name) },
 	}
 	data.DPOEmail = h.torResponseEmail(r, data.DPOEmail)
@@ -1572,7 +1572,7 @@ func (h *PagesHandler) SavePreferences(w http.ResponseWriter, r *http.Request) {
 			setCookie("cookie_consent", url.PathEscape(string(raw)), 31536000)
 		}
 		if (previousConsent.Preferences && !state.Preferences) || (previousConsent.Analytics && !state.Analytics) {
-			setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataConsentWithdrawal)
+			setClearSiteDataHeader(w, clearSiteDataConsentWithdrawal)
 		}
 	}
 	if consentForm && h.cfg.Server.Privacy.Data.Sold && !gpc {
@@ -1643,7 +1643,7 @@ func (h *PagesHandler) PreferencesSyncPost(w http.ResponseWriter, r *http.Reques
 
 func (h *PagesHandler) canonicalPreferences(r *http.Request) url.Values {
 	state := url.Values{}
-	theme := h.cfg.Web.UI.Theme
+	theme := h.cfg.Server.Branding.DefaultTheme
 	if theme != "dark" && theme != "light" && theme != "auto" {
 		theme = "dark"
 	}
@@ -2667,7 +2667,7 @@ func (h *PagesHandler) validateContactCaptcha(r *http.Request, provider string) 
 		}
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		client := &http.Client{Timeout: 5 * time.Second}
-		resp, err := client.Do(request)
+		resp, err := httpretry.DoRequest(client, request, 3, time.Second)
 		if err != nil {
 			return false, err
 		}
@@ -3199,7 +3199,7 @@ func (h *PagesHandler) ContactSubmit(w http.ResponseWriter, r *http.Request) {
 
 	recipient := h.cfg.Server.Contact.General.Email
 	if recipient == "" {
-		recipient = h.cfg.Server.Admin.Email
+		recipient = h.cfg.Server.Contact.Admin.Email
 	}
 	log.Printf("[contact] from=%s <%s> to=%s subject=%q len=%d", name, email, recipient, subject, len(message))
 
@@ -3455,17 +3455,10 @@ func (h *PagesHandler) submitContactForm(w http.ResponseWriter, r *http.Request)
 		if typeName == "privacy" {
 			role = "general"
 		}
-		if role == "abuse" && len(h.cfg.Server.Contact.Abuse.Webhooks) == 0 {
-			if len(h.cfg.Server.Contact.General.Webhooks) > 0 {
-				role = "general"
-			} else {
-				role = "admin"
-			}
-		}
-		if role == "general" && len(h.cfg.Server.Contact.General.Webhooks) == 0 {
-			role = "admin"
-		}
-		if err := h.webhookDispatcher.Dispatch(r.Context(), role, notify.WebhookEvent{Event: "contact.report_received", Subject: fields["subject"], Body: fmt.Sprintf("Type: %s\nName: %s\nEmail: %s\n\n%s", typeName, fields["name"], fields["email"], body), Severity: "info"}); err != nil {
+		if err := h.webhookDispatcher.DispatchForRequest(r.Context(), role, notify.WebhookEvent{
+			Event: "contact.report_received", Subject: "Contact report received",
+			Body: fmt.Sprintf("Type: %s\nA contact report was sent to its configured email recipient.", typeName), Severity: "info",
+		}, h.overlayRequest(r)); err != nil {
 			log.Printf("contact.webhook_queue_failed type=%s role=%s", typeName, role)
 		}
 	}
@@ -3667,14 +3660,14 @@ func (h *PagesHandler) submitSecurityReport(w http.ResponseWriter, r *http.Reque
 		event := notify.WebhookEvent{
 			Event:      "security.report_received",
 			Subject:    "Security report received",
-			Body:       fmt.Sprintf("Severity: %s\nComponent: %s\nTracking ID: %s\nRead with: caslink --maintenance security show %s", severity, component, trackingID, trackingID),
+			Body:       fmt.Sprintf("Severity: %s\nComponent: %s\nTracking ID: %s\nRead it in Security -> Reports or export it with caslink --maintenance security export %s --output FILE", severity, component, trackingID, trackingID),
 			Severity:   "warning",
 			TrackingID: trackingID,
 		}
-		if err := h.webhookDispatcher.Dispatch(r.Context(), "security", event); err != nil {
+		if err := h.webhookDispatcher.DispatchForRequest(r.Context(), "security", event, h.overlayRequest(r)); err != nil {
 			log.Printf("security.report_webhook_queue_failed tracking_id=%s", trackingID)
 		}
-		if err := h.webhookDispatcher.Dispatch(r.Context(), "admin", event); err != nil {
+		if err := h.webhookDispatcher.DispatchForRequest(r.Context(), "admin", event, h.overlayRequest(r)); err != nil {
 			log.Printf("security.report_admin_webhook_queue_failed tracking_id=%s", trackingID)
 		}
 	}
@@ -3804,7 +3797,7 @@ func (h *PagesHandler) Consent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if choice == "decline" || (previousConsent.Preferences && !state.Preferences) || (previousConsent.Analytics && !state.Analytics) {
-		setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataConsentWithdrawal)
+		setClearSiteDataHeader(w, clearSiteDataConsentWithdrawal)
 	}
 
 	payload, err := json.Marshal(state)
@@ -3869,7 +3862,7 @@ func (h *PagesHandler) Security(w http.ResponseWriter, r *http.Request) {
 	if h.torRequest(r) {
 		reportURL = ""
 	}
-	data := securityPageData{Data: h.pageData(r, i18n.T(i18n.LangFromContext(r.Context()), "security.title"), nil), ReportURL: reportURL, PolicyURL: base + "/server/security/policy", ContactEmail: contact, Expires: time.Now().UTC().AddDate(1, 0, 0).Format(time.RFC3339), SecurityContactURL: base + "/server/contact?security_id=" + h.securityID(time.Now()), PGPAvailable: pgpAvailable}
+	data := securityPageData{Data: h.pageData(r, i18n.T(i18n.LangFromContext(r.Context()), "security.title"), nil), ReportURL: reportURL, PolicyURL: base + "/server/security/policy", ContactEmail: contact, Expires: time.Now().UTC().AddDate(1, 0, 0), SecurityContactURL: base + "/server/contact?security_id=" + h.securityID(time.Now()), PGPAvailable: pgpAvailable}
 	h.renderer.Render(w, "template/page/server/security.tmpl", data)
 }
 
@@ -3975,6 +3968,7 @@ func (h *PagesHandler) maintenanceDashboard(w http.ResponseWriter, r *http.Reque
 		Maintenance: info, MissingMaintenanceContact: missingAdminEmail,
 	}
 	data.MaintenanceShell = true
+	data.AdminShell = true
 	data.OnionLocation = ""
 	buffer := httptest.NewRecorder()
 	h.renderer.Render(buffer, "template/admin/maintenance.tmpl", data)
@@ -4030,7 +4024,6 @@ func (h *PagesHandler) HealthStatus(w http.ResponseWriter, r *http.Request, heal
 		Timestamp: health.Timestamp.UTC().Format(time.RFC3339), TimestampDisplay: health.Timestamp.UTC().Format("January 02, 2006 at 15:04:05 MST"), Cluster: health.Cluster,
 		Features: health.Features, Checks: health.Checks, Stats: health.Stats, Maintenance: health.Maintenance, PendingRestart: health.PendingRestart, RestartReason: health.RestartReason, DegradedReasons: health.DegradedReasons, HTTPStatus: status,
 	}
-	data.MetaRefreshSeconds = 30
 	data.AppDesc = health.Project.Description
 	buffer := httptest.NewRecorder()
 	h.renderer.Render(buffer, "template/page/server/health.tmpl", data)
@@ -4303,7 +4296,7 @@ func (h *PagesHandler) APIPrivacy(w http.ResponseWriter, r *http.Request) {
 		"tracking":    map[string]interface{}{"enabled": servertracking.Name(h.cfg.Server.Tracking.Type) != "", "type": h.cfg.Server.Tracking.Type, "type_name": servertracking.Name(h.cfg.Server.Tracking.Type)},
 		"retention":   privacy.Retention,
 		"third_party": map[string]interface{}{"services": privacyServicesWithTracking(privacy, h.cfg.Server.Tracking)},
-		"content":     map[string]interface{}{"consent_message": privacy.GetConsentMessage(), "data_collection": dataCollection, "data_usage": dataUsage, "data_security": dataSecurity, "operator_extension": h.operatorSourceValue(r, "privacy")},
+		"content":     map[string]interface{}{"consent_message": privacy.GetConsentMessage(), "data_collection": dataCollection, "data_usage": dataUsage, "data_security": dataSecurity, "extension": string(h.operatorHTML(r, "privacy"))},
 	}
 	if privacy.Data.Sold {
 		data["ccpa"] = map[string]interface{}{"applicable": true, "opt_out_url": "/server/privacy#ccpa-opt-out", "user_opted_out": h.ccpaOptedOut(r)}
@@ -4384,10 +4377,13 @@ func (h *PagesHandler) APIContactForm(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusServiceUnavailable, i18n.T(i18n.LangFromContext(r.Context()), "errors.server_error"))
 		return
 	}
-	token, err := h.issueContactFormToken(time.Now())
-	if err != nil {
-		respondError(w, http.StatusServiceUnavailable, i18n.T(i18n.LangFromContext(r.Context()), "errors.server_error"))
-		return
+	token := strings.Repeat("0", 10) + "." + strings.Repeat("0", 32) + "." + strings.Repeat("0", 64)
+	if !routecontract.IsHeadRequest(r.Context()) {
+		token, err = h.issueContactFormToken(time.Now())
+		if err != nil {
+			respondError(w, http.StatusServiceUnavailable, i18n.T(i18n.LangFromContext(r.Context()), "errors.server_error"))
+			return
+		}
 	}
 	securityMode := h.validSecurityID(r.URL.Query().Get("security_id"), time.Now())
 	fields := contactAPIDefaultFields()

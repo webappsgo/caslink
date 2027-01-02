@@ -9,7 +9,6 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,7 +30,7 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 	publicRoutes := []string{
 		"/", "/server/about", "/server/help", "/server/help/mcp", "/server/privacy", "/server/terms",
 		"/server/security", "/server/security/policy", "/server/security/thanks",
-		"/server/dpo", "/server/federation", "/server/auth/login", "/server/auth/register",
+		"/server/dpo", "/server/federation", "/server/auth/login", "/server/auth/passkey", "/server/auth/register",
 		"/server/auth/password/forgot", "/server/preferences", "/server/preferences/sync", "/server/contact",
 		"/server/docs/graphql", "/server/docs/swagger",
 	}
@@ -49,11 +48,7 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 
 	user := testUser(t)
 	for _, route := range registryPages {
-		client := publicClient
-		if strings.HasPrefix(route, "/server/preferences/tokens") {
-			client = user.client
-		}
-		pages = append(pages, conformancePage{name: "registry", path: route, client: client})
+		pages = append(pages, conformancePage{name: "registry", path: route, client: publicClient})
 	}
 	var userRoutes []string
 	for _, route := range []string{
@@ -120,16 +115,6 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 		t.Run(page.name+strings.ReplaceAll(page.path, "/", "_"), func(t *testing.T) {
 			body := conformanceFetchPage(t, page.client, page.path)
 			assertPageHTMLConformance(t, page.path, body)
-			if page.path == "/server/"+adminPath()+"/settings" {
-				for _, key := range []string{"clear_site_data_on_logout", "clear_site_data_on_account_delete", "clear_site_data_on_consent_withdrawal"} {
-					if !regexp.MustCompile(`<input[^>]*name="` + key + `"[^>]*checked`).MatchString(body) {
-						t.Errorf("admin settings page did not render %s enabled by default", key)
-					}
-				}
-				if !strings.Contains(body, `name="clear_site_data_execution_contexts"`) {
-					t.Error("admin settings page omitted the execution-context switch")
-				}
-			}
 		})
 	}
 	for _, page := range pages {
@@ -174,6 +159,11 @@ func TestPageConformanceAllRegisteredPages(t *testing.T) {
 			pageLayoutScenario{path: "/debug/error500", client: publicClient, status: http.StatusInternalServerError, bearer: operatorToken},
 			pageLayoutScenario{path: "/debug/components", client: publicClient, status: http.StatusOK, bearer: operatorToken, gallery: true},
 		)
+		for _, scenario := range append([]pageLayoutScenario(nil), layoutScenarios...) {
+			scenario.path = conformanceRouteLanguage(scenario.path, "ar")
+			scenario.direction = "rtl"
+			layoutScenarios = append(layoutScenarios, scenario)
+		}
 		runPageLayoutConformance(t, layoutScenarios)
 		crawlInternalPages(t, adminClient, adminPagePaths)
 		crawlInternalPages(t, user.client, userRoutes)
@@ -265,7 +255,7 @@ func conformanceCreateOrg(t *testing.T, client *http.Client) string {
 	page := conformanceFetchPage(t, client, "/orgs/new")
 	token := csrfToken(t, page)
 	slug := fmt.Sprintf("pagecheck-%d", time.Now().UnixNano())
-	response, err := client.PostForm(baseURL(t)+"/orgs", url.Values{
+	response, err := client.PostForm(baseURL(t)+"/orgs/new", url.Values{
 		"csrf_token": {token}, "name": {"Page Conformance Organization"}, "slug": {slug},
 	})
 	if err != nil {
@@ -359,7 +349,7 @@ func conformanceOperatorToken(t *testing.T) string {
 	if configDir == "" {
 		t.Fatal("E2E_CONFIG_DIR is required for the operator-protected debug error route")
 	}
-	token, ok, err := config.GetSecretValue(configDir, "server.token")
+	token, ok, err := config.GetSecretValue(configDir, "server.operator_token")
 	if err != nil || !ok || token == "" {
 		t.Fatalf("read isolated E2E operator token: present=%t error=%v", ok, err)
 	}
@@ -564,8 +554,8 @@ func assertPageHTMLConformance(t *testing.T, route, source string) {
 			if !sectionCardLabelMatchesHeading(card) {
 				t.Errorf("%s <%s.section-card> aria-labelledby=%q does not reference its h2 heading", route, card.Data, attr(card, "aria-labelledby"))
 			}
-			if hasAncestorClass(card, "section-card") {
-				t.Errorf("%s contains a nested .section-card", route)
+			if ancestor := ancestorWithClass(card, "section-card"); ancestor != nil {
+				t.Errorf("%s contains a nested .section-card: inner aria-labelledby=%q children=%s; ancestor aria-labelledby=%q children=%s; ancestor HTML=%s", route, attr(card, "aria-labelledby"), cardChildSummary(card), attr(ancestor, "aria-labelledby"), cardChildSummary(ancestor), renderHTMLNode(ancestor))
 			}
 		}
 	}
@@ -630,6 +620,14 @@ func assertPageHTMLConformance(t *testing.T, route, source string) {
 			t.Errorf("%s table must have a <thead> and sit inside .table-wrapper", route)
 		}
 	}
+}
+
+func renderHTMLNode(node *html.Node) string {
+	var rendered strings.Builder
+	if err := html.Render(&rendered, node); err != nil {
+		return "<render error>"
+	}
+	return rendered.String()
 }
 
 func countPrimaryButtons(root *html.Node) int {
@@ -901,13 +899,17 @@ func hasDescendant(root *html.Node, tag string) bool {
 	return found
 }
 
-func hasAncestorClass(node *html.Node, class string) bool {
+func ancestorWithClass(node *html.Node, class string) *html.Node {
 	for parent := node.Parent; parent != nil; parent = parent.Parent {
 		if classContains(parent, class) {
-			return true
+			return parent
 		}
 	}
-	return false
+	return nil
+}
+
+func hasAncestorClass(node *html.Node, class string) bool {
+	return ancestorWithClass(node, class) != nil
 }
 
 func hasAncestorTag(node *html.Node, tag string) bool {

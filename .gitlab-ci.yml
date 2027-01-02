@@ -27,6 +27,14 @@ stages:
 .go-build-template: &go-build
   image: $BUILD_IMAGE
   before_script:
+    - |
+      __ci_workspace_owner="$(stat -c '%u:%g' "$CI_PROJECT_DIR")"
+      __ci_restore_workspace_owner() {
+        __ci_cleanup_status=$?
+        chown -R "$__ci_workspace_owner" "$CI_PROJECT_DIR" || __ci_cleanup_status=$?
+        exit "$__ci_cleanup_status"
+      }
+      trap __ci_restore_workspace_owner EXIT
     - export PROJECT_TMP_DIR="${TMPDIR:-$HOME/.local/tmp}/${PROJECT_ORG}/${INTERNAL_NAME}"
     - mkdir -p "${PROJECT_TMP_DIR}/go/mod" "${PROJECT_TMP_DIR}/go/build"
     # NOTE: all tooling (git, bash, govulncheck, cyclonedx-gomod, etc.) is pre-installed
@@ -41,7 +49,7 @@ stages:
     - |
       if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
       case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-      if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+      if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
       export OFFICIAL_SITE="$SITE"
     - export LDFLAGS="-s -w -X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildEpoch=${BUILD_EPOCH}' -X 'main.OfficialSite=${OFFICIAL_SITE}'"
 
@@ -85,7 +93,7 @@ workflow-policy:
   script:
     - |
       set -eu
-      action_lines=$(grep -rhnE '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null || true)
+      action_lines=$(grep -rhnE -- '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null || true)
       if [ -n "$action_lines" ]; then
         bad_actions=$(printf '%s\n' "$action_lines" | while IFS= read -r line; do
           ref=$(printf '%s' "$line" | sed -E 's/.*uses:[[:space:]]*([^[:space:]#]+).*/\1/')
@@ -93,7 +101,7 @@ workflow-policy:
             ./*) ;;
             */*@*)
               sha=${ref#*@}
-              if ! printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then printf 'ERROR: unpinned action: %s\n' "$line"; fi
+              if ! printf '%s' "$sha" | grep -qE -- '^[0-9a-f]{40}$'; then printf 'ERROR: unpinned action: %s\n' "$line"; fi
               ;;
             *) printf 'ERROR: unpinned action: %s\n' "$line" ;;
           esac
@@ -156,13 +164,13 @@ workflow-policy:
         case "$image" in
           casjaysdev/go:latest|local/scan-target:ci) ;;
           [$]BUILD_IMAGE)
-            if ! grep -qE '^[[:space:]]*BUILD_IMAGE:[[:space:]]*"casjaysdev/go:latest"[[:space:]]*$' .gitlab-ci.yml; then
+            if ! grep -qE -- '^[[:space:]]*BUILD_IMAGE:[[:space:]]*"casjaysdev/go:latest"[[:space:]]*$' .gitlab-ci.yml; then
               echo 'ERROR: BUILD_IMAGE must resolve to casjaysdev/go:latest'
               exit 1
             fi
             ;;
           *)
-            if ! printf '%s\n' "$image" | grep -qE '@sha256:[0-9a-f]{64}$'; then
+            if ! printf '%s\n' "$image" | grep -qE -- '@sha256:[0-9a-f]{64}$'; then
               echo "ERROR: Docker image is not pinned by digest: $image"
               exit 1
             fi
@@ -183,9 +191,15 @@ vuln-scan:
 
 image-build:
   stage: security
-  image: docker:27.5.1-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
-  services:
-    - docker:27.5.1-dind@sha256:aa3df78ecf320f5fafdce71c659f1629e96e9de0968305fe1de670e0ca9176ce
+  before_script:
+    - |
+      __ci_workspace_owner="$(stat -c '%u:%g' "$CI_PROJECT_DIR")"
+      __ci_restore_workspace_owner() {
+        __ci_cleanup_status=$?
+        chown -R "$__ci_workspace_owner" "$CI_PROJECT_DIR" || __ci_cleanup_status=$?
+        exit "$__ci_cleanup_status"
+      }
+      trap __ci_restore_workspace_owner EXIT
   script:
     - docker build -t local/scan-target:ci -f docker/Dockerfile .
     - docker save local/scan-target:ci -o image.tar
@@ -399,6 +413,14 @@ test:
     - if: $CI_COMMIT_TAG =~ /^([0-9]{14}|[vV]?\d+\.\d+\.\d+)-beta$/
     - if: $CI_PIPELINE_SOURCE == "schedule"
 
+database-compatibility:
+  stage: test
+  timeout: 4 hours
+  script:
+    - ./tests/database_compatibility.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $RUN_DATABASE_COMPATIBILITY == "true"'
+
 release:
   stage: release
   image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0@sha256:3f52d526f48e8d10625c722fa6d6423ee82aadeae1b1aa91f07b62551d96dacf
@@ -489,6 +511,14 @@ build:beta:
   <<: *go-build
   stage: build
   before_script:
+    - |
+      __ci_workspace_owner="$(stat -c '%u:%g' "$CI_PROJECT_DIR")"
+      __ci_restore_workspace_owner() {
+        __ci_cleanup_status=$?
+        chown -R "$__ci_workspace_owner" "$CI_PROJECT_DIR" || __ci_cleanup_status=$?
+        exit "$__ci_cleanup_status"
+      }
+      trap __ci_restore_workspace_owner EXIT
     # all tooling is pre-installed in casjaysdev/go:latest — never `apk add` inside a CI job
     - export VERSION="$(printf '%s' "$CI_COMMIT_TAG" | sed -E 's/^[vV]//')"
     - export COMMIT_ID="${CI_COMMIT_SHA:0:7}"
@@ -498,7 +528,7 @@ build:beta:
     - |
       if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
       case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-      if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+      if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
       export OFFICIAL_SITE="$SITE"
     - export LDFLAGS="-s -w -X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildEpoch=${BUILD_EPOCH}' -X 'main.OfficialSite=${OFFICIAL_SITE}'"
   script:
@@ -628,6 +658,14 @@ build:devel:
   <<: *go-build
   stage: build
   before_script:
+    - |
+      __ci_workspace_owner="$(stat -c '%u:%g' "$CI_PROJECT_DIR")"
+      __ci_restore_workspace_owner() {
+        __ci_cleanup_status=$?
+        chown -R "$__ci_workspace_owner" "$CI_PROJECT_DIR" || __ci_cleanup_status=$?
+        exit "$__ci_cleanup_status"
+      }
+      trap __ci_restore_workspace_owner EXIT
     # all tooling is pre-installed in casjaysdev/go:latest — never `apk add` inside a CI job
     # Devel identity is the commit, not a timestamp - the devel
     # release is a single rolling release, not a versioned tag
@@ -640,7 +678,7 @@ build:devel:
     - |
       if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
       case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-      if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+      if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
       export OFFICIAL_SITE="$SITE"
     - export LDFLAGS="-s -w -X 'main.Version=${VERSION}' -X 'main.CommitID=${COMMIT_ID}' -X 'main.BuildEpoch=${BUILD_EPOCH}' -X 'main.OfficialSite=${OFFICIAL_SITE}'"
   script:
@@ -804,7 +842,7 @@ docker:build:
       BUILD_EPOCH="$(date -u +%s)"
       if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
       case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-      if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+      if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
       OFFICIAL_SITE="$SITE"
       BUILD_DATE="$(date -u -d @$BUILD_EPOCH +"%Y-%m-%dT%H:%M:%SZ")"
     - |
@@ -822,25 +860,25 @@ docker:build:
         --label "org.opencontainers.image.title=${PROJECT_NAME}" \
         --label "org.opencontainers.image.base.name=${PROJECT_NAME}" \
         --label "org.opencontainers.image.description=${PROJECT_NAME} - standard image (alpine)" \
-        --label "org.opencontainers.image.licenses=MIT" \
+        --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \
         --label "org.opencontainers.image.version=${VERSION}" \
         --label "org.opencontainers.image.created=${BUILD_DATE}" \
         --label "org.opencontainers.image.revision=${CI_COMMIT_SHA:0:7}" \
         --label "org.opencontainers.image.url=${CI_PROJECT_URL}" \
         --label "org.opencontainers.image.source=${CI_PROJECT_URL}" \
-        --label "org.opencontainers.image.documentation=${CI_PROJECT_URL}" \
+        --label "org.opencontainers.image.documentation=${DOCS_URL:-${CI_PROJECT_URL}/-/tree/main/docs}" \
         --annotation "manifest:org.opencontainers.image.vendor=${PROJECT_ORG}" \
         --annotation "manifest:org.opencontainers.image.authors=${PROJECT_ORG}" \
         --annotation "manifest:org.opencontainers.image.title=${PROJECT_NAME}" \
         --annotation "manifest:org.opencontainers.image.base.name=${PROJECT_NAME}" \
         --annotation "manifest:org.opencontainers.image.description=${PROJECT_NAME} - standard image (alpine)" \
-        --annotation "manifest:org.opencontainers.image.licenses=MIT" \
+        --annotation "manifest:org.opencontainers.image.licenses=GPL-3.0-or-later" \
         --annotation "manifest:org.opencontainers.image.version=${VERSION}" \
         --annotation "manifest:org.opencontainers.image.created=${BUILD_DATE}" \
         --annotation "manifest:org.opencontainers.image.revision=${CI_COMMIT_SHA:0:7}" \
         --annotation "manifest:org.opencontainers.image.url=${CI_PROJECT_URL}" \
         --annotation "manifest:org.opencontainers.image.source=${CI_PROJECT_URL}" \
-        --annotation "manifest:org.opencontainers.image.documentation=${CI_PROJECT_URL}" \
+        --annotation "manifest:org.opencontainers.image.documentation=${DOCS_URL:-${CI_PROJECT_URL}/-/tree/main/docs}" \
         $TAGS \
         --push \
         .
@@ -880,7 +918,7 @@ docker:build-aio:
       BUILD_EPOCH="$(date -u +%s)"
       if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
       case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-      if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+      if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
       OFFICIAL_SITE="$SITE"
       BUILD_DATE="$(date -u -d @$BUILD_EPOCH +"%Y-%m-%dT%H:%M:%SZ")"
     - |
@@ -897,24 +935,24 @@ docker:build-aio:
         --label "org.opencontainers.image.authors=${PROJECT_ORG}" \
         --label "org.opencontainers.image.title=${PROJECT_NAME}-aio" \
         --label "org.opencontainers.image.description=${PROJECT_NAME} - all-in-one (debian + postgresql + valkey + tor)" \
-        --label "org.opencontainers.image.licenses=MIT" \
+        --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \
         --label "org.opencontainers.image.version=${VERSION}" \
         --label "org.opencontainers.image.created=${BUILD_DATE}" \
         --label "org.opencontainers.image.revision=${CI_COMMIT_SHA:0:7}" \
         --label "org.opencontainers.image.url=${CI_PROJECT_URL}" \
         --label "org.opencontainers.image.source=${CI_PROJECT_URL}" \
-        --label "org.opencontainers.image.documentation=${CI_PROJECT_URL}" \
+        --label "org.opencontainers.image.documentation=${DOCS_URL:-${CI_PROJECT_URL}/-/tree/main/docs}" \
         --annotation "manifest:org.opencontainers.image.vendor=${PROJECT_ORG}" \
         --annotation "manifest:org.opencontainers.image.authors=${PROJECT_ORG}" \
         --annotation "manifest:org.opencontainers.image.title=${PROJECT_NAME}-aio" \
         --annotation "manifest:org.opencontainers.image.description=${PROJECT_NAME} - all-in-one (debian + postgresql + valkey + tor)" \
-        --annotation "manifest:org.opencontainers.image.licenses=MIT" \
+        --annotation "manifest:org.opencontainers.image.licenses=GPL-3.0-or-later" \
         --annotation "manifest:org.opencontainers.image.version=${VERSION}" \
         --annotation "manifest:org.opencontainers.image.created=${BUILD_DATE}" \
         --annotation "manifest:org.opencontainers.image.revision=${CI_COMMIT_SHA:0:7}" \
         --annotation "manifest:org.opencontainers.image.url=${CI_PROJECT_URL}" \
         --annotation "manifest:org.opencontainers.image.source=${CI_PROJECT_URL}" \
-        --annotation "manifest:org.opencontainers.image.documentation=${CI_PROJECT_URL}" \
+        --annotation "manifest:org.opencontainers.image.documentation=${DOCS_URL:-${CI_PROJECT_URL}/-/tree/main/docs}" \
         $TAGS \
         --push \
         .
@@ -945,7 +983,7 @@ docker:build-devel:
       BUILD_EPOCH="$(date -u +%s)"
       if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${OFFICIAL_SITE:-}"; fi
       case "$SITE" in ''|http://*|https://*) ;; *) echo "OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-      if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+      if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "OFFICIAL_SITE has characters outside a URL"; exit 1; fi
       OFFICIAL_SITE="$SITE"
       BUILD_DATE="$(date -u -d @$BUILD_EPOCH +"%Y-%m-%dT%H:%M:%SZ")"
     - |
@@ -963,25 +1001,25 @@ docker:build-devel:
         --label "org.opencontainers.image.title=${PROJECT_NAME}-devel" \
         --label "org.opencontainers.image.base.name=${PROJECT_NAME}" \
         --label "org.opencontainers.image.description=${PROJECT_NAME} - development image (alpine, debug mode)" \
-        --label "org.opencontainers.image.licenses=MIT" \
+        --label "org.opencontainers.image.licenses=GPL-3.0-or-later" \
         --label "org.opencontainers.image.version=${CI_COMMIT_SHA:0:7}" \
         --label "org.opencontainers.image.created=${BUILD_DATE}" \
         --label "org.opencontainers.image.revision=${CI_COMMIT_SHA:0:7}" \
         --label "org.opencontainers.image.url=${CI_PROJECT_URL}" \
         --label "org.opencontainers.image.source=${CI_PROJECT_URL}" \
-        --label "org.opencontainers.image.documentation=${CI_PROJECT_URL}" \
+        --label "org.opencontainers.image.documentation=${DOCS_URL:-${CI_PROJECT_URL}/-/tree/main/docs}" \
         --annotation "manifest:org.opencontainers.image.vendor=${PROJECT_ORG}" \
         --annotation "manifest:org.opencontainers.image.authors=${PROJECT_ORG}" \
         --annotation "manifest:org.opencontainers.image.title=${PROJECT_NAME}-devel" \
         --annotation "manifest:org.opencontainers.image.base.name=${PROJECT_NAME}" \
         --annotation "manifest:org.opencontainers.image.description=${PROJECT_NAME} - development image (alpine, debug mode)" \
-        --annotation "manifest:org.opencontainers.image.licenses=MIT" \
+        --annotation "manifest:org.opencontainers.image.licenses=GPL-3.0-or-later" \
         --annotation "manifest:org.opencontainers.image.version=${CI_COMMIT_SHA:0:7}" \
         --annotation "manifest:org.opencontainers.image.created=${BUILD_DATE}" \
         --annotation "manifest:org.opencontainers.image.revision=${CI_COMMIT_SHA:0:7}" \
         --annotation "manifest:org.opencontainers.image.url=${CI_PROJECT_URL}" \
         --annotation "manifest:org.opencontainers.image.source=${CI_PROJECT_URL}" \
-        --annotation "manifest:org.opencontainers.image.documentation=${CI_PROJECT_URL}" \
+        --annotation "manifest:org.opencontainers.image.documentation=${DOCS_URL:-${CI_PROJECT_URL}/-/tree/main/docs}" \
         -t $CI_REGISTRY_IMAGE:devel \
         --push \
         .

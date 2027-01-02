@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -125,9 +125,11 @@ func (h *AdminHandler) serveComplianceBreachAuthorityReport(w http.ResponseWrite
 	}
 	var output []byte
 	if format == "json" {
-		output, err = json.MarshalIndent(report, "", "  ")
+		var encoded bytes.Buffer
+		err = jsonutil.Write(&encoded, report)
+		output = encoded.Bytes()
 	} else {
-		output = renderBreachAuthorityMarkdown(r, i18n.LangFromContext(r.Context()), report)
+		output = []byte(jsonutil.SanitizeText(string(renderBreachAuthorityMarkdown(r, i18n.LangFromContext(r.Context()), report)), ""))
 	}
 	if err != nil {
 		invalid(http.StatusInternalServerError, "BREACH_REPORT_FAILED", "Unable to encode authority report")
@@ -174,6 +176,8 @@ func enabledBreachAuthority(c config.ComplianceConfig, standard string) bool {
 }
 
 func loadBreachReportUserIdentities(ctx context.Context, st *store.Store) ([]breachUserIdentity, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	var identities []breachUserIdentity
 	err := st.ReadUsers(ctx, func(q store.ReadQuerier) error {
 		rows, err := q.QueryContext(ctx, `SELECT username,email,notification_email FROM users`)

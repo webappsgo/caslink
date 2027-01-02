@@ -141,7 +141,7 @@ func TestSyslogDroppedEventsRemainMonotonicAcrossReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	sink.dropped.Store(2)
-	logger := &Logger{syslogSink: sink}
+	logger := &Logger{logDir: t.TempDir(), syslogSink: sink}
 	if err := logger.ConfigureLogFormatsAt(config.LogsConfig{}, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}

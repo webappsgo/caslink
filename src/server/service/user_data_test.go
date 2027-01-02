@@ -196,6 +196,77 @@ func TestUserDataWorkersClaimQueuedRequestsOnce(t *testing.T) {
 	}
 }
 
+func TestPrivacyWorkerRestartRequeuesStaleClaimsAndFailsAfterThreeAttempts(t *testing.T) {
+	st := newFullSchemaStore(t)
+	ctx := context.Background()
+	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES('privacy-restart','privacy-restart@example.test','hash')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := NewUserDataService(st)
+	request, _, err := data.CreateRequest(ctx, userID, "export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleAt := time.Now().UTC().Add(-16 * time.Minute).Unix()
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET status='processing',attempts=1,claimed_at=?,claimed_by='stopped-worker' WHERE id=?`, staleAt, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	data = NewUserDataService(st)
+	claimed, err := data.ClaimNextExport(ctx)
+	if err != nil || claimed != request.ID {
+		t.Fatalf("claim stale export after restart = %q, err %v", claimed, err)
+	}
+	var attempts int
+	var claimedBy string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT attempts,claimed_by FROM privacy_requests WHERE id=?`, request.ID).Scan(&attempts, &claimedBy); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 2 || claimedBy != "privacy-worker" {
+		t.Fatalf("recovered export attempts/owner = %d/%q, want 2/privacy-worker", attempts, claimedBy)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET attempts=3,claimed_at=?,claimed_by='stopped-worker' WHERE id=?`, staleAt, request.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.ClaimNextExport(ctx); !errors.Is(err, ErrNoPendingUserDataRequest) {
+		t.Fatalf("claim after retry exhaustion = %v, want no pending request", err)
+	}
+	var status, errorCode string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT status,error_code FROM privacy_requests WHERE id=?`, request.ID).Scan(&status, &errorCode); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || errorCode != "worker_lost" {
+		t.Fatalf("exhausted request state = %q/%q, want failed/worker_lost", status, errorCode)
+	}
+	deletion, _, err := data.CreateRequest(ctx, userID, "deletion")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET status='processing',attempts=1,claimed_at=?,claimed_by='stopped-worker' WHERE id=?`, staleAt, deletion.ID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err = data.ClaimNextDeletion(ctx)
+	if err != nil || claimed != deletion.ID {
+		t.Fatalf("claim stale deletion after restart = %q, err %v", claimed, err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET attempts=3,claimed_at=?,claimed_by='stopped-worker' WHERE id=?`, staleAt, deletion.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.ClaimNextDeletion(ctx); !errors.Is(err, ErrNoPendingUserDataRequest) {
+		t.Fatalf("claim after deletion retry exhaustion = %v, want no pending request", err)
+	}
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT status,error_code FROM privacy_requests WHERE id=?`, deletion.ID).Scan(&status, &errorCode); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || errorCode != "worker_lost" {
+		t.Fatalf("exhausted deletion state = %q/%q, want failed/worker_lost", status, errorCode)
+	}
+}
+
 func TestPrivacyRequestTransientRetryUsesPersistedBackoff(t *testing.T) {
 	st := newFullSchemaStore(t)
 	service := NewUserDataService(st)
@@ -292,7 +363,7 @@ func TestBuildUserDataExportPayloadIncludesAccountDataAndAvatarAssets(t *testing
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO org_members(org_id,user_id,role) VALUES(?,?,?)`, orgID, userID, "owner"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO custom_domains(owner_type,owner_id,domain,verification_token,ssl_key_pem) VALUES(?,?,?,?,?)`, "user", userID, "links.example.test", "verification-secret", "private-key-secret"); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO custom_domains(owner_type,owner_id,domain,web_enabled,cover_subdomains,verification_token,ssl_key_pem) VALUES(?,?,?,?,?,?,?)`, "user", userID, "links.example.test", false, false, "verification-secret", "private-key-secret"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_notifications(id,user_id,type,title,message,link,is_read,created_at) VALUES(?,?,?,?,?,?,?,?)`, "notice-export", userID, "info", "Profile saved", "Profile update completed", "/users/profile", false, "2026-02-06T07:08:09Z"); err != nil {
@@ -301,7 +372,7 @@ func TestBuildUserDataExportPayloadIncludesAccountDataAndAvatarAssets(t *testing
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO privacy_requests(id,kind,user_id,subject_ref,status,active_key,created_at,updated_at,run_after) VALUES(?,?,?,?,?,?,?,?,?)`, "request-export", "delete", userID, "opaque-subject", "cancelled", "opaque-subject:delete:request-export", 1770451750, 1770451751, 1770451751); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_sessions(id,user_id,ip_address,user_agent,created_at,expires_at,last_active) VALUES(?,?,?,?,?,?,?)`, "session-export", userID, "192.0.2.1", "Example Browser", 1770450000, 1770453600, 1770450300); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_sessions(id,token_hash,user_id,ip_address,user_agent,created_at,expires_at,last_active) VALUES(?,?,?,?,?,?,?,?)`, "session-export", hashToken("session-export-token"), userID, "192.0.2.1", "Example Browser", 1770450000, 1770453600, 1770450300); err != nil {
 		t.Fatal(err)
 	}
 	billingKeyText, err := appcrypto.GenerateKey()
@@ -370,11 +441,21 @@ func TestBuildUserDataExportPayloadIncludesAccountDataAndAvatarAssets(t *testing
 		t.Fatal(err)
 	}
 	assetsDir := t.TempDir()
+	assetReferences := []string{}
 	for _, name := range []string{"original", "256", "128", "64", "32"} {
-		assetPath := filepath.Join(assetsDir, "user_"+strconv.FormatInt(userID, 10)+"_"+name+".png")
+		assetName := "user_" + strconv.FormatInt(userID, 10) + "_" + name + ".png"
+		assetReferences = append(assetReferences, assetName)
+		assetPath := filepath.Join(assetsDir, assetName)
 		if err := os.WriteFile(assetPath, []byte("avatar-"+name), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	assetJSON, err := json.Marshal(assetReferences)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET avatar_paths=? WHERE id=?`, string(assetJSON), userID); err != nil {
+		t.Fatal(err)
 	}
 	data := NewUserDataService(st)
 	data.SetBillingService(billing)
@@ -433,6 +514,11 @@ func TestBuildUserDataExportPayloadIncludesAccountDataAndAvatarAssets(t *testing
 		if !ok || len(items) != 1 {
 			t.Fatalf("export %s = %#v, want one owned record", collection, export[collection])
 		}
+	}
+	domains := export["custom_domains"].([]any)
+	domain, ok := domains[0].(map[string]any)
+	if !ok || domain["web_enabled"] != false || domain["cover_subdomains"] != false {
+		t.Fatalf("export custom-domain settings = %#v, want disabled web and subdomain coverage", domains[0])
 	}
 	passkeys := export["passkeys"].([]any)
 	passkey, ok := passkeys[0].(map[string]any)
@@ -521,9 +607,35 @@ func TestUserDataExportIsEncryptedPrivateAndExpires(t *testing.T) {
 	if string(sealed) == string(payload) {
 		t.Fatal("export payload was stored without encryption")
 	}
+	currentText, err := appcrypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentKey, err := appcrypto.DecodeKey(currentText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrappedPrevious, err := appcrypto.EncryptGCM(currentKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,?),('encryption_key_previous_until',?,1,?)`, "enc:v1:"+wrappedPrevious, time.Now().UTC().Format(time.RFC3339Nano), time.Now().UTC().Add(time.Hour).Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, sealed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	service.ConfigureExportStorage(exportDir, currentKey)
 	got, err := service.DownloadExport(ctx, 81, request.ID)
 	if err != nil || string(got) != string(payload) {
 		t.Fatalf("DownloadExport = %q, err %v", got, err)
+	}
+	migrated, err := os.ReadFile(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appcrypto.DecryptGCM(currentKey, string(migrated)); err != nil {
+		t.Fatalf("export file was not re-encrypted under current key: %v", err)
 	}
 	if _, err := service.DownloadExport(ctx, 82, request.ID); !errors.Is(err, ErrUserDataExportUnavailable) {
 		t.Fatalf("foreign download err = %v, want unavailable", err)

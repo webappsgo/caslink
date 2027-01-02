@@ -35,6 +35,21 @@ type adminInvitePageData struct {
 	PasswordMin int
 }
 
+// UserInviteValidationResponse reports a valid username-bound user invite.
+type UserInviteValidationResponse struct {
+	Valid     bool      `json:"valid"`
+	Username  string    `json:"username"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// UserInviteAcceptanceResponse reports the account created from a user invite.
+type UserInviteAcceptanceResponse struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	Email    string `json:"email"`
+	Status   string `json:"status"`
+}
+
 // UserInvitePage renders the password setup form for a valid username-bound invite.
 func (h *AuthUserHandler) UserInvitePage(w http.ResponseWriter, r *http.Request) {
 	setOneShotLinkHeaders(w)
@@ -64,6 +79,7 @@ func (h *AuthUserHandler) renderUserInvitePage(w http.ResponseWriter, r *http.Re
 func (h *AuthUserHandler) CompleteUserInviteWeb(w http.ResponseWriter, r *http.Request) {
 	setOneShotLinkHeaders(w)
 	token := chi.URLParam(r, "token")
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
@@ -72,11 +88,37 @@ func (h *AuthUserHandler) CompleteUserInviteWeb(w http.ResponseWriter, r *http.R
 		http.NotFound(w, r)
 		return
 	}
+	if h.inviteService == nil {
+		http.NotFound(w, r)
+		return
+	}
+	invite, err := h.inviteService.ValidateInvite(r.Context(), token, service.InviteKindUserRegistration)
+	if err != nil || invite.Username == "" {
+		http.NotFound(w, r)
+		return
+	}
+	for key, values := range r.PostForm {
+		if key != "email" && key != "password" && key != "confirm_password" && key != "csrf_token" || len(values) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			h.renderUserInvitePage(w, r, invite.Username, token, i18n.T(i18n.LangFromContext(r.Context()), "errors.bad_request"))
+			return
+		}
+	}
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	password := r.PostFormValue("password")
+	if password != r.PostFormValue("confirm_password") {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		h.renderUserInvitePage(w, r, invite.Username, token, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"))
+		return
+	}
 	user, pending, err := h.completeUserInvite(r, token, email, password)
 	if err != nil {
-		h.renderUserInvitePage(w, r, "", token, i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
+		if isUnavailableInvite(err) {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		h.renderUserInvitePage(w, r, invite.Username, token, i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
 		return
 	}
 	if pending {
@@ -100,7 +142,7 @@ func (h *AuthUserHandler) APIValidateUserInvite(w http.ResponseWriter, r *http.R
 		respondError(w, http.StatusNotFound, i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]interface{}{"valid": true, "username": invite.Username, "expires_at": invite.ExpiresAt})
+	respondJSON(w, http.StatusOK, UserInviteValidationResponse{Valid: true, Username: invite.Username, ExpiresAt: invite.ExpiresAt})
 }
 
 // APIValidateAdminInvite reports whether a Server Admin invitation can be used.
@@ -116,7 +158,12 @@ func (h *AuthUserHandler) APIValidateAdminInvite(w http.ResponseWriter, r *http.
 		respondError(w, http.StatusNotFound, i18n.Tr(r, "errors.not_found"))
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"valid": true, "expires_at": invite.ExpiresAt.UTC()})
+	var expiresAt *time.Time
+	if invite.HasExpiry {
+		value := invite.ExpiresAt.UTC()
+		expiresAt = &value
+	}
+	respondJSON(w, http.StatusOK, AdminInviteValidationResponse{Valid: true, ExpiresAt: expiresAt})
 }
 
 // AdminInvitePage accepts a valid Server Admin invite without JavaScript.
@@ -127,11 +174,11 @@ func (h *AuthUserHandler) AdminInvitePage(w http.ResponseWriter, r *http.Request
 		http.NotFound(w, r)
 		return
 	}
-	if _, err := h.inviteService.ValidateInvite(r.Context(), token, service.InviteKindAdminRegistration); err != nil {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method == http.MethodGet {
+		if _, err := h.inviteService.ValidateInvite(r.Context(), token, service.InviteKindAdminRegistration); err != nil {
+			http.NotFound(w, r)
+			return
+		}
 		h.renderAdminInvitePage(w, r, token, "", "", "")
 		return
 	}
@@ -145,16 +192,49 @@ func (h *AuthUserHandler) AdminInvitePage(w http.ResponseWriter, r *http.Request
 		h.renderAdminInvitePage(w, r, token, "", "", i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
 		return
 	}
+	for key, values := range r.PostForm {
+		if key != "username" && key != "email" && key != "password" && key != "confirm_password" && key != "csrf_token" || len(values) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			h.renderAdminInvitePage(w, r, token, "", "", i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
+			return
+		}
+	}
 	username := strings.TrimSpace(r.PostFormValue("username"))
 	email := strings.TrimSpace(r.PostFormValue("email"))
 	password := r.PostFormValue("password")
 	lang := i18n.LangFromContext(r.Context())
+	if _, err := h.inviteService.ValidateInvite(r.Context(), token, service.InviteKindAdminRegistration); err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, service.ErrInviteInvalid), errors.Is(err, service.ErrInviteKindMismatch):
+			status = http.StatusNotFound
+		case errors.Is(err, service.ErrInviteExpired), errors.Is(err, service.ErrInviteUsed), errors.Is(err, service.ErrInviteRevoked):
+			status = http.StatusConflict
+		}
+		w.WriteHeader(status)
+		h.renderAdminInvitePage(w, r, token, username, email, i18n.T(lang, "auth.registration_failed"))
+		return
+	}
+	if password != r.PostFormValue("confirm_password") {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		h.renderAdminInvitePage(w, r, token, username, email, i18n.T(lang, "auth.password_mismatch"))
+		return
+	}
 	if reason := NewSetupHandler(h.authService, h.cfg, "").validatePassword(password, lang); reason != "" {
+		w.WriteHeader(http.StatusBadRequest)
 		h.renderAdminInvitePage(w, r, token, username, email, reason)
 		return
 	}
 	admin, err := h.authService.CompleteAdminInvite(r.Context(), h.inviteService, token, username, email, password)
 	if err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, service.ErrInviteInvalid), errors.Is(err, service.ErrInviteKindMismatch):
+			status = http.StatusNotFound
+		case errors.Is(err, service.ErrInviteExpired), errors.Is(err, service.ErrInviteUsed), errors.Is(err, service.ErrInviteRevoked), errors.Is(err, service.ErrAdminInviteConflict):
+			status = http.StatusConflict
+		}
+		w.WriteHeader(status)
 		h.renderAdminInvitePage(w, r, token, username, email, i18n.T(lang, "auth.registration_failed"))
 		return
 	}
@@ -206,9 +286,10 @@ func (h *AuthUserHandler) APICompleteAdminInvite(w http.ResponseWriter, r *http.
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var request struct {
-		Username string `json:"username"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Username        string          `json:"username"`
+		Email           string          `json:"email"`
+		Password        string          `json:"password"`
+		ConfirmPassword json.RawMessage `json:"confirm_password"`
 	}
 	if err := decoder.Decode(&request); err != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
@@ -220,6 +301,10 @@ func (h *AuthUserHandler) APICompleteAdminInvite(w http.ResponseWriter, r *http.
 		return
 	}
 	lang := i18n.LangFromContext(r.Context())
+	if request.ConfirmPassword != nil && !passwordConfirmationMatches(request.ConfirmPassword, request.Password) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.T(lang, "auth.password_mismatch"))
+		return
+	}
 	if reason := NewSetupHandler(h.authService, h.cfg, "").validatePassword(request.Password, lang); reason != "" {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
@@ -240,36 +325,63 @@ func (h *AuthUserHandler) APICompleteAdminInvite(w http.ResponseWriter, r *http.
 		h.recordCreatedAdmin(r, admin)
 		h.adminHandler.recordAudit(r, nil, "audit.admin_invite_token_consumed", "admin:"+fmt.Sprint(admin.ID), "")
 	}
-	respondJSON(w, http.StatusCreated, map[string]any{
-		"admin":  map[string]string{"username": admin.Username, "email": maskInviteEmail(admin.Email)},
-		"status": "active",
+	respondJSON(w, http.StatusCreated, AdminInviteAcceptanceResponse{
+		Admin: struct {
+			Username string `json:"username"`
+			Email    string `json:"email"`
+		}{Username: admin.Username, Email: maskInviteEmail(admin.Email)},
+		Status: "active",
 	})
 }
 
 // APICompleteUserInvite completes an invite using email and password.
 func (h *AuthUserHandler) APICompleteUserInvite(w http.ResponseWriter, r *http.Request) {
 	setOneShotLinkHeaders(w)
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
 	var request struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Email           string          `json:"email"`
+		Password        string          `json:"password"`
+		ConfirmPassword json.RawMessage `json:"confirm_password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+	if err := decoder.Decode(&request); err != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	if request.ConfirmPassword != nil && !passwordConfirmationMatches(request.ConfirmPassword, request.Password) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"))
 		return
 	}
 	user, pending, err := h.completeUserInvite(r, chi.URLParam(r, "token"), request.Email, request.Password)
 	if err != nil {
-		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+		status := http.StatusBadRequest
+		if isUnavailableInvite(err) {
+			status = http.StatusNotFound
+		}
+		respondError(w, status, i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
 		return
 	}
 	status := "active"
 	if pending {
 		status = "pending_verification"
 	}
-	respondJSON(w, http.StatusCreated, map[string]interface{}{
-		"id": fmt.Sprintf("%d", user.ID), "username": user.Username,
-		"email": maskInviteEmail(user.Email), "status": status,
+	respondJSON(w, http.StatusCreated, UserInviteAcceptanceResponse{
+		ID: fmt.Sprintf("%d", user.ID), Username: user.Username, Email: maskInviteEmail(user.Email), Status: status,
 	})
+}
+
+func isUnavailableInvite(err error) bool {
+	return errors.Is(err, service.ErrInviteInvalid) ||
+		errors.Is(err, service.ErrInviteKindMismatch) ||
+		errors.Is(err, service.ErrInviteExpired) ||
+		errors.Is(err, service.ErrInviteUsed) ||
+		errors.Is(err, service.ErrInviteRevoked)
 }
 
 // APIVerifyUserEmail consumes an email verification token sent by the server.
@@ -293,14 +405,20 @@ func (h *AuthUserHandler) APIVerifyUserEmail(w http.ResponseWriter, r *http.Requ
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	userID, err := h.authService.VerifyUserEmail(r.Context(), request.Token)
+	verification, err := h.authService.VerifyEmail(r.Context(), request.Token)
 	if err != nil {
 		respondErrorCode(w, http.StatusBadRequest, "INVALID_VERIFICATION_TOKEN", i18n.Tr(r, "errors.token_invalid"))
 		return
 	}
-	h.recordVerifiedUserEmail(r, userID)
-	if h.adminHandler != nil {
-		h.adminHandler.recordAudit(r, nil, "audit.email_verification_token_consumed", "user:"+fmt.Sprint(userID), "kind=registration")
+	if verification.UserType == "user" {
+		h.recordVerifiedUserEmail(r, verification.UserID)
+		if h.adminHandler != nil {
+			h.adminHandler.recordAudit(r, nil, "audit.email_verification_token_consumed", "user:"+fmt.Sprint(verification.UserID), "kind="+verification.Purpose)
+		}
+	} else if verification.UserType == "admin" && h.adminHandler != nil {
+		adminID := verification.UserID
+		h.adminHandler.recordAudit(r, &adminID, "audit.email_verification_token_consumed", "admin_email", "kind="+verification.Purpose)
+		h.adminHandler.recordAudit(r, &adminID, "admin_email_changed", "admin", "verified=true;kind="+verification.Purpose)
 	}
 	respondJSON(w, http.StatusOK, map[string]bool{"verified": true})
 }
@@ -353,19 +471,18 @@ func maskInviteEmail(email string) string {
 func (h *AuthUserHandler) VerifyUserEmail(w http.ResponseWriter, r *http.Request) {
 	setOneShotLinkHeaders(w)
 	token := chi.URLParam(r, "token")
-	if !h.cfg.Server.Users.Enabled {
-		http.NotFound(w, r)
-		return
-	}
 	if r.Method == http.MethodGet {
-		invalid := h.authService.ValidateUserEmailVerification(r.Context(), token) != nil
+		_, verifyErr := h.authService.ValidateEmailVerification(r.Context(), token)
+		if verifyErr != nil {
+			http.NotFound(w, r)
+			return
+		}
 		data := struct {
 			tmpl.Data
 			Action, CSRFToken string
-			InvalidToken      bool
 		}{
 			Data:   newPageData(h.cfg, r, i18n.Tr(r, "auth.email_verification_title"), nil),
-			Action: "/server/auth/verify/" + token, CSRFToken: csrfTokenFromRequest(r), InvalidToken: invalid,
+			Action: "/server/auth/verify/" + token, CSRFToken: csrfTokenFromRequest(r),
 		}
 		h.renderer.Render(w, "template/auth/verify_email.tmpl", data)
 		return
@@ -378,14 +495,20 @@ func (h *AuthUserHandler) VerifyUserEmail(w http.ResponseWriter, r *http.Request
 		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
-	userID, err := h.authService.VerifyUserEmail(r.Context(), token)
+	verification, err := h.authService.VerifyEmail(r.Context(), token)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	h.recordVerifiedUserEmail(r, userID)
-	if h.adminHandler != nil {
-		h.adminHandler.recordAudit(r, nil, "audit.email_verification_token_consumed", "user:"+fmt.Sprint(userID), "kind=registration")
+	if verification.UserType == "user" {
+		h.recordVerifiedUserEmail(r, verification.UserID)
+		if h.adminHandler != nil {
+			h.adminHandler.recordAudit(r, nil, "audit.email_verification_token_consumed", "user:"+fmt.Sprint(verification.UserID), "kind="+verification.Purpose)
+		}
+	} else if verification.UserType == "admin" && h.adminHandler != nil {
+		adminID := verification.UserID
+		h.adminHandler.recordAudit(r, &adminID, "audit.email_verification_token_consumed", "admin_email", "kind="+verification.Purpose)
+		h.adminHandler.recordAudit(r, &adminID, "admin_email_changed", "admin", "verified=true;kind="+verification.Purpose)
 	}
 	http.Redirect(w, r, "/server/auth/login?verification=complete", http.StatusSeeOther)
 }

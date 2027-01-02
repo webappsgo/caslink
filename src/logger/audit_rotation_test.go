@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/webappsgo/caslink/src/config"
 )
 
 func TestAuditRotationUsesUTCTriggersAndPreservesAnchor(t *testing.T) {
@@ -18,7 +20,7 @@ func TestAuditRotationUsesUTCTriggersAndPreservesAnchor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer appLogger.Close()
-	appLogger.ConfigureAudit(AuditConfig{Enabled: true, Events: map[string]bool{"server": true}, Rotate: "daily", Keep: "none"})
+	appLogger.ConfigureAudit(AuditConfig{Enabled: true, Events: map[string]bool{"server": true}, Rotate: "daily", Keep: "0"})
 	if _, err := appLogger.AppendAudit(AuditEvent{Event: "server.started", Result: "success"}); err != nil {
 		t.Fatal(err)
 	}
@@ -155,14 +157,14 @@ func TestAuditSizeRotationCompressesAndKeepsChain(t *testing.T) {
 	if _, err := appLogger.AppendAudit(AuditEvent{Event: "server.ready", Result: "success"}); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := os.ReadDir(filepath.Join(dir, "audit"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var archive string
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), "audit.log.") && strings.HasSuffix(entry.Name(), ".gz") {
-			archive = filepath.Join(dir, entry.Name())
+			archive = filepath.Join(dir, "audit", entry.Name())
 		}
 	}
 	if archive == "" {
@@ -195,5 +197,21 @@ func TestAuditSizeRotationCompressesAndKeepsChain(t *testing.T) {
 	}
 	if next.Prev != firstHash {
 		t.Fatalf("size-rotation prev = %q, want %q", next.Prev, firstHash)
+	}
+}
+
+func TestComplianceRaisesAuditRetentionToMinimumAge(t *testing.T) {
+	dir := t.TempDir()
+	appLogger, err := New(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appLogger.Close()
+	appLogger.ConfigureAudit(AuditConfig{Enabled: true, Keep: "0", Compliance: config.ComplianceConfig{HIPAA: true}})
+	appLogger.mu.Lock()
+	retention := appLogger.auditConfig.Keep
+	appLogger.mu.Unlock()
+	if retention != "6y" {
+		t.Fatalf("HIPAA audit retention = %q, want 6y", retention)
 	}
 }

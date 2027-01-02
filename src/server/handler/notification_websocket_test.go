@@ -64,7 +64,7 @@ func TestUserNotificationWebSocketIsOwnerScopedAndProcessesActions(t *testing.T)
 	if readCount.Type != "unread_count" || readCount.Count == nil || *readCount.Count != 0 {
 		t.Fatalf("read response=%+v", readCount)
 	}
-	created, err := notifications.CreateUserNotification(context.Background(), user.ID, "security", "New", "New unread item", "")
+	created, err := notifications.CreateUserNotification(context.Background(), user.ID, "security", "New", "New unread item", "/users/profile")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestUserNotificationWebSocketIsOwnerScopedAndProcessesActions(t *testing.T)
 	if err := conn.ReadJSON(&pushed); err != nil {
 		t.Fatal(err)
 	}
-	if pushed.Type != "notification" || pushed.ID != created.ID || pushed.Level != "security" || pushed.Body != "New unread item" {
+	if pushed.Type != "notification" || pushed.ID != created.ID || pushed.Level != "security" || pushed.Body != "New unread item" || string(pushed.Link) != `"/users/profile"` {
 		t.Fatalf("notification push=%+v", pushed)
 	}
 	var unread notificationSocketServerMessage
@@ -96,6 +96,16 @@ func TestUserNotificationWebSocketRejectsCrossOriginBeforeUpgrade(t *testing.T) 
 	_, response, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{"https://attacker.example"}})
 	if err == nil || response == nil || response.StatusCode != http.StatusForbidden {
 		t.Fatalf("cross-origin handshake err=%v response=%v", err, response)
+	}
+}
+
+func TestNotificationSocketLinkKeepsEmptyLinkExplicit(t *testing.T) {
+	link, err := notificationSocketLink("")
+	if err != nil {
+		t.Fatalf("encode empty notification link: %v", err)
+	}
+	if string(link) != "null" {
+		t.Fatalf("empty notification link JSON = %q, want null", link)
 	}
 }
 

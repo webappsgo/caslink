@@ -6,6 +6,16 @@ import (
 	"time"
 )
 
+func TestRateLimitSnapshotContextUsesBulkDeadline(t *testing.T) {
+	ctx, cancel := rateLimitSnapshotContext(context.Background())
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	remaining := time.Until(deadline)
+	if !ok || remaining < 59*time.Second || remaining > 60*time.Second {
+		t.Fatalf("rate-limit snapshot deadline present=%t remaining=%s, want within one second of 60s", ok, remaining)
+	}
+}
+
 func TestRateLimitCountersPersistCurrentAndPreviousWindows(t *testing.T) {
 	st := newSchemaTestStore(t)
 	windowStart := time.Now().UTC().Truncate(time.Minute)

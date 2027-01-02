@@ -61,7 +61,7 @@ func (h *AdminHandler) AdminServerAdminManage(w http.ResponseWriter, r *http.Req
 		}
 		h.recordAudit(r, &actor.ID, event, "admin:"+updated.Username, "admin_username="+updated.Username+";changed="+boolString(changed)+";reason="+reason+";changed_by="+actor.Username)
 		if action == "disable" {
-			setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+			setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 		}
 		if revoked > 0 {
 			h.recordAudit(r, &actor.ID, "admin.session_revoked", "admin:"+updated.Username, "admin_username="+updated.Username+";revoked_by="+actor.Username)
@@ -79,7 +79,7 @@ func (h *AdminHandler) AdminServerAdminManage(w http.ResponseWriter, r *http.Req
 		return
 	}
 	h.recordAudit(r, &actor.ID, "admin.deleted", "admin:"+deleted.Username, "deleted_admin_username="+deleted.Username+";deleted_by="+actor.Username)
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	http.Redirect(w, r, h.basePath()+"/admins?saved=deleted", http.StatusSeeOther)
 }
 

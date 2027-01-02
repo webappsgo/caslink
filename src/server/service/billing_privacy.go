@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"time"
 
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 )
@@ -46,9 +48,16 @@ func (s *BillingService) EnqueuePrivacyCleanup(ctx context.Context, tx *sql.Tx, 
 		if err != nil {
 			return fmt.Errorf("read %s provider references for account deletion: %w", entry.table, err)
 		}
+		type providerReference struct{ rowID, providerID, reference, state string }
+		var references []providerReference
 		for rows.Next() {
-			var providerID, reference, state string
-			if err := rows.Scan(&providerID, &reference, &state); err != nil {
+			var rowID, providerID, reference, state string
+			if entry.providerSourceIDColumn != "" {
+				if err := rows.Scan(&rowID, &providerID, &reference, &state); err != nil {
+					_ = rows.Close()
+					return fmt.Errorf("scan %s provider reference: %w", entry.table, err)
+				}
+			} else if err := rows.Scan(&providerID, &reference, &state); err != nil {
 				_ = rows.Close()
 				return fmt.Errorf("scan %s provider reference: %w", entry.table, err)
 			}
@@ -58,18 +67,43 @@ func (s *BillingService) EnqueuePrivacyCleanup(ctx context.Context, tx *sql.Tx, 
 			if entry.table == "billing_customer" && providerID != "stripe" && providerID != "paddle" {
 				continue
 			}
-			if entry.providerReferenceEncrypted {
-				plain, err := appcrypto.DecryptGCM(key, reference)
-				if err != nil {
-					_ = rows.Close()
-					return fmt.Errorf("decrypt %s provider reference for account deletion: %w", entry.table, err)
-				}
-				reference = string(plain)
-			}
-			add(entry.table, providerID, reference)
+			references = append(references, providerReference{rowID: rowID, providerID: providerID, reference: reference, state: state})
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return fmt.Errorf("read %s provider references for account deletion: %w", entry.table, err)
+		}
+		for _, item := range references {
+			rowID, providerID, reference := item.rowID, item.providerID, item.reference
+			if entry.providerReferenceEncrypted {
+				plain, err := appcrypto.DecryptGCM(key, reference)
+				if err != nil {
+					previous := s.previousEncryptionKeySnapshot()
+					if len(previous) != appcrypto.KeySize {
+						slog.Warn("security.decrypt_failed", "table", "billing_payment_methods", "row_id", rowID)
+						return fmt.Errorf("decrypt %s provider reference for account deletion: %w", entry.table, err)
+					}
+					plain, err = appcrypto.DecryptGCM(previous, reference)
+					if err != nil {
+						slog.Warn("security.decrypt_failed", "table", "billing_payment_methods", "row_id", rowID)
+						return fmt.Errorf("decrypt %s provider reference for account deletion: %w", entry.table, err)
+					}
+					resealed, sealErr := appcrypto.EncryptGCM(key, plain)
+					if sealErr != nil {
+						return fmt.Errorf("re-encrypt %s provider reference during account deletion: %w", entry.table, sealErr)
+					}
+					result, updateErr := tx.ExecContext(ctx, `UPDATE billing_payment_methods SET provider_reference=? WHERE id=? AND provider_reference=?`, resealed, rowID, reference)
+					if updateErr != nil {
+						return fmt.Errorf("upgrade %s provider reference during account deletion: %w", entry.table, updateErr)
+					}
+					if changed, changedErr := result.RowsAffected(); changedErr != nil || changed != 1 {
+						return fmt.Errorf("upgrade %s provider reference during account deletion: row changed concurrently", entry.table)
+					}
+					reference = string(plain)
+				} else {
+					reference = string(plain)
+				}
+			}
+			add(entry.table, providerID, reference)
 		}
 	}
 	for _, item := range resources {
@@ -93,7 +127,10 @@ func (s *BillingService) CleanupPrivacyResource(ctx context.Context, providerID,
 		return err
 	}
 	var testMode bool
-	if err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id=?`, providerID).Scan(&testMode); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.db.QueryRowContext(queryCtx, `SELECT test_mode FROM billing_providers WHERE id=?`, providerID).Scan(&testMode)
+	cancelQuery()
+	if err != nil {
 		return fmt.Errorf("load billing provider mode for cleanup: %w", err)
 	}
 	switch kind {

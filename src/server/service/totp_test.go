@@ -64,6 +64,48 @@ func TestTOTPEncryptionKeyRefreshIsConcurrentSafe(t *testing.T) {
 	group.Wait()
 }
 
+func TestTOTPReadDuringEncryptionKeyGraceReencryptsSecret(t *testing.T) {
+	st := newFullSchemaStore(t)
+	previous := bytes.Repeat([]byte{0x13}, 32)
+	current := bytes.Repeat([]byte{0x73}, 32)
+	plaintext := "JBSWY3DPEHPK3PXP"
+	oldCiphertext, err := appcrypto.EncryptGCM(previous, []byte(plaintext))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writtenPrevious, err := appcrypto.EncryptGCM(current, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range [][2]string{
+		{"encryption_key_previous", "enc:v1:" + writtenPrevious},
+		{"encryption_key_previous_until", time.Now().UTC().Add(time.Hour).Format(time.RFC3339)},
+	} {
+		if _, err := st.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,1,?)`, row[0], row[1], time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.UsersDB.Exec(`INSERT INTO totp_secrets(user_type,user_id,secret,state) VALUES('user',8,?,'active')`, "enc:v1:"+oldCiphertext); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(st, current, 2)
+	got, err := svc.GetTOTPSecretFor("user", 8)
+	if err != nil || got != plaintext {
+		t.Fatalf("GetTOTPSecretFor() = %q, %v; want previous-key secret", got, err)
+	}
+	var upgraded string
+	if err := st.UsersDB.QueryRow(`SELECT secret FROM totp_secrets WHERE user_type='user' AND user_id=8`).Scan(&upgraded); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(upgraded, "enc:v1:") {
+		t.Fatalf("upgraded TOTP envelope = %q", upgraded)
+	}
+	decoded, err := appcrypto.DecryptGCM(current, strings.TrimPrefix(upgraded, "enc:v1:"))
+	if err != nil || string(decoded) != plaintext {
+		t.Fatalf("upgraded TOTP plaintext=%q error=%v", decoded, err)
+	}
+}
+
 // testEncryptionKey returns a real 32-byte AES-256-GCM key via the same
 // generate/decode path production config loading uses.
 func testEncryptionKey(t *testing.T) []byte {
@@ -184,13 +226,6 @@ func TestHashAndVerifyRecoveryKey(t *testing.T) {
 
 	if svc.VerifyRecoveryKey("wrong-key-000", hash) {
 		t.Error("VerifyRecoveryKey returned true for wrong key")
-	}
-	legacyHash, err := hashPasswordArgon2id(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !svc.VerifyRecoveryKey(key, legacyHash) {
-		t.Error("legacy Argon2id recovery-key hash stopped verifying")
 	}
 }
 

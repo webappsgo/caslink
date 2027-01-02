@@ -2,6 +2,7 @@
 package setup
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/webappsgo/caslink/src/client/config"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 // step tracks which input field is active.
@@ -182,7 +184,11 @@ func testConnectionCmd(server string) tea.Cmd {
 	return func() tea.Msg {
 		url := strings.TrimRight(server, "/") + "/server/healthz"
 		client := &http.Client{Timeout: 10 * time.Second}
-		resp, err := client.Get(url) //nolint:noctx
+		ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
+		defer cancel()
+		resp, err := httpretry.Do(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(requestCtx, http.MethodGet, url, nil)
+		})
 		if err != nil {
 			return connResultMsg{err: err}
 		}

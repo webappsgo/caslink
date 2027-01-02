@@ -21,33 +21,47 @@ const (
 
 // Route is one expanded method/path entry in a route contract.
 type Route struct {
-	Method        string
-	Path          string
-	OperationID   string
-	Class         Class
-	Prefix        bool
-	Optional      bool
-	Condition     string
-	Auth          string
-	Purpose       string
-	Summary       string
-	Listed        bool
-	Internal      bool
-	MountedWhen   string
-	Request       any
-	Response      any
-	Primary       string
-	Message       string
-	Binary        string
-	Handler       http.HandlerFunc
-	Page          *PageMetadata
-	RenderedPage  bool
-	InventoryOnly bool
+	Method           string
+	Path             string
+	OperationID      string
+	Class            Class
+	Prefix           bool
+	Optional         bool
+	Condition        string
+	Auth             string
+	Purpose          string
+	Summary          string
+	PairedAPI        string
+	Listed           bool
+	Internal         bool
+	WebSocketUpgrade bool
+	MountedWhen      string
+	AlwaysMount      bool
+	Request          any
+	Response         any
+	ResponseStatus   int
+	Primary          string
+	Message          string
+	Binary           string
+	Handler          http.HandlerFunc
+	Page             *PageMetadata
+	RenderedPage     bool
+	InventoryOnly    bool
 
 	mountRouter  httpRouteMount
 	mountPattern string
 	mountHandler http.Handler
 	mountOnly    bool
+}
+
+// ResponseContract contains the successful response metadata attached when a
+// production route is registered.
+type ResponseContract struct {
+	Response       any
+	ResponseStatus int
+	Primary        string
+	Message        string
+	Binary         string
 }
 
 // Options supplies project substitutions and enabled optional scopes.
@@ -61,14 +75,21 @@ type Options struct {
 }
 
 var (
-	methodRE        = regexp.MustCompile(`(?i)^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$`)
-	pathRE          = regexp.MustCompile("^`([^`]+)`$")
-	embeddedRouteRE = regexp.MustCompile("(?i)reset(?: is|:)\\s+`(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\\s+([^`]+)`")
-	ideaRE          = regexp.MustCompile(`(?i)^\s*[-*]\s*(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+(\S+?)\s*:\s*(.*?)\s*$`)
-	optionalRE      = regexp.MustCompile(`\[(/[^\]]+)\]`)
-	conditionRE     = regexp.MustCompile(`(?i)when\s+(server\.[a-z0-9_.-]+)`)
-	ideaConditionRE = regexp.MustCompile(`(?i)` + "`?" + `([a-z][a-z0-9_]*)` + "`?" + `\s+is declared in IDEA\.md`)
-	parameterRE     = regexp.MustCompile(`\{[^}]+\}`)
+	methodRE         = regexp.MustCompile(`(?i)^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$`)
+	templateMethodRE = regexp.MustCompile(`(?i)^(GET|POST|PUT|PATCH|DELETE|ALL)$`)
+	protocolMethodRE = regexp.MustCompile(`^[A-Z]+$`)
+	pathRE           = regexp.MustCompile("^`([^`]+)`$")
+	embeddedRouteRE  = regexp.MustCompile("(?i)reset(?: is|:)\\s+`(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\\s+([^`]+)`")
+	ideaRE           = regexp.MustCompile(`^\s*[-*]\s*([A-Z]+)\s+(\S+?)\s*:\s*(.*?)\s*$`)
+	optionalRE       = regexp.MustCompile(`\[(/[^\]]+)\]`)
+	conditionRE      = regexp.MustCompile(`(?i)when\s+([a-z][a-z0-9_]*(?:\.[a-z0-9_.-]+)+)`)
+	mountedWhenRE    = regexp.MustCompile("(?i)x-mounted-when\\s*[:=]\\s*`?([^`|;,\\s]+)")
+	unlistedRE       = regexp.MustCompile(`(?i)x-listed\s*[:=]\s*false\b`)
+	pairedRouteRE    = regexp.MustCompile("(?i)\\b`?(GET|POST|PUT|PATCH|DELETE)`?(?:\\s*\\([^)]*\\))?(?:\\s+or\\s+`?(GET|POST|PUT|PATCH|DELETE)`?(?:\\s*\\([^)]*\\))?)?\\s+`?(/api/[^`\\s;,)]+)")
+	ideaConditionRE  = regexp.MustCompile(`(?i)` + "`?" + `([a-z][a-z0-9_]*)` + "`?" + `\s+is declared in IDEA\.md`)
+	parameterRE      = regexp.MustCompile(`\{[^}]+\}`)
+	pageValuesRE     = regexp.MustCompile(`(?i)\{page\}\s+is\s+([^.;:]+)`)
+	pageValueSplitRE = regexp.MustCompile(`(?i),\s*|\s+or\s+|\s+and\s+`)
 )
 
 // ParseTemplate reads route rows from Markdown tables by header name.
@@ -82,9 +103,10 @@ func ParseTemplate(markdown string, options Options) ([]Route, error) {
 		return nil, err
 	}
 	var routes []Route
-	inFence, optionalSection, apiRouteSection := false, false, false
-	inWebRoutes, pageInventorySection := false, false
+	inFence, optionalSection := false, false
+	inWebRoutes, pageInventorySection, serverFrontendRouteSection := false, false, false
 	methodColumn, pathColumn, webActionColumn, descriptionColumn := -1, -1, -1, -1
+	pairedAPIColumn := -1
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
@@ -96,43 +118,33 @@ func ParseTemplate(markdown string, options Options) ([]Route, error) {
 		}
 		if strings.HasPrefix(line, "#") {
 			optionalSection = strings.Contains(strings.ToUpper(line), "OPTIONAL")
-			lowerHeading := strings.ToLower(line)
-			apiRouteSection = strings.Contains(lowerHeading, "api endpoints") || strings.Contains(lowerHeading, "admin - ") || strings.Contains(lowerHeading, "/api/")
 			if strings.HasPrefix(line, "## ") {
-				inWebRoutes = strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(line, "## ")), "Web Routes")
+				title := strings.TrimSpace(strings.TrimPrefix(line, "## "))
+				inWebRoutes = strings.EqualFold(title, "Web Routes")
 				pageInventorySection = false
+				serverFrontendRouteSection = false
 			} else {
-				pageInventorySection = inWebRoutes && isPageInventoryHeading(line)
+				title := strings.TrimSpace(strings.TrimLeft(line, "#"))
+				if strings.EqualFold(title, "Required Admin Pages") {
+					inWebRoutes = true
+				}
+				if strings.EqualFold(title, "/server/ Frontend Routes") {
+					inWebRoutes = true
+					serverFrontendRouteSection = true
+				}
+				pageInventorySection = serverFrontendRouteSection || inWebRoutes && isPageInventoryHeading(line)
 			}
-			methodColumn, pathColumn, webActionColumn, descriptionColumn = -1, -1, -1, -1
+			methodColumn, pathColumn, webActionColumn, descriptionColumn, pairedAPIColumn = -1, -1, -1, -1, -1
 		}
 		if !isTableRow(line) {
 			continue
 		}
-		// Some AI.md versions continue an API route table after an intervening
-		// web-actions table. Preserve those explicit route rows even though the
-		// API header was separated from them.
-		if methodColumn < 0 && apiRouteSection {
-			cells := tableCells(line)
-			if len(cells) >= 3 {
-				if path, _, ok := markdownPath(cells[0]); ok && strings.HasPrefix(path, "/api/") {
-					for _, method := range parseMethods(cells[1]) {
-						paths, err := expandPath(path, options)
-						if err != nil {
-							return nil, fmt.Errorf("AI.md line %d path %q: %w", i+1, path, err)
-						}
-						for _, expanded := range paths {
-							class := Classify(expanded, options)
-							auth := defaultRouteAuth(expanded, class, options)
-							routes = append(routes, Route{Method: method, Path: expanded, Class: class, Auth: auth, Listed: routeListed(class, auth)})
-						}
-					}
-				}
-			}
+		if isTableSeparator(line) {
+			continue
 		}
 		if i+1 < len(lines) && isTableSeparator(strings.TrimSpace(lines[i+1])) {
 			if introducedAsExample(lines, i) {
-				methodColumn, pathColumn, webActionColumn, descriptionColumn = -1, -1, -1, -1
+				methodColumn, pathColumn, webActionColumn, descriptionColumn, pairedAPIColumn = -1, -1, -1, -1, -1
 				continue
 			}
 			header := tableCells(line)
@@ -140,7 +152,11 @@ func ParseTemplate(markdown string, options Options) ([]Route, error) {
 			pathColumn = headerColumn(header, "endpoint", "path", "route")
 			webActionColumn = headerColumn(header, "web action", "page action")
 			descriptionColumn = headerColumn(header, "description", "purpose")
+			pairedAPIColumn = headerColumn(header, "paired api route")
 			if webActionColumn >= 0 {
+				if pairedAPIColumn < 0 {
+					return nil, fmt.Errorf("AI.md line %d web-action inventory requires a Paired API route column", i+1)
+				}
 				pathColumn = webActionColumn
 			}
 			if pathColumn < 0 {
@@ -156,34 +172,43 @@ func ParseTemplate(markdown string, options Options) ([]Route, error) {
 		}
 		cells := tableCells(line)
 		if len(cells) <= pathColumn || (methodColumn >= 0 && len(cells) <= methodColumn) {
-			continue
+			return nil, fmt.Errorf("AI.md line %d route table row has too few cells", i+1)
 		}
 		path, endpointMethod, ok := markdownPath(cells[pathColumn])
 		if !ok {
-			continue
+			return nil, fmt.Errorf("AI.md line %d route path cell must be one backticked path", i+1)
 		}
 		path = strings.SplitN(strings.SplitN(path, "?", 2)[0], "#", 2)[0]
 		if path == "" {
 			continue
 		}
 		description := routeDescription(cells, descriptionColumn, pathColumn, methodColumn)
-		if pageInventorySection && methodColumn < 0 && webActionColumn < 0 && !descriptionIsRenderedPage(description) {
+		webSocketUpgrade := strings.Contains(strings.ToLower(strings.Join(cells, " ")), "websocket upgrade")
+		if pageInventorySection && !serverFrontendRouteSection && methodColumn < 0 && webActionColumn < 0 && !descriptionIsRenderedPage(description) && len(pageDescriptionMethods(description)) == 0 {
 			continue
 		}
 		if looksLikeFilesystemPath(path) {
 			continue
 		}
 		if methodColumn < 0 && webActionColumn < 0 && endpointMethod != "" {
-			continue
+			return nil, fmt.Errorf("AI.md line %d methodless page route must not include a method in the path cell", i+1)
 		}
 		rowMethods := []string{"GET"}
 		if methodColumn >= 0 {
-			rowMethods = parseMethods(cells[methodColumn])
+			parsedMethods, parseErr := parseTemplateMethods(cells[methodColumn])
+			if parseErr != nil {
+				return nil, fmt.Errorf("AI.md line %d method cell: %w", i+1, parseErr)
+			}
+			rowMethods = parsedMethods
 		} else if webActionColumn >= 0 {
 			if endpointMethod == "" {
-				continue
+				return nil, fmt.Errorf("AI.md line %d web-action path must include an explicit method", i+1)
 			}
 			rowMethods = []string{endpointMethod}
+		} else if pageInventorySection {
+			if restricted := pageDescriptionMethods(description); len(restricted) > 0 {
+				rowMethods = restricted
+			}
 		}
 		if endpointMethod != "" && (len(rowMethods) != 1 || rowMethods[0] != endpointMethod) {
 			return nil, fmt.Errorf("AI.md line %d endpoint method %s does not match its method column", i+1, endpointMethod)
@@ -202,12 +227,13 @@ func ParseTemplate(markdown string, options Options) ([]Route, error) {
 		for _, method := range rowMethods {
 			prefix := method == "ALL" && strings.HasSuffix(path, "/*")
 			if method == "ALL" && !prefix {
-				continue
+				return nil, fmt.Errorf("AI.md line %d method ALL is valid only for a path ending in /*", i+1)
 			}
 			paths, err := expandPath(path, options)
 			if err != nil {
 				return nil, fmt.Errorf("AI.md line %d path %q: %w", i+1, path, err)
 			}
+			paths = expandFinitePageValues(paths, description)
 			for _, expanded := range paths {
 				routeCondition := condition
 				class := Classify(expanded, options)
@@ -229,7 +255,14 @@ func ParseTemplate(markdown string, options Options) ([]Route, error) {
 				}
 				auth := defaultRouteAuth(expanded, class, options)
 				renderedPage := class == Page && method == http.MethodGet && pageInventorySection && webActionColumn < 0 && descriptionIsRenderedPage(description)
-				routes = append(routes, Route{Method: method, Path: expanded, Class: class, Prefix: prefix, Optional: conditional, Condition: routeCondition, Auth: auth, Listed: routeListed(class, auth), RenderedPage: renderedPage, InventoryOnly: pageInventorySection && methodColumn < 0 && webActionColumn < 0})
+				pairedAPI := ""
+				if webActionColumn >= 0 && pairedAPIColumn >= 0 && pairedAPIColumn < len(cells) {
+					pairedAPI = parsePairedAPIRoute(cells[pairedAPIColumn], options)
+					if pairedAPI == "" {
+						return nil, fmt.Errorf("AI.md line %d web action requires one explicit paired API route", i+1)
+					}
+				}
+				routes = append(routes, Route{Method: method, Path: expanded, Class: class, Prefix: prefix, Optional: conditional, Condition: routeCondition, Auth: auth, Listed: routeListedInText(class, auth, strings.Join(cells, " ")), PairedAPI: pairedAPI, RenderedPage: renderedPage, InventoryOnly: pageInventorySection && methodColumn < 0 && webActionColumn < 0, WebSocketUpgrade: webSocketUpgrade})
 			}
 		}
 		embeddedColumn := pathColumn + 1
@@ -268,17 +301,78 @@ func routeDescription(cells []string, descriptionColumn, pathColumn, methodColum
 	return ""
 }
 
+func parsePairedAPIRoute(value string, options Options) string {
+	trimmed := strings.TrimSpace(value)
+	if strings.EqualFold(trimmed, "N/A") || strings.HasPrefix(strings.ToLower(trimmed), "none:") || (len(trimmed) > 4 && strings.EqualFold(trimmed[:4], "N/A ") && strings.HasPrefix(strings.TrimSpace(trimmed[4:]), "(")) {
+		return "N/A"
+	}
+	path, method, ok := markdownPath(value)
+	if ok && method != "" && strings.HasPrefix(path, "/api/") {
+		paths, err := expandPath(path, options)
+		if err == nil && len(paths) > 0 {
+			routes := make([]string, 0, len(paths))
+			for _, expanded := range paths {
+				routes = append(routes, strings.ToUpper(method)+" "+expanded)
+			}
+			return strings.Join(routes, "; ")
+		}
+	}
+	var routes []string
+	seen := make(map[string]struct{})
+	for _, match := range pairedRouteRE.FindAllStringSubmatch(value, -1) {
+		paths, err := expandPath(match[3], options)
+		if err != nil || len(paths) == 0 {
+			return ""
+		}
+		methods := []string{strings.ToUpper(match[1])}
+		if match[2] != "" {
+			methods = append(methods, strings.ToUpper(match[2]))
+		}
+		for _, expanded := range paths {
+			for _, method := range methods {
+				route := method + " " + expanded
+				if _, exists := seen[route]; exists {
+					continue
+				}
+				seen[route] = struct{}{}
+				routes = append(routes, route)
+			}
+		}
+	}
+	return strings.Join(routes, "; ")
+}
+
 func descriptionIsRenderedPage(value string) bool {
 	description := strings.ToLower(value)
 	if description == "logout" || strings.HasPrefix(description, "logout ") {
 		return false
 	}
-	for _, marker := range []string{"health check", "redirect", "assertion consumer service", "metadata xml", "protocol endpoint", "single logout", "attachment", "not a page", "download"} {
+	for _, marker := range []string{"health check", "redirect", "assertion consumer service", "metadata xml", "protocol endpoint", "single logout", "attachment", "not a page", "download", "serve generated", "export file"} {
 		if strings.Contains(description, marker) {
 			return false
 		}
 	}
 	return true
+}
+
+func pageDescriptionMethods(value string) []string {
+	description := strings.ToLower(value)
+	if strings.Contains(description, "post only") {
+		return []string{http.MethodPost}
+	}
+	if strings.Contains(description, "get only") {
+		return []string{http.MethodGet}
+	}
+	if strings.Contains(description, "put only") {
+		return []string{http.MethodPut}
+	}
+	if strings.Contains(description, "delete only") {
+		return []string{http.MethodDelete}
+	}
+	if strings.Contains(description, "patch only") {
+		return []string{http.MethodPatch}
+	}
+	return nil
 }
 
 func isPageInventoryHeading(heading string) bool {
@@ -298,13 +392,17 @@ func looksLikeFilesystemPath(path string) bool {
 func providerRouteCondition(path string) string {
 	switch {
 	case strings.HasSuffix(path, "/server/auth/external/username"):
-		return "server.auth.external.enabled"
+		return "any OIDC, LDAP, or SAML provider enabled"
 	case strings.Contains(path, "/server/auth/oidc/"):
-		return "server.auth.oidc.enabled"
-	case strings.Contains(path, "/server/auth/ldap"):
-		return "server.auth.ldap.enabled"
-	case strings.Contains(path, "/server/auth/saml"):
-		return "server.auth.saml.enabled"
+		return "OIDC provider {provider} enabled"
+	case strings.HasSuffix(path, "/server/auth/ldap"):
+		return "at least one LDAP provider enabled"
+	case strings.Contains(path, "/server/auth/ldap/"):
+		return "LDAP provider {provider} enabled"
+	case strings.HasSuffix(path, "/server/auth/saml"):
+		return "at least one SAML provider enabled"
+	case strings.Contains(path, "/server/auth/saml/"):
+		return "SAML provider {provider} enabled"
 	default:
 		return ""
 	}
@@ -345,9 +443,17 @@ func ParseIDEA(markdown string, options Options) ([]Route, error) {
 		if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "{base}") {
 			return nil, fmt.Errorf("IDEA.md line %d route path %q must start with / or {base}", i+1, path)
 		}
-		auth, purpose, summary := parseMetadata(match[3])
+		details := match[3]
+		auth, purpose, summary := parseMetadata(details)
 		if auth == "" || purpose == "" || summary == "" {
 			return nil, fmt.Errorf("IDEA.md line %d must include auth, purpose, and request/response summary", i+1)
+		}
+		condition := extractCondition(details)
+		if condition != "" && options.EnabledOptional != nil && !options.EnabledOptional[condition] {
+			continue
+		}
+		if !protocolMethodRE.MatchString(match[1]) {
+			return nil, fmt.Errorf("IDEA.md line %d method %q must contain only uppercase ASCII letters", i+1, match[1])
 		}
 		paths, err := expandPath(path, options)
 		if err != nil {
@@ -355,7 +461,7 @@ func ParseIDEA(markdown string, options Options) ([]Route, error) {
 		}
 		for _, expanded := range paths {
 			class := Classify(expanded, options)
-			routes = append(routes, Route{Method: strings.ToUpper(match[1]), Path: expanded, Class: class, Auth: auth, Listed: routeListed(class, auth), Purpose: purpose, Summary: summary})
+			routes = append(routes, Route{Method: strings.ToUpper(match[1]), Path: expanded, Class: class, Optional: condition != "", Condition: condition, Auth: auth, Listed: routeListedInText(class, auth, details), Purpose: purpose, Summary: summary})
 		}
 	}
 	if len(routes) == 0 && !declaresEmpty {
@@ -377,7 +483,7 @@ func ParseIDEAPageRoutes(markdown string, options Options) ([]Route, error) {
 	if section < 0 {
 		return nil, fmt.Errorf("IDEA.md is missing the required ### Page routes subsection")
 	}
-	pathColumn, methodColumn, descriptionColumn := -1, -1, -1
+	pathColumn, methodColumn, kindColumn, authColumn, purposeColumn, fieldsColumn, pairedAPIColumn, mountedWhenColumn := -1, -1, -1, -1, -1, -1, -1, -1
 	var routes []Route
 	for i := section; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
@@ -394,9 +500,14 @@ func ParseIDEAPageRoutes(markdown string, options Options) ([]Route, error) {
 			header := tableCells(line)
 			pathColumn = headerColumn(header, "path")
 			methodColumn = headerColumn(header, "method")
-			descriptionColumn = headerColumn(header, "description")
-			if pathColumn < 0 || methodColumn < 0 || descriptionColumn < 0 {
-				return nil, fmt.Errorf("IDEA.md line %d page route table requires Path, Method, and Description columns", i+1)
+			kindColumn = headerColumn(header, "page or action")
+			authColumn = headerColumn(header, "auth")
+			purposeColumn = headerColumn(header, "purpose")
+			fieldsColumn = headerColumn(header, "form fields")
+			pairedAPIColumn = headerColumn(header, "paired api route")
+			mountedWhenColumn = headerColumn(header, "x-mounted-when")
+			if pathColumn < 0 || methodColumn < 0 || kindColumn < 0 || authColumn < 0 || purposeColumn < 0 || fieldsColumn < 0 || pairedAPIColumn < 0 {
+				return nil, fmt.Errorf("IDEA.md line %d page route table requires Path, Method, Page or action, Auth, Purpose, Form fields, and Paired API route columns", i+1)
 			}
 			continue
 		}
@@ -404,7 +515,11 @@ func ParseIDEAPageRoutes(markdown string, options Options) ([]Route, error) {
 			continue
 		}
 		cells := tableCells(line)
-		if len(cells) <= maxInt(pathColumn, methodColumn, descriptionColumn) {
+		maxColumn := maxInt(pathColumn, methodColumn, kindColumn, authColumn, purposeColumn, fieldsColumn, pairedAPIColumn)
+		if mountedWhenColumn > maxColumn {
+			maxColumn = mountedWhenColumn
+		}
+		if len(cells) <= maxColumn {
 			return nil, fmt.Errorf("IDEA.md line %d page route row has too few columns", i+1)
 		}
 		path, endpointMethod, ok := markdownPath(cells[pathColumn])
@@ -415,14 +530,43 @@ func ParseIDEAPageRoutes(markdown string, options Options) ([]Route, error) {
 		if len(methods) != 1 {
 			return nil, fmt.Errorf("IDEA.md line %d page route requires one explicit HTTP method", i+1)
 		}
-		description := strings.TrimSpace(cells[descriptionColumn])
-		if description == "" {
-			return nil, fmt.Errorf("IDEA.md line %d page route requires a description", i+1)
+		kind := strings.TrimSpace(cells[kindColumn])
+		auth := strings.TrimSpace(cells[authColumn])
+		purpose := strings.TrimSpace(cells[purposeColumn])
+		fields := strings.TrimSpace(cells[fieldsColumn])
+		pairedAPI := parsePairedAPIRoute(cells[pairedAPIColumn], options)
+		if auth == "" || purpose == "" || fields == "" {
+			return nil, fmt.Errorf("IDEA.md line %d page route requires Auth, Purpose, and Form fields values", i+1)
 		}
-		if strings.Contains(strings.ToLower(description), "only when `server.features.billing.enabled` is true") && (options.EnabledOptional == nil || !options.EnabledOptional["server.features.billing.enabled"]) {
+		if kind == "" {
+			return nil, fmt.Errorf("IDEA.md line %d page route requires a Page or action label", i+1)
+		}
+		if methods[0] != http.MethodGet && methods[0] != http.MethodPost {
+			return nil, fmt.Errorf("IDEA.md line %d page route method must be GET or POST", i+1)
+		}
+		if methods[0] != http.MethodGet && (pairedAPI == "" || strings.EqualFold(pairedAPI, "N/A")) {
+			return nil, fmt.Errorf("IDEA.md line %d page action requires a paired API route", i+1)
+		}
+		if methods[0] == http.MethodGet && strings.TrimSpace(cells[pairedAPIColumn]) != "N/A" {
+			return nil, fmt.Errorf("IDEA.md line %d page route Paired API route must be N/A", i+1)
+		}
+		if methods[0] == http.MethodGet {
+			pairedAPI = ""
+		}
+		condition := extractCondition(strings.Join(cells, " "))
+		if mountedWhenColumn >= 0 {
+			condition = strings.Trim(strings.TrimSpace(cells[mountedWhenColumn]), "`")
+			if strings.EqualFold(condition, "N/A") {
+				condition = ""
+			}
+		}
+		if condition != "" && options.EnabledOptional != nil && !options.EnabledOptional[condition] {
 			continue
 		}
-		if strings.Contains(strings.ToLower(description), "only when idea.md defines organization billing") {
+		if strings.Contains(strings.ToLower(strings.Join(cells, " ")), "only when `server.features.billing.enabled` is true") && (options.EnabledOptional == nil || !options.EnabledOptional["server.features.billing.enabled"]) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(strings.Join(cells, " ")), "only when idea.md defines organization billing") {
 			apiRoutes, err := ParseIDEA(markdown, options)
 			if err != nil {
 				return nil, fmt.Errorf("IDEA.md line %d conditional page route: %w", i+1, err)
@@ -443,11 +587,11 @@ func ParseIDEAPageRoutes(markdown string, options Options) ([]Route, error) {
 			return nil, fmt.Errorf("IDEA.md line %d path %q: %w", i+1, path, err)
 		}
 		for _, expanded := range paths {
-			routes = append(routes, Route{Method: methods[0], Path: expanded, Class: Page, Purpose: description, RenderedPage: methods[0] == http.MethodGet && descriptionIsRenderedPage(description)})
+			routes = append(routes, Route{Method: methods[0], Path: expanded, Class: Page, Optional: condition != "", Condition: condition, Auth: auth, Purpose: purpose, PairedAPI: pairedAPI, RenderedPage: methods[0] == http.MethodGet && descriptionIsRenderedPage(kind+" "+purpose)})
 		}
 	}
 	if pathColumn < 0 {
-		return nil, fmt.Errorf("IDEA.md page route inventory has no Path, Method, and Description table")
+		return nil, fmt.Errorf("IDEA.md page route inventory has no complete Path, Method, Page or action, Auth, Purpose, Form fields, and Paired API route table")
 	}
 	return uniqueSorted(routes), nil
 }
@@ -464,9 +608,8 @@ func maxInt(values ...int) int {
 
 // Compare verifies the three route-contract legs. PAGE routes are checked
 // against the router and page registry, API routes against the router and
-// OpenAPI, and INTERNAL routes against the router while remaining absent from
-// OpenAPI. The page registry may include routes whose pages do not appear in
-// an explicit-method AI.md table; those routes are permitted as router pages.
+// OpenAPI, INTERNAL, and rendered-page routes against their complete
+// inventories. Registered routes and page-registry entries must be declared.
 func Compare(contract, registered, openAPI, pageRegistry []Route) error {
 	contract = ExpandGETRoutesWithHEAD(contract)
 	contractSet := routeSet(contract)
@@ -477,6 +620,27 @@ func Compare(contract, registered, openAPI, pageRegistry []Route) error {
 	var problems []string
 	for _, route := range contract {
 		key := routeKey(route)
+		if route.PairedAPI != "" {
+			for _, pairedRoute := range strings.Split(route.PairedAPI, "; ") {
+				if strings.EqualFold(strings.TrimSpace(pairedRoute), "N/A") {
+					continue
+				}
+				parts := strings.SplitN(pairedRoute, " ", 2)
+				pairedFound := false
+				if len(parts) == 2 {
+					paired := Route{Method: parts[0], Path: parts[1], Class: API}
+					for _, candidate := range append(append([]Route(nil), contract...), registered...) {
+						if candidate.Class == API && strings.EqualFold(candidate.Method, paired.Method) && (routePathMatches(candidate.Path, paired.Path) || routePathMatches(paired.Path, candidate.Path)) {
+							pairedFound = true
+							break
+						}
+					}
+				}
+				if !pairedFound {
+					problems = append(problems, fmt.Sprintf("%s pairs with %s, which is missing from the API route inventory or router", key, pairedRoute))
+				}
+			}
+		}
 		if route.InventoryOnly {
 			if route.RenderedPage {
 				if _, ok := pageSet[key]; !ok {
@@ -489,7 +653,7 @@ func Compare(contract, registered, openAPI, pageRegistry []Route) error {
 			found := false
 			for _, mounted := range registered {
 				if strings.HasPrefix(mounted.Path, strings.TrimSuffix(route.Path, "*")) {
-					if mounted.Method == http.MethodHead && isWebSocketPath(mounted.Path) {
+					if isDeclaredWebSocketHead(mounted, contract) {
 						continue
 					}
 					found = true
@@ -536,13 +700,23 @@ func Compare(contract, registered, openAPI, pageRegistry []Route) error {
 		if route.Prefix {
 			continue
 		}
-		if route.Method == http.MethodHead && isWebSocketPath(route.Path) {
+		if isConventionalStaticFileRoute(route.Path) {
 			continue
 		}
-		if route.Class == API || route.Class == Internal {
-			if _, ok := contractSet[key]; !ok && !containsEquivalentRoute(route, contract) {
-				problems = append(problems, fmt.Sprintf("%s is registered but missing from the AI.md/IDEA.md route contract", key))
-			}
+		if isDeclaredWebSocketHead(route, contract) {
+			continue
+		}
+		if _, ok := contractSet[key]; !ok && !containsEquivalentRoute(route, contract) {
+			problems = append(problems, fmt.Sprintf("%s is registered but missing from the AI.md/IDEA.md route contract", key))
+		}
+	}
+	for _, route := range pageRegistry {
+		key := routeKey(route)
+		if _, ok := contractSet[key]; !ok && !containsEquivalentRoute(route, contract) {
+			problems = append(problems, fmt.Sprintf("%s is in the page registry but missing from the AI.md/IDEA.md route contract", key))
+		}
+		if _, ok := registeredSet[key]; !ok && !containsEquivalentRoute(route, registered) {
+			problems = append(problems, fmt.Sprintf("%s is in the page registry but missing from the router", key))
 		}
 	}
 	for _, route := range openAPI {
@@ -563,12 +737,26 @@ func Compare(contract, registered, openAPI, pageRegistry []Route) error {
 	return nil
 }
 
+// isConventionalStaticFileRoute identifies the file-serving paths that PART 14
+// explicitly keeps outside its route-drift inventory.
+func isConventionalStaticFileRoute(path string) bool {
+	if strings.HasPrefix(path, "/static/") {
+		return true
+	}
+	switch path {
+	case "/robots.txt", "/favicon.ico", "/manifest.json", "/sw.js", "/feed.xml", "/rss.xml", "/sitemap.xml", "/llms.txt", "/.well-known/security.txt", "/.well-known/llms.txt":
+		return true
+	default:
+		return false
+	}
+}
+
 // ExpandGETRoutesWithHEAD adds the implicit HEAD contract for each GET route.
 func ExpandGETRoutesWithHEAD(routes []Route) []Route {
 	result := append([]Route(nil), routes...)
 	keys := routeSet(routes)
 	for _, route := range routes {
-		if route.Method != http.MethodGet || route.Prefix || isWebSocketPath(route.Path) {
+		if route.Method != http.MethodGet || route.Prefix || route.WebSocketUpgrade {
 			continue
 		}
 		head := route
@@ -583,6 +771,18 @@ func ExpandGETRoutesWithHEAD(routes []Route) []Route {
 		result = append(result, head)
 	}
 	return uniqueSorted(result)
+}
+
+func isDeclaredWebSocketHead(route Route, contract []Route) bool {
+	if route.Method != http.MethodHead {
+		return false
+	}
+	for _, declared := range contract {
+		if declared.Method == http.MethodGet && declared.WebSocketUpgrade && (routePathMatches(declared.Path, route.Path) || routePathMatches(route.Path, declared.Path)) {
+			return true
+		}
+	}
+	return false
 }
 
 func routeListed(class Class, auth string) bool {
@@ -623,12 +823,48 @@ func routePathMatches(pattern, path string) bool {
 	for i, part := range parts {
 		expression.WriteString(regexp.QuoteMeta(part))
 		if i < len(parameters) {
-			expression.WriteString(`[^/]+`)
+			parameter := strings.TrimSuffix(strings.TrimPrefix(parameters[i], "{"), "}")
+			_, constraint, constrained := strings.Cut(parameter, ":")
+			if constrained && constraint != "" {
+				expression.WriteString("(?:" + constraint + ")")
+			} else {
+				expression.WriteString(`[^/]+`)
+			}
 		}
 	}
 	expression.WriteByte('$')
 	matched, err := regexp.MatchString(expression.String(), path)
 	return err == nil && matched
+}
+
+func expandFinitePageValues(paths []string, description string) []string {
+	match := pageValuesRE.FindStringSubmatch(description)
+	if len(match) != 2 {
+		return paths
+	}
+	valuesText := strings.SplitN(match[1], "(", 2)[0]
+	parts := pageValueSplitRE.Split(valuesText, -1)
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		value := strings.Trim(strings.TrimSpace(part), "`\"'")
+		if value != "" {
+			values = append(values, value)
+		}
+	}
+	if len(values) == 0 {
+		return paths
+	}
+	var expanded []string
+	for _, path := range paths {
+		if !strings.Contains(path, "{page}") {
+			expanded = append(expanded, path)
+			continue
+		}
+		for _, value := range values {
+			expanded = append(expanded, strings.ReplaceAll(path, "{page}", value))
+		}
+	}
+	return expanded
 }
 
 // RoutePathMatches reports whether a route pattern matches a registered path.
@@ -857,6 +1093,19 @@ func parseMethods(value string) []string {
 	return result
 }
 
+func parseTemplateMethods(value string) ([]string, error) {
+	methods := parseMethods(value)
+	if len(methods) == 0 {
+		return nil, fmt.Errorf("must list one or more explicit HTTP methods")
+	}
+	for _, method := range methods {
+		if !templateMethodRE.MatchString(method) {
+			return nil, fmt.Errorf("method %q is not allowed in an AI.md template route table", method)
+		}
+	}
+	return methods, nil
+}
+
 func markdownPath(value string) (string, string, bool) {
 	value = strings.TrimSpace(value)
 	match := pathRE.FindStringSubmatch(value)
@@ -922,12 +1171,16 @@ func introducedAsExample(lines []string, tableStart int) bool {
 			continue
 		}
 		lower := strings.ToLower(line)
-		return strings.Contains(lower, "illustrative example") || strings.HasPrefix(lower, "example") || strings.HasPrefix(lower, "for example")
+		lower = strings.TrimSpace(strings.TrimLeft(lower, "#"))
+		return strings.HasPrefix(lower, "example") || strings.Contains(lower, "illustrative example")
 	}
 	return false
 }
 
 func extractCondition(value string) string {
+	if match := mountedWhenRE.FindStringSubmatch(value); match != nil {
+		return strings.Trim(match[1], "`\"'")
+	}
 	match := conditionRE.FindStringSubmatch(value)
 	if match != nil {
 		return match[1]
@@ -939,13 +1192,25 @@ func extractCondition(value string) string {
 	return ""
 }
 
+func routeListedInText(class Class, auth, details string) bool {
+	return routeListed(class, auth) && !unlistedRE.MatchString(details)
+}
+
 func uniqueSorted(routes []Route) []Route {
-	seen := make(map[string]bool, len(routes))
+	seen := make(map[string]int, len(routes))
 	result := make([]Route, 0, len(routes))
 	for _, route := range routes {
 		key := route.Method + " " + route.Path + " " + string(route.Class)
-		if !seen[key] {
-			seen[key] = true
+		if index, exists := seen[key]; exists {
+			if result[index].PairedAPI == "" {
+				result[index].PairedAPI = route.PairedAPI
+			}
+			if result[index].RenderedPage != route.RenderedPage {
+				result[index].RenderedPage = result[index].RenderedPage || route.RenderedPage
+			}
+			result[index].InventoryOnly = result[index].InventoryOnly && route.InventoryOnly
+		} else {
+			seen[key] = len(result)
 			result = append(result, route)
 		}
 	}

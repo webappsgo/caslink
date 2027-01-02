@@ -52,7 +52,7 @@ func normalizeProbeDriver(value string) string {
 }
 
 // ProbeDatabaseConnection opens and pings one submitted connection without
-// initializing schemas, running migrations, or writing database data.
+// initializing schemas or writing database data.
 func ProbeDatabaseConnection(ctx context.Context, cfg config.DatabaseConfig, dataDir string) error {
 	if err := ValidateDatabaseConfig(cfg); err != nil {
 		return err

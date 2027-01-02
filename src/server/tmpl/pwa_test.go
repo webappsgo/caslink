@@ -84,13 +84,16 @@ func TestServiceWorkerHandlerUsesBuildStamp(t *testing.T) {
 		t.Fatalf("service worker scope header = %q", response.Header().Get("Service-Worker-Allowed"))
 	}
 	body := response.Body.String()
-	for _, expected := range []string{"1.2.3-abc123", `"Example Caslink"`, `"Example Caslink-cache-"`, `"Example Caslink-offline-strings"`, `'/offline-strings.json'`, "NAV_TIMEOUT_MS = 8000", "fetchNavigation(request)", "OFFLINE_VARIANT", "X-Offline-Variant", "unavailable_title", "self.navigator.onLine === false", `name="color-scheme" content="dark light"`, `http-equiv="refresh" content="10"`, "offlineFallbackResponse(url)", "SKIP_WAITING", "X-Offline-Cache", "OFFLINE_TEXT", "strings.heading", "strings.message", "strings.reload", "strings.dir", "page-offline", "btn btn-primary", "static/css/common.css?v=", "static/css/components.css?v=", "static/css/public.css?v=", "addEventListener('push'", "addEventListener('notificationclick'"} {
+	for _, expected := range []string{"1.2.3-abc123", `"Example Caslink"`, `"Example Caslink-cache-"`, `"Example Caslink-offline-strings"`, `'/offline-strings.json'`, "NAV_TIMEOUT_MS = 8000", "fetchNavigation(request)", "OFFLINE_VARIANT", "X-Offline-Variant", "unavailable_title", "self.navigator.onLine === false", `name="color-scheme" content="dark light"`, "offlineFallbackResponse(url)", "SKIP_WAITING", "X-Offline-Cache", "OFFLINE_TEXT", "strings.heading", "strings.message", "strings.reload", "strings.dir", "page-offline", "btn btn-primary", "static/css/common.css?v=", "static/css/components.css?v=", "static/css/public.css?v=", "addEventListener('push'", "addEventListener('notificationclick'"} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("service worker missing %q", expected)
 		}
 	}
 	if strings.Contains(body, `style="`) {
 		t.Fatal("offline fallback emits an inline style attribute")
+	}
+	if strings.Contains(body, `http-equiv="refresh"`) || strings.Contains(body, "tries again automatically") {
+		t.Fatal("offline fallback promises a timed retry")
 	}
 	if strings.Contains(body, "__BUILD_STAMP__") || strings.Contains(body, "__APP_NAME__") || strings.Contains(body, "__CACHE_PREFIX__") || strings.Contains(body, "__STRINGS_CACHE__") {
 		t.Fatal("service worker contains unresolved template placeholders")
@@ -124,20 +127,8 @@ func TestServiceWorkerNavigationUsesOneBudgetAndPreservesLiveResponses(t *testin
 
 func TestOfflineRetryLabelIsLocalizedAndBootRecoveryIsBounded(t *testing.T) {
 	for _, lang := range i18n.SupportedLanguages() {
-		data, err := i18n.LocaleJSON(lang)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var locale map[string]json.RawMessage
-		if err := json.Unmarshal(data, &locale); err != nil {
-			t.Fatal(err)
-		}
-		var offline map[string]string
-		if err := json.Unmarshal(locale["offline"], &offline); err != nil {
-			t.Fatal(err)
-		}
-		for _, key := range []string{"reload", "unavailable_title", "unavailable_heading", "unavailable_message"} {
-			if offline[key] == "" {
+		for _, key := range []string{"offline.reload", "offline.unavailable_title", "offline.unavailable_heading", "offline.unavailable_message"} {
+			if i18n.T(lang, key) == key {
 				t.Errorf("locale %q has no offline string %q", lang, key)
 			}
 		}
@@ -186,6 +177,90 @@ func TestPWAUpdatePromptIsLimitedToInstalledApps(t *testing.T) {
 	}
 	if strings.Contains(source, "showPWAUpdate(registration);\n        }") {
 		t.Fatal("service worker update prompt is shown without checking installed-app mode")
+	}
+}
+
+func TestBuildStampAndRestartRecoveryUseResponsesWithoutBackgroundPolling(t *testing.T) {
+	appJS, err := staticFS.ReadFile("static/js/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(appJS)
+	for _, expected := range []string{
+		"var sameOriginResponse = isSameOriginResponse(response)",
+		"watchBuildAfterResponse(response, finishBuildRequest)",
+		"checkBuild(response)",
+		"response.headers.get('X-Build')",
+		"new AbortController()",
+		"if (!sameOriginRequest || (priorSignal && priorSignal.aborted)) throw error;",
+		"retryableMethod",
+		"response.headers.get('Retry-After')",
+		"response.headers.get('X-Maintenance-Mode') === 'true'",
+		"var maxRetryAfter = 15 * 60 * 1000",
+		"waitForReconnect(delay, priorSignal)",
+		"var retryableMethod = safeMethods.indexOf(method) !== -1",
+		"function watchBuildAfterResponse(response, finishRequest)",
+		"function checkBuild(response)",
+		"function holdPWAUpdate()",
+		"function releasePWAUpdate()",
+		"function safeNotificationLink(link)",
+		"var notificationLink = safeNotificationLink(notification.link)",
+		"unread.setAttribute('role', 'img')",
+		"center.getAttribute('data-notification-count-pattern') || '').replace('__COUNT__', '1')",
+		"target.origin !== window.location.origin",
+		"input[name=\"acknowledgement_id\"]",
+	} {
+		if !strings.Contains(source, expected) {
+			t.Errorf("app.js is missing restart-recovery behavior %q", expected)
+		}
+	}
+	for _, forbidden := range []string{"startBuildMonitor", "appPath('/server/healthz')"} {
+		if strings.Contains(source, forbidden) {
+			t.Errorf("app.js must not create a polling monitor or an invented route: found %q", forbidden)
+		}
+	}
+	if strings.Contains(source, "method !== 'GET' && method !== 'HEAD'") {
+		t.Fatal("a completed non-safe request must reload when no form is dirty")
+	}
+	if !strings.Contains(source, "body.getReader = function ()") || !strings.Contains(source, "hasCompletedEventStreamAction(result.value, eventStreamDecoder, eventStreamState)") || !strings.Contains(source, "function hasCompletedEventStreamAction(chunk, decoder, state)") || !strings.Contains(source, "if (!response.body || typeof response.body.getReader !== 'function')") || strings.Contains(source, "if (result.done || eventStream) scheduleCheck();") || !strings.Contains(source, "pwaBuildRequestsPending > 0") {
+		t.Fatal("streamed response build detection must wait for EOF or a complete SSE data event")
+	}
+	banner, err := fs.ReadFile(templateFS, "partial/banner_dock.tmpl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(banner), `id="server-reconnecting"`) || !strings.Contains(string(banner), `role="status" aria-live="polite" hidden`) {
+		t.Fatal("shared banner dock is missing the accessible server reconnect status")
+	}
+}
+
+func TestScopedPageScriptsAreEmbedded(t *testing.T) {
+	for _, name := range []string{
+		"static/js/pages/admin-cluster-key-reauth.js",
+		"static/js/pages/admin-security-passkeys.js",
+		"static/js/pages/admin-token-reauth.js",
+		"static/js/pages/auth-passkey-login.js",
+		"static/js/pages/debug-gallery.js",
+		"static/js/pages/docs-graphiql.js",
+		"static/js/pages/recovery-key-download.js",
+		"static/js/pages/user-security-passkeys.js",
+	} {
+		if _, err := staticFS.ReadFile(name); err != nil {
+			t.Errorf("read declared scoped script %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{
+		"static/js/pages/admin-security-passkeys.js",
+		"static/js/pages/user-security-passkeys.js",
+	} {
+		source, err := staticFS.ReadFile(name)
+		if err != nil {
+			t.Errorf("read passkey action script %q: %v", name, err)
+			continue
+		}
+		if !strings.Contains(string(source), "app.holdPWAUpdate()") || !strings.Contains(string(source), "app.releasePWAUpdate()") {
+			t.Errorf("%s must hold build reload until its multi-step passkey action completes", name)
+		}
 	}
 }
 

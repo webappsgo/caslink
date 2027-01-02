@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -73,7 +74,9 @@ func (h *AdminHandler) selfAdmin(w http.ResponseWriter, r *http.Request) (*servi
 	}
 	var admin service.Admin
 	var last sql.NullTime
-	err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE id = ?`, rec.OwnerID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	err := h.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE id = ?`, rec.OwnerID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
 	if err != nil {
 		respondError(w, http.StatusUnauthorized, i18n.Tr(r, "errors.unauthorized"))
 		return nil, false
@@ -170,7 +173,9 @@ func (h *AdminHandler) AdminSelfProfile(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			var count int
-			if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT COUNT(1) FROM admins WHERE lower(username)=lower(?) AND id<>?`, username, admin.ID).Scan(&count); err != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			if err := h.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM admins WHERE lower(username)=lower(?) AND id<>?`, username, admin.ID).Scan(&count); err != nil {
 				h.respondAdminSelfError(w, r, http.StatusInternalServerError, "Unable to validate username")
 				return
 			}
@@ -254,7 +259,9 @@ func (h *AdminHandler) AdminSelfProfile(w http.ResponseWriter, r *http.Request) 
 			h.recordAudit(r, &admin.ID, "admin_notification_email_changed", "admin:"+admin.Username, "self_service=true")
 		}
 		if usernameSet && username != admin.Username {
-			if _, err := h.store.UsersDB.ExecContext(r.Context(), `UPDATE admins SET username = ? WHERE id = ?`, username, admin.ID); err != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := h.store.UsersDB.ExecContext(ctx, `UPDATE admins SET username = ? WHERE id = ?`, username, admin.ID); err != nil {
 				h.respondAdminSelfError(w, r, http.StatusConflict, "Username is unavailable")
 				return
 			}
@@ -528,7 +535,7 @@ func (h *AdminHandler) AdminSelfRevokeSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 	h.recordAudit(r, &admin.ID, "admin.session_revoked", "admin_session", "revoked_by="+admin.Username)
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	if api {
 		respondJSON(w, http.StatusOK, map[string]bool{"revoked": true})
 		return
@@ -742,7 +749,7 @@ func (h *AdminHandler) AdminTOTPDisable(w http.ResponseWriter, r *http.Request) 
 		h.respondAdminSelfError(w, r, http.StatusUnauthorized, "Current TOTP code or recovery key is required")
 		return
 	}
-	if err := h.totpService.DisableTOTPForWithMFA("admin", admin.ID, h.cfg != nil && h.cfg.Security.MFA.Enabled, h.adminMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
+	if err := h.totpService.DisableTOTPForWithMFA("admin", admin.ID, h.cfg != nil && h.cfg.Server.Security.MFA.Enabled, h.adminMFAMethods()); errors.Is(err, service.ErrLastMFAFactor) {
 		h.refuseLastAdminFactorRemoval(w, r)
 		return
 	} else if err != nil {

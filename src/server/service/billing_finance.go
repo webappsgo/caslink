@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/server/store"
 )
 
@@ -53,8 +54,11 @@ func (s *BillingService) ExportBillingAccount(ctx context.Context, accountID str
 	if err != nil {
 		return BillingAccountExport{}, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM billing_invoices WHERE account_id=? ORDER BY issued_at,id`, accountID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT id FROM billing_invoices WHERE account_id=? ORDER BY issued_at,id`, accountID)
 	if err != nil {
+		cancelQuery()
 		return BillingAccountExport{}, err
 	}
 	var invoiceIDs []string
@@ -69,8 +73,10 @@ func (s *BillingService) ExportBillingAccount(ctx context.Context, accountID str
 		return BillingAccountExport{}, errors.Join(err, rows.Close())
 	}
 	if err := rows.Close(); err != nil {
+		cancelQuery()
 		return BillingAccountExport{}, err
 	}
+	cancelQuery()
 	for _, id := range invoiceIDs {
 		invoice, e := s.GetAccountInvoice(ctx, accountID, id)
 		if e != nil {
@@ -82,7 +88,9 @@ func (s *BillingService) ExportBillingAccount(ctx context.Context, accountID str
 	if err != nil {
 		return BillingAccountExport{}, err
 	}
-	attemptRows, err := s.db.QueryContext(ctx, `SELECT id,invoice_id,subscription_id,provider_id,amount_minor,currency,state,error_code,created_at,updated_at FROM billing_payment_attempts WHERE account_id=? ORDER BY created_at,id`, accountID)
+	attemptCtx, cancelAttempts := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelAttempts()
+	attemptRows, err := s.db.QueryContext(attemptCtx, `SELECT id,invoice_id,subscription_id,provider_id,amount_minor,currency,state,error_code,created_at,updated_at FROM billing_payment_attempts WHERE account_id=? ORDER BY created_at,id`, accountID)
 	if err != nil {
 		return BillingAccountExport{}, err
 	}
@@ -122,6 +130,9 @@ type BillingReport struct {
 
 // BillingReportSnapshot returns deterministic operational and revenue aggregates.
 func (s *BillingService) BillingReportSnapshot(ctx context.Context) (BillingReport, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelQuery()
+	ctx = queryCtx
 	report := BillingReport{GeneratedAt: time.Now().UTC().Unix(), SubscriptionsByState: map[string]int64{}, MRRByCurrency: map[string]int64{}, ARRByCurrency: map[string]int64{}, OpenReceivablesByCurrency: map[string]int64{}, TaxAssessedByJurisdiction: map[string]int64{}, PaymentAttemptsByState: map[string]int64{}, ARPUByCurrency: map[string]int64{}, LTVByCurrency: map[string]int64{}, ProviderHealthByState: map[string]int64{}}
 	rows, err := s.db.QueryContext(ctx, `SELECT state,cycle,currency,COUNT(*) FROM billing_subscriptions GROUP BY state,cycle,currency`)
 	if err != nil {
@@ -262,7 +273,9 @@ func (s *BillingService) ListUnknownPaymentAttempts(ctx context.Context, limit i
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,invoice_id,subscription_id,provider_id,amount_minor,currency,state,error_code,created_at,updated_at FROM billing_payment_attempts WHERE state='UNKNOWN' ORDER BY updated_at,id LIMIT ?`, limit)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT id,invoice_id,subscription_id,provider_id,amount_minor,currency,state,error_code,created_at,updated_at FROM billing_payment_attempts WHERE state='UNKNOWN' ORDER BY updated_at,id LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +368,9 @@ func (s *BillingService) RefundInvoice(ctx context.Context, invoiceID string, am
 	var refundID, attemptID, providerID, providerRef, currency, state string
 	var refundAmount int64
 	var priorInvoice, priorReason string
-	err := s.db.QueryRowContext(ctx, `SELECT id,invoice_id,payment_attempt_id,provider_id,provider_reference,amount_minor,currency,reason,state FROM billing_refunds WHERE idempotency_key=?`, idem).Scan(&refundID, &priorInvoice, &attemptID, &providerID, &providerRef, &refundAmount, &currency, &priorReason, &state)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT id,invoice_id,payment_attempt_id,provider_id,provider_reference,amount_minor,currency,reason,state FROM billing_refunds WHERE idempotency_key=?`, idem).Scan(&refundID, &priorInvoice, &attemptID, &providerID, &providerRef, &refundAmount, &currency, &priorReason, &state)
+	cancelQuery()
 	if err == nil {
 		if priorInvoice != invoiceID || refundAmount != amount || priorReason != reason || state == "UNKNOWN" || state == "FAILED" {
 			return BillingCreditNote{}, ErrBillingConflict
@@ -413,23 +428,26 @@ func (s *BillingService) RefundInvoice(ctx context.Context, invoiceID string, am
 		return BillingCreditNote{}, ErrBillingUnsupported
 	}
 	var testMode bool
-	if err = s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id=?`, providerID).Scan(&testMode); err != nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	if err = s.db.QueryRowContext(queryCtx, `SELECT test_mode FROM billing_providers WHERE id=?`, providerID).Scan(&testMode); err != nil {
+		cancelQuery()
 		return BillingCreditNote{}, err
 	}
+	cancelQuery()
 	credentials, err := s.ProviderCredentials(ctx, providerID)
 	if err != nil {
 		return BillingCreditNote{}, err
 	}
 	err = adapter.Refund(ctx, BillingRefundRequest{PaymentAttemptID: attemptID, ProviderReference: providerRef, AmountMinor: amount, Currency: currency, IdempotencyKey: providerIdempotencyKey(providerID, idem)}, credentials, testMode)
 	if err != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE billing_refunds SET state='UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), refundID)
+		_, _ = s.writeExecContext(ctx, `UPDATE billing_refunds SET state='UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), refundID)
 		return BillingCreditNote{}, err
 	}
 	note, err := s.CreateCreditNote(ctx, invoiceID, amount, reason, actorType, actorID, ip, "refund-credit:"+idem)
 	if err != nil {
 		return BillingCreditNote{}, err
 	}
-	if _, err = s.db.ExecContext(ctx, `UPDATE billing_refunds SET state='SUCCEEDED',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), refundID); err != nil {
+	if _, err = s.writeExecContext(ctx, `UPDATE billing_refunds SET state='SUCCEEDED',updated_at=? WHERE id=? AND state='CREATING'`, nowUnix(), refundID); err != nil {
 		return BillingCreditNote{}, err
 	}
 	return note, nil
@@ -437,7 +455,9 @@ func (s *BillingService) RefundInvoice(ctx context.Context, invoiceID string, am
 
 func (s *BillingService) getCreditNoteByIdempotency(ctx context.Context, idem string) (BillingCreditNote, error) {
 	var note BillingCreditNote
-	err := s.db.QueryRowContext(ctx, `SELECT c.id,c.invoice_id,i.account_id,c.credit_number,c.amount_minor,c.currency,c.reason,c.state,c.created_by,c.created_at FROM billing_credit_notes c JOIN billing_invoices i ON i.id=c.invoice_id WHERE c.idempotency_key=?`, idem).Scan(&note.ID, &note.InvoiceID, &note.AccountID, &note.Number, &note.AmountMinor, &note.Currency, &note.Reason, &note.State, &note.CreatedBy, &note.CreatedAt)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	err := s.db.QueryRowContext(queryCtx, `SELECT c.id,c.invoice_id,i.account_id,c.credit_number,c.amount_minor,c.currency,c.reason,c.state,c.created_by,c.created_at FROM billing_credit_notes c JOIN billing_invoices i ON i.id=c.invoice_id WHERE c.idempotency_key=?`, idem).Scan(&note.ID, &note.InvoiceID, &note.AccountID, &note.Number, &note.AmountMinor, &note.Currency, &note.Reason, &note.State, &note.CreatedBy, &note.CreatedAt)
 	return note, err
 }
 
@@ -447,7 +467,9 @@ var einFormat = regexp.MustCompile(`^[0-9]{2}-?[0-9]{7}$`)
 // the billing contract. Unsupported credentialed registries remain unverified.
 func (s *BillingService) VerifyAccountTaxID(ctx context.Context, accountID, actorType, actorID, ip string) error {
 	var addressJSON, taxID string
-	err := s.db.QueryRowContext(ctx, `SELECT address_json,tax_id FROM billing_accounts WHERE id=?`, strings.TrimSpace(accountID)).Scan(&addressJSON, &taxID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT address_json,tax_id FROM billing_accounts WHERE id=?`, strings.TrimSpace(accountID)).Scan(&addressJSON, &taxID)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrBillingNotFound
 	}
@@ -548,7 +570,7 @@ func verifyVIES(ctx context.Context, country, number string) (bool, error) {
 	req.Header.Set("Content-Type", "text/xml; charset=utf-8")
 	req.Header.Set("SOAPAction", "checkVat")
 	client := http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := httpretry.DoRequest(&client, req, 3, time.Second)
 	if err != nil {
 		return false, ErrBillingProvider
 	}
@@ -590,7 +612,7 @@ func verifyHMRCVAT(ctx context.Context, number string, credentials map[string]st
 	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	tokenReq.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(clientID+":"+secret)))
 	client := http.Client{Timeout: 5 * time.Second}
-	tokenResp, err := client.Do(tokenReq)
+	tokenResp, err := httpretry.DoRequest(&client, tokenReq, 3, time.Second)
 	if err != nil {
 		return "", ErrBillingProvider
 	}
@@ -611,21 +633,31 @@ func verifyHMRCVAT(ctx context.Context, number string, credentials map[string]st
 		return -1
 	}, number)
 	requestURL := base + "/organisations/vat/check-vat-number/lookup/" + url.PathEscape(cleanNumber)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
+	var responseBody []byte
+	err = httpretry.DoWithResponse(ctx, &client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		request.Header.Set("Accept", "application/vnd.hmrc.2.0+json")
+		request.Header.Set("Authorization", "Bearer "+token.AccessToken)
+		return request, nil
+	}, func(response *http.Response) error {
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return httpretry.StatusError(response)
+		}
+		var readErr error
+		responseBody, readErr = io.ReadAll(io.LimitReader(response.Body, (64<<10)+1))
+		if readErr == nil && len(responseBody) > 64<<10 {
+			return errors.New("HMRC response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
-		return "", ErrBillingProvider
-	}
-	request.Header.Set("Accept", "application/vnd.hmrc.2.0+json")
-	request.Header.Set("Authorization", "Bearer "+token.AccessToken)
-	response, err := client.Do(request)
-	if err != nil {
-		return "", ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode == http.StatusNotFound {
-		return "", ErrBillingInvalid
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		var statusError *httpretry.HTTPStatusError
+		if errors.As(err, &statusError) && statusError.Status == http.StatusNotFound {
+			return "", ErrBillingInvalid
+		}
 		return "", ErrBillingProvider
 	}
 	var result struct {
@@ -634,7 +666,7 @@ func verifyHMRCVAT(ctx context.Context, number string, credentials map[string]st
 			VATNumber string `json:"vatNumber"`
 		} `json:"target"`
 	}
-	if err = json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&result); err != nil || result.Target.VATNumber == "" {
+	if err = json.Unmarshal(responseBody, &result); err != nil || result.Target.VATNumber == "" {
 		return "", ErrBillingProvider
 	}
 	if strings.TrimLeft(result.Target.VATNumber, "0") != strings.TrimLeft(cleanNumber, "0") {
@@ -660,17 +692,23 @@ func verifyABN(ctx context.Context, number, guid string) (bool, error) {
 		return false, ErrBillingInvalid
 	}
 	query := url.Values{"searchString": {clean}, "includeHistoricalDetails": {"N"}, "authenticationGuid": {guid}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://abr.business.gov.au/ABRXMLSearch/AbrXmlSearch.asmx/SearchByABNv202001?"+query.Encode(), nil)
-	if err != nil {
-		return false, ErrBillingProvider
-	}
+	requestURL := "https://abr.business.gov.au/ABRXMLSearch/AbrXmlSearch.asmx/SearchByABNv202001?" + query.Encode()
 	client := http.Client{Timeout: 5 * time.Second}
-	response, err := client.Do(request)
+	var responseBody []byte
+	err := httpretry.DoWithResponse(ctx, &client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, requestURL, nil)
+	}, func(response *http.Response) error {
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return httpretry.StatusError(response)
+		}
+		var readErr error
+		responseBody, readErr = io.ReadAll(io.LimitReader(response.Body, (64<<10)+1))
+		if readErr == nil && len(responseBody) > 64<<10 {
+			return errors.New("ABN response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
-		return false, ErrBillingProvider
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return false, ErrBillingProvider
 	}
 	var result struct {
@@ -686,7 +724,7 @@ func verifyABN(ctx context.Context, number, guid string) (bool, error) {
 			} `xml:"businessEntity"`
 		} `xml:"response"`
 	}
-	if err = xml.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&result); err != nil {
+	if err = xml.Unmarshal(responseBody, &result); err != nil {
 		return false, ErrBillingProvider
 	}
 	for _, entity := range result.Response.Entity {
@@ -796,7 +834,9 @@ func (s *BillingService) ListCreditNotes(ctx context.Context, accountID string, 
 	}
 	query += ` ORDER BY c.created_at DESC,c.id LIMIT ?`
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, query, args...)
 	if err != nil {
 		return nil, err
 	}

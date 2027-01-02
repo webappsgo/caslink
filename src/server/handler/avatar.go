@@ -74,7 +74,7 @@ func (h *UserHandler) APIUploadUserAvatar(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
-	if err := h.authService.SetUserAvatar(r.Context(), user.ID, service.AvatarSettings{Type: "upload"}); err != nil {
+	if err := h.authService.SetUserAvatarWithAssets(r.Context(), user.ID, service.AvatarSettings{Type: "upload"}, userAvatarAssetReferences(user.ID)); err != nil {
 		removeAvatarAssets(directory, "user", user.ID)
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
@@ -83,7 +83,7 @@ func (h *UserHandler) APIUploadUserAvatar(w http.ResponseWriter, r *http.Request
 	respondJSON(w, http.StatusOK, map[string]any{"type": settings.Type, "urls": avatarURLsForRequest(r, settings, user.Email, "user", user.ID)})
 }
 
-// APIUpdateUserAvatar selects Gravatar or a validated HTTPS image URL.
+// APIUpdateUserAvatar selects Gravatar or keeps an existing uploaded avatar.
 func (h *UserHandler) APIUpdateUserAvatar(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.currentAPIUser(r)
 	if !ok {
@@ -91,8 +91,7 @@ func (h *UserHandler) APIUpdateUserAvatar(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var request struct {
-		Type string  `json:"type"`
-		URL  *string `json:"url"`
+		Type string `json:"type"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	decoder.DisallowUnknownFields()
@@ -100,31 +99,40 @@ func (h *UserHandler) APIUpdateUserAvatar(w http.ResponseWriter, r *http.Request
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	settings := service.AvatarSettings{Type: strings.ToLower(strings.TrimSpace(request.Type)), URL: request.URL}
-	if settings.URL != nil {
-		trimmed := strings.TrimSpace(*settings.URL)
-		settings.URL = &trimmed
-	}
-	if settings.Type == "upload" {
-		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
-		return
-	}
-	if settings.Type == "gravatar" {
-		settings.URL = nil
-	}
+	settings := service.AvatarSettings{Type: strings.ToLower(strings.TrimSpace(request.Type))}
 	previous, _, err := h.authService.GetUserAvatar(r.Context(), user.ID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
 		return
 	}
-	if err := h.authService.SetUserAvatar(r.Context(), user.ID, settings); err != nil {
+	var updateErr error
+	if settings.Type == "upload" {
+		if previous.Type != "upload" {
+			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
+			return
+		}
+		updateErr = h.authService.SetUserAvatarWithAssets(r.Context(), user.ID, settings, userAvatarAssetReferences(user.ID))
+	} else {
+		updateErr = h.authService.SetUserAvatar(r.Context(), user.ID, settings)
+	}
+	if updateErr != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	if previous.Type == "upload" {
+	if previous.Type == "upload" && settings.Type != "upload" {
 		removeAvatarAssets(h.avatarDirectory(), "user", user.ID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"type": settings.Type, "urls": avatarURLsForRequest(r, settings, user.Email, "user", user.ID)})
+}
+
+func userAvatarAssetReferences(userID int64) []string {
+	return []string{
+		fmt.Sprintf("user_%d_original.png", userID),
+		fmt.Sprintf("user_%d_256.png", userID),
+		fmt.Sprintf("user_%d_128.png", userID),
+		fmt.Sprintf("user_%d_64.png", userID),
+		fmt.Sprintf("user_%d_32.png", userID),
+	}
 }
 
 // APIResetUserAvatar restores the user's default Gravatar selection.
@@ -203,7 +211,7 @@ func (h *OrgHandler) APIUploadOrgAvatar(w http.ResponseWriter, r *http.Request) 
 	respondJSON(w, http.StatusOK, map[string]any{"type": "upload", "urls": avatarURLsForRequest(r, service.AvatarSettings{Type: "upload"}, email, "org", org.ID)})
 }
 
-// APIUpdateOrgAvatar selects Gravatar or a validated HTTPS image URL.
+// APIUpdateOrgAvatar selects Gravatar or keeps an existing uploaded avatar.
 func (h *OrgHandler) APIUpdateOrgAvatar(w http.ResponseWriter, r *http.Request) {
 	h.updateOrgAvatar(w, r, false)
 }
@@ -227,8 +235,7 @@ func (h *OrgHandler) updateOrgAvatar(w http.ResponseWriter, r *http.Request, res
 	settings := service.AvatarSettings{Type: "gravatar"}
 	if !reset {
 		var request struct {
-			Type string  `json:"type"`
-			URL  *string `json:"url"`
+			Type string `json:"type"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 		decoder.DisallowUnknownFields()
@@ -236,24 +243,17 @@ func (h *OrgHandler) updateOrgAvatar(w http.ResponseWriter, r *http.Request, res
 			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
 		}
-		settings.Type, settings.URL = strings.ToLower(strings.TrimSpace(request.Type)), request.URL
-		if settings.URL != nil {
-			trimmed := strings.TrimSpace(*settings.URL)
-			settings.URL = &trimmed
-		}
-		if settings.Type == "upload" {
+		settings.Type = strings.ToLower(strings.TrimSpace(request.Type))
+		if settings.Type == "upload" && previous.Type != "upload" {
 			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 			return
-		}
-		if settings.Type == "gravatar" {
-			settings.URL = nil
 		}
 	}
 	if err := h.orgService.SetOrganizationAvatar(ctx, org.ID, settings); err != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	if previous.Type == "upload" {
+	if previous.Type == "upload" && settings.Type != "upload" {
 		removeAvatarAssets(h.avatarDirectory(), "org", org.ID)
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"type": settings.Type, "urls": avatarURLsForRequest(r, settings, email, "org", org.ID)})
@@ -627,11 +627,17 @@ func (h *UserHandler) updateUserAvatarFromForm(w http.ResponseWriter, r *http.Re
 	default:
 		return errInvalidAvatarSettings
 	}
-	if err := h.authService.SetUserAvatar(r.Context(), user.ID, settings); err != nil {
+	var updateErr error
+	if settings.Type == "upload" {
+		updateErr = h.authService.SetUserAvatarWithAssets(r.Context(), user.ID, settings, userAvatarAssetReferences(user.ID))
+	} else {
+		updateErr = h.authService.SetUserAvatar(r.Context(), user.ID, settings)
+	}
+	if updateErr != nil {
 		if settings.Type == "upload" {
 			removeAvatarAssets(h.avatarDirectory(), "user", user.ID)
 		}
-		return err
+		return updateErr
 	}
 	if previous.Type == "upload" && settings.Type != "upload" {
 		removeAvatarAssets(h.avatarDirectory(), "user", user.ID)

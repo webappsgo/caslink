@@ -47,7 +47,7 @@ setup_directories() {
 }
 
 # -----------------------------------------------------------------------------
-# Initialize PostgreSQL or migrate credentials for an existing volume
+# Initialize PostgreSQL for a new volume
 # -----------------------------------------------------------------------------
 init_postgres() {
 	local pg_bindir db_user db_name db_pass password_file
@@ -119,42 +119,8 @@ SQL
 	fi
 
 	if [ ! -f "$password_file" ]; then
-		log "Migrating an existing PostgreSQL volume: updating the local app role credential; database contents are preserved"
-		db_pass="${DB_PASSWORD:-$(openssl rand -hex 24)}"
-		sed -i 's/^local[[:space:]]\+all[[:space:]]\+all[[:space:]]\+.*/local   all   all   peer/' /data/db/postgres/pg_hba.conf
-		su - postgres -c "\"$pg_bindir/pg_ctl\" -D /data/db/postgres -l /data/log/postgres/init.log start"
-		local timeout=30
-		while [ "$timeout" -gt 0 ]; do
-			if su - postgres -c "\"$pg_bindir/pg_isready\" -q" 2>/dev/null; then
-				break
-			fi
-			sleep 1
-			timeout=$((timeout - 1))
-		done
-		if [ "$timeout" -eq 0 ]; then
-			log_error "PostgreSQL did not start in time during credential migration"
-			exit 1
-		fi
-
-		export DB_USER="$db_user" DB_NAME="$db_name" DB_PASSWORD="$db_pass"
-		su -m postgres -c "\"$pg_bindir/psql\" --set=ON_ERROR_STOP=1" <<'SQL'
-\getenv db_user DB_USER
-\getenv db_name DB_NAME
-\getenv db_password DB_PASSWORD
-SELECT format('CREATE ROLE %I', :'db_user')
-WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'db_user')
-\gexec
-ALTER ROLE :"db_user" WITH LOGIN PASSWORD :'db_password';
-SELECT format('CREATE DATABASE %I OWNER %I', :'db_name', :'db_user')
-WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'db_name')
-\gexec
-GRANT ALL PRIVILEGES ON DATABASE :"db_name" TO :"db_user";
-SQL
-		sed -i 's/^local[[:space:]]\+all[[:space:]]\+all[[:space:]]\+.*/local   all   all   scram-sha-256/' /data/db/postgres/pg_hba.conf
-		su - postgres -c "\"$pg_bindir/pg_ctl\" -D /data/db/postgres stop"
-		(umask 077; printf '%s' "$db_pass" > "$password_file")
-		chown root:root "$password_file"
-		chmod 600 "$password_file"
+		log_error "PostgreSQL credential file is missing; refusing to start with an unknown password"
+		exit 1
 	fi
 	DB_PASSWORD="$(cat "$password_file")"
 	export DB_TYPE=postgres DB_HOST=unix:///run/postgresql DB_NAME="$db_name" DB_USER="$db_user" DB_PASSWORD

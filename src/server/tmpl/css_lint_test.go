@@ -36,6 +36,16 @@ func TestEmbeddedProjectStylesheetsFollowArchitecture(t *testing.T) {
 	}
 }
 
+func TestHiddenAttributeOverridesComponentDisplayRules(t *testing.T) {
+	common, err := staticFS.ReadFile("static/css/common.css")
+	if err != nil {
+		t.Fatalf("read common stylesheet: %v", err)
+	}
+	if !strings.Contains(string(common), "@layer utilities {\n  [hidden] { display: none; }") {
+		t.Fatal("hidden elements must stay hidden when a component defines display")
+	}
+}
+
 func TestDesktopNavigationCheckboxIsFocusableOnlyWhenCollapsed(t *testing.T) {
 	data, err := staticFS.ReadFile("static/css/components.css")
 	if err != nil {
@@ -272,7 +282,7 @@ func foreignElementDescendant(selector string) bool {
 	allowed := map[string]bool{"dt": true, "dd": true, "th": true, "td": true, "pre": true, "input": true, "label": true, "main": true, "header": true, "footer": true, "nav": true, "aside": true}
 	for _, part := range strings.Split(selector, ",") {
 		trimmed := strings.TrimSpace(part)
-		if trimmed == ".tag a" || trimmed == ".tag a:focus-visible" || trimmed == ".tag form" {
+		if trimmed == ".tag a" || trimmed == ".tag a:focus-visible" || trimmed == ".tag form" || trimmed == ".cookie-buttons form" {
 			continue
 		}
 		if !strings.ContainsAny(trimmed, " \t>+~") || !strings.Contains(trimmed, ".") {

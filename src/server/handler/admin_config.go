@@ -2,13 +2,17 @@ package handler
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -25,6 +29,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/backup"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	appmetrics "github.com/webappsgo/caslink/src/metrics"
@@ -34,21 +39,35 @@ import (
 	"github.com/webappsgo/caslink/src/server/tmpl"
 	"github.com/webappsgo/caslink/src/server/validate"
 	"github.com/webappsgo/caslink/src/updater"
+	"gopkg.in/yaml.v3"
 )
+
+// ClusterLeaveResponse is the verified export report returned after self-removal.
+type ClusterLeaveResponse struct {
+	NodeID   string                         `json:"node_id"`
+	Mode     string                         `json:"mode"`
+	Exported []store.ClusterExportCount     `json:"exported"`
+	Excluded []service.ClusterLeaveExcluded `json:"excluded"`
+}
 
 // Parsed once at package init instead of per-request.
 // adminPageData holds common template data for all admin config pages.
 type adminPageData struct {
 	tmpl.Data
-	Username    string
-	Mode        string
-	BasePath    string
-	APIBasePath string
-	AdminPath   string
-	Nav         []adminNavItem
-	Content     template.HTML
-	Flash       string
-	Error       string
+	Username              string
+	OnlineAdminUsernames  []string
+	Breadcrumb            []adminBreadcrumbItem
+	Mode                  string
+	BasePath              string
+	APIBasePath           string
+	AdminPath             string
+	Nav                   []adminNavItem
+	DashboardNav          adminNavItem
+	NavGroups             []adminNavGroup
+	Content               template.HTML
+	Flash                 string
+	Error                 string
+	ShowMFARecommendation bool
 }
 
 type adminUpdatesPageData struct {
@@ -69,6 +88,20 @@ type adminNavItem struct {
 	Active bool
 }
 
+type adminNavGroup struct {
+	Key   string
+	Label string
+	Icon  string
+	Items []adminNavItem
+	Open  bool
+}
+
+type adminBreadcrumbItem struct {
+	Label   string
+	URL     string
+	Current bool
+}
+
 func adminPortValue(httpPort, httpsPort int) string {
 	if httpsPort > 0 {
 		return fmt.Sprintf("%d,%d", httpPort, httpsPort)
@@ -77,34 +110,38 @@ func adminPortValue(httpPort, httpsPort int) string {
 }
 
 func persistAdminSettings(configDir string, values map[string]string) error {
+	persistedValues := make(map[string]any, len(values))
 	for key, value := range values {
 		parts := strings.Split(key, ".")
-		if len(parts) < 2 || (parts[0] != "server" && parts[0] != "web" && parts[0] != "caslink") {
+		if len(parts) != 2 || parts[0] != "server" || (parts[1] != "port" && parts[1] != "address" && parts[1] != "mode" && parts[1] != "daemonize" && parts[1] != "pid_file") {
 			return fmt.Errorf("invalid configuration setting %q", key)
 		}
 		var persisted any = value
-		if strings.HasPrefix(key, "web.headers.clear_site_data_") || key == "web.headers.honor_sec_gpc" || key == "web.headers.honor_dnt" || key == "caslink.url.allow_anonymous_creation" {
+		if key == "server.daemonize" || key == "server.pid_file" {
 			parsed, err := config.ParseBool(value, false)
 			if err != nil {
 				return fmt.Errorf("invalid boolean configuration setting %q", key)
 			}
 			persisted = parsed
 		}
-		if err := config.SetDropInValue(configDir, "admin-settings.yml", parts, persisted); err != nil {
-			return fmt.Errorf("persist %s: %w", key, err)
-		}
+		persistedValues[key] = persisted
+	}
+	if len(persistedValues) == 0 {
+		return nil
+	}
+	if err := config.SetConfigValues(configDir, persistedValues); err != nil {
+		return fmt.Errorf("persist admin settings: %w", err)
 	}
 	return nil
 }
 
 func adminSettingsChanged(cfg config.ServerSettings, values map[string]string) bool {
 	current := map[string]string{
-		"server.port":                adminPortValue(cfg.Port, cfg.HTTPSPort),
-		"server.address":             cfg.Address,
-		"server.mode":                cfg.Mode,
-		"server.fqdn":                cfg.FQDN,
-		"server.admin_path":          cfg.AdminPath,
-		"server.contact.admin.email": cfg.Contact.Admin.Email,
+		"server.port":      adminPortValue(cfg.Port, cfg.HTTPSPort),
+		"server.address":   cfg.Address,
+		"server.mode":      cfg.Mode,
+		"server.daemonize": strconv.FormatBool(cfg.Daemonize),
+		"server.pid_file":  strconv.FormatBool(cfg.PIDFile),
 	}
 	for key, value := range values {
 		if currentValue, ok := current[key]; ok && currentValue != value {
@@ -122,7 +159,25 @@ func adminListenerRestartKeys(cfg config.ServerSettings, values map[string]strin
 	if value, ok := values["server.address"]; ok && cfg.Address != value {
 		keys = append(keys, "server.address")
 	}
+	for _, key := range []string{"server.mode", "server.daemonize", "server.pid_file"} {
+		if value, ok := values[key]; ok && adminCurrentSetting(cfg, key) != value {
+			keys = append(keys, key)
+		}
+	}
 	return keys
+}
+
+func adminCurrentSetting(cfg config.ServerSettings, key string) string {
+	switch key {
+	case "server.mode":
+		return cfg.Mode
+	case "server.daemonize":
+		return strconv.FormatBool(cfg.Daemonize)
+	case "server.pid_file":
+		return strconv.FormatBool(cfg.PIDFile)
+	default:
+		return ""
+	}
 }
 
 // adminNav builds the sidebar navigation items with the active entry marked.
@@ -139,6 +194,7 @@ func (h *AdminHandler) adminNav(activePath, lang string) []adminNavItem {
 		{Label: i18n.T(lang, "admin.nav.branding"), URL: configBase + "/branding", Icon: "🎨"},
 		{Label: i18n.T(lang, "admin_config.ui.web_title"), URL: configBase + "/web", Icon: "🌐"},
 		{Label: i18n.T(lang, "admin.nav.pages"), URL: configBase + "/pages", Icon: "📄"},
+		{Label: i18n.T(lang, "admin.contact.title"), URL: configBase + "/contact", Icon: "✉️"},
 		{Label: i18n.T(lang, "privacy.title"), URL: configBase + "/privacy", Icon: "🔏"},
 		{Label: i18n.T(lang, "admin.tracking.title"), URL: configBase + "/tracking", Icon: "📊"},
 		{Label: i18n.T(lang, "admin.nav.ssl_tls"), URL: configBase + "/ssl", Icon: "🔒"},
@@ -152,6 +208,7 @@ func (h *AdminHandler) adminNav(activePath, lang string) []adminNavItem {
 		{Label: i18n.T(lang, "admin.nav.updates"), URL: configBase + "/updates", Icon: "🔄"},
 		{Label: i18n.T(lang, "admin.nav.info"), URL: configBase + "/info", Icon: "ℹ️"},
 		{Label: i18n.T(lang, "admin.nav.metrics"), URL: configBase + "/metrics", Icon: "📈"},
+		{Label: i18n.T(lang, "announcements.title"), URL: configBase + "/announcements", Icon: "📢"},
 		{Label: i18n.T(lang, "admin.nav.authentication"), URL: configBase + "/security/auth", Icon: "🔑"},
 		{Label: i18n.T(lang, "admin.nav.oidc_providers"), URL: configBase + "/security/auth/oidc", Icon: "🔓"},
 		{Label: i18n.T(lang, "admin.nav.ldap_providers"), URL: configBase + "/security/auth/ldap", Icon: "📇"},
@@ -179,8 +236,16 @@ func (h *AdminHandler) adminNav(activePath, lang string) []adminNavItem {
 		{Label: i18n.T(lang, "admin.nav.add_node"), URL: configBase + "/nodes/add", Icon: "➕"},
 		{Label: i18n.T(lang, "admin_cluster.settings_title"), URL: configBase + "/nodes/settings", Icon: "⚙️"},
 		{Label: i18n.T(lang, "admin.nav.documentation"), URL: configBase + "/pages/help", Icon: "📝"},
-		{Label: i18n.T(lang, "admin.nav.help"), URL: "/server/help", Icon: "❓"},
+		{Label: i18n.T(lang, "federation.admin_title"), URL: configBase + "/federation", Icon: "🌐"},
 	}
+	filteredItems := items[:0]
+	for _, item := range items {
+		if item.URL == configBase+"/federation" && (h.cfg == nil || !h.cfg.Server.Features.Federation.Enabled) {
+			continue
+		}
+		filteredItems = append(filteredItems, item)
+	}
+	items = filteredItems
 	if h.cfg != nil && h.cfg.Server.Orgs.Enabled && h.cfg.Server.Orgs.NormalizedCreationMode() == "invite" {
 		items = append(items, adminNavItem{Label: i18n.T(lang, "admin.nav.org_invites"), URL: configBase + "/moderation/orgs/invites", Icon: "🏢"})
 	}
@@ -192,9 +257,124 @@ func (h *AdminHandler) adminNav(activePath, lang string) []adminNavItem {
 	return items
 }
 
+func (h *AdminHandler) adminBreadcrumb(r *http.Request, username, title, lang string) []adminBreadcrumbItem {
+	baseURL := config.RequestBaseURL(r, h.cfg.Server.BaseURL)
+	base := tmpl.TemplatePath(baseURL, h.basePath())
+	rest := strings.Trim(strings.TrimPrefix(r.URL.Path, base), "/")
+	if rest == "" {
+		return nil
+	}
+	parts := strings.Split(rest, "/")
+	items := []adminBreadcrumbItem{{Label: i18n.T(lang, "admin.dashboard.title"), URL: base}}
+	section := parts[0]
+	if section == username && len(parts) > 1 {
+		items = append(items, adminBreadcrumbItem{Label: username})
+	} else {
+		groupKey := adminSectionGroup(section, parts)
+		sectionLabel := i18n.T(lang, "admin.nav."+groupKey)
+		sectionRoutes := map[string]string{
+			"admins": "/admins", "announcements": "/announcements", "backup": "/backup", "branding": "/branding", "compliance": "/compliance",
+			"contact": "/contact", "database": "/database", "domains": "/domains", "email": "/email",
+			"federation": "/federation", "footer": "/footer", "info": "/info", "logs": "/logs", "maintenance": "/maintenance",
+			"metrics": "/metrics", "moderation": "/moderation/users", "network": "/network", "nodes": "/nodes",
+			"notifications": "/notifications", "pages": "/pages", "privacy": "/privacy", "scheduler": "/scheduler",
+			"security": "/security/reports", "settings": "/settings", "ssl": "/ssl", "tracking": "/tracking",
+			"updates": "/updates", "url": "/url", "users": "/users", "web": "/web",
+		}
+		sectionURL := ""
+		if route, ok := sectionRoutes[section]; ok {
+			sectionURL = base + route
+		}
+		if section == "pages" && len(parts) > 1 && parts[1] == "help" {
+			sectionURL = base + "/pages/help"
+		}
+		items = append(items, adminBreadcrumbItem{Label: sectionLabel, URL: sectionURL})
+	}
+	return append(items, adminBreadcrumbItem{Label: title, Current: true})
+}
+
+func adminSectionGroup(section string, parts []string) string {
+	switch section {
+	case "security":
+		return "security"
+	case "network":
+		return "network"
+	case "users", "moderation", "orgs", "roles":
+		return "users"
+	case "nodes", "cluster":
+		return "cluster"
+	case "pages":
+		if len(parts) > 1 && parts[1] == "help" {
+			return "help"
+		}
+		return "server"
+	default:
+		return "server"
+	}
+}
+
+func (h *AdminHandler) adminNavGroups(activePath, lang string, multiUser bool) (adminNavItem, []adminNavGroup) {
+	groups := []adminNavGroup{
+		{Key: "server", Label: i18n.T(lang, "admin.nav.server"), Icon: "📦"},
+		{Key: "security", Label: i18n.T(lang, "admin.nav.security"), Icon: "🔒"},
+		{Key: "network", Label: i18n.T(lang, "admin.nav.network"), Icon: "🌐"},
+		{Key: "users", Label: i18n.T(lang, "admin.nav.users"), Icon: "👥"},
+		{Key: "cluster", Label: i18n.T(lang, "admin.nav.cluster"), Icon: "🔗"},
+		{Key: "help", Label: i18n.T(lang, "admin.nav.help"), Icon: "❓"},
+	}
+	activeGroup := ""
+	if strings.Trim(activePath, "/") != "" {
+		parts := strings.Split(strings.Trim(activePath, "/"), "/")
+		activeGroup = adminSectionGroup(parts[0], parts)
+	}
+	var dashboard adminNavItem
+	for _, item := range h.adminNav(activePath, lang) {
+		if item.URL == h.basePath() {
+			dashboard = item
+			continue
+		}
+		if item.URL == "/server/help" {
+			continue
+		}
+		groupIndex := 0
+		switch {
+		case strings.HasPrefix(item.URL, h.basePath()+"/security/") || item.URL == h.basePath()+"/security":
+			groupIndex = 1
+		case strings.HasPrefix(item.URL, h.basePath()+"/network/") || item.URL == h.basePath()+"/network":
+			groupIndex = 2
+		case strings.HasPrefix(item.URL, h.basePath()+"/users/") || item.URL == h.basePath()+"/users" || strings.HasPrefix(item.URL, h.basePath()+"/moderation/") || strings.HasPrefix(item.URL, h.basePath()+"/orgs/"):
+			groupIndex = 3
+		case strings.HasPrefix(item.URL, h.basePath()+"/nodes"):
+			groupIndex = 4
+		case item.URL == h.basePath()+"/pages/help":
+			groupIndex = 5
+		}
+		if groupIndex == 3 && !multiUser {
+			continue
+		}
+		if groupIndex == 4 && (h.store == nil || !h.store.ClusterEnabled()) {
+			continue
+		}
+		groups[groupIndex].Items = append(groups[groupIndex].Items, item)
+		groups[groupIndex].Open = groups[groupIndex].Open || item.Active || groups[groupIndex].Key == activeGroup
+	}
+	visible := make([]adminNavGroup, 0, len(groups))
+	for index, group := range groups {
+		if len(group.Items) == 0 || (index == 3 && !multiUser) || (index == 4 && (h.store == nil || !h.store.ClusterEnabled())) {
+			continue
+		}
+		visible = append(visible, group)
+	}
+	return dashboard, visible
+}
+
 // adminLayout returns the shared HTML layout with sidebar and content.
 // content is trusted HTML built by each individual handler.
 func (h *AdminHandler) adminLayout(w http.ResponseWriter, r *http.Request, title, activePath string, content template.HTML, flash, errMsg string) {
+	h.adminLayoutWithMetaRefresh(w, r, title, activePath, content, flash, errMsg, false)
+}
+
+func (h *AdminHandler) adminLayoutWithMetaRefresh(w http.ResponseWriter, r *http.Request, title, activePath string, content template.HTML, flash, errMsg string, metaRefresh bool) {
 	admin := h.getAdminFromSession(r)
 	if admin == nil {
 		http.Redirect(w, r, h.basePath(), http.StatusFound)
@@ -206,12 +386,20 @@ func (h *AdminHandler) adminLayout(w http.ResponseWriter, r *http.Request, title
 		return
 	}
 	data := h.adminTemplateData(r, admin, title, activePath)
-	data.Content, data.Flash, data.Error = conformAdminContent(content, r, title, flash, errMsg), flash, errMsg
+	data.Content, data.Flash, data.Error = applyAdminBreadcrumb(conformAdminContent(content, r, title, flash, errMsg), data.Breadcrumb, data.Lang), flash, errMsg
+	data.MetaRefresh = metaRefresh
 	h.renderer.Render(w, "template/admin/generic.tmpl", data)
 }
 
 func (h *AdminHandler) adminTemplateData(r *http.Request, admin *service.Admin, title, activePath string) adminPageData {
-	data := adminPageData{Data: newPageData(h.cfg, r, title, nil), Username: admin.Username, Mode: h.mode, BasePath: h.basePath(), APIBasePath: h.cfg.Server.APIBasePath(), AdminPath: h.cfg.Server.AdminPath, Nav: h.adminNav(activePath, i18n.LangFromContext(r.Context()))}
+	lang := i18n.LangFromContext(r.Context())
+	pageData := newPageData(h.cfg, r, title, nil)
+	pageData.AdminShell = true
+	dashboard, groups := h.adminNavGroups(activePath, lang, pageData.MultiUserEnabled)
+	data := adminPageData{Data: pageData, Username: admin.Username, Breadcrumb: h.adminBreadcrumb(r, admin.Username, title, lang), Mode: h.mode, BasePath: h.basePath(), APIBasePath: h.cfg.Server.APIBasePath(), AdminPath: h.cfg.Server.AdminPath, Nav: h.adminNav(activePath, lang), DashboardNav: dashboard, NavGroups: groups}
+	if h.healthStatusProvider != nil {
+		data.ServerStatus = h.healthStatusProvider()
+	}
 	if admin != nil && h.notificationService != nil {
 		items, listErr := h.notificationService.ListAdminNotifications(r.Context(), admin.ID, 5)
 		unread, countErr := h.notificationService.AdminUnreadCount(r.Context(), admin.ID)
@@ -228,6 +416,11 @@ func (h *AdminHandler) adminTemplateData(r *http.Request, admin *service.Admin, 
 				data.NotificationBadge = fmt.Sprintf("%d", unread)
 			}
 		}
+	}
+	if usernames, presenceErr := service.NewAdminPresenceService(h.store).LoggedInAdminUsernames(r.Context(), time.Now()); presenceErr != nil {
+		log.Printf("admin presence lookup failed: %v", presenceErr)
+	} else {
+		data.OnlineAdminUsernames = usernames
 	}
 	prefs, err := service.NewAdminPreferenceService(h.store).Get(r.Context(), admin.ID)
 	if err != nil {
@@ -294,75 +487,39 @@ func (h *AdminHandler) ConfigSettings(w http.ResponseWriter, r *http.Request) {
 <section class="section-card">
   <h2>%s</h2>
   <div class="form-group">
-    <label for="settings-port">%s</label>
-    <input id="settings-port" type="text" name="port" value="%s" inputmode="numeric" aria-describedby="port-help">
+    <label for="settings-server-port">%s</label>
+    <input id="settings-server-port" type="text" name="server.port" value="%s" inputmode="numeric" required aria-describedby="port-help">
     <div class="help-text" id="port-help">%s</div>
   </div>
   <div class="form-group">
-    <label for="settings-address">%s</label>
-    <input id="settings-address" type="text" name="address" value="%s">
+    <label for="settings-server-address">%s</label>
+    <input id="settings-server-address" type="text" name="server.address" value="%s" required>
     <div class="help-text">%s</div>
   </div>
   <div class="form-group">
-    <label for="settings-mode">%s</label>
-    <select id="settings-mode" name="mode" aria-describedby="mode-help">
+    <label for="settings-server-mode">%s</label>
+    <select id="settings-server-mode" name="server.mode" required>
       <option value="production"%s>%s</option>
       <option value="development"%s>%s</option>
       <option value="debug"%s>%s</option>
     </select>
-    <div class="help-text" id="mode-help">%s</div>
-  </div>
-  <div class="form-group">
-    <label for="settings-fqdn">%s</label>
-    <input id="settings-fqdn" type="text" name="fqdn" value="%s">
-    <div class="help-text">%s</div>
   </div>
 </section>
 <section class="section-card">
   <h2>%s</h2>
   <div class="form-group">
-    <label for="settings-admin-path">%s</label>
-    <input id="settings-admin-path" type="text" name="admin_path" value="%s" aria-describedby="admin-path-help">
-    <div class="help-text" id="admin-path-help">%s</div>
+    <label for="settings-server-daemonize">%s</label>
+    <select id="settings-server-daemonize" name="server.daemonize" required>
+      <option value="false"%s>%s</option>
+      <option value="true"%s>%s</option>
+    </select>
   </div>
   <div class="form-group">
-    <label for="settings-admin-email">%s</label>
-    <input id="settings-admin-email" type="email" name="admin_email" value="%s" autocomplete="email" aria-describedby="admin-email-help">
-    <div class="help-text" id="admin-email-help">%s</div>
-  </div>
-</section>
-<section class="section-card">
-  <h2>%s</h2>
-  <div class="form-group">
-    <label><input type="checkbox" name="allow_anonymous_creation" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
-  </div>
-</section>
-<section class="section-card">
-  <h2>%s</h2>
-  <div class="form-group">
-    <label><input type="checkbox" name="honor_sec_gpc" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
-  </div>
-  <div class="form-group">
-    <label><input type="checkbox" name="honor_dnt" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
-  </div>
-  <div class="form-group">
-    <label><input type="checkbox" name="clear_site_data_on_logout" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
-  </div>
-  <div class="form-group">
-    <label><input type="checkbox" name="clear_site_data_on_account_delete" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
-  </div>
-  <div class="form-group">
-    <label><input type="checkbox" name="clear_site_data_on_consent_withdrawal" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
-  </div>
-  <div class="form-group">
-    <label><input type="checkbox" name="clear_site_data_execution_contexts" value="1"%s> %s</label>
-    <div class="help-text">%s</div>
+    <label for="settings-server-pid-file">%s</label>
+    <select id="settings-server-pid-file" name="server.pid_file" required>
+      <option value="false"%s>%s</option>
+      <option value="true"%s>%s</option>
+    </select>
   </div>
 </section>
 <div>
@@ -387,40 +544,17 @@ func (h *AdminHandler) ConfigSettings(w http.ResponseWriter, r *http.Request) {
 		tr("admin.settings.mode_development"),
 		selectedIf(cfg.Mode == "debug"),
 		tr("admin.settings.mode_debug"),
-		tr("admin.settings.tooltip_mode"),
-		tr("admin.settings.reference_fqdn"),
-		template.HTMLEscapeString(cfg.FQDN),
-		tr("admin.settings.reference_fqdn_help"),
-		tr("admin.settings.admin_panel_title"),
-		tr("admin.settings.admin_path"),
-		template.HTMLEscapeString(cfg.AdminPath),
-		tr("admin.settings.admin_path_help"),
-		tr("admin.profile.account_email"),
-		template.HTMLEscapeString(cfg.Contact.Admin.Email),
-		tr("admin.settings.admin_email_help"),
-		tr("admin.settings.url_creation"),
-		checkedIf(h.cfg.Caslink.URL.AllowAnonymousCreation),
-		tr("admin.settings.anonymous_url_creation"),
-		tr("admin.settings.anonymous_url_creation_help"),
-		tr("admin.settings.privacy_signals"),
-		checkedIf(h.webHeaders.HonorSecGPC),
-		tr("admin.settings.honor_sec_gpc"),
-		tr("admin.settings.honor_sec_gpc_help"),
-		checkedIf(h.webHeaders.HonorDNT),
-		tr("admin.settings.honor_dnt"),
-		tr("admin.settings.honor_dnt_help"),
-		checkedIf(h.webHeaders.ClearSiteDataOnLogout),
-		tr("admin.settings.clear_site_data_on_logout"),
-		tr("admin.settings.clear_site_data_on_logout_help"),
-		checkedIf(h.webHeaders.ClearSiteDataOnAccountDelete),
-		tr("admin.settings.clear_site_data_on_account_delete"),
-		tr("admin.settings.clear_site_data_on_account_delete_help"),
-		checkedIf(h.webHeaders.ClearSiteDataOnConsentWithdrawal),
-		tr("admin.settings.clear_site_data_on_consent_withdrawal"),
-		tr("admin.settings.clear_site_data_on_consent_withdrawal_help"),
-		checkedIf(h.webHeaders.ClearSiteDataExecutionContexts),
-		tr("admin.settings.clear_site_data_execution_contexts"),
-		tr("admin.settings.clear_site_data_execution_contexts_help"),
+		tr("admin.settings.process"),
+		tr("admin.settings.daemonize"),
+		selectedIf(!cfg.Daemonize),
+		tr("common.off"),
+		selectedIf(cfg.Daemonize),
+		tr("common.on"),
+		tr("admin.settings.pid_file"),
+		selectedIf(!cfg.PIDFile),
+		tr("common.off"),
+		selectedIf(cfg.PIDFile),
+		tr("common.on"),
 		tr("common.save"),
 		h.basePath(),
 		tr("common.cancel"),
@@ -444,14 +578,37 @@ func (h *AdminHandler) ConfigSettingsSave(w http.ResponseWriter, r *http.Request
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.settings"), "/settings", "", "", i18n.Tr(r, "admin_config.invalid_form"))
 		return
 	}
-	newAdminPath := strings.TrimSpace(r.FormValue("admin_path"))
-	if err := config.ValidateAdminPath(newAdminPath); err != nil {
-		h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.admin_path_invalid"))
+	allowedFields := map[string]bool{
+		"csrf_token": true, "server.port": true, "server.address": true,
+		"server.mode": true, "server.daemonize": true, "server.pid_file": true,
+	}
+	for field := range r.PostForm {
+		if !allowedFields[field] {
+			h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.invalid_form"))
+			return
+		}
+	}
+	for _, field := range []string{"server.port", "server.address", "server.mode", "server.daemonize", "server.pid_file"} {
+		if _, ok := r.PostForm[field]; !ok {
+			h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.invalid_form"))
+			return
+		}
+	}
+	port := strings.TrimSpace(r.FormValue("server.port"))
+	address := strings.TrimSpace(r.FormValue("server.address"))
+	mode := strings.TrimSpace(r.FormValue("server.mode"))
+	if !validAdminSettingsPort(port) || !validAdminSettingsAddress(address) || mode != "production" && mode != "development" && mode != "debug" {
+		h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.invalid_form"))
 		return
 	}
-	allowAnonymousCreation, err := config.ParseBool(r.FormValue("allow_anonymous_creation"), false)
+	daemonize, err := config.ParseBool(r.FormValue("server.daemonize"), false)
 	if err != nil {
-		h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.privacy_boolean_invalid"))
+		h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.invalid_form"))
+		return
+	}
+	pidFile, err := config.ParseBool(r.FormValue("server.pid_file"), false)
+	if err != nil {
+		h.renderSettingsValidationError(w, r, i18n.Tr(r, "admin_config.invalid_form"))
 		return
 	}
 	admin := h.getAdminFromSession(r)
@@ -460,24 +617,13 @@ func (h *AdminHandler) ConfigSettingsSave(w http.ResponseWriter, r *http.Request
 		username = admin.Username
 	}
 	pairs := map[string]string{
-		"server.port":                                       r.FormValue("port"),
-		"server.address":                                    r.FormValue("address"),
-		"server.mode":                                       r.FormValue("mode"),
-		"server.fqdn":                                       r.FormValue("fqdn"),
-		"server.admin_path":                                 r.FormValue("admin_path"),
-		"server.contact.admin.email":                        r.FormValue("admin_email"),
-		"web.headers.honor_sec_gpc":                         strconv.FormatBool(r.FormValue("honor_sec_gpc") == "1"),
-		"web.headers.honor_dnt":                             strconv.FormatBool(r.FormValue("honor_dnt") == "1"),
-		"web.headers.clear_site_data_on_logout":             strconv.FormatBool(r.FormValue("clear_site_data_on_logout") == "1"),
-		"web.headers.clear_site_data_on_account_delete":     strconv.FormatBool(r.FormValue("clear_site_data_on_account_delete") == "1"),
-		"web.headers.clear_site_data_on_consent_withdrawal": strconv.FormatBool(r.FormValue("clear_site_data_on_consent_withdrawal") == "1"),
-		"web.headers.clear_site_data_execution_contexts":    strconv.FormatBool(r.FormValue("clear_site_data_execution_contexts") == "1"),
-		"caslink.url.allow_anonymous_creation":              strconv.FormatBool(allowAnonymousCreation),
+		"server.port":      port,
+		"server.address":   address,
+		"server.mode":      mode,
+		"server.daemonize": strconv.FormatBool(daemonize),
+		"server.pid_file":  strconv.FormatBool(pidFile),
 	}
-	restartRequired := adminSettingsChanged(h.cfg.Server, pairs) ||
-		h.webHeaders.HonorSecGPC != (pairs["web.headers.honor_sec_gpc"] == "true") ||
-		h.webHeaders.HonorDNT != (pairs["web.headers.honor_dnt"] == "true") ||
-		h.cfg.Caslink.URL.AllowAnonymousCreation != allowAnonymousCreation
+	restartRequired := adminSettingsChanged(h.cfg.Server, pairs)
 	for k, v := range pairs {
 		if err := h.store.SetConfigValue(k, v, username); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.settings"), "/settings", "", "", i18n.Tr(r, "admin_config.save_failed"))
@@ -488,29 +634,47 @@ func (h *AdminHandler) ConfigSettingsSave(w http.ResponseWriter, r *http.Request
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.settings"), "/settings", "", "", i18n.Tr(r, "admin_config.save_failed"))
 		return
 	}
-	h.cfg.Web.Headers.HonorSecGPC = pairs["web.headers.honor_sec_gpc"] == "true"
-	h.cfg.Web.Headers.HonorDNT = pairs["web.headers.honor_dnt"] == "true"
-	h.cfg.Web.Headers.ClearSiteDataOnLogout = pairs["web.headers.clear_site_data_on_logout"] == "true"
-	h.cfg.Web.Headers.ClearSiteDataOnAccountDelete = pairs["web.headers.clear_site_data_on_account_delete"] == "true"
-	h.cfg.Web.Headers.ClearSiteDataOnConsentWithdrawal = pairs["web.headers.clear_site_data_on_consent_withdrawal"] == "true"
-	h.cfg.Web.Headers.ClearSiteDataExecutionContexts = pairs["web.headers.clear_site_data_execution_contexts"] == "true"
-	h.webHeaders = h.cfg.Web.Headers
 	h.markRestartSettings(adminListenerRestartKeys(h.cfg.Server, pairs)...)
-	redirectBase := h.basePath()
-	if newAdminPath != h.cfg.Server.AdminPath {
-		redirectBase = "/server/" + newAdminPath
-	}
-	redirect := redirectBase + "/settings?saved=1"
+	redirect := h.basePath() + "/settings?saved=1"
 	if pairs["server.port"] != adminPortValue(h.cfg.Server.Port, h.cfg.Server.HTTPSPort) {
 		redirect += "&port_changed=1"
 	}
 	if restartRequired {
 		redirect += "&restart_required=1"
 	}
-	http.Redirect(w, r, redirect, http.StatusFound)
+	http.Redirect(w, r, redirect, http.StatusSeeOther)
 	if restartRequired {
 		h.scheduleServerRestart()
 	}
+}
+
+func validAdminSettingsPort(value string) bool {
+	if value == "" {
+		return false
+	}
+	separator := strings.IndexAny(value, ",:")
+	if separator < 0 {
+		port, err := strconv.Atoi(value)
+		return err == nil && port > 0 && port <= 65535
+	}
+	if strings.ContainsAny(value[separator+1:], ",:") {
+		return false
+	}
+	first, second := strings.TrimSpace(value[:separator]), strings.TrimSpace(value[separator+1:])
+	secondPort, err := strconv.Atoi(second)
+	if err != nil || secondPort <= 0 || secondPort > 65535 || first == "" {
+		return first == "" && err == nil && secondPort > 0 && secondPort <= 65535
+	}
+	firstPort, err := strconv.Atoi(first)
+	return err == nil && firstPort >= 0 && firstPort <= 65535
+}
+
+func validAdminSettingsAddress(value string) bool {
+	if value == "" || strings.TrimSpace(value) != value {
+		return false
+	}
+	_, err := netip.ParseAddr(strings.Trim(value, "[]"))
+	return err == nil
 }
 
 // --------------------------------------------------------------------------
@@ -520,105 +684,489 @@ func (h *AdminHandler) ConfigSettingsSave(w http.ResponseWriter, r *http.Request
 // ConfigBranding handles GET /server/{adminPath}/branding
 func (h *AdminHandler) ConfigBranding(w http.ResponseWriter, r *http.Request) {
 	flash := ""
+	errorMessage := ""
 	if r.URL.Query().Get("saved") == "1" {
 		flash = i18n.Tr(r, "admin_config.ui.branding_saved")
+	} else if r.URL.Query().Get("branding_error") == "save" {
+		errorMessage = i18n.Tr(r, "admin_config.save_failed")
+	} else if r.URL.Query().Get("branding_error") == "invalid" {
+		errorMessage = i18n.Tr(r, "admin_config.invalid_form")
 	}
-	b := h.cfg.Server.Branding
-	theme := h.cfg.Web.UI.Theme
-	if theme != "dark" && theme != "light" && theme != "auto" {
-		theme = "dark"
+	b, seo := h.cfg.Server.Branding, h.cfg.Server.SEO
+	if b.DefaultTheme != "dark" && b.DefaultTheme != "light" && b.DefaultTheme != "auto" {
+		b.DefaultTheme = "dark"
 	}
-	content := fmt.Sprintf(`
-<h1 class="page-title">Branding</h1>
-<form method="POST" action="%s/branding">
-<div class="card">
-  <h2>Identity</h2>
-  <div class="form-group">
-    <label>Site Name</label>
-    <input type="text" name="title" value="%s" placeholder="Caslink">
-  </div>
-  <div class="form-group">
-    <label>Tagline</label>
-    <input type="text" name="tagline" value="%s" placeholder="A fast URL shortener">
-  </div>
-  <div class="form-group">
-    <label>Logo URL</label>
-    <input type="text" name="logo" value="%s" placeholder="https://…/logo.png">
-  </div>
-  <div class="form-group">
-    <label>Favicon URL</label>
-    <input type="text" name="favicon" value="%s" placeholder="https://…/favicon.ico">
-  </div>
-</div>
-<div class="card">
-  <h2>Theme</h2>
-  <div class="form-group">
-    <label>Default Theme</label>
-    <select name="theme">
-      <option value="dark"%s>Dark</option>
-      <option value="light"%s>Light</option>
-      <option value="auto"%s>Auto (follows OS preference)</option>
-    </select>
-  </div>
-  <div class="form-group">
-    <label>Primary Colour (hex)</label>
-    <input type="text" name="accent" value="%s" placeholder="#bd93f9">
-  </div>
-</div>
-<div >
-  <button type="submit" class="btn btn-primary">Save Branding</button>
-  <a href="%s/branding" class="btn btn-secondary">Cancel</a>
-</div>
-</form>`,
-		h.basePath(),
-		template.HTMLEscapeString(b.Title),
-		template.HTMLEscapeString(b.Tagline),
-		template.HTMLEscapeString(b.LogoURL),
-		template.HTMLEscapeString(b.FaviconURL),
-		selectedIf(theme == "dark"),
-		selectedIf(theme == "light"),
-		selectedIf(theme == "auto"),
-		template.HTMLEscapeString(h.cfg.Web.UI.Accent),
-		h.basePath(),
-	)
-	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.branding"), "/branding", template.HTML(localizeAdminHeadings(r, content)), flash, "")
+	tr := func(key string) string { return i18n.Tr(r, "admin.branding."+key) }
+	field := func(name, label, value, kind string) string {
+		return fmt.Sprintf(`<div class="form-group"><label for="%s">%s</label><input id="%s" name="%s" type="%s" value="%s"></div>`, template.HTMLEscapeString(name), template.HTMLEscapeString(label), template.HTMLEscapeString(name), template.HTMLEscapeString(name), template.HTMLEscapeString(kind), template.HTMLEscapeString(value))
+	}
+	checked := func(value bool) string {
+		if value {
+			return " checked"
+		}
+		return ""
+	}
+	keywords := strings.Join(seo.Keywords, ", ")
+	metaTags := make([]string, 0, len(seo.MetaTags))
+	for name, value := range seo.MetaTags {
+		metaTags = append(metaTags, name+"="+value)
+	}
+	sort.Strings(metaTags)
+	customTags := make([]string, 0, len(seo.Verification.Custom))
+	for _, entry := range seo.Verification.Custom {
+		name := entry["name"]
+		if name == "" {
+			name = entry["property"]
+		}
+		customTags = append(customTags, name+"="+entry["content"])
+	}
+	escape := template.HTMLEscapeString
+	var content strings.Builder
+	fmt.Fprintf(&content, `<h1 class="page-title">%s</h1><form method="post" enctype="multipart/form-data" action="%s/branding"><input type="hidden" name="csrf_token" value="%s">`, escape(i18n.Tr(r, "admin.nav.branding")), escape(h.basePath()), escape(csrfTokenFromRequest(r)))
+	content.WriteString(`<section class="section-card"><h2>` + escape(tr("site_identity")) + `</h2>`)
+	content.WriteString(field("branding.title", tr("site_title"), b.Title, "text"))
+	content.WriteString(field("branding.tagline", tr("tagline"), b.Tagline, "text"))
+	content.WriteString(`<div class="form-group"><label for="branding.description">` + escape(tr("description")) + `</label><textarea id="branding.description" name="branding.description" rows="4">` + escape(b.Description) + `</textarea></div>`)
+	content.WriteString(field("branding.logo", tr("logo"), b.LogoURL, "text"))
+	content.WriteString(`<div class="help-text">` + escape(tr("image_source_help")) + `</div><div class="form-group"><label for="logo_file">` + escape(tr("upload_logo")) + `</label><input id="logo_file" name="logo_file" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml"></div>`)
+	content.WriteString(field("branding.favicon", tr("favicon"), b.FaviconURL, "text"))
+	content.WriteString(`<div class="help-text">` + escape(tr("image_source_help")) + `</div><div class="form-group"><label for="favicon_file">` + escape(tr("upload_favicon")) + `</label><input id="favicon_file" name="favicon_file" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml"></div>`)
+	content.WriteString(`<div class="form-group"><label for="branding.theme">` + escape(tr("default_theme")) + `</label><select id="branding.theme" name="branding.theme">`)
+	for _, option := range []struct{ value, key string }{{"dark", "theme_dark"}, {"light", "theme_light"}, {"auto", "theme_auto"}} {
+		fmt.Fprintf(&content, `<option value="%s"%s>%s</option>`, option.value, selectedIf(b.DefaultTheme == option.value), escape(tr(option.key)))
+	}
+	content.WriteString(`</select></div>` + field("branding.accent", tr("accent"), b.PrimaryColor, "text") + `</section>`)
+	content.WriteString(`<section class="section-card"><h2>` + escape(tr("search_link_previews")) + `</h2>`)
+	content.WriteString(field("seo.keywords", tr("keywords"), keywords, "text"))
+	content.WriteString(field("seo.author", tr("author"), seo.Author, "text"))
+	content.WriteString(field("seo.title_separator", tr("title_separator"), seo.TitleSeparator, "text"))
+	content.WriteString(`<div class="form-group"><label for="seo.meta_tags">` + escape(tr("meta_tags")) + `</label><textarea id="seo.meta_tags" name="seo.meta_tags" rows="4">` + escape(strings.Join(metaTags, "\n")) + `</textarea></div>`)
+	content.WriteString(field("seo.canonical_url", tr("canonical_origin"), seo.CanonicalURL, "url"))
+	content.WriteString(`<label class="form-check"><input type="checkbox" name="seo.noindex" value="true"` + checked(seo.NoIndex) + `> ` + escape(tr("hide_search_engines")) + `</label>`)
+	content.WriteString(`<label class="form-check"><input type="checkbox" name="seo.opengraph.enabled" value="true"` + checked(seo.OpenGraph.Enabled) + `> ` + escape(tr("enable_opengraph")) + `</label>`)
+	content.WriteString(field("seo.opengraph.site_name", tr("opengraph_site_name"), seo.OpenGraph.SiteName, "text"))
+	content.WriteString(field("seo.opengraph.image", tr("opengraph_image"), seo.OpenGraph.Image, "text"))
+	content.WriteString(`<div class="help-text">` + escape(tr("image_source_help")) + `</div><div class="form-group"><label for="og_image_file">` + escape(tr("upload_opengraph_image")) + `</label><input id="og_image_file" name="og_image_file" type="file" accept="image/png,image/jpeg,image/webp,image/x-icon,image/svg+xml"></div>`)
+	content.WriteString(`<label class="form-check"><input type="checkbox" name="seo.twitter.enabled" value="true"` + checked(seo.Twitter.Enabled) + `> ` + escape(tr("enable_twitter_cards")) + `</label>`)
+	content.WriteString(field("seo.twitter.site", tr("twitter_site"), seo.Twitter.Site, "text"))
+	content.WriteString(field("seo.twitter.creator", tr("twitter_creator"), seo.Twitter.Creator, "text"))
+	content.WriteString(`<div class="form-group"><label for="seo.twitter.card">` + escape(tr("twitter_card_type")) + `</label><select id="seo.twitter.card" name="seo.twitter.card">`)
+	for _, value := range []string{"summary", "summary_large_image"} {
+		fmt.Fprintf(&content, `<option value="%s"%s>%s</option>`, value, selectedIf(seo.Twitter.Card == value), value)
+	}
+	content.WriteString(`</select></div><h3>` + escape(tr("site_verification")) + `</h3>`)
+	for _, item := range []struct{ name, key, value string }{{"google", "verification_google", seo.Verification.Google}, {"bing", "verification_bing", seo.Verification.Bing}, {"yandex", "verification_yandex", seo.Verification.Yandex}, {"baidu", "verification_baidu", seo.Verification.Baidu}, {"pinterest", "verification_pinterest", seo.Verification.Pinterest}, {"facebook", "verification_facebook", seo.Verification.Facebook}} {
+		content.WriteString(field("seo.verification."+item.name, tr(item.key), item.value, "text"))
+	}
+	content.WriteString(`<div class="form-group"><label for="seo.verification.custom">` + escape(tr("custom_verification_tags")) + `</label><textarea id="seo.verification.custom" name="seo.verification.custom" rows="4">` + escape(strings.Join(customTags, "\n")) + `</textarea></div><div class="form-actions"><button type="submit" class="btn btn-primary">` + escape(i18n.Tr(r, "common.save")) + `</button><a href="` + escape(h.basePath()) + `/branding" class="btn btn-secondary">` + escape(i18n.Tr(r, "common.cancel")) + `</a></div></section></form>`)
+	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.branding"), "/branding", template.HTML(localizeAdminHeadings(r, content.String())), flash, errorMessage)
+}
+
+func (h *AdminHandler) renderBrandingError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	w.WriteHeader(status)
+	query := r.URL.Query()
+	query.Del("saved")
+	query.Set("branding_error", message)
+	r.URL.RawQuery = query.Encode()
+	h.ConfigBranding(w, r)
 }
 
 // ConfigBrandingSave handles POST /server/{adminPath}/branding
 func (h *AdminHandler) ConfigBrandingSave(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.branding"), "/branding", "", "", i18n.Tr(r, "admin_config.invalid_form"))
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	}
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		status := http.StatusBadRequest
+		var sizeErr *http.MaxBytesError
+		if errors.As(err, &sizeErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		h.renderBrandingError(w, r, status, "invalid")
 		return
 	}
-	theme := r.FormValue("theme")
-	if theme != "dark" && theme != "light" && theme != "auto" {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.branding"), "/branding", "", "", i18n.Tr(r, "admin_config.invalid_form"))
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	}
+	if !brandingFormFieldsAllowed(r.MultipartForm) {
+		h.renderBrandingError(w, r, http.StatusBadRequest, "invalid")
 		return
 	}
-	accent := strings.TrimSpace(r.FormValue("accent"))
-	if accent != "" && !regexp.MustCompile(`^#[0-9a-fA-F]{6}$`).MatchString(accent) {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.branding"), "/branding", "", "", i18n.Tr(r, "admin_config.invalid_form"))
+	values, err := brandingFormValues(r)
+	if err == nil {
+		err = h.persistBrandingUploads(r, values)
+	}
+	if err == nil {
+		err = validateBrandingValues(values, h.cfg.Paths.Data)
+	}
+	saveFailed := false
+	if err == nil {
+		err = config.SetConfigValues(h.configDir, values)
+		saveFailed = err != nil
+	}
+	if err != nil {
+		status := http.StatusUnprocessableEntity
+		if strings.Contains(err.Error(), "256 KiB") {
+			status = http.StatusRequestEntityTooLarge
+		}
+		message := "invalid"
+		if saveFailed {
+			status, message = http.StatusInternalServerError, "save"
+		}
+		h.renderBrandingError(w, r, status, message)
 		return
 	}
-	pairs := []struct {
-		file  string
-		keys  []string
-		value string
-	}{
-		{file: "branding.yml", keys: []string{"server", "branding", "title"}, value: r.FormValue("title")},
-		{file: "branding.yml", keys: []string{"server", "branding", "tagline"}, value: r.FormValue("tagline")},
-		{file: "branding.yml", keys: []string{"server", "branding", "logo"}, value: r.FormValue("logo")},
-		{file: "branding.yml", keys: []string{"server", "branding", "favicon"}, value: r.FormValue("favicon")},
-		{file: "branding.yml", keys: []string{"web", "ui", "theme"}, value: theme},
-		{file: "branding.yml", keys: []string{"web", "ui", "accent"}, value: accent},
+	applyBrandingValues(&h.cfg.Server.Branding, &h.cfg.Server.SEO, values)
+	http.Redirect(w, r, h.basePath()+"/branding?saved=1", http.StatusSeeOther)
+}
+
+func brandingFormFieldsAllowed(form *multipart.Form) bool {
+	if form == nil {
+		return false
 	}
-	for _, pair := range pairs {
-		if err := config.SetDropInValue(h.configDir, pair.file, pair.keys, pair.value); err != nil {
-			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.branding"), "/branding", "", "", i18n.Tr(r, "admin_config.save_failed"))
-			return
+	allowed := map[string]bool{
+		"csrf_token": true, "branding.title": true, "branding.tagline": true, "branding.description": true,
+		"branding.logo": true, "branding.favicon": true, "branding.theme": true, "branding.accent": true,
+		"seo.keywords": true, "seo.author": true, "seo.title_separator": true, "seo.meta_tags": true,
+		"seo.canonical_url": true, "seo.noindex": true, "seo.opengraph.enabled": true,
+		"seo.opengraph.site_name": true, "seo.opengraph.image": true, "seo.twitter.enabled": true,
+		"seo.twitter.site": true, "seo.twitter.creator": true, "seo.twitter.card": true,
+		"seo.verification.google": true, "seo.verification.bing": true, "seo.verification.yandex": true,
+		"seo.verification.baidu": true, "seo.verification.pinterest": true, "seo.verification.facebook": true,
+		"seo.verification.custom": true, "logo_file": true, "favicon_file": true, "og_image_file": true,
+	}
+	for key := range form.Value {
+		if !allowed[key] {
+			return false
 		}
 	}
-	http.Redirect(w, r, h.basePath()+"/branding?saved=1", http.StatusFound)
+	for key := range form.File {
+		if !allowed[key] || (key != "logo_file" && key != "favicon_file" && key != "og_image_file") {
+			return false
+		}
+	}
+	return true
+}
+
+func brandingFormValues(r *http.Request) (map[string]any, error) {
+	values := map[string]any{
+		"branding.title": r.FormValue("branding.title"), "branding.tagline": r.FormValue("branding.tagline"),
+		"branding.description": r.FormValue("branding.description"), "branding.logo": r.FormValue("branding.logo"),
+		"branding.favicon": r.FormValue("branding.favicon"), "branding.theme": r.FormValue("branding.theme"),
+		"branding.accent": strings.TrimSpace(r.FormValue("branding.accent")),
+		"seo.author":      r.FormValue("seo.author"), "seo.title_separator": r.FormValue("seo.title_separator"),
+		"seo.canonical_url":       strings.TrimSpace(r.FormValue("seo.canonical_url")),
+		"seo.opengraph.site_name": r.FormValue("seo.opengraph.site_name"),
+		"seo.opengraph.image":     r.FormValue("seo.opengraph.image"), "seo.twitter.site": r.FormValue("seo.twitter.site"),
+		"seo.twitter.creator": r.FormValue("seo.twitter.creator"), "seo.twitter.card": r.FormValue("seo.twitter.card"),
+		"seo.verification.google": r.FormValue("seo.verification.google"), "seo.verification.bing": r.FormValue("seo.verification.bing"),
+		"seo.verification.yandex": r.FormValue("seo.verification.yandex"), "seo.verification.baidu": r.FormValue("seo.verification.baidu"),
+		"seo.verification.pinterest": r.FormValue("seo.verification.pinterest"), "seo.verification.facebook": r.FormValue("seo.verification.facebook"),
+	}
+	if r.FormValue("branding.theme") == "" {
+		values["branding.theme"] = "dark"
+	}
+	for _, key := range []string{"seo.noindex", "seo.opengraph.enabled", "seo.twitter.enabled"} {
+		items := r.Form[key]
+		value := false
+		if len(items) > 0 {
+			value = items[len(items)-1] == "true"
+		}
+		values[key] = value
+	}
+	keywords := strings.TrimSpace(r.FormValue("seo.keywords"))
+	if keywords == "" {
+		values["seo.keywords"] = []string{}
+	} else {
+		items := strings.Split(keywords, ",")
+		for index := range items {
+			items[index] = strings.TrimSpace(items[index])
+		}
+		values["seo.keywords"] = items
+	}
+	meta, err := parseBrandingPairs(r.FormValue("seo.meta_tags"), false)
+	if err != nil {
+		return nil, err
+	}
+	values["seo.meta_tags"] = meta
+	custom, err := parseBrandingPairs(r.FormValue("seo.verification.custom"), true)
+	if err != nil {
+		return nil, err
+	}
+	values["seo.verification.custom"] = custom
+	return values, nil
+}
+
+func parseBrandingPairs(input string, verification bool) (any, error) {
+	lines := strings.Split(input, "\n")
+	if !verification {
+		values := make(map[string]string)
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			name, value, ok := strings.Cut(line, "=")
+			if !ok || strings.TrimSpace(name) == "" {
+				return nil, errors.New("invalid key/value row")
+			}
+			values[strings.TrimSpace(name)] = strings.TrimSpace(value)
+		}
+		return values, nil
+	}
+	values := make([]map[string]string, 0)
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(name) == "" {
+			return nil, errors.New("invalid key/value row")
+		}
+		values = append(values, map[string]string{"name": strings.TrimSpace(name), "content": strings.TrimSpace(value)})
+	}
+	return values, nil
+}
+
+func (h *AdminHandler) persistBrandingUploads(r *http.Request, values map[string]any) error {
+	type pendingAsset struct {
+		key  string
+		data []byte
+		ext  string
+	}
+	pending := make([]pendingAsset, 0, 3)
+	for _, item := range []struct{ part, key string }{{"logo_file", "branding.logo"}, {"favicon_file", "branding.favicon"}, {"og_image_file", "seo.opengraph.image"}} {
+		file, header, err := r.FormFile(item.part)
+		if errors.Is(err, http.ErrMissingFile) {
+			continue
+		}
+		if err != nil {
+			return errors.New("invalid image upload")
+		}
+		data, readErr := io.ReadAll(io.LimitReader(file, (256<<10)+1))
+		_ = file.Close()
+		if readErr != nil || len(data) == 0 || len(data) > 256<<10 {
+			return errors.New("image upload exceeds 256 KiB")
+		}
+		ext, contentType, err := brandingImageType(data, header.Filename)
+		if err != nil {
+			return err
+		}
+		if ext == ".svg" {
+			row, _ := json.Marshal(map[string]any{"content_type": contentType, "sha256": fmt.Sprintf("%x", sha256.Sum256(data)), "data": base64.StdEncoding.EncodeToString(data)})
+			if _, err := config.BuildClusterSharedFiles(map[string]string{"assets.validation.svg": string(row)}); err != nil {
+				return err
+			}
+		}
+		pending = append(pending, pendingAsset{key: item.key, data: data, ext: ext})
+	}
+	for _, asset := range pending {
+		if err := writeBrandingAsset(h.cfg.Paths.Data, asset.data, asset.ext); err != nil {
+			return err
+		}
+		values[asset.key] = fmt.Sprintf("%x%s", sha256.Sum256(asset.data), asset.ext)
+	}
+	return nil
+}
+
+func brandingImageType(data []byte, filename string) (string, string, error) {
+	var ext, contentType string
+	switch {
+	case bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n")):
+		ext, contentType = ".png", "image/png"
+	case len(data) >= 3 && bytes.Equal(data[:3], []byte{0xff, 0xd8, 0xff}):
+		ext, contentType = ".jpg", "image/jpeg"
+	case len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP":
+		ext, contentType = ".webp", "image/webp"
+	case len(data) >= 4 && bytes.Equal(data[:4], []byte{0, 0, 1, 0}):
+		ext, contentType = ".ico", "image/x-icon"
+	case bytes.Contains(data, []byte("<svg")) && (strings.HasSuffix(strings.ToLower(filename), ".svg") || strings.HasPrefix(strings.TrimSpace(string(data)), "<?xml")):
+		ext, contentType = ".svg", "image/svg+xml"
+	default:
+		return "", "", errors.New("unsupported image type")
+	}
+	if supplied := strings.ToLower(filepath.Ext(filename)); supplied != "" && supplied != ext && (supplied != ".jpeg" || ext != ".jpg") {
+		return "", "", errors.New("image filename does not match its content")
+	}
+	return ext, contentType, nil
+}
+
+func writeBrandingAsset(dataDir string, data []byte, ext string) error {
+	if dataDir == "" {
+		return errors.New("data directory is unavailable")
+	}
+	assetsDir := filepath.Join(dataDir, "assets")
+	if err := os.Mkdir(assetsDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	info, err := os.Lstat(assetsDir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("branding asset directory is unsafe")
+	}
+	name := fmt.Sprintf("%x%s", sha256.Sum256(data), ext)
+	target, err := config.SafeAssetPath(assetsDir, name)
+	if err != nil {
+		return err
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("branding asset path is unsafe")
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.CreateTemp(assetsDir, ".branding-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), target)
+}
+
+func validateBrandingValues(values map[string]any, dataDir string) error {
+	for key, value := range values {
+		switch key {
+		case "branding.theme":
+			if value != "dark" && value != "light" && value != "auto" {
+				return errors.New("invalid theme")
+			}
+		case "branding.accent":
+			if value.(string) != "" && !regexp.MustCompile(`^#[0-9a-fA-F]{6}$`).MatchString(value.(string)) {
+				return errors.New("invalid accent")
+			}
+		case "seo.title_separator":
+			if len([]rune(value.(string))) > 8 {
+				return errors.New("title separator is too long")
+			}
+		case "seo.twitter.card":
+			if value != "summary" && value != "summary_large_image" {
+				return errors.New("invalid Twitter card")
+			}
+		case "seo.canonical_url":
+			if value.(string) != "" {
+				parsed, err := url.Parse(value.(string))
+				if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+					return errors.New("canonical URL must be an HTTPS origin")
+				}
+			}
+		case "branding.logo", "branding.favicon", "seo.opengraph.image":
+			if err := validateBrandingImageValue(value.(string), dataDir); err != nil {
+				return err
+			}
+		case "seo.keywords":
+			if _, ok := value.([]string); !ok {
+				return errors.New("invalid keywords")
+			}
+		case "seo.meta_tags":
+			entries, ok := value.(map[string]string)
+			if !ok || len(entries) > 20 {
+				return errors.New("invalid meta tags")
+			}
+			for name, text := range entries {
+				if !regexp.MustCompile(`^[a-z0-9:_.-]+$`).MatchString(name) || len([]rune(text)) > 256 {
+					return errors.New("invalid meta tag")
+				}
+			}
+		case "seo.verification.custom":
+			entries, ok := value.([]map[string]string)
+			if !ok || len(entries) > 20 {
+				return errors.New("invalid verification tags")
+			}
+			for _, entry := range entries {
+				name := entry["name"]
+				if name == "" {
+					name = entry["property"]
+				}
+				if !regexp.MustCompile(`^[A-Za-z0-9_:-]+$`).MatchString(name) || strings.TrimSpace(entry["content"]) == "" || len([]rune(entry["content"])) > 256 {
+					return errors.New("invalid verification tag")
+				}
+			}
+		}
+		if strings.HasPrefix(key, "seo.verification.") && key != "seo.verification.custom" {
+			code, ok := value.(string)
+			if !ok {
+				return errors.New("invalid verification code")
+			}
+			var valid bool
+			switch key {
+			case "seo.verification.google":
+				valid = len(code) <= 43 && regexp.MustCompile(`^[A-Za-z0-9_-]*$`).MatchString(code)
+			case "seo.verification.bing":
+				valid = len(code) <= 32 && regexp.MustCompile(`^[A-Fa-f0-9]*$`).MatchString(code)
+			case "seo.verification.yandex":
+				valid = len(code) <= 32 && regexp.MustCompile(`^[a-f0-9]*$`).MatchString(code)
+			default:
+				valid = len([]rune(code)) <= 256 && (code == "" || regexp.MustCompile(`^[A-Za-z0-9_:-]+$`).MatchString(code))
+			}
+			if !valid {
+				return errors.New("invalid verification code")
+			}
+		}
+	}
+	return nil
+}
+
+func validateBrandingImageValue(value, dataDir string) error {
+	if value == "" {
+		return nil
+	}
+	if strings.HasPrefix(value, "data:") {
+		media, encoded, ok := strings.Cut(strings.TrimPrefix(value, "data:"), ",")
+		if !ok || !strings.HasSuffix(media, ";base64") {
+			return errors.New("invalid branding data URI")
+		}
+		media = strings.TrimSuffix(media, ";base64")
+		if media != "image/png" && media != "image/jpeg" && media != "image/webp" && media != "image/x-icon" && media != "image/svg+xml" {
+			return errors.New("unsupported branding data URI type")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || len(decoded) > 256<<10 {
+			return errors.New("branding data URI exceeds 256 KiB")
+		}
+		if media == "image/svg+xml" {
+			row, _ := json.Marshal(map[string]any{"content_type": media, "sha256": fmt.Sprintf("%x", sha256.Sum256(decoded)), "data": base64.StdEncoding.EncodeToString(decoded)})
+			if _, err := config.BuildClusterSharedFiles(map[string]string{"assets.validation.svg": string(row)}); err != nil {
+				return errors.New("unsafe branding SVG")
+			}
+		}
+		return nil
+	}
+	parsed, err := url.Parse(value)
+	if err == nil && parsed.Scheme != "" {
+		if parsed.Scheme == "https" && parsed.Host != "" && parsed.User == nil {
+			return nil
+		}
+		return errors.New("branding image URL must use HTTPS")
+	}
+	if filepath.Base(value) != value || value == "." || value == "" {
+		return errors.New("invalid branding asset name")
+	}
+	asset, err := config.SafeAssetPath(filepath.Join(dataDir, "assets"), value)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(asset)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() > 256<<10 {
+		return errors.New("branding asset is unavailable or too large")
+	}
+	return nil
 }
 
 // --------------------------------------------------------------------------
@@ -637,7 +1185,7 @@ func (h *AdminHandler) ConfigSSL(w http.ResponseWriter, r *http.Request) {
 		flash = i18n.Tr(r, "admin.ssl.certificate_renewed")
 	}
 	domains := strings.Join(settings.Domains, "\n")
-	providerOptions := adminSSLProviderOptions(r, settings.LetsEncrypt.Provider)
+	providerOptions := adminSSLProviderOptions(r, settings.LetsEncrypt.DNS.Provider)
 	dnsCredentialForm := h.adminSSLDNSCredentialForm(r)
 	tr := func(key string) string {
 		return template.HTMLEscapeString(i18n.Tr(r, key))
@@ -661,18 +1209,18 @@ func (h *AdminHandler) ConfigSSL(w http.ResponseWriter, r *http.Request) {
 <section class="section-card"><h2>%s</h2><dl class="info-list"><div><dt>%s</dt><dd>%s</dd></div><div><dt>%s</dt><dd>%s</dd></div></dl>
 <form method="post" action="%s/ssl/renew"><input type="hidden" name="csrf_token" value="%s"><button class="btn btn-secondary" type="submit">%s</button></form></section>
 <section class="section-card"><h2>%s</h2><form method="post" action="%s/ssl"><input type="hidden" name="csrf_token" value="%s">
-<label for="ssl-enabled">%s</label><select id="ssl-enabled" name="enabled"><option value="true"%s>%s</option><option value="false"%s>%s</option></select>
+<label for="ssl-enabled">%s</label><select id="ssl-enabled" name="enabled"><option value="auto"%s>%s</option><option value="true"%s>%s</option><option value="false"%s>%s</option></select>
 <label for="le-enabled">%s</label><select id="le-enabled" name="letsencrypt.enabled"><option value="true"%s>%s</option><option value="false"%s>%s</option></select>
 <label for="le-email">%s</label><input id="le-email" type="email" name="letsencrypt.email" value="%s">
 <label for="le-challenge">%s</label><select id="le-challenge" name="letsencrypt.challenge"><option value="http-01"%s>HTTP-01</option><option value="tls-alpn-01"%s>TLS-ALPN-01</option><option value="dns-01"%s>DNS-01</option></select>
-<label for="le-provider">%s</label><select id="le-provider" name="letsencrypt.dns_provider">%s</select>
+<label for="le-provider">%s</label><select id="le-provider" name="letsencrypt.dns.provider">%s</select>
 <label for="le-domains">%s</label><textarea id="le-domains" name="domains" rows="5" translate="no">%s</textarea>
 <button class="btn btn-primary" type="submit">%s</button></form></section>%s`,
 		tr("admin.ssl.title"), tr("admin.ssl.certificate_status"), tr("admin.ssl.source"), tr(sourceKey),
 		tr("admin.ssl.expires"), template.HTMLEscapeString(expires),
 		h.basePath(), template.HTMLEscapeString(csrfTokenFromRequest(r)), tr("admin.ssl.renew_certificate"),
 		tr("admin.ssl.certificate_settings"), h.basePath(), template.HTMLEscapeString(csrfTokenFromRequest(r)),
-		tr("admin.ssl.tls_listener"), selectedIf(settings.Enabled), tr("common.enabled"), selectedIf(!settings.Enabled), tr("common.disabled"),
+		tr("admin.ssl.tls_listener"), selectedIf(settings.Enabled == "auto"), tr("common.auto"), selectedIf(settings.Enabled == "true"), tr("common.enabled"), selectedIf(settings.Enabled == "false"), tr("common.disabled"),
 		tr("admin.ssl.lets_encrypt"), selectedIf(settings.LetsEncrypt.Enabled), tr("common.enabled"), selectedIf(!settings.LetsEncrypt.Enabled), tr("common.disabled"),
 		tr("admin.ssl.contact_email"), template.HTMLEscapeString(settings.LetsEncrypt.Email),
 		tr("admin.ssl.challenge_type"), selectedIf(settings.LetsEncrypt.Challenge == "http-01" || settings.LetsEncrypt.Challenge == ""),
@@ -690,9 +1238,14 @@ func (h *AdminHandler) ConfigSSLSave(w http.ResponseWriter, r *http.Request) {
 	}
 	updated := h.cfg.Server.SSL
 	var err error
-	if updated.Enabled, err = config.ParseBool(r.FormValue("enabled"), false); err != nil {
+	enabledMode := strings.TrimSpace(r.FormValue("enabled"))
+	if enabledMode != "auto" && enabledMode != "true" && enabledMode != "false" {
 		http.Error(w, i18n.Tr(r, "admin_config.invalid_form"), http.StatusUnprocessableEntity)
 		return
+	}
+	updated.EnabledMode = enabledMode
+	if enabledMode != "auto" {
+		updated.Enabled = enabledMode == "true"
 	}
 	if updated.LetsEncrypt.Enabled, err = config.ParseBool(r.FormValue("letsencrypt.enabled"), false); err != nil {
 		http.Error(w, i18n.Tr(r, "admin_config.invalid_form"), http.StatusUnprocessableEntity)
@@ -700,7 +1253,8 @@ func (h *AdminHandler) ConfigSSLSave(w http.ResponseWriter, r *http.Request) {
 	}
 	updated.LetsEncrypt.Email = strings.TrimSpace(r.FormValue("letsencrypt.email"))
 	updated.LetsEncrypt.Challenge = strings.TrimSpace(r.FormValue("letsencrypt.challenge"))
-	updated.LetsEncrypt.DNSProvider = strings.TrimSpace(r.FormValue("letsencrypt.dns_provider"))
+	updated.LetsEncrypt.DNS.Provider = strings.TrimSpace(r.FormValue("letsencrypt.dns.provider"))
+	updated.LetsEncrypt.DNSProvider = updated.LetsEncrypt.DNS.Provider
 	updated.LetsEncrypt.Domains = nil
 	for _, domain := range strings.Split(r.FormValue("domains"), "\n") {
 		if value := strings.TrimSpace(domain); value != "" {
@@ -711,24 +1265,24 @@ func (h *AdminHandler) ConfigSSLSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, i18n.Tr(r, "admin_config.invalid_form"), http.StatusUnprocessableEntity)
 		return
 	}
-	if updated.LetsEncrypt.DNSProvider != h.cfg.Server.SSL.LetsEncrypt.DNSProvider {
+	if updated.LetsEncrypt.DNS.Provider != h.cfg.Server.SSL.LetsEncrypt.DNS.Provider {
 		if err := h.clearDNSCredentialValidation(r.Context()); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.ssl_tls"), "/ssl", "", "", i18n.Tr(r, "errors.server_error"))
 			return
 		}
 	}
 	if err := config.SetServerValues(h.configDir, map[string]any{
-		"ssl.enabled":                  updated.Enabled,
+		"ssl.enabled":                  updated.EnabledMode,
 		"ssl.letsencrypt.enabled":      updated.LetsEncrypt.Enabled,
 		"ssl.letsencrypt.email":        updated.LetsEncrypt.Email,
 		"ssl.letsencrypt.challenge":    updated.LetsEncrypt.Challenge,
-		"ssl.letsencrypt.dns_provider": updated.LetsEncrypt.DNSProvider,
+		"ssl.letsencrypt.dns.provider": updated.LetsEncrypt.DNS.Provider,
 		"ssl.letsencrypt.domains":      updated.LetsEncrypt.Domains,
 	}); err != nil {
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
-	changed := updated.Enabled != h.cfg.Server.SSL.Enabled
+	changed := adminSSLMode(updated.EnabledMode, updated.Enabled) != adminSSLMode(h.cfg.Server.SSL.EnabledMode, h.cfg.Server.SSL.Enabled)
 	h.cfg.Server.SSL = updated
 	h.recordAudit(r, adminActorID(r), "ssl_settings_updated", "ssl", "TLS listener or certificate settings updated")
 	if changed {
@@ -955,9 +1509,6 @@ func (h *AdminHandler) applySchedulerConfigSnapshot(id, field string, value any)
 			task.Schedule = value.(string)
 		}
 		h.cfg.Server.Scheduler.Tasks[id] = task
-		if id == "backup_hourly" && field == "enabled" {
-			h.cfg.Server.Scheduler.BackupHourlyEnabled = value.(bool)
-		}
 	}
 }
 
@@ -1167,12 +1718,12 @@ func (h *AdminHandler) ConfigEmailSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pairs := map[string]string{
-		"server.notifications.email.from.email":    r.FormValue("from_email"),
-		"server.notifications.email.from.name":     r.FormValue("from_name"),
-		"server.notifications.email.smtp.host":     strings.TrimSpace(r.FormValue("smtp_host")),
-		"server.notifications.email.smtp.port":     strconv.Itoa(port),
-		"server.notifications.email.smtp.username": strings.TrimSpace(r.FormValue("smtp_username")),
-		"server.notifications.email.smtp.tls":      mode,
+		"notify.email.from.address":  r.FormValue("from_email"),
+		"notify.email.from.name":     r.FormValue("from_name"),
+		"notify.email.smtp.host":     strings.TrimSpace(r.FormValue("smtp_host")),
+		"notify.email.smtp.port":     strconv.Itoa(port),
+		"notify.email.smtp.user":     strings.TrimSpace(r.FormValue("smtp_username")),
+		"notify.email.smtp.tls.mode": mode,
 	}
 	for k, v := range pairs {
 		if err := h.store.SetConfigValue(k, v, username); err != nil {
@@ -1180,25 +1731,25 @@ func (h *AdminHandler) ConfigEmailSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "email", "from", "email"}, r.FormValue("from_email")); err != nil {
+	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"notify", "email", "from", "address"}, r.FormValue("from_email")); err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.email"), "/email", "", "", i18n.Tr(r, "admin_config.save_failed"))
 		return
 	}
-	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "email", "from", "name"}, r.FormValue("from_name")); err != nil {
+	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"notify", "email", "from", "name"}, r.FormValue("from_name")); err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.email"), "/email", "", "", i18n.Tr(r, "admin_config.save_failed"))
 		return
 	}
 	for _, setting := range []struct {
 		key string
 		val any
-	}{{"host", strings.TrimSpace(r.FormValue("smtp_host"))}, {"port", port}, {"username", strings.TrimSpace(r.FormValue("smtp_username"))}, {"tls", mode}} {
-		if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "email", "smtp", setting.key}, setting.val); err != nil {
+	}{{"host", strings.TrimSpace(r.FormValue("smtp_host"))}, {"port", port}, {"user", strings.TrimSpace(r.FormValue("smtp_username"))}, {"tls", map[string]any{"mode": mode}}} {
+		if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"notify", "email", "smtp", setting.key}, setting.val); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.email"), "/email", "", "", i18n.Tr(r, "admin_config.save_failed"))
 			return
 		}
 	}
 	if password := r.FormValue("smtp_password"); password != "" {
-		if err := config.SetSecretValue(h.configDir, "notify.email.smtp_password", password); err != nil {
+		if err := config.SetSecretValue(h.configDir, "notify.email.smtp.password", password); err != nil {
 			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.email"), "/email", "", "", i18n.Tr(r, "admin_config.save_failed"))
 			return
 		}
@@ -1230,7 +1781,9 @@ func (h *AdminHandler) ConfigEmailTest(w http.ResponseWriter, r *http.Request) {
 		record, ok := getBearerFromRequest(r)
 		if ok && record != nil && strings.EqualFold(record.OwnerType, "admin") && h.store != nil {
 			var account service.Admin
-			if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT id,username,email FROM admins WHERE id=?`, record.OwnerID).Scan(&account.ID, &account.Username, &account.Email); err == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			if err := h.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email FROM admins WHERE id=?`, record.OwnerID).Scan(&account.ID, &account.Username, &account.Email); err == nil {
 				admin = &account
 			}
 		}
@@ -1395,16 +1948,13 @@ func (h *AdminHandler) ConfigBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	backupRows := strings.Builder{}
 	if dir, err := h.backupDirectory(); err == nil {
-		if entries, readErr := os.ReadDir(dir); readErr == nil {
-			for _, entry := range entries {
-				if !validBackupName(entry.Name()) || !entry.Type().IsRegular() {
-					continue
-				}
-				info, infoErr := entry.Info()
+		if archives, readErr := backup.ArchivePaths(dir, h.cfg.Paths.Data); readErr == nil {
+			for _, path := range archives {
+				info, infoErr := os.Stat(path)
 				if infoErr != nil {
 					continue
 				}
-				name := template.HTMLEscapeString(entry.Name())
+				name := template.HTMLEscapeString(filepath.Base(path))
 				backupRows.WriteString(`<option value="` + name + `">` + name + ` (` + template.HTMLEscapeString(commonformat.Size(i18n.LangFromContext(r.Context()), uint64(info.Size()))) + `)</option>`)
 			}
 		}
@@ -1499,10 +2049,7 @@ func (h *AdminHandler) ConfigBackupAction(w http.ResponseWriter, r *http.Request
 			return
 		}
 		h.cfg.Server.Backup.Encryption.Enabled = true
-		if err := config.SetConfigValues(h.configDir, map[string]any{"server.backup.encryption.enabled": true}); err != nil {
-			h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "Could not save backup configuration.")
-			return
-		}
+		h.cfg.Backup = h.cfg.Server.Backup
 		h.recordAudit(r, adminActorID(r), "admin.backup.password_changed", "backup encryption", "backup password updated")
 		http.Redirect(w, r, h.basePath()+"/backup?password_saved=1", http.StatusSeeOther)
 		return
@@ -1546,7 +2093,8 @@ func (h *AdminHandler) ConfigBackupAction(w http.ResponseWriter, r *http.Request
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "Application secrets could not be read; backup was not created.")
 		return
 	}
-	if err := backup.RunBackup(h.configDir, h.cfg.Paths.Data, backupDir, backupPath, backup.Options{Password: password, ComplianceRequired: h.cfg.Server.Compliance.IsEnabled(), CreatedBy: username, AppVersion: h.version, DiskThreshold: h.cfg.Server.Maintenance.Cleanup.DiskThreshold, AppSecrets: secrets}); err != nil {
+	backupPath, err = backup.RunBackupWithTarget(h.configDir, h.cfg.Paths.Data, backupDir, backupPath, backup.Options{TempDir: h.cfg.Paths.TemporaryDirectory(), Password: password, ComplianceRequired: h.cfg.Server.Compliance.IsEnabled(), CreatedBy: username, AppVersion: h.version, DiskThreshold: h.cfg.Server.Maintenance.Cleanup.DiskThreshold, RecordDefaultPrimary: h.cfg.Paths.BackupSource == "default", AppSecrets: secrets})
+	if err != nil {
 		h.recordBackupFailure(r, err)
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.backup"), "/backup", "", "", "Backup creation failed.")
 		return
@@ -1748,12 +2296,21 @@ func (h *AdminHandler) renderAdminUpdates(w http.ResponseWriter, r *http.Request
 	h.renderer.Render(w, "template/admin/updates.tmpl", values)
 }
 
+func (h *AdminHandler) renderAdminUpdatesError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	if h.getAdminFromSession(r) == nil {
+		h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", message)
+		return
+	}
+	w.WriteHeader(status)
+	h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", message)
+}
+
 // ConfigUpdatesAction handles POST /server/{adminPath}/updates
 func (h *AdminHandler) ConfigUpdatesAction(w http.ResponseWriter, r *http.Request) {
 	lang := i18n.LangFromContext(r.Context())
 	t := func(key string) string { return i18n.T(lang, "admin.update_page."+key) }
 	if err := r.ParseForm(); err != nil {
-		h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("invalid_request"))
+		h.renderAdminUpdatesError(w, r, http.StatusBadRequest, t("invalid_request"))
 		return
 	}
 	action := r.FormValue("action")
@@ -1765,37 +2322,62 @@ func (h *AdminHandler) ConfigUpdatesAction(w http.ResponseWriter, r *http.Reques
 	case "channel":
 		ch, ok := updater.CanonicalBranch(r.FormValue("update.branch"))
 		if !ok {
-			h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("choose_channel"))
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("choose_channel"))
 			return
 		}
-		deferDays, err := strconv.Atoi(r.FormValue("update.defer_days"))
-		if err != nil || deferDays < 0 || deferDays > 365 {
-			h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("defer_range"))
+		deferDays, validDefer := parseUpdateDeferValue(r.FormValue("update.defer"))
+		if !validDefer {
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("defer_range"))
 			return
 		}
 		if h.cfg == nil {
-			h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("config_unavailable"))
+			h.renderAdminUpdatesError(w, r, http.StatusServiceUnavailable, t("config_unavailable"))
 			return
 		}
-		values := map[string]any{
-			"branch":            ch,
-			"auto_install":      r.FormValue("update.auto_install") == "on",
-			"defer_days":        deferDays,
-			"cli_min_version":   strings.TrimSpace(r.FormValue("update.cli_min_version")),
-			"agent_min_version": strings.TrimSpace(r.FormValue("update.agent_min_version")),
+		minCLIVersion := strings.TrimSpace(r.FormValue("update.min_version.cli"))
+		minAgentVersion := strings.TrimSpace(r.FormValue("update.min_version.agent"))
+		if !validUpdateMinimumVersionForBranch(minCLIVersion, ch) || !validUpdateMinimumVersionForBranch(minAgentVersion, ch) {
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("invalid_request"))
+			return
 		}
-		for key, value := range values {
-			if err := config.SetDropInValue(h.configDir, "maintenance.yml", []string{"server", "update", key}, value); err != nil {
-				h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", i18n.T(lang, "admin_config.ui.request_failed"))
+		autoInstallValues := r.PostForm["update.auto_install"]
+		if len(autoInstallValues) == 0 || len(autoInstallValues) > 2 {
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("invalid_request"))
+			return
+		}
+		autoInstall, err := config.ParseBool(autoInstallValues[len(autoInstallValues)-1], false)
+		if err != nil {
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("invalid_request"))
+			return
+		}
+		if len(autoInstallValues) == 2 {
+			first, firstErr := config.ParseBool(autoInstallValues[0], false)
+			if firstErr != nil || first {
+				h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("invalid_request"))
 				return
 			}
 		}
-		h.cfg.Server.Update = config.UpdateConfig{Branch: ch, AutoInstall: values["auto_install"].(bool), DeferDays: deferDays, CLIMinVersion: values["cli_min_version"].(string), AgentMinVersion: values["agent_min_version"].(string)}
+		values := map[string]any{
+			"update.branch":            ch,
+			"update.auto_install":      autoInstall,
+			"update.defer":             deferDays,
+			"update.min_version.cli":   minCLIVersion,
+			"update.min_version.agent": minAgentVersion,
+		}
+		if err := config.SetConfigValues(h.configDir, values); err != nil {
+			h.renderAdminUpdatesError(w, r, http.StatusInternalServerError, i18n.T(lang, "admin_config.ui.request_failed"))
+			return
+		}
+		h.cfg.Server.Update = config.UpdateConfig{
+			Branch: ch, AutoInstall: autoInstall, DeferDays: deferDays,
+			CLIMinVersion: minCLIVersion, AgentMinVersion: minAgentVersion,
+			MinVersion: config.UpdateMinVersionConfig{CLI: minCLIVersion, Agent: minAgentVersion},
+		}
 		if h.scheduler != nil {
 			h.scheduler.SetUpdateSettings(ch, h.cfg.Server.Update.AutoInstall, deferDays)
 		}
-		h.recordAudit(r, actorID, "update_settings_changed", "server.update", "Update policy changed")
-		http.Redirect(w, r, h.basePath()+"/updates?result=settings_saved", http.StatusFound)
+		h.recordAudit(r, actorID, "update_settings_changed", "update", "Update policy changed")
+		http.Redirect(w, r, h.basePath()+"/updates?result=settings_saved", http.StatusSeeOther)
 		return
 	case "check":
 		branch := "stable"
@@ -1813,11 +2395,11 @@ func (h *AdminHandler) ConfigUpdatesAction(w http.ResponseWriter, r *http.Reques
 		} else if release != nil {
 			result = "update_available:" + release.TagName
 		}
-		http.Redirect(w, r, h.basePath()+"/updates?result="+url.QueryEscape(result), http.StatusFound)
+		http.Redirect(w, r, h.basePath()+"/updates?result="+url.QueryEscape(result), http.StatusSeeOther)
 		return
 	case "apply":
 		if r.FormValue("confirm") != "UPDATE" {
-			h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("confirm_apply"))
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("confirm_apply"))
 			return
 		}
 		recorder := httptest.NewRecorder()
@@ -1826,24 +2408,28 @@ func (h *AdminHandler) ConfigUpdatesAction(w http.ResponseWriter, r *http.Reques
 			http.Redirect(w, r, h.basePath()+"/updates?result=applied", http.StatusSeeOther)
 			return
 		}
-		h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("apply_failed"))
+		status := recorder.Code
+		if status < http.StatusBadRequest {
+			status = http.StatusInternalServerError
+		}
+		h.renderAdminUpdatesError(w, r, status, t("apply_failed"))
 		return
 	case "dismiss":
 		admin := h.getAdminFromSession(r)
 		version := strings.TrimSpace(r.FormValue("version"))
 		if admin == nil || !validUpdateMinimumVersion(version) || version == "" {
-			h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("invalid_version"))
+			h.renderAdminUpdatesError(w, r, http.StatusUnprocessableEntity, t("invalid_version"))
 			return
 		}
 		if err := saveDismissedUpdateVersion(r.Context(), h.store, admin.ID, version); err != nil {
-			h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("dismiss_failed"))
+			h.renderAdminUpdatesError(w, r, http.StatusInternalServerError, t("dismiss_failed"))
 			return
 		}
-		h.recordAudit(r, &admin.ID, "update.dismissed", "server.update", "version="+version)
+		h.recordAudit(r, &admin.ID, "update.dismissed", "update", "version="+version)
 		http.Redirect(w, r, h.basePath()+"/updates?result=dismissed", http.StatusSeeOther)
 		return
 	}
-	h.renderAdminUpdates(w, r, adminUpdatesPageData{}, "", t("unknown_action"))
+	h.renderAdminUpdatesError(w, r, http.StatusBadRequest, t("unknown_action"))
 }
 
 // --------------------------------------------------------------------------
@@ -2758,7 +3344,7 @@ func (h *AdminHandler) ConfigSecurityAllowlist(w http.ResponseWriter, r *http.Re
 		if err != nil {
 			checkError = i18n.Tr(r, "admin.allowlist.invalid_cidr")
 		} else {
-			entries, loadErr := h.loadAllowlistEntries()
+			entries, loadErr := h.loadAllowlistEntries(r.Context())
 			if loadErr != nil {
 				checkError = i18n.Tr(r, "admin.allowlist.load_failed")
 			} else if entry, allowed := allowlistMatch(entries, address); allowed {
@@ -2771,7 +3357,7 @@ func (h *AdminHandler) ConfigSecurityAllowlist(w http.ResponseWriter, r *http.Re
 	if r.URL.Query().Get("saved") == "1" {
 		flash = i18n.Tr(r, "admin_config.ui.allowlist_saved")
 	}
-	entries, err := h.loadAllowlistEntries()
+	entries, err := h.loadAllowlistEntries(r.Context())
 	if err != nil {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.allowlist"), "/security/allowlist", "", "", i18n.Tr(r, "admin.allowlist.load_failed"))
 		return
@@ -2785,10 +3371,13 @@ func (h *AdminHandler) ConfigSecurityAllowlist(w http.ResponseWriter, r *http.Re
 	}
 	for _, entry := range entries {
 		source := i18n.T(lang, "admin.allowlist.source_admin")
+		action := "—"
 		if entry.AddedBy == "config" {
 			source = i18n.T(lang, "admin.allowlist.source_config")
+		} else {
+			action = fmt.Sprintf(`<form method="post" action="%s/security/allowlist/%s/delete"><input type="hidden" name="csrf_token" value="%s"><button class="btn btn-danger" type="submit">%s</button></form>`, template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(entry.ID), template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.remove")))
 		}
-		fmt.Fprintf(&content, `<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td><form method="post" action="%s/security/allowlist/%s/delete"><input type="hidden" name="csrf_token" value="%s"><button class="btn btn-danger" type="submit">%s</button></form></td></tr>`, template.HTMLEscapeString(entry.CIDR), template.HTMLEscapeString(entry.Description), template.HTMLEscapeString(source), template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(entry.ID), template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.remove")))
+		fmt.Fprintf(&content, `<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>`, template.HTMLEscapeString(entry.CIDR), template.HTMLEscapeString(entry.Description), template.HTMLEscapeString(source), action)
 	}
 	content.WriteString(`</tbody></table></div></section><section class="section-card"><h2>` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.check_ip")) + `</h2><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/allowlist/check") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><label for="allowlist-check-ip">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.check_ip")) + `</label><input class="input" id="allowlist-check-ip" name="ip" value="` + template.HTMLEscapeString(checkIP) + `" required><button class="btn btn-secondary" type="submit">` + template.HTMLEscapeString(i18n.T(lang, "admin.allowlist.check")) + `</button></form>`)
 	if checkError != "" {
@@ -2923,11 +3512,25 @@ func (h *AdminHandler) ConfigNetworkGeoIP(w http.ResponseWriter, r *http.Request
 
 // ConfigNetworkGeoIPSave handles POST /server/{adminPath}/network/geoip
 func (h *AdminHandler) ConfigNetworkGeoIPSave(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := r.ParseForm(); err != nil {
 		h.renderGeoIPPolicyPage(w, r, "", i18n.Tr(r, "admin_config.invalid_form"))
 		return
 	}
-	if r.FormValue("action") == "load_preset" {
+	allowed := map[string]struct{}{
+		"csrf_token": {}, "deny_countries": {}, "allow_countries": {}, "unknown": {}, "tor": {},
+		"content_restrictions": {}, "presets": {}, "preset_name": {}, "preset_source": {},
+		"action": {}, "selected_preset": {}, "preset_apply_source": {},
+	}
+	for key := range r.PostForm {
+		if _, ok := allowed[key]; !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			h.renderGeoIPPolicyPage(w, r, "", i18n.Tr(r, "admin_config.invalid_form"))
+			return
+		}
+	}
+	switch r.FormValue("action") {
+	case "load_preset":
 		policy := h.cfg.Server.GeoIP
 		preset, exists := policy.Presets[strings.TrimSpace(r.FormValue("selected_preset"))]
 		if !exists || (r.FormValue("preset_apply_source") != "deny" && r.FormValue("preset_apply_source") != "allow") {
@@ -2941,13 +3544,18 @@ func (h *AdminHandler) ConfigNetworkGeoIPSave(w http.ResponseWriter, r *http.Req
 		}
 		h.renderGeoIPPolicy(w, r, policy, "", "")
 		return
+	case "", "save":
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+		h.renderGeoIPPolicyPage(w, r, "", i18n.Tr(r, "admin_config.invalid_form"))
+		return
 	}
 	current := h.cfg.Server.GeoIP
 	policy := current
 	policy.DenyCountries = splitGeoIPCodes(r.FormValue("deny_countries"))
 	policy.AllowCountries = splitGeoIPCodes(r.FormValue("allow_countries"))
-	policy.UnknownBehavior = r.FormValue("unknown_behavior")
-	policy.TorBehavior = r.FormValue("tor_behavior")
+	policy.UnknownBehavior = r.FormValue("unknown")
+	policy.TorBehavior = r.FormValue("tor")
 	var parseErr error
 	policy.ContentRestrictions, parseErr = parseGeoIPRestrictions(r.FormValue("content_restrictions"))
 	if parseErr != nil {
@@ -3028,19 +3636,34 @@ func (h *AdminHandler) ConfigNetworkBlocklistUpdateSource(w http.ResponseWriter,
 
 // ConfigUsersInvites handles GET /server/{adminPath}/users/invites
 func (h *AdminHandler) ConfigUsersInvites(w http.ResponseWriter, r *http.Request) {
-	h.renderUsersInvites(w, r, "", "")
+	acceptURL := ""
+	if admin := h.getAdminFromSession(r); admin != nil {
+		var deliveryErr error
+		acceptURL, _, deliveryErr = h.consumeDeliveryView(w, r, "admin", admin.ID, h.basePath()+"/users/invites")
+		if deliveryErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			h.renderUsersInvites(w, r, i18n.Tr(r, "admin_config.invite_load_failed"), "")
+			return
+		}
+	}
+	h.renderUsersInvites(w, r, "", acceptURL)
 }
 
 // renderUsersInvites renders the user-registration invite management page: a
 // create form, an optional one-time acceptance link for a just-created invite,
-// and the list of currently-active invites (PART 34). acceptURL is the single-
+// and the full invitation history (PART 34). acceptURL is the single-
 // use link shown exactly once immediately after creation.
 func (h *AdminHandler) renderUsersInvites(w http.ResponseWriter, r *http.Request, flash, acceptURL string) {
 	tr := func(key string) string {
 		return template.HTMLEscapeString(i18n.Tr(r, key))
 	}
-	invites, err := h.inviteService.ListInvitesByKind(r.Context(), service.InviteKindUserRegistration, 0)
+	invites, err := h.inviteService.ListInviteHistoryByKind(r.Context(), service.InviteKindUserRegistration)
 	if err != nil {
+		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.invites"), "/users/invites", "", "", i18n.Tr(r, "admin_config.invite_load_failed"))
+		return
+	}
+	roles, err := h.userRoleService.List(r.Context())
+	if err != nil || len(roles) == 0 {
 		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.invites"), "/users/invites", "", "", i18n.Tr(r, "admin_config.invite_load_failed"))
 		return
 	}
@@ -3067,28 +3690,47 @@ func (h *AdminHandler) renderUsersInvites(w http.ResponseWriter, r *http.Request
 	}
 
 	var rows strings.Builder
+	roleOptions := strings.Builder{}
+	defaultRole := "user"
+	for _, role := range roles {
+		selected := ""
+		if role.ID == defaultRole {
+			selected = " selected"
+		}
+		_, _ = fmt.Fprintf(&roleOptions, `<option value="%s"%s>%s</option>`, template.HTMLEscapeString(role.ID), selected, template.HTMLEscapeString(role.Name))
+	}
 	if len(invites) == 0 {
-		rows.WriteString(`<tr><td colspan="4">` + tr("admin_config.no_active_invites") + `</td></tr>`)
+		rows.WriteString(`<tr><td colspan="6">` + tr("admin_config.no_active_invites") + `</td></tr>`)
 	} else {
+		now := time.Now().UTC()
 		for _, inv := range invites {
 			uses := fmt.Sprintf("%d / %d", inv.UseCount, inv.MaxUses)
 			if inv.MaxUses == 0 {
 				uses = fmt.Sprintf("%d / ∞", inv.UseCount)
 			}
+			status := adminInviteStatus(inv, now)
+			action := ""
+			if status == "active" {
+				action = fmt.Sprintf(`<form method="POST" action="%s/users/invites/%d/revoke"><input type="hidden" name="csrf_token" value="%s"><button type="submit" class="btn btn-danger">%s</button></form>`,
+					template.HTMLEscapeString(h.basePath()), inv.ID, template.HTMLEscapeString(csrfToken(r)), tr("admin_config.ui.revoke"))
+			}
 			_, _ = fmt.Fprintf(&rows, `<tr>
       <td>%s</td>
       <td>%s</td>
       <td>%s</td>
-      <td><form method="POST" action="%s/users/invites/%d/revoke"><input type="hidden" name="csrf_token" value="%s"><button type="submit" class="btn btn-danger">%s</button></form></td>
+      <td>%s</td>
+      <td>%s</td>
+      <td>%s</td>
     </tr>`,
 				template.HTMLEscapeString(inv.Username),
+				template.HTMLEscapeString(inv.Role),
 				template.HTMLEscapeString(requestTimestamp(r, inv.ExpiresAt)),
 				template.HTMLEscapeString(uses),
-				template.HTMLEscapeString(h.basePath()), inv.ID, template.HTMLEscapeString(csrfToken(r)),
-				tr("admin_config.ui.revoke"))
+				tr("admin.admins.invite_status_"+status), action)
 		}
 	}
 
+	selectedExpiration := h.cfg.Server.Users.Registration.NormalizedInviteExpiration()
 	content := fmt.Sprintf(`
 <h1 class="page-title">%s</h1>%s
 <section class="section-card">
@@ -3102,12 +3744,16 @@ func (h *AdminHandler) renderUsersInvites(w http.ResponseWriter, r *http.Request
     <div class="form-group">
       <label for="invite-expires-in">%s</label>
       <select id="invite-expires-in" name="expires_in">
-        <option value="1h">%s</option>
-        <option value="6h">%s</option>
-        <option value="24h">%s</option>
-        <option value="48h">%s</option>
-        <option value="168h" selected>%s</option>
+        <option value="1h"%s>%s</option>
+        <option value="6h"%s>%s</option>
+        <option value="24h"%s>%s</option>
+        <option value="48h"%s>%s</option>
+		<option value="7d"%s>%s</option>
       </select>
+    </div>
+    <div class="form-group">
+      <label for="invite-role">%s</label>
+      <select id="invite-role" name="role">%s</select>
     </div>
     <button type="submit" class="btn btn-primary">%s</button>
   </form>
@@ -3115,7 +3761,7 @@ func (h *AdminHandler) renderUsersInvites(w http.ResponseWriter, r *http.Request
 <section class="section-card">
   <h2>%s</h2>
   <div class="table-wrapper"><table>
-    <thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead>
+    <thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead>
     <tbody>
       %s
     </tbody>
@@ -3124,46 +3770,81 @@ func (h *AdminHandler) renderUsersInvites(w http.ResponseWriter, r *http.Request
 		tr("admin_config.ui.user_invites_title"), created, tr("admin_config.ui.create_invite"),
 		template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(csrfToken(r)),
 		tr("admin.user_list.username"), tr("admin_config.ui.expires_in"),
+		selectedIf(selectedExpiration == "1h"),
 		template.HTMLEscapeString(i18n.Pluralize(i18n.LangFromContext(r.Context()), "plurals.duration.hours", 1)),
+		selectedIf(selectedExpiration == "6h"),
 		template.HTMLEscapeString(i18n.Pluralize(i18n.LangFromContext(r.Context()), "plurals.duration.hours", 6)),
+		selectedIf(selectedExpiration == "24h"),
 		template.HTMLEscapeString(i18n.Pluralize(i18n.LangFromContext(r.Context()), "plurals.duration.hours", 24)),
+		selectedIf(selectedExpiration == "48h"),
 		template.HTMLEscapeString(i18n.Pluralize(i18n.LangFromContext(r.Context()), "plurals.duration.hours", 48)),
-		template.HTMLEscapeString(i18n.Pluralize(i18n.LangFromContext(r.Context()), "plurals.duration.days", 7)),
+		selectedIf(selectedExpiration == "7d"), template.HTMLEscapeString(i18n.Pluralize(i18n.LangFromContext(r.Context()), "plurals.duration.days", 7)),
+		tr("admin.user_detail.role"), roleOptions.String(),
 		tr("admin_config.ui.generate_invite"), tr("admin_config.ui.active_invites"),
-		tr("admin.user_list.username"), tr("admin_config.ui.expires"),
-		tr("admin_config.ui.invite_uses"), tr("common.actions"), rows.String())
+		tr("admin.user_list.username"), tr("admin.user_detail.role"), tr("admin_config.ui.expires"),
+		tr("admin_config.ui.invite_uses"), tr("common.status"), tr("common.actions"), rows.String())
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.invites"), "/users/invites", template.HTML(localizeAdminHeadings(r, content)), flash, "")
 }
 
 // ConfigUsersInvitesAction handles POST /server/{adminPath}/users/invites
 func (h *AdminHandler) ConfigUsersInvitesAction(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		h.adminLayout(w, r, i18n.Tr(r, "admin.nav.invites"), "/users/invites", "", "", i18n.Tr(r, "admin_config.invalid_form"))
+	if err := r.ParseForm(); err != nil || !backupFormHasOnly(r.PostForm, "csrf_token", "username", "expires_in", "expires_at", "role") {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		h.renderUsersInvites(w, r, i18n.Tr(r, "admin_config.invalid_form"), "")
 		return
 	}
 	username := strings.TrimSpace(r.PostFormValue("username"))
-	if err := validate.ValidateUsername(username, false); err != nil {
+	if err := validate.ValidateUsernameWithCustomNames(username, false, h.cfg.Server.Users.ReservedNames); err != nil {
+		w.WriteHeader(http.StatusUnprocessableEntity)
 		h.renderUsersInvites(w, r, localizedRegistrationValidationError(r, err), "")
 		return
 	}
-
-	email := strings.TrimSpace(r.PostFormValue("email"))
+	roleID := strings.TrimSpace(r.PostFormValue("role"))
+	if roleID == "" {
+		roleID = "user"
+	}
+	if _, err := h.userRoleService.Get(r.Context(), roleID); err != nil {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		h.renderUsersInvites(w, r, i18n.Tr(r, "admin_config.invalid_form"), "")
+		return
+	}
 	ttlValue := strings.TrimSpace(r.PostFormValue("expires_in"))
 	ttl := time.Duration(0)
-	switch ttlValue {
-	case "1h":
-		ttl = time.Hour
-	case "6h":
-		ttl = 6 * time.Hour
-	case "24h":
-		ttl = 24 * time.Hour
-	case "48h":
-		ttl = 48 * time.Hour
-	case "168h":
-		ttl = 7 * 24 * time.Hour
-	default:
-		h.renderUsersInvites(w, r, "Choose one of the supported invite expiry periods.", "")
+	expiresAtValue := strings.TrimSpace(r.PostFormValue("expires_at"))
+	if ttlValue == "" && expiresAtValue == "" {
+		ttlValue = h.cfg.Server.Users.Registration.NormalizedInviteExpiration()
+	}
+	if ttlValue != "" && expiresAtValue != "" {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		h.renderUsersInvites(w, r, i18n.Tr(r, "admin_config.invalid_form"), "")
 		return
+	}
+	var expiresAt *time.Time
+	if expiresAtValue != "" {
+		parsed, err := time.Parse(time.RFC3339, expiresAtValue)
+		if err != nil || !parsed.After(time.Now()) || parsed.After(time.Now().Add(7*24*time.Hour)) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			h.renderUsersInvites(w, r, "Choose an invite expiry within the next seven days.", "")
+			return
+		}
+		expiresAt = &parsed
+	} else {
+		switch ttlValue {
+		case "1h":
+			ttl = time.Hour
+		case "6h":
+			ttl = 6 * time.Hour
+		case "24h":
+			ttl = 24 * time.Hour
+		case "48h":
+			ttl = 48 * time.Hour
+		case "7d":
+			ttl = 7 * 24 * time.Hour
+		default:
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			h.renderUsersInvites(w, r, "Choose one of the supported invite expiry periods.", "")
+			return
+		}
 	}
 
 	var createdBy int64
@@ -3174,19 +3855,28 @@ func (h *AdminHandler) ConfigUsersInvitesAction(w http.ResponseWriter, r *http.R
 	plaintext, inv, err := h.inviteService.CreateInvite(r.Context(), service.CreateInviteParams{
 		Kind:      service.InviteKindUserRegistration,
 		Username:  username,
-		Email:     email,
+		Role:      roleID,
 		CreatedBy: createdBy,
 		TTL:       ttl,
+		ExpiresAt: expiresAt,
 		MaxUses:   1,
 	})
 	if err != nil {
-		h.renderUsersInvites(w, r, "", "")
+		w.WriteHeader(http.StatusInternalServerError)
+		h.renderUsersInvites(w, r, i18n.Tr(r, "admin_config.invite_load_failed"), "")
 		return
 	}
 
 	h.recordAudit(r, &createdBy, "audit.user_invite_token_issued", fmt.Sprintf("invite:%d", inv.ID), "kind=user_registration")
 	acceptURL := requestBaseURL(r, h.cfg) + "/server/auth/invite/user/" + url.PathEscape(plaintext)
-	h.renderUsersInvites(w, r, i18n.Tr(r, "admin_config.invite_created"), acceptURL)
+	deliveryPath := h.basePath() + "/users/invites"
+	if err := h.createDeliveryView(w, r, "admin", createdBy, deliveryPath, acceptURL); err != nil {
+		_ = h.inviteService.RevokeInvite(r.Context(), inv.ID)
+		w.WriteHeader(http.StatusInternalServerError)
+		h.renderUsersInvites(w, r, "", "")
+		return
+	}
+	http.Redirect(w, r, deliveryPath, http.StatusSeeOther)
 }
 
 // ConfigUsersInvitesRevoke handles POST /server/{adminPath}/users/invites/{id}/revoke
@@ -3205,7 +3895,7 @@ func (h *AdminHandler) ConfigUsersInvitesRevoke(w http.ResponseWriter, r *http.R
 		actorID = admin.ID
 	}
 	h.recordAudit(r, &actorID, "user_invite_revoke", fmt.Sprintf("invite:%d", id), "")
-	http.Redirect(w, r, h.basePath()+"/users/invites", http.StatusFound)
+	http.Redirect(w, r, h.basePath()+"/users/invites", http.StatusSeeOther)
 }
 
 // --------------------------------------------------------------------------
@@ -3591,6 +4281,7 @@ func (h *AdminHandler) ConfigModerationUsers(w http.ResponseWriter, r *http.Requ
 
 // ConfigClusterNodes handles GET /server/{adminPath}/nodes
 func (h *AdminHandler) ConfigClusterNodes(w http.ResponseWriter, r *http.Request) {
+	reportHTML := h.consumeClusterLeaveReport(w, r)
 	pending := 0
 	nodeRows := `<tr><td colspan="5">No cluster nodes have reported a heartbeat.</td></tr>`
 	currentNode := "unknown"
@@ -3623,7 +4314,9 @@ func (h *AdminHandler) ConfigClusterNodes(w http.ResponseWriter, r *http.Request
   <div class="info-row"><span class="info-label">Pending Join Tokens</span><span class="info-value">%d</span></div>
 </div>
 %s
-<div class="card">
+%s
+%s
+<section class="card">
   <h2>Cluster Nodes</h2>
   <p >
     Use <a href="%s/nodes/add" >Add Node</a>
@@ -3635,7 +4328,8 @@ func (h *AdminHandler) ConfigClusterNodes(w http.ResponseWriter, r *http.Request
       %s
     </tbody>
   </table>
-	`, template.HTMLEscapeString(currentNode), (map[bool]string{true: "Cluster", false: "Standalone"})[h.store != nil && h.store.ClusterEnabled()], pending, func() string {
+ </section>
+	`, template.HTMLEscapeString(currentNode), (map[bool]string{true: "Cluster", false: "Standalone"})[h.store != nil && h.store.ClusterEnabled()], pending, reportHTML, func() string {
 		if h.store != nil && h.store.ClusterEnabled() {
 			return fmt.Sprintf(`<div class="card"><h2>%s</h2><p>%s</p><a class="btn btn-danger" href="%s/nodes/remove">%s</a></div>`,
 				template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_title")),
@@ -3644,8 +4338,48 @@ func (h *AdminHandler) ConfigClusterNodes(w http.ResponseWriter, r *http.Request
 				template.HTMLEscapeString(i18n.Tr(r, "admin_config.ui.remove_node")))
 		}
 		return ""
-	}(), h.basePath(), nodeRows)
+	}(), h.clusterAPIKeyPanel(r), h.basePath(), nodeRows)
 	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.cluster"), "/nodes", template.HTML(localizeAdminHeadings(r, content)), "", "")
+}
+
+func (h *AdminHandler) consumeClusterLeaveReport(w http.ResponseWriter, r *http.Request) string {
+	cookie, err := r.Cookie("caslink_cluster_leave_report")
+	if err != nil || len(cookie.Value) > 8192 {
+		return ""
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookie.Name, Value: "", Path: h.basePath() + "/nodes", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	data, err := base64.RawURLEncoding.DecodeString(cookie.Value)
+	if err != nil {
+		return ""
+	}
+	compressed, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return ""
+	}
+	data, err = io.ReadAll(io.LimitReader(compressed, 64*1024+1))
+	_ = compressed.Close()
+	if err != nil || len(data) > 64*1024 {
+		return ""
+	}
+	var report struct {
+		Exported []store.ClusterExportCount     `json:"exported"`
+		Excluded []service.ClusterLeaveExcluded `json:"excluded"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil || len(report.Exported)+len(report.Excluded) == 0 {
+		return ""
+	}
+	var rows strings.Builder
+	for _, item := range report.Exported {
+		rows.WriteString(`<tr><td>` + template.HTMLEscapeString(item.Table) + `</td><td>` + strconv.FormatInt(item.Rows, 10) + `</td><td>` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_leave_report_exported")) + `</td></tr>`)
+	}
+	for _, item := range report.Excluded {
+		destination := "admin_config.cluster_leave_report_none"
+		if item.Destination == "file" {
+			destination = "admin_config.cluster_leave_report_file"
+		}
+		rows.WriteString(`<tr><td>` + template.HTMLEscapeString(item.Table) + `</td><td>—</td><td>` + template.HTMLEscapeString(i18n.Tr(r, destination)) + `</td></tr>`)
+	}
+	return `<div class="card" role="status"><h2>` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_leave_report_title")) + `</h2><div class="table-wrapper"><table><caption>` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_leave_report_caption")) + `</caption><thead><tr><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_leave_report_table")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_leave_report_rows")) + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_leave_report_result")) + `</th></tr></thead><tbody>` + rows.String() + `</tbody></table></div></div>`
 }
 
 // ConfigClusterRemoveSelf removes only the current node and returns it to local storage.
@@ -3670,32 +4404,39 @@ func (h *AdminHandler) ConfigClusterRemoveSelf(w http.ResponseWriter, r *http.Re
 		http.Error(w, i18n.Tr(r, "errors.method_not_allowed"), http.StatusMethodNotAllowed)
 		return
 	}
-	if r.FormValue("confirm") != "yes" {
-		http.Error(w, i18n.Tr(r, "admin_config.cluster_remove_confirm_required"), http.StatusBadRequest)
+	if r.FormValue("confirm") != "LEAVE" {
+		h.redirectClusterRemovalError(w, r, "confirm")
 		return
 	}
+	if !h.beginClusterLeave() {
+		h.redirectClusterRemovalError(w, r, "in_progress")
+		return
+	}
+	defer h.endClusterLeave()
+	if !h.clusterService.BeginClusterLeave() {
+		h.redirectClusterRemovalError(w, r, "in_progress")
+		return
+	}
+	defer h.clusterService.EndClusterLeave()
 	adminID := (*int64)(nil)
 	if admin := h.getAdminFromSession(r); admin != nil {
 		id := admin.ID
 		adminID = &id
 	}
-	if err := h.clusterService.RemoveSelf(r.Context(), service.ClusterNodeID()); err != nil {
-		h.renderClusterAddPage(w, r, "", "", i18n.Tr(r, "admin_config.cluster_remove_failed"))
+	export, step, _, err := h.prepareAndRemoveClusterNode(r.Context())
+	if err != nil {
+		h.redirectClusterRemovalError(w, r, step)
 		return
 	}
-	if h.clusterRemovalGate != nil {
-		h.clusterRemovalGate()
-	}
-	h.recordAudit(r, adminID, "cluster.node_removed", "cluster node", "current node removed itself from cluster")
-	if err := h.cleanupRemovedNodeFiles(); err != nil {
+	completed, err := h.clusterService.CompletePendingClusterLeave()
+	if err != nil || !completed {
 		h.restartAfterClusterRemoval()
-		h.renderClusterAddPage(w, r, "", "", i18n.Tr(r, "admin_config.cluster_config_save_failed"))
+		h.redirectClusterRemovalError(w, r, "local")
 		return
 	}
-	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.cluster"), "/nodes", template.HTML("<h1 class=\"page-title\">"+i18n.Tr(r, "admin_config.cluster_node_removed")+"</h1><p>"+i18n.Tr(r, "admin_config.cluster_node_restart")+"</p>"), "", "")
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
-	}
+	h.recordAudit(r, adminID, "cluster.removed_self_cleanup", "cluster node", "standalone SQLite export installed")
+	h.setClusterLeaveReportCookie(w, export)
+	http.Redirect(w, r, h.basePath()+"/nodes", http.StatusSeeOther)
 	h.restartAfterClusterRemoval()
 }
 
@@ -3708,64 +4449,190 @@ func (h *AdminHandler) renderClusterRemovalConfirmation(w http.ResponseWriter, r
 	if nodeName == "" {
 		nodeName = identity.ID
 	}
+	errorMessage := ""
+	switch r.URL.Query().Get("error") {
+	case "confirm":
+		errorMessage = i18n.Tr(r, "admin_config.cluster_remove_confirm_required")
+	case "in_progress":
+		errorMessage = i18n.Tr(r, "admin_config.cluster_remove_in_progress")
+	case "shared":
+		errorMessage = i18n.Tr(r, "admin_config.cluster_remove_failed")
+	case "export", "files":
+		errorMessage = i18n.Tr(r, "admin_config.cluster_remove_failed")
+	case "local":
+		errorMessage = i18n.Tr(r, "admin_config.cluster_config_save_failed")
+	}
 	content := fmt.Sprintf(`<dialog open aria-labelledby="cluster-remove-title">
 <h1 class="page-title" id="cluster-remove-title">%s</h1>
+%s
 <p>%s</p>
 <p>%s</p>
 <ul><li>%s</li><li>%s</li><li>%s</li></ul>
 <form method="post" action="%s/nodes/remove">
 <input type="hidden" name="csrf_token" value="%s">
-<button class="btn btn-danger" type="submit" name="confirm" value="yes">%s</button>
+<label for="cluster-leave-confirm">%s</label>
+<input id="cluster-leave-confirm" name="confirm" type="text" autocomplete="off" required>
+<button class="btn btn-danger" type="submit">%s</button>
 <a class="btn btn-secondary" href="%s/nodes">%s</a>
 </form>
 </dialog>`,
 		template.HTMLEscapeString(i18n.Trf(r, "admin_config.cluster_remove_confirm_question", nodeName)),
+		func() string {
+			if errorMessage == "" {
+				return ""
+			}
+			return `<p class="alert alert-error" role="alert">` + template.HTMLEscapeString(errorMessage) + `</p>`
+		}(),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_security_warning")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_rotate_steps")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_rotate_installation")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_rotate_password")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_rotate_pgp")),
+		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_confirm_word")),
 		template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(csrfTokenFromRequest(r)),
 		template.HTMLEscapeString(i18n.Tr(r, "admin_config.cluster_remove_confirm_button")),
 		template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(i18n.Tr(r, "common.cancel")))
 	h.adminLayout(w, r, i18n.Tr(r, "admin_config.cluster_remove_title"), "/nodes", template.HTML(localizeAdminHeadings(r, content)), "", "")
 }
 
+func (h *AdminHandler) redirectClusterRemovalError(w http.ResponseWriter, r *http.Request, code string) {
+	location := h.basePath() + "/nodes/remove?error=" + url.QueryEscape(code)
+	http.Redirect(w, r, location, http.StatusSeeOther)
+}
+
 // APIClusterLeave removes the authenticated node itself from shared cluster state.
 func (h *AdminHandler) APIClusterLeave(w http.ResponseWriter, r *http.Request) {
 	if h.clusterService == nil || h.store == nil || !h.store.ClusterEnabled() {
-		respondError(w, http.StatusConflict, i18n.Tr(r, "admin_config.not_clustered"))
+		respondErrorCode(w, http.StatusConflict, "NOT_CLUSTERED", i18n.Tr(r, "admin_config.not_clustered"))
 		return
 	}
-	if err := h.clusterService.RemoveSelf(r.Context(), service.ClusterNodeID()); err != nil {
-		respondError(w, http.StatusServiceUnavailable, i18n.Tr(r, "admin_config.cluster_remove_failed"))
+	var body struct {
+		Confirm string `json:"confirm"`
+	}
+	bodyReader := r.Body
+	if bodyReader == nil {
+		bodyReader = http.NoBody
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, bodyReader, 1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil || body.Confirm != "LEAVE" {
+		respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	if h.clusterRemovalGate != nil {
-		h.clusterRemovalGate()
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "errors.bad_request"))
+		return
 	}
-	h.recordAudit(r, nil, "cluster.node_removed", "cluster node", "current node removed itself from cluster")
-	if err := h.cleanupRemovedNodeFiles(); err != nil {
+	if !h.beginClusterLeave() {
+		respondErrorCode(w, http.StatusConflict, "LEAVE_IN_PROGRESS", i18n.Tr(r, "admin_config.cluster_remove_in_progress"))
+		return
+	}
+	defer h.endClusterLeave()
+	if !h.clusterService.BeginClusterLeave() {
+		respondErrorCode(w, http.StatusConflict, "LEAVE_IN_PROGRESS", i18n.Tr(r, "admin_config.cluster_remove_in_progress"))
+		return
+	}
+	defer h.clusterService.EndClusterLeave()
+	export, step, table, err := h.prepareAndRemoveClusterNode(r.Context())
+	if err != nil {
+		details := map[string]string{"step": step}
+		if table != "" {
+			details["table"] = table
+		}
+		respondErrorWithDetails(w, http.StatusInternalServerError, "SERVER_ERROR", i18n.Tr(r, "admin_config.cluster_remove_failed"), details)
+		return
+	}
+	completed, err := h.clusterService.CompletePendingClusterLeave()
+	if err != nil || !completed {
 		h.restartAfterClusterRemoval()
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "admin_config.cluster_config_save_failed"))
+		respondErrorWithDetails(w, http.StatusInternalServerError, "SERVER_ERROR", i18n.Tr(r, "admin_config.cluster_config_save_failed"), map[string]string{"step": "local"})
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]string{"status": "restarting_standalone"})
+	h.recordAudit(r, nil, "cluster.removed_self_cleanup", "cluster node", "standalone SQLite export installed")
+	respondJSON(w, http.StatusOK, ClusterLeaveResponse{
+		NodeID: service.ClusterNodeID(), Mode: "standalone", Exported: export.Exported, Excluded: export.Excluded,
+	})
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
 	h.restartAfterClusterRemoval()
 }
 
-func (h *AdminHandler) cleanupRemovedNodeFiles() error {
-	if err := config.ApplyStandaloneConfiguration(h.configDir); err != nil {
-		return err
+func (h *AdminHandler) prepareAndRemoveClusterNode(ctx context.Context) (service.ClusterLeaveExport, string, string, error) {
+	export, err := h.clusterService.PrepareStandaloneExport(ctx)
+	if err != nil {
+		log.Printf("[cluster] self-removal export preparation failed: %v", err)
+		var countErr *store.ClusterCountCheckError
+		if errors.As(err, &countErr) {
+			return service.ClusterLeaveExport{}, "count_check", countErr.Table, err
+		}
+		if strings.Contains(err.Error(), "read shared export files") || strings.Contains(err.Error(), "stage standalone") {
+			return service.ClusterLeaveExport{}, "files", "", err
+		}
+		return service.ClusterLeaveExport{}, "export", "", err
 	}
-	path := filepath.Join(h.configDir, "security", "pgp.priv.asc.enc")
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove local PGP private key: %w", err)
+	if err := h.clusterService.MarkClusterLeaveRemovalStarted(); err != nil {
+		_ = h.clusterService.DiscardClusterLeaveStage()
+		return service.ClusterLeaveExport{}, "files", "", err
 	}
-	return nil
+	if err := h.clusterService.RemoveSelf(ctx, service.ClusterNodeID()); err != nil {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		var remaining int
+		checkErr := h.store.ServerDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM srv_nodes WHERE id=?`, service.ClusterNodeID()).Scan(&remaining)
+		cancelQuery()
+		if checkErr == nil && remaining > 0 {
+			_ = config.ClearClusterLeavePending(h.configDir)
+			_ = h.clusterService.DiscardClusterLeaveStage()
+		} else if h.clusterRemovalGate != nil {
+			h.clusterRemovalGate()
+			h.restartAfterClusterRemoval()
+		}
+		return service.ClusterLeaveExport{}, "shared", "", err
+	}
+	if h.clusterRemovalGate != nil {
+		h.clusterRemovalGate()
+	}
+	return export, "", "", nil
+}
+
+func (h *AdminHandler) setClusterLeaveReportCookie(w http.ResponseWriter, result service.ClusterLeaveExport) {
+	data, err := json.Marshal(map[string]any{
+		"exported": result.Exported,
+		"excluded": result.Excluded,
+	})
+	if err != nil {
+		return
+	}
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write(data); err != nil {
+		_ = writer.Close()
+		return
+	}
+	if err := writer.Close(); err != nil || compressed.Len() > 3000 {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: "caslink_cluster_leave_report", Value: base64.RawURLEncoding.EncodeToString(compressed.Bytes()),
+		Path: h.basePath() + "/nodes", MaxAge: 60, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *AdminHandler) beginClusterLeave() bool {
+	h.clusterLeaveMu.Lock()
+	defer h.clusterLeaveMu.Unlock()
+	if h.clusterLeaveInProgress {
+		return false
+	}
+	h.clusterLeaveInProgress = true
+	return true
+}
+
+func (h *AdminHandler) endClusterLeave() {
+	h.clusterLeaveMu.Lock()
+	h.clusterLeaveInProgress = false
+	h.clusterLeaveMu.Unlock()
 }
 
 func (h *AdminHandler) restartAfterClusterRemoval() {
@@ -4010,7 +4877,7 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 	}
 	request.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(request)
+	response, err := httpretry.DoRequest(client, request, 3, time.Second)
 	if err != nil {
 		return errors.New("cluster server could not be reached")
 	}
@@ -4025,26 +4892,27 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 	if err := json.NewDecoder(io.LimitReader(response.Body, 64<<20)).Decode(&envelope); err != nil || !envelope.OK {
 		return errors.New("cluster returned an invalid bootstrap payload")
 	}
-	payload := envelope.Data
-	if payload.Cluster.ID == "" || payload.TokenID == "" {
+	return h.applyClusterBootstrap(r.Context(), envelope.Data, token, hostname, h.clusterService.LocalIdentity())
+}
+
+func (h *AdminHandler) applyClusterBootstrap(ctx context.Context, payload service.ClusterBootstrapPayload, token, hostname string, identity service.NodeIdentity) error {
+	if payload.Cluster.ID == "" || payload.TokenID == "" && len(token) == 37 && strings.HasPrefix(token, "node_") {
 		return errors.New("cluster bootstrap payload is missing its identity")
 	}
-	hostname, err = service.ValidateJoinHostname(hostname)
+	if !service.ValidNodeIdentityID(identity.ID) || strings.TrimSpace(identity.DisplayName) == "" || len([]rune(identity.DisplayName)) > 80 {
+		return errors.New("local node identity is invalid")
+	}
+	if err := service.ValidateNodePublicURL(ctx, identity.PublicURL); err != nil {
+		return fmt.Errorf("set a valid Node Identity Public URL before joining: %w", err)
+	}
+	hostname, err := service.ValidateJoinHostname(hostname)
 	if err != nil {
 		return errors.New("local node hostname is invalid; set a valid node hostname before joining")
 	}
 	decrypt := func(value, field string) ([]byte, error) {
 		return service.DecryptClusterValue(token, value, payload.Cluster.ID, hostname, field)
 	}
-	secretsJSON, err := decrypt(payload.Secrets.Encrypted, "secrets.encrypted")
-	if err != nil {
-		return errors.New("cluster bootstrap authentication failed")
-	}
-	var sharedSecrets map[string]any
-	if err := json.Unmarshal(secretsJSON, &sharedSecrets); err != nil {
-		return errors.New("cluster secret payload is invalid")
-	}
-	delete(sharedSecrets, "app_secrets")
+	sharedSecrets := make(map[string]any)
 	databaseJSON, _ := json.Marshal(payload.Database)
 	var database map[string]any
 	_ = json.Unmarshal(databaseJSON, &database)
@@ -4073,14 +4941,14 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 		if err != nil {
 			return errors.New("cache credential could not be decrypted")
 		}
-		setClusterSecret(sharedSecrets, "server.cache.password", string(password))
+		setClusterSecret(sharedSecrets, "db.cache.password", string(password))
 	}
 	if payload.Cache.URLEncrypted != "" {
 		connection, err := decrypt(payload.Cache.URLEncrypted, "cache.url_encrypted")
 		if err != nil {
 			return errors.New("cache connection could not be decrypted")
 		}
-		setClusterSecret(sharedSecrets, "server.cache.url", string(connection))
+		setClusterSecret(sharedSecrets, "db.cache.url", string(connection))
 		delete(cache, "url_encrypted")
 	}
 	key, err := decrypt(payload.Encryption.KeyEncrypted, "encryption.key_encrypted")
@@ -4088,6 +4956,7 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 		return errors.New("cluster encryption key is invalid")
 	}
 	setClusterSecret(sharedSecrets, "security.encryption_key", string(key))
+	setClusterSecret(sharedSecrets, "security.encryption_key_version", payload.Encryption.KeyVersion)
 	tlsJSON, err := decrypt(payload.TLSFiles.Encrypted, "tls_files.encrypted")
 	if err != nil {
 		return errors.New("connection TLS files could not be decrypted")
@@ -4106,8 +4975,8 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 	}
 	databaseConfig := config.DatabaseConfig{
 		Driver: payload.Database.Driver, Host: payload.Database.Host, Port: payload.Database.Port,
-		Name: payload.Database.Name, Username: payload.Database.Username, SSLMode: payload.Database.SSLMode,
-		SSLCA: payload.Database.SSLCA, SSLCert: payload.Database.SSLCert, SSLKey: payload.Database.SSLKey,
+		Name: payload.Database.Name, Username: payload.Database.User,
+		TLS: &config.DatabaseTLSConfig{Mode: payload.Database.TLS.Mode, CA: payload.Database.TLS.CA, Cert: payload.Database.TLS.Cert, Key: payload.Database.TLS.Key},
 	}
 	if payload.Database.PasswordEncrypted != "" {
 		password, err := decrypt(payload.Database.PasswordEncrypted, "database.password_encrypted")
@@ -4125,11 +4994,10 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 	}
 	cacheConfig := config.CacheConfig{
 		Type: payload.Cache.Type, Host: payload.Cache.Host, Port: payload.Cache.Port,
-		Username: payload.Cache.Username, DB: payload.Cache.DB, TLS: payload.Cache.TLS,
-		TLSSkipVerify: payload.Cache.TLSSkipVerify, TLSCA: payload.Cache.TLSCA,
-		TLSCert: payload.Cache.TLSCert, TLSKey: payload.Cache.TLSKey, PoolSize: payload.Cache.PoolSize,
-		MinIdle: payload.Cache.MinIdle, Timeout: payload.Cache.Timeout, Prefix: payload.Cache.Prefix,
-		TTL: payload.Cache.TTL, Cluster: payload.Cache.Cluster, ClusterNodes: payload.Cache.ClusterNodes,
+		Username: payload.Cache.User, DB: payload.Cache.DB,
+		TLSSettings: &config.CacheTLSConfig{Mode: payload.Cache.TLS.Mode, CA: payload.Cache.TLS.CA, Cert: payload.Cache.TLS.Cert, Key: payload.Cache.TLS.Key},
+		PoolSize:    payload.Cache.PoolSize, Timeout: payload.Cache.Timeout, KeyPrefix: payload.Cache.KeyPrefix,
+		ClusterNodes: payload.Cache.ClusterNodes,
 	}
 	if payload.Cache.PasswordEncrypted != "" {
 		password, err := decrypt(payload.Cache.PasswordEncrypted, "cache.password_encrypted")
@@ -4173,12 +5041,34 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 			return errors.New("could not prepare connection TLS files")
 		}
 	}
-	remoteStore, err := store.OpenStoreWithRuntimeConfig(databaseConfig, cacheConfig, joinTempDir, h.cfg.Paths.Data, h.cfg.Paths.Backup)
+	remoteStore, err := store.OpenStoreWithResetCheck(databaseConfig, cacheConfig, joinTempDir, h.cfg.Paths.Data, h.cfg.Paths.Backup)
 	if err != nil {
 		return errors.New("could not connect to the cluster database and cache")
 	}
+	clusterSecrets, err := remoteStore.ListClusterSecrets(ctx)
+	if err != nil {
+		_ = remoteStore.Close()
+		return errors.New("could not read shared cluster secrets")
+	}
+	for _, secret := range clusterSecrets {
+		switch secret.Key {
+		case "security.encryption_key", "db.password", "db.token", "db.url", "db.cache.password", "db.cache.url":
+			continue
+		}
+		value, err := config.DecryptSecretValue(key, secret.ValueEnc)
+		if err != nil {
+			_ = remoteStore.Close()
+			return errors.New("shared cluster secret could not be decrypted")
+		}
+		var decoded any
+		if err := yaml.Unmarshal([]byte(value), &decoded); err != nil {
+			_ = remoteStore.Close()
+			return errors.New("shared cluster secret is invalid")
+		}
+		setClusterSecret(sharedSecrets, secret.Key, decoded)
+	}
 	remoteCluster := service.NewClusterService(remoteStore)
-	configRecords, err := remoteStore.ListConfigRecords(r.Context())
+	configRecords, err := remoteStore.ListConfigRecords(ctx)
 	if err != nil {
 		_ = remoteStore.Close()
 		return errors.New("could not read shared cluster configuration")
@@ -4192,7 +5082,16 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 		_ = remoteStore.Close()
 		return errors.New("shared cluster configuration is invalid")
 	}
-	registerErr := remoteCluster.RegisterJoinedNode(r.Context(), payload.TokenID, identity, hostname, "", h.version, "", "{}")
+	var registerErr error
+	if payload.TokenID == "" {
+		remoteCluster.SetConfigDir(h.configDir)
+		remoteCluster.SetDataDir(h.cfg.Paths.Data)
+		registerErr = remoteCluster.RegisterAutomatedJoinedNodeWithRuntime(ctx, identity, hostname, h.version, "", h.startedAt)
+	} else {
+		remoteCluster.SetConfigDir(h.configDir)
+		remoteCluster.SetDataDir(h.cfg.Paths.Data)
+		registerErr = remoteCluster.RegisterJoinedNodeWithRuntime(ctx, payload.TokenID, identity, hostname, h.version, "", h.startedAt)
+	}
 	closeErr := remoteStore.Close()
 	if registerErr != nil {
 		if errors.Is(registerErr, service.ErrClusterNodeExists) {
@@ -4203,13 +5102,19 @@ func (h *AdminHandler) joinCluster(r *http.Request) error {
 	if closeErr != nil {
 		return errors.New("could not close the cluster database connection")
 	}
-	if err := config.ApplyClusterConfigurationWithFiles(h.configDir, database, cache, sharedSecrets, tlsFiles, sharedFiles); err != nil {
+	if err := config.ApplyClusterConfigurationWithDirectories(h.configDir, h.cfg.Paths.Data, database, cache, sharedSecrets, tlsFiles, sharedFiles); err != nil {
 		return errors.New("could not securely save cluster configuration")
 	}
 	if h.restartServer != nil {
 		h.restartServer()
 	}
 	return nil
+}
+
+// ApplyAutomatedClusterBootstrap applies a tokenless API-key bootstrap through
+// the same configuration and registration path used by a manual join.
+func (h *AdminHandler) ApplyAutomatedClusterBootstrap(ctx context.Context, payload service.ClusterBootstrapPayload, apiKey, hostname string) error {
+	return h.applyClusterBootstrap(ctx, payload, apiKey, hostname, h.clusterService.LocalIdentity())
 }
 
 func setClusterSecret(root map[string]any, dotted string, value any) {
@@ -4280,60 +5185,73 @@ caslink --update yes</pre>
 func (h *AdminHandler) APIConfigSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := h.cfg.Server
 	jsonAdminOK(w, map[string]any{
-		"port":                                  cfg.Port,
-		"address":                               cfg.Address,
-		"mode":                                  cfg.Mode,
-		"fqdn":                                  cfg.FQDN,
-		"admin_path":                            cfg.AdminPath,
-		"admin_email":                           cfg.Contact.Admin.Email,
-		"honor_sec_gpc":                         h.webHeaders.HonorSecGPC,
-		"honor_dnt":                             h.webHeaders.HonorDNT,
-		"clear_site_data_on_logout":             h.webHeaders.ClearSiteDataOnLogout,
-		"clear_site_data_on_account_delete":     h.webHeaders.ClearSiteDataOnAccountDelete,
-		"clear_site_data_on_consent_withdrawal": h.webHeaders.ClearSiteDataOnConsentWithdrawal,
-		"clear_site_data_execution_contexts":    h.webHeaders.ClearSiteDataExecutionContexts,
-		"allow_anonymous_creation":              h.cfg.Caslink.URL.AllowAnonymousCreation,
+		"settings": map[string]any{"server": map[string]any{
+			"port": adminPortValue(cfg.Port, cfg.HTTPSPort), "address": cfg.Address,
+			"mode": cfg.Mode, "daemonize": cfg.Daemonize, "pid_file": cfg.PIDFile,
+		}},
 	})
 }
 
 // APIConfigSettingsSave handles PATCH /api/v1/server/{adminPath}/settings
 func (h *AdminHandler) APIConfigSettingsSave(w http.ResponseWriter, r *http.Request) {
-	var body map[string]string
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+	var body map[string]json.RawMessage
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil || body == nil {
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "admin_config.invalid_json"))
 		return
 	}
-	allowed := map[string]string{"port": "server.port", "address": "server.address", "mode": "server.mode", "fqdn": "server.fqdn", "admin_path": "server.admin_path", "admin_email": "server.contact.admin.email", "honor_sec_gpc": "web.headers.honor_sec_gpc", "honor_dnt": "web.headers.honor_dnt", "clear_site_data_on_logout": "web.headers.clear_site_data_on_logout", "clear_site_data_on_account_delete": "web.headers.clear_site_data_on_account_delete", "clear_site_data_on_consent_withdrawal": "web.headers.clear_site_data_on_consent_withdrawal", "clear_site_data_execution_contexts": "web.headers.clear_site_data_execution_contexts", "allow_anonymous_creation": "caslink.url.allow_anonymous_creation"}
-	values := make(map[string]string, len(body))
-	newAdminPath := h.cfg.Server.AdminPath
-	for field, value := range body {
-		key, ok := allowed[field]
-		if !ok {
+	serverRaw, ok := body["server"]
+	if !ok || len(body) != 1 {
+		jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", i18n.Tr(r, "admin_config.unknown_setting"))
+		return
+	}
+	var serverBody map[string]json.RawMessage
+	if err := json.Unmarshal(serverRaw, &serverBody); err != nil || serverBody == nil {
+		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "admin_config.invalid_json"))
+		return
+	}
+	values := make(map[string]string, len(serverBody))
+	for field, raw := range serverBody {
+		key := "server." + field
+		switch field {
+		case "port", "address", "mode":
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_SETTING", i18n.Tr(r, "admin_config.invalid_form"))
+				return
+			}
+			values[key] = strings.TrimSpace(value)
+		case "daemonize", "pid_file":
+			var value bool
+			if err := json.Unmarshal(raw, &value); err != nil {
+				jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_SETTING", i18n.Tr(r, "admin_config.invalid_form"))
+				return
+			}
+			values[key] = strconv.FormatBool(value)
+		default:
 			jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", i18n.Tr(r, "admin_config.unknown_setting"))
 			return
 		}
-		value = strings.TrimSpace(value)
-		if strings.HasPrefix(field, "clear_site_data_") || field == "honor_sec_gpc" || field == "honor_dnt" || field == "allow_anonymous_creation" {
-			parsed, err := config.ParseBool(value, false)
-			if err != nil {
-				jsonAdminErr(w, http.StatusBadRequest, "INVALID_SETTING", i18n.Tr(r, "admin_config.privacy_boolean_invalid"))
+	}
+	for key, value := range values {
+		switch key {
+		case "server.port":
+			if !validAdminSettingsPort(value) {
+				jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_SETTING", i18n.Tr(r, "admin_config.invalid_form"))
 				return
 			}
-			value = strconv.FormatBool(parsed)
-		}
-		values[key] = value
-		if field == "admin_path" {
-			newAdminPath = value
-			if err := config.ValidateAdminPath(newAdminPath); err != nil {
-				jsonAdminErr(w, http.StatusBadRequest, "INVALID_ADMIN_PATH", i18n.Tr(r, "admin_config.admin_path_invalid"))
+		case "server.address":
+			if !validAdminSettingsAddress(value) {
+				jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_SETTING", i18n.Tr(r, "admin_config.invalid_form"))
+				return
+			}
+		case "server.mode":
+			if value != "production" && value != "development" && value != "debug" {
+				jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_SETTING", i18n.Tr(r, "admin_config.invalid_form"))
 				return
 			}
 		}
 	}
-	restartRequired := adminSettingsChanged(h.cfg.Server, values) ||
-		(values["web.headers.honor_sec_gpc"] != "" && h.webHeaders.HonorSecGPC != (values["web.headers.honor_sec_gpc"] == "true")) ||
-		(values["web.headers.honor_dnt"] != "" && h.webHeaders.HonorDNT != (values["web.headers.honor_dnt"] == "true")) ||
-		(values["caslink.url.allow_anonymous_creation"] != "" && h.cfg.Caslink.URL.AllowAnonymousCreation != (values["caslink.url.allow_anonymous_creation"] == "true"))
+	restartRequired := adminSettingsChanged(h.cfg.Server, values)
 	for key, value := range values {
 		if err := h.store.SetConfigValue(key, value, "api"); err != nil {
 			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", i18n.Tr(r, "admin_config.save_failed"))
@@ -4344,27 +5262,8 @@ func (h *AdminHandler) APIConfigSettingsSave(w http.ResponseWriter, r *http.Requ
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", i18n.Tr(r, "admin_config.save_failed"))
 		return
 	}
-	if value, ok := values["web.headers.honor_sec_gpc"]; ok {
-		h.cfg.Web.Headers.HonorSecGPC = value == "true"
-	}
-	if value, ok := values["web.headers.honor_dnt"]; ok {
-		h.cfg.Web.Headers.HonorDNT = value == "true"
-	}
-	if value, ok := values["web.headers.clear_site_data_on_logout"]; ok {
-		h.cfg.Web.Headers.ClearSiteDataOnLogout = value == "true"
-	}
-	if value, ok := values["web.headers.clear_site_data_on_account_delete"]; ok {
-		h.cfg.Web.Headers.ClearSiteDataOnAccountDelete = value == "true"
-	}
-	if value, ok := values["web.headers.clear_site_data_on_consent_withdrawal"]; ok {
-		h.cfg.Web.Headers.ClearSiteDataOnConsentWithdrawal = value == "true"
-	}
-	if value, ok := values["web.headers.clear_site_data_execution_contexts"]; ok {
-		h.cfg.Web.Headers.ClearSiteDataExecutionContexts = value == "true"
-	}
-	h.webHeaders = h.cfg.Web.Headers
 	h.markRestartSettings(adminListenerRestartKeys(h.cfg.Server, values)...)
-	jsonAdminOK(w, map[string]any{"saved": true, "restart_required": restartRequired, "new_admin_path": newAdminPath})
+	jsonAdminOK(w, map[string]any{"saved": true, "restart_required": restartRequired})
 	if restartRequired {
 		h.scheduleServerRestart()
 	}
@@ -4373,48 +5272,208 @@ func (h *AdminHandler) APIConfigSettingsSave(w http.ResponseWriter, r *http.Requ
 // APIConfigBranding handles GET /api/v1/server/{adminPath}/branding
 func (h *AdminHandler) APIConfigBranding(w http.ResponseWriter, r *http.Request) {
 	b := h.cfg.Server.Branding
-	jsonAdminOK(w, map[string]any{
-		"title":   b.Title,
-		"tagline": b.Tagline,
-		"logo":    b.LogoURL,
-		"favicon": b.FaviconURL,
-		"theme":   h.cfg.Web.UI.Theme,
-		"accent":  h.cfg.Web.UI.Accent,
-	})
+	seo := h.cfg.Server.SEO
+	jsonAdminOK(w, adminBrandingResponse(b, seo))
+}
+
+func adminBrandingResponse(b config.BrandingConfig, seo config.SEOConfig) map[string]any {
+	return map[string]any{
+		"branding": map[string]any{"title": b.Title, "tagline": b.Tagline, "description": b.Description, "logo": b.LogoURL, "favicon": b.FaviconURL, "theme": b.DefaultTheme, "accent": b.PrimaryColor},
+		"seo": map[string]any{
+			"keywords": seo.Keywords, "author": seo.Author, "title_separator": seo.TitleSeparator,
+			"meta_tags": seo.MetaTags, "canonical_url": seo.CanonicalURL, "noindex": seo.NoIndex,
+			"opengraph":    map[string]any{"enabled": seo.OpenGraph.Enabled, "image": seo.OpenGraph.Image, "site_name": seo.OpenGraph.SiteName},
+			"twitter":      map[string]any{"enabled": seo.Twitter.Enabled, "card": seo.Twitter.Card, "site": seo.Twitter.Site, "creator": seo.Twitter.Creator},
+			"verification": map[string]any{"google": seo.Verification.Google, "bing": seo.Verification.Bing, "yandex": seo.Verification.Yandex, "baidu": seo.Verification.Baidu, "pinterest": seo.Verification.Pinterest, "facebook": seo.Verification.Facebook, "custom": seo.Verification.Custom},
+			"feed":         map[string]any{"title": seo.Feed.Title},
+		},
+	}
 }
 
 // APIConfigBrandingSave handles PATCH /api/v1/server/{adminPath}/branding
 func (h *AdminHandler) APIConfigBrandingSave(w http.ResponseWriter, r *http.Request) {
-	var body map[string]string
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	var body map[string]json.RawMessage
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&body); err != nil || body == nil || decoder.Decode(new(any)) != io.EOF {
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "admin_config.invalid_json"))
 		return
 	}
-	paths := map[string][]string{
-		"title": {"server", "branding", "title"}, "tagline": {"server", "branding", "tagline"},
-		"logo": {"server", "branding", "logo"}, "favicon": {"server", "branding", "favicon"},
-		"theme": {"web", "ui", "theme"}, "accent": {"web", "ui", "accent"},
-	}
-	for key, value := range body {
-		path, allowed := paths[key]
-		if !allowed {
+	values := make(map[string]any)
+	for section, raw := range body {
+		if section != "branding" && section != "seo" {
 			jsonAdminErr(w, http.StatusBadRequest, "INVALID_FIELD", i18n.Tr(r, "admin_config.invalid_form"))
 			return
 		}
-		if key == "theme" && value != "dark" && value != "light" && value != "auto" {
-			jsonAdminErr(w, http.StatusBadRequest, "INVALID_THEME", i18n.Tr(r, "admin_config.invalid_form"))
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", i18n.Tr(r, "admin_config.invalid_json"))
 			return
 		}
-		if key == "accent" && value != "" && !regexp.MustCompile(`^#[0-9a-fA-F]{6}$`).MatchString(value) {
-			jsonAdminErr(w, http.StatusBadRequest, "INVALID_ACCENT", i18n.Tr(r, "admin_config.invalid_form"))
-			return
-		}
-		if err := config.SetDropInValue(h.configDir, "branding.yml", path, value); err != nil {
-			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", i18n.Tr(r, "admin_config.save_failed"))
+		if err := flattenBrandingAPIValues(section, fields, values); err != nil {
+			status, code := http.StatusUnprocessableEntity, "VALIDATION_FAILED"
+			if strings.Contains(err.Error(), "unknown branding key") {
+				status, code = http.StatusBadRequest, "INVALID_FIELD"
+			}
+			jsonAdminErr(w, status, code, i18n.Tr(r, "admin_config.invalid_form"))
 			return
 		}
 	}
-	jsonAdminOK(w, map[string]any{"saved": true})
+	if err := validateBrandingValues(values, h.cfg.Paths.Data); err != nil {
+		if strings.Contains(err.Error(), "256 KiB") {
+			jsonAdminErr(w, http.StatusRequestEntityTooLarge, "IMAGE_TOO_LARGE", i18n.Tr(r, "admin_config.invalid_form"))
+			return
+		}
+		jsonAdminErr(w, http.StatusUnprocessableEntity, "VALIDATION_FAILED", i18n.Tr(r, "admin_config.invalid_form"))
+		return
+	}
+	if len(values) == 0 {
+		response := adminBrandingResponse(h.cfg.Server.Branding, h.cfg.Server.SEO)
+		response["saved"] = true
+		jsonAdminOK(w, response)
+		return
+	}
+	if err := config.SetConfigValues(h.configDir, values); err != nil {
+		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", i18n.Tr(r, "admin_config.save_failed"))
+		return
+	}
+	applyBrandingValues(&h.cfg.Server.Branding, &h.cfg.Server.SEO, values)
+	response := adminBrandingResponse(h.cfg.Server.Branding, h.cfg.Server.SEO)
+	response["saved"] = true
+	jsonAdminOK(w, response)
+}
+
+func flattenBrandingAPIValues(section string, fields map[string]json.RawMessage, result map[string]any) error {
+	for name, raw := range fields {
+		key := section + "." + name
+		if section == "seo" && (name == "opengraph" || name == "twitter" || name == "verification" || name == "feed") {
+			var nested map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &nested); err != nil || nested == nil {
+				return errors.New("invalid nested section")
+			}
+			for child, childRaw := range nested {
+				path := key + "." + child
+				value, err := parseBrandingAPIValue(path, childRaw)
+				if err != nil {
+					return err
+				}
+				result[path] = value
+			}
+			continue
+		}
+		value, err := parseBrandingAPIValue(key, raw)
+		if err != nil {
+			return err
+		}
+		result[key] = value
+	}
+	return nil
+}
+
+func parseBrandingAPIValue(key string, raw json.RawMessage) (any, error) {
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("null branding value")
+	}
+	switch key {
+	case "branding.title", "branding.tagline", "branding.description", "branding.logo", "branding.favicon", "branding.theme", "branding.accent",
+		"seo.author", "seo.title_separator", "seo.canonical_url", "seo.opengraph.image", "seo.opengraph.site_name", "seo.twitter.card", "seo.twitter.site", "seo.twitter.creator",
+		"seo.verification.google", "seo.verification.bing", "seo.verification.yandex", "seo.verification.baidu", "seo.verification.pinterest", "seo.verification.facebook", "seo.feed.title":
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		return value, nil
+	case "seo.noindex", "seo.opengraph.enabled", "seo.twitter.enabled":
+		var value bool
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		return value, nil
+	case "seo.keywords":
+		var value []string
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+			return nil, errors.New("invalid keywords")
+		}
+		return value, nil
+	case "seo.meta_tags":
+		var value map[string]string
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+			return nil, errors.New("invalid meta tags")
+		}
+		return value, nil
+	case "seo.verification.custom":
+		var value []map[string]string
+		if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+			return nil, errors.New("invalid custom tags")
+		}
+		return value, nil
+	default:
+		return nil, errors.New("unknown branding key")
+	}
+}
+
+func applyBrandingValues(b *config.BrandingConfig, seo *config.SEOConfig, values map[string]any) {
+	for key, value := range values {
+		text, _ := value.(string)
+		switch key {
+		case "branding.title":
+			b.Title = text
+		case "branding.tagline":
+			b.Tagline = text
+		case "branding.description":
+			b.Description = text
+		case "branding.logo":
+			b.LogoURL = text
+		case "branding.favicon":
+			b.FaviconURL = text
+		case "branding.theme":
+			b.DefaultTheme = text
+		case "branding.accent":
+			b.PrimaryColor = text
+		case "seo.author":
+			seo.Author = text
+		case "seo.title_separator":
+			seo.TitleSeparator = text
+		case "seo.canonical_url":
+			seo.CanonicalURL = text
+		case "seo.opengraph.image":
+			seo.OpenGraph.Image = text
+		case "seo.opengraph.site_name":
+			seo.OpenGraph.SiteName = text
+		case "seo.opengraph.enabled":
+			seo.OpenGraph.Enabled, _ = value.(bool)
+		case "seo.twitter.card":
+			seo.Twitter.Card = text
+		case "seo.twitter.site":
+			seo.Twitter.Site = text
+		case "seo.twitter.creator":
+			seo.Twitter.Creator = text
+		case "seo.twitter.enabled":
+			seo.Twitter.Enabled, _ = value.(bool)
+		case "seo.noindex":
+			seo.NoIndex, _ = value.(bool)
+		case "seo.keywords":
+			seo.Keywords, _ = value.([]string)
+		case "seo.meta_tags":
+			seo.MetaTags, _ = value.(map[string]string)
+		case "seo.verification.custom":
+			seo.Verification.Custom, _ = value.([]map[string]string)
+		case "seo.verification.google":
+			seo.Verification.Google = text
+		case "seo.verification.bing":
+			seo.Verification.Bing = text
+		case "seo.verification.yandex":
+			seo.Verification.Yandex = text
+		case "seo.verification.baidu":
+			seo.Verification.Baidu = text
+		case "seo.verification.pinterest":
+			seo.Verification.Pinterest = text
+		case "seo.verification.facebook":
+			seo.Verification.Facebook = text
+		case "seo.feed.title":
+			seo.Feed.Title = text
+		}
+	}
 }
 
 // APIConfigInfo handles GET /api/v1/server/{adminPath}/info
@@ -4654,40 +5713,7 @@ func (h *AdminHandler) APIConfigMaintenanceSave(w http.ResponseWriter, r *http.R
 
 // APIConfigNetworkTor handles GET /api/v1/server/{adminPath}/network/tor
 func (h *AdminHandler) APIConfigNetworkTor(w http.ResponseWriter, r *http.Request) {
-	torMgr := h.getTorManager()
-	status := map[string]any{"state": "unavailable", "binary_path": "", "binary_version": "", "onion_address": "", "uptime_seconds": int64(0), "circuits_active": int64(0)}
-	if torMgr != nil {
-		runtimeStatus := torMgr.AdminStatus()
-		state := runtimeStatus.Status
-		if state == "healthy" {
-			state = "connected"
-		}
-		status = map[string]any{"state": state, "binary_path": runtimeStatus.BinaryPath, "binary_version": runtimeStatus.BinaryVersion, "onion_address": runtimeStatus.Hostname, "uptime_seconds": runtimeStatus.UptimeSeconds, "circuits_active": runtimeStatus.Circuits}
-	}
-	jsonAdminOK(w, map[string]any{
-		"status":        status,
-		"running":       torMgr != nil && torMgr.IsRunning(),
-		"onion_address": status["onion_address"],
-		"config": map[string]any{
-			"expose":                        h.cfg.Server.Tor.Expose,
-			"binary":                        h.cfg.Server.Tor.Binary,
-			"contact_email":                 h.cfg.Server.Tor.ContactEmail,
-			"startup_timeout":               h.cfg.Server.Tor.StartupTimeout,
-			"use_network":                   h.cfg.Server.Tor.UseNetwork,
-			"allow_user_preference":         h.cfg.Server.Tor.AllowUserPreference,
-			"max_circuits":                  h.cfg.Server.Tor.MaxCircuits,
-			"circuit_timeout":               h.cfg.Server.Tor.CircuitTimeout,
-			"bootstrap_timeout":             h.cfg.Server.Tor.BootstrapTimeout,
-			"safe_logging":                  h.cfg.Server.Tor.SafeLogging,
-			"max_streams_per_circuit":       h.cfg.Server.Tor.MaxStreamsPerCircuit,
-			"close_circuit_on_stream_limit": h.cfg.Server.Tor.CloseCircuitOnStreamLimit,
-			"bandwidth_rate":                h.cfg.Server.Tor.BandwidthRate,
-			"bandwidth_burst":               h.cfg.Server.Tor.BandwidthBurst,
-			"max_monthly_bandwidth":         h.cfg.Server.Tor.MaxMonthlyBandwidth,
-			"num_intro_points":              h.cfg.Server.Tor.NumIntroPoints,
-			"virtual_port":                  h.cfg.Server.Tor.VirtualPort,
-		},
-	})
+	h.APIConfigNetworkTorFull(w, r)
 }
 
 // --------------------------------------------------------------------------

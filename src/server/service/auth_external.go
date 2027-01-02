@@ -26,7 +26,9 @@ func (s *AuthService) FindExternalAccount(ctx context.Context, source, externalI
 	var account ExternalAccount
 	var admin Admin
 	var last sql.NullTime
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE auth_source = ? AND external_id = ?`, source, externalID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id, username, email, is_primary, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM admins WHERE source = ? AND external_id = ?`, source, externalID).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.TOTPEnabled, &admin.CreatedAt, &last)
+	cancelQuery()
 	if err == nil {
 		if last.Valid {
 			admin.LastLogin = &last.Time
@@ -36,7 +38,9 @@ func (s *AuthService) FindExternalAccount(ctx context.Context, source, externalI
 		return ExternalAccount{}, fmt.Errorf("find external administrator: %w", err)
 	}
 	var user User
-	err = s.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email, email_verified, display_name, bio, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM users WHERE auth_source = ? AND external_id = ?`, source, externalID).Scan(&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 15*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id, username, email, email_verified, display_name, bio, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login FROM users WHERE source = ? AND external_id = ?`, source, externalID).Scan(&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return account, nil
 	}
@@ -54,11 +58,20 @@ func (s *AuthService) SyncExternalAccount(ctx context.Context, source, externalI
 		return fmt.Errorf("encode external groups: %w", err)
 	}
 	updated := time.Now().UTC()
-	_, err = s.store.UsersDB.ExecContext(ctx, `UPDATE admins SET email = COALESCE(?, email), groups = ?, external_synced_at = ? WHERE auth_source = ? AND external_id = ?`, nullableTrimmed(email), string(groupJSON), updated, source, externalID)
+	roleID := s.defaultUserRoleID
+	if role != "" {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id FROM server_roles WHERE name=?`, role).Scan(&roleID)
+		cancelQuery()
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("resolve external user role: %w", err)
+		}
+	}
+	_, err = execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE admins SET email = COALESCE(?, email), groups = ?, last_sync = ? WHERE source = ? AND external_id = ?`, nullableTrimmed(email), string(groupJSON), updated.Unix(), source, externalID)
 	if err != nil {
 		return fmt.Errorf("sync external administrator: %w", err)
 	}
-	if _, err = s.store.UsersDB.ExecContext(ctx, `UPDATE users SET email = COALESCE(?, email), display_name = COALESCE(?, display_name), role = ?, groups = ?, external_synced_at = ? WHERE auth_source = ? AND external_id = ?`, nullableTrimmed(email), nullableTrimmed(displayName), role, string(groupJSON), updated, source, externalID); err != nil {
+	if _, err = execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE users SET email = COALESCE(?, email), display_name = COALESCE(?, display_name), role_id = ?, groups = ?, last_sync = ? WHERE source = ? AND external_id = ?`, nullableTrimmed(email), nullableTrimmed(displayName), roleID, string(groupJSON), updated.Unix(), source, externalID); err != nil {
 		return fmt.Errorf("sync external user: %w", err)
 	}
 	return nil
@@ -71,7 +84,7 @@ func (s *AuthService) CreateExternalUser(ctx context.Context, source, externalID
 	if strings.TrimSpace(source) == "" || strings.TrimSpace(externalID) == "" || email == "" {
 		return nil, errors.New("external identity requires a source, stable subject, and email")
 	}
-	if err := validate.ValidateUsername(username, false); err != nil {
+	if err := s.validateUsername(username, false); err != nil {
 		return nil, err
 	}
 	if err := validate.ValidateEmail(email); err != nil {
@@ -96,7 +109,14 @@ func (s *AuthService) CreateExternalUser(ctx context.Context, source, externalID
 	if role == "" {
 		role = "user"
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `INSERT INTO users (username, email, password_hash, email_verified, display_name, role, role_id, auth_source, external_id, groups, external_synced_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, username, email, passwordHash, emailVerified, nullableTrimmed(displayName), role, s.defaultUserRoleID, source, externalID, string(groupJSON), now, now)
+	roleID := s.defaultUserRoleID
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT id FROM server_roles WHERE name=?`, role).Scan(&roleID)
+	cancelQuery()
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("resolve external user role: %w", err)
+	}
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, `INSERT INTO users (username, email, password_hash, email_verified, display_name, role_id, source, external_id, groups, last_sync, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, username, email, passwordHash, emailVerified, nullableTrimmed(displayName), roleID, source, externalID, string(groupJSON), now.Unix(), now)
 	if err != nil {
 		return nil, fmt.Errorf("create external user: %w", err)
 	}
@@ -120,7 +140,7 @@ func (s *AuthService) CreateExternalAdmin(ctx context.Context, source, externalI
 	if err := validate.ValidateEmail(email); err != nil {
 		return nil, err
 	}
-	if err := validate.ValidateUsername(username, true); err != nil {
+	if err := s.validateUsername(username, true); err != nil {
 		return nil, err
 	}
 	if err := validate.ValidateAdminRouteUsername(username); err != nil {
@@ -135,7 +155,7 @@ func (s *AuthService) CreateExternalAdmin(ctx context.Context, source, externalI
 		return nil, fmt.Errorf("encode external groups: %w", err)
 	}
 	now := time.Now().UTC()
-	result, err := s.store.UsersDB.ExecContext(ctx, `INSERT INTO admins (username, email, password_hash, is_primary, auth_source, external_id, groups, external_synced_at, created_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)`, username, email, passwordHash, source, externalID, string(groupJSON), now, now)
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, `INSERT INTO admins (username, email, password_hash, is_primary, source, external_id, groups, last_sync, created_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)`, username, email, passwordHash, source, externalID, string(groupJSON), now.Unix(), now)
 	if err != nil {
 		return nil, fmt.Errorf("create external administrator: %w", err)
 	}

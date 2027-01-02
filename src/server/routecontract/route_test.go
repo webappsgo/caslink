@@ -1,6 +1,7 @@
 package routecontract
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,7 +16,7 @@ func TestParseTemplateUsesNamedColumnsAndExpandsRoutes(t *testing.T) {
 		"",
 		"| Notes | Path | Methods |",
 		"|-------|------|---------|",
-		"| Alias | `/api/{api_version}/server/healthz` | GET/HEAD |",
+		"| Alias | `/api/{api_version}/server/healthz` | GET |",
 		"| Registry prefix | `/server/{admin_path}/*` | ALL |",
 		"| Metrics | `/api/{api_version}/metrics` | GET |",
 		"| Metrics child | `/metrics[/{service}]` | GET |",
@@ -39,13 +40,158 @@ func TestParseTemplateUsesNamedColumnsAndExpandsRoutes(t *testing.T) {
 	want := []Route{
 		{Method: "GET", Path: "/api/v3/metrics", Class: Internal, Auth: "service"},
 		{Method: "GET", Path: "/api/v3/server/healthz", Class: API, Auth: "none", Listed: true},
-		{Method: "HEAD", Path: "/api/v3/server/healthz", Class: API, Auth: "none", Listed: true},
 		{Method: "GET", Path: "/metrics", Class: Internal, Auth: "service"},
 		{Method: "GET", Path: "/metrics/{service}", Class: Internal, Auth: "service"},
 		{Method: "ALL", Path: "/server/admin/*", Class: Page, Prefix: true, Auth: "none"},
 	}
 	if !reflect.DeepEqual(routes, want) {
 		t.Fatalf("ParseTemplate() = %#v, want %#v", routes, want)
+	}
+}
+
+func TestParseTemplateIncludesRequiredAdminPagesAndDownloads(t *testing.T) {
+	markdown := "### Required Admin Pages\n\n| Route | Method | Page | Description |\n|-------|--------|------|-------------|\n| `/server/{admin_path}/settings` | GET | Settings | Admin settings page |\n\n#### Admin downloads\n\n| Route | Method | Download | Description |\n|-------|--------|----------|-------------|\n| `/server/{admin_path}/logs/{type}/download` | GET | Log file | Attachment download |\n"
+	routes, err := ParseTemplate(markdown, Options{AdminPath: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 2 || routes[0].Path != "/server/admin/logs/{type}/download" || routes[1].Path != "/server/admin/settings" {
+		t.Fatalf("required admin route inventory = %#v, want settings and log download", routes)
+	}
+}
+
+func TestCurrentTemplateIncludesAdminDownloadRoutes(t *testing.T) {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve routecontract test source path")
+	}
+	markdown, err := os.ReadFile(filepath.Join(filepath.Dir(sourceFile), "../../../AI.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := ParseTemplate(string(markdown), Options{
+		APIVersion: "v1",
+		AdminPath:  "administration",
+		ScopeBases: map[string]string{
+			"admin": "/api/v1/server/administration/agents",
+			"user":  "/api/v1/users/agents",
+			"org":   "/api/v1/orgs/{slug}/agents",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"GET /server/administration/compliance/breaches/{}/report",
+		"GET /server/administration/compliance/report/{}",
+		"GET /server/administration/logs/security/fail2ban/download",
+		"GET /server/administration/logs/{}/download",
+		"GET /server/administration/logs/{}/export",
+	} {
+		found := false
+		for _, route := range routes {
+			if routeKey(route) == expected {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("current AI.md route inventory is missing %s", expected)
+		}
+	}
+}
+
+func TestCurrentTemplateMarksNotificationWebSocketUpgradeRows(t *testing.T) {
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve routecontract test source path")
+	}
+	markdown, err := os.ReadFile(filepath.Join(filepath.Dir(sourceFile), "../../../AI.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes, err := ParseTemplate(string(markdown), Options{
+		APIVersion: "v1",
+		AdminPath:  "administration",
+		ScopeBases: map[string]string{
+			"admin": "/api/v1/server/administration/agents",
+			"user":  "/api/v1/users/agents",
+			"org":   "/api/v1/orgs/{slug}/agents",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{}{
+		"GET /server/administration/{}/notifications/ws":        {},
+		"GET /api/v1/server/administration/{}/notifications/ws": {},
+		"GET /users/notifications/ws":                           {},
+		"GET /api/v1/users/notifications/ws":                    {},
+	}
+	for _, route := range routes {
+		key := routeKey(route)
+		if _, exists := want[key]; !exists {
+			continue
+		}
+		if !route.WebSocketUpgrade {
+			t.Errorf("%s is not marked as a WebSocket upgrade from its AI.md row", key)
+		}
+		delete(want, key)
+	}
+	for key := range want {
+		t.Errorf("AI.md notification WebSocket route %s was not parsed", key)
+	}
+}
+
+func TestTemplateInventoriesRejectExplicitHEADAndIDEAAllowsProtocolMethods(t *testing.T) {
+	_, err := ParseTemplate("## Routes\n| Path | Method |\n|------|--------|\n| `/healthz` | HEAD |\n", Options{})
+	if err == nil {
+		t.Fatal("template route inventory accepted explicit HEAD")
+	}
+	routes, err := ParseIDEA("### API routes\n- PROPFIND /dav: auth: public; purpose: list calendar properties; request/response: WebDAV multistatus\n", Options{})
+	if err != nil {
+		t.Fatalf("IDEA protocol route rejected: %v", err)
+	}
+	if len(routes) != 1 || routes[0].Method != "PROPFIND" {
+		t.Fatalf("IDEA protocol route inventory = %#v, want PROPFIND", routes)
+	}
+}
+
+func TestParseTemplateUsesExplicitWebSocketUpgradeForHEADException(t *testing.T) {
+	markdown := strings.Join([]string{
+		"## Routes",
+		"| Method | Endpoint | Description |",
+		"|--------|----------|-------------|",
+		"| GET | `/events/ws` | WebSocket upgrade stream |",
+		"| GET | `/resources/ws` | Read the resource named ws |",
+	}, "\n")
+	routes, err := ParseTemplate(markdown, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 2 || !routes[0].WebSocketUpgrade || routes[1].WebSocketUpgrade {
+		t.Fatalf("WebSocket metadata = %#v, want only /events/ws marked as an upgrade", routes)
+	}
+	expanded := routeSet(ExpandGETRoutesWithHEAD(routes))
+	if _, exists := expanded[routeKey(Route{Method: http.MethodHead, Path: "/events/ws"})]; exists {
+		t.Fatal("declared WebSocket upgrade unexpectedly gained an implicit HEAD route")
+	}
+	if _, exists := expanded[routeKey(Route{Method: http.MethodHead, Path: "/resources/ws"})]; !exists {
+		t.Fatal("ordinary GET ending in /ws did not gain its implicit HEAD route")
+	}
+}
+
+func TestCompareDoesNotTreatEveryWsSuffixAsWebSocketUpgrade(t *testing.T) {
+	contract := []Route{{Method: http.MethodGet, Path: "/resources/ws", Class: Page}}
+	registered := []Route{
+		{Method: http.MethodGet, Path: "/resources/ws", Class: Page},
+		{Method: http.MethodHead, Path: "/resources/ws", Class: Page},
+	}
+	if err := Compare(contract, registered, nil, nil); err != nil {
+		t.Fatalf("ordinary /ws resource with implicit HEAD did not match: %v", err)
+	}
+	if err := Compare(contract, registered[:1], nil, nil); err == nil || !strings.Contains(err.Error(), "HEAD /resources/ws is declared") {
+		t.Fatalf("missing ordinary /ws HEAD route error = %v, want route-contract failure", err)
 	}
 }
 
@@ -83,16 +229,16 @@ func TestParseTemplateReadsPublicAuthAPIInventoryAndMountConditions(t *testing.T
 		"| `/api/{api_version}/server/auth/ldap/{provider}` | POST | Authenticate LDAP login |",
 		"| `/api/{api_version}/server/auth/ldap/{provider}/exchange` | POST | Exchange LDAP onboarding request |",
 	}, "\n")
-	options := Options{APIVersion: "v1", EnabledOptional: map[string]bool{"server.auth.oidc.enabled": true, "server.auth.ldap.enabled": true}}
+	options := Options{APIVersion: "v1", EnabledOptional: map[string]bool{"OIDC provider {provider} enabled": true, "LDAP provider {provider} enabled": true, "at least one LDAP provider enabled": true}}
 	routes, err := ParseTemplate(markdown, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Route{
-		{Method: "GET", Path: "/api/v1/server/auth/ldap", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "server.auth.ldap.enabled"},
-		{Method: "POST", Path: "/api/v1/server/auth/ldap/{provider}", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "server.auth.ldap.enabled"},
-		{Method: "POST", Path: "/api/v1/server/auth/ldap/{provider}/exchange", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "server.auth.ldap.enabled"},
-		{Method: "GET", Path: "/api/v1/server/auth/oidc/{provider}", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "server.auth.oidc.enabled"},
+		{Method: "GET", Path: "/api/v1/server/auth/ldap", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "at least one LDAP provider enabled"},
+		{Method: "POST", Path: "/api/v1/server/auth/ldap/{provider}", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "LDAP provider {provider} enabled"},
+		{Method: "POST", Path: "/api/v1/server/auth/ldap/{provider}/exchange", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "LDAP provider {provider} enabled"},
+		{Method: "GET", Path: "/api/v1/server/auth/oidc/{provider}", Class: API, Auth: "none", Listed: true, Optional: true, Condition: "OIDC provider {provider} enabled"},
 	}
 	if !reflect.DeepEqual(routes, want) {
 		t.Fatalf("ParseTemplate() = %#v, want %#v", routes, want)
@@ -105,6 +251,11 @@ func TestParseTemplateReadsPublicAuthAPIInventoryAndMountConditions(t *testing.T
 
 func TestParseTemplateReadsPageAndWebActionInventories(t *testing.T) {
 	markdown := strings.Join([]string{
+		"## Routes",
+		"| Endpoint | Method | Purpose |",
+		"|----------|--------|---------|",
+		"| `/api/{api_version}/server/auth/logout` | POST | End the current session |",
+		"",
 		"## Web Routes",
 		"### Admin pages",
 		"",
@@ -119,7 +270,7 @@ func TestParseTemplateReadsPageAndWebActionInventories(t *testing.T) {
 		"|------------|-------------|------------------|",
 		"| `POST /server/{admin_path}/settings` | settings | `PATCH /api/{api_version}/settings` |",
 		"",
-		"### Illustrative pairing",
+		"### Example - illustrative pairing",
 		"",
 		"| Route | Description |",
 		"|-------|-------------|",
@@ -130,8 +281,9 @@ func TestParseTemplateReadsPageAndWebActionInventories(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Route{
+		{Method: "POST", Path: "/api/v1/server/auth/logout", Class: API, Auth: "none", Listed: true},
 		{Method: "GET", Path: "/server/administration/settings", Class: Page, Auth: "none", RenderedPage: true, InventoryOnly: true},
-		{Method: "POST", Path: "/server/administration/settings", Class: Page, Auth: "none"},
+		{Method: "POST", Path: "/server/administration/settings", Class: Page, Auth: "none", PairedAPI: "PATCH /api/v1/settings"},
 	}
 	if !reflect.DeepEqual(routes, want) {
 		t.Fatalf("ParseTemplate() = %#v, want %#v", routes, want)
@@ -150,7 +302,7 @@ func TestParseTemplateReadsDetailedWebActionHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Route{{Method: "POST", Path: "/server/admin/moderation/users/{id}/sessions/revoke", Class: Page, Auth: "none"}}
+	want := []Route{{Method: "POST", Path: "/server/admin/moderation/users/{id}/sessions/revoke", Class: Page, Auth: "none", PairedAPI: "POST /api/v1/server/admin/moderation/users/{id}/sessions/revoke"}}
 	if !reflect.DeepEqual(routes, want) {
 		t.Fatalf("ParseTemplate() = %#v, want %#v", routes, want)
 	}
@@ -185,24 +337,30 @@ func TestParseTemplateReadsSeparateWebActionRoutes(t *testing.T) {
 
 func TestParseTemplateTreatsWebRouteInventoryAsPagesAndNormalizesExamples(t *testing.T) {
 	markdown := strings.Join([]string{
+		"## Routes",
+		"| Endpoint | Method | Purpose |",
+		"|----------|--------|---------|",
+		"| `/api/{api_version}/server/auth/logout` | POST | End the current session |",
+		"",
 		"## Web Routes",
 		"### Public (`/`)",
 		"| Path | Description |",
 		"|------|-------------|",
 		"| `/server/contact?security_id=...` | Contact form |",
-		"| `/server/auth/logout` | Logout |",
+		"| `/server/auth/logout` | Logout (POST only; a GET answers `405`, not a page) |",
 		"",
 		"### Logout actions",
 		"| Web action | Form fields | Paired API route |",
 		"|------------|-------------|------------------|",
 		"| `POST /server/auth/logout` | CSRF token | `POST /api/{api_version}/server/auth/logout` |",
 	}, "\n")
-	routes, err := ParseTemplate(markdown, Options{})
+	routes, err := ParseTemplate(markdown, Options{APIVersion: "v1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Route{
-		{Method: "POST", Path: "/server/auth/logout", Class: Page, Auth: "none"},
+		{Method: "POST", Path: "/api/v1/server/auth/logout", Class: API, Auth: "none", Listed: true},
+		{Method: "POST", Path: "/server/auth/logout", Class: Page, Auth: "none", PairedAPI: "POST /api/v1/server/auth/logout"},
 		{Method: "GET", Path: "/server/contact", Class: Page, Auth: "none", RenderedPage: true, InventoryOnly: true},
 	}
 	if !reflect.DeepEqual(routes, want) {
@@ -211,9 +369,48 @@ func TestParseTemplateTreatsWebRouteInventoryAsPagesAndNormalizesExamples(t *tes
 	registered := ExpandGETRoutesWithHEAD([]Route{
 		{Method: "GET", Path: "/server/contact", Class: Page},
 		{Method: "POST", Path: "/server/auth/logout", Class: Page},
+		{Method: "POST", Path: "/api/v1/server/auth/logout", Class: API},
 	})
-	if err := Compare(routes, registered, nil, []Route{{Method: "GET", Path: "/server/contact", Class: Page}}); err != nil {
+	if err := Compare(routes, registered, []Route{{Method: "POST", Path: "/api/v1/server/auth/logout", Class: API, Auth: "none", Listed: true}}, []Route{{Method: "GET", Path: "/server/contact", Class: Page}}); err != nil {
 		t.Fatalf("methodless page inventory was incorrectly treated as mounted routes: %v", err)
+	}
+}
+
+func TestParseTemplateIncludesStandaloneServerFrontendRoutes(t *testing.T) {
+	markdown := strings.Join([]string{
+		"### /server/ Frontend Routes",
+		"| Route | Description |",
+		"|-------|-------------|",
+		"| `/server` | Redirect to `/server/about` (301) |",
+		"| `/server/about` | About page (HTML) |",
+	}, "\n")
+	routes, err := ParseTemplate(markdown, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Route{
+		{Method: "GET", Path: "/server", Class: Page, Auth: "none", InventoryOnly: true},
+		{Method: "GET", Path: "/server/about", Class: Page, Auth: "none", RenderedPage: true, InventoryOnly: true},
+	}
+	if !reflect.DeepEqual(routes, want) {
+		t.Fatalf("ParseTemplate() = %#v, want %#v", routes, want)
+	}
+}
+
+func TestCompareExcludesOnlyConventionalStaticFilesFromRouteDrift(t *testing.T) {
+	contract := []Route{{Method: "GET", Path: "/server/about", Class: Page, RenderedPage: true}}
+	registered := ExpandGETRoutesWithHEAD([]Route{
+		{Method: "GET", Path: "/server/about", Class: Page},
+		{Method: "GET", Path: "/manifest.json", Class: Page},
+		{Method: "GET", Path: "/static/css/runtime.css", Class: Page},
+	})
+	if err := Compare(contract, registered, nil, []Route{contract[0]}); err != nil {
+		t.Fatalf("conventional static files caused route drift: %v", err)
+	}
+
+	registered = append(registered, Route{Method: "GET", Path: "/server/tracking.js", Class: Page})
+	if err := Compare(contract, registered, nil, []Route{contract[0]}); err == nil || !strings.Contains(err.Error(), "registered but missing") {
+		t.Fatalf("unlisted dynamic route drift error = %v", err)
 	}
 }
 
@@ -358,17 +555,17 @@ func TestParseTemplateFiltersOptionalConditions(t *testing.T) {
 		"",
 		"| Endpoint | Method | Condition |",
 		"|----------|--------|-----------|",
-		"| `/healthz` | GET | when server.healthz.root.enabled is true |",
+		"| `/healthz` | GET | when healthz.root_alias is true |",
 	}, "\n")
 	all, err := ParseTemplate(markdown, Options{})
-	if err != nil || len(all) != 1 || all[0].Class != Page || !all[0].Optional || all[0].Condition != "server.healthz.root.enabled" {
+	if err != nil || len(all) != 1 || all[0].Class != Page || !all[0].Optional || all[0].Condition != "healthz.root_alias" {
 		t.Fatalf("optional route parse = %#v, %v", all, err)
 	}
 	filtered, err := ParseTemplate(markdown, Options{EnabledOptional: map[string]bool{}})
 	if err != nil || len(filtered) != 0 {
 		t.Fatalf("disabled optional route parse = %#v, %v", filtered, err)
 	}
-	filtered, err = ParseTemplate(markdown, Options{EnabledOptional: map[string]bool{"server.healthz.root.enabled": true}})
+	filtered, err = ParseTemplate(markdown, Options{EnabledOptional: map[string]bool{"healthz.root_alias": true}})
 	if err != nil || len(filtered) != 1 {
 		t.Fatalf("enabled optional route parse = %#v, %v", filtered, err)
 	}
@@ -405,24 +602,47 @@ func TestParseTemplateMakesIdentityProviderAPIsConditionalOnProviderSettings(t *
 		"| `/api/{api_version}/server/auth/saml/{provider}/metadata` | GET | SAML metadata |",
 	}, "\n")
 	routes, err := ParseTemplate(markdown, Options{APIVersion: "v1", EnabledOptional: map[string]bool{
-		"server.auth.oidc.enabled": false,
-		"server.auth.ldap.enabled": false,
-		"server.auth.saml.enabled": false,
+		"OIDC provider {provider} enabled":   false,
+		"at least one LDAP provider enabled": false,
+		"LDAP provider {provider} enabled":   false,
+		"at least one SAML provider enabled": false,
+		"SAML provider {provider} enabled":   false,
 	}})
 	if err != nil || len(routes) != 0 {
 		t.Fatalf("disabled provider APIs = %#v, %v; want no mounted routes", routes, err)
 	}
 	routes, err = ParseTemplate(markdown, Options{APIVersion: "v1", EnabledOptional: map[string]bool{
-		"server.auth.oidc.enabled": true,
-		"server.auth.ldap.enabled": true,
-		"server.auth.saml.enabled": true,
+		"OIDC provider {provider} enabled":   true,
+		"at least one LDAP provider enabled": true,
+		"LDAP provider {provider} enabled":   true,
+		"at least one SAML provider enabled": true,
+		"SAML provider {provider} enabled":   true,
 	}})
 	if err != nil || len(routes) != 5 {
 		t.Fatalf("enabled provider APIs = %#v, %v; want five mounted routes", routes, err)
 	}
 	for _, route := range routes {
-		if !route.Optional || !strings.HasPrefix(route.Condition, "server.auth.") {
+		if !route.Optional || route.Condition == "" {
 			t.Errorf("provider route lacks its mount condition: %+v", route)
+		}
+	}
+}
+
+func TestConditionForPathUsesProviderMountConditionVocabulary(t *testing.T) {
+	tests := map[string]string{
+		"/api/v1/server/auth/oidc/{provider}":          "OIDC provider {provider} enabled",
+		"/api/v1/server/auth/oidc/{provider}/callback": "OIDC provider {provider} enabled",
+		"/api/v1/server/auth/ldap":                     "at least one LDAP provider enabled",
+		"/api/v1/server/auth/ldap/{provider}":          "LDAP provider {provider} enabled",
+		"/api/v1/server/auth/ldap/{provider}/exchange": "LDAP provider {provider} enabled",
+		"/api/v1/server/auth/saml":                     "at least one SAML provider enabled",
+		"/server/auth/saml":                            "at least one SAML provider enabled",
+		"/api/v1/server/auth/saml/{provider}/exchange": "SAML provider {provider} enabled",
+		"/server/auth/external/username":               "any OIDC, LDAP, or SAML provider enabled",
+	}
+	for path, want := range tests {
+		if got := ConditionForPath(path); got != want {
+			t.Errorf("ConditionForPath(%q) = %q, want %q", path, got, want)
 		}
 	}
 }
@@ -439,20 +659,24 @@ func TestParseTemplateMakesExternalAuthPagesConditionalOnProviderSettings(t *tes
 		"| `/server/auth/external/username` | First-login username confirmation page |",
 	}, "\n")
 	disabled := map[string]bool{
-		"server.auth.oidc.enabled":     false,
-		"server.auth.ldap.enabled":     false,
-		"server.auth.saml.enabled":     false,
-		"server.auth.external.enabled": false,
+		"OIDC provider {provider} enabled":         false,
+		"at least one LDAP provider enabled":       false,
+		"LDAP provider {provider} enabled":         false,
+		"at least one SAML provider enabled":       false,
+		"SAML provider {provider} enabled":         false,
+		"any OIDC, LDAP, or SAML provider enabled": false,
 	}
 	routes, err := ParseTemplate(markdown, Options{EnabledOptional: disabled})
 	if err != nil || len(routes) != 0 {
 		t.Fatalf("disabled external-auth pages = %#v, %v; want none", routes, err)
 	}
 	enabled := map[string]bool{
-		"server.auth.oidc.enabled":     true,
-		"server.auth.ldap.enabled":     true,
-		"server.auth.saml.enabled":     true,
-		"server.auth.external.enabled": true,
+		"OIDC provider {provider} enabled":         true,
+		"at least one LDAP provider enabled":       true,
+		"LDAP provider {provider} enabled":         true,
+		"at least one SAML provider enabled":       true,
+		"SAML provider {provider} enabled":         true,
+		"any OIDC, LDAP, or SAML provider enabled": true,
 	}
 	routes, err = ParseTemplate(markdown, Options{EnabledOptional: enabled})
 	if err != nil || len(routes) != 4 {
@@ -475,23 +699,23 @@ func TestParseTemplateMakesExplicitExternalAuthMethodRoutesConditional(t *testin
 		"| `/server/auth/external/username` | POST | Confirm first-login username |",
 	}, "\n")
 	disabled := map[string]bool{
-		"server.auth.oidc.enabled":     false,
-		"server.auth.external.enabled": false,
+		"OIDC provider {provider} enabled":         false,
+		"any OIDC, LDAP, or SAML provider enabled": false,
 	}
 	routes, err := ParseTemplate(markdown, Options{EnabledOptional: disabled})
 	if err != nil || len(routes) != 0 {
 		t.Fatalf("disabled explicit auth routes = %#v, %v; want none", routes, err)
 	}
 	enabled := map[string]bool{
-		"server.auth.oidc.enabled":     true,
-		"server.auth.external.enabled": true,
+		"OIDC provider {provider} enabled":         true,
+		"any OIDC, LDAP, or SAML provider enabled": true,
 	}
 	routes, err = ParseTemplate(markdown, Options{EnabledOptional: enabled})
 	if err != nil || len(routes) != 2 {
 		t.Fatalf("enabled explicit auth routes = %#v, %v; want two", routes, err)
 	}
 	for _, route := range routes {
-		if !route.Optional || !strings.HasPrefix(route.Condition, "server.auth.") {
+		if !route.Optional || route.Condition == "" {
 			t.Errorf("explicit auth route lacks its mount condition: %+v", route)
 		}
 	}
@@ -551,33 +775,60 @@ func TestParseIDEAExpandsBaseAndExtractsMetadata(t *testing.T) {
 }
 
 func TestParseIDEAPageRoutesReadsExplicitPageAndActionMethods(t *testing.T) {
-	idea := "### Page routes\n\n| Path | Method | Description |\n|------|--------|-------------|\n| `/server/{admin_path}/billing` | GET | Billing administration page |\n| `/server/{admin_path}/billing/plans` | POST | Save billing plans |\n"
-	routes, err := ParseIDEAPageRoutes(idea, Options{AdminPath: "administration"})
+	idea := "### Page routes\n\n| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route | x-mounted-when |\n|------|--------|----------------|------|---------|-------------|------------------|----------------|\n| `/server/{admin_path}/billing` | GET | Billing administration | operator session | Billing administration page | N/A | N/A | `server.features.billing.enabled` |\n| `/server/{admin_path}/billing/plans` | POST | Save billing plans | operator session | Save billing plans | CSRF, plans | `PUT /api/{api_version}/server/{admin_path}/billing/plans` | `server.features.billing.enabled` |\n"
+	routes, err := ParseIDEAPageRoutes(idea, Options{APIVersion: "v1", AdminPath: "administration"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := []Route{
-		{Method: "GET", Path: "/server/administration/billing", Class: Page, Purpose: "Billing administration page", RenderedPage: true},
-		{Method: "POST", Path: "/server/administration/billing/plans", Class: Page, Purpose: "Save billing plans"},
+		{Method: "GET", Path: "/server/administration/billing", Class: Page, Optional: true, Condition: "server.features.billing.enabled", Auth: "operator session", Purpose: "Billing administration page", RenderedPage: true},
+		{Method: "POST", Path: "/server/administration/billing/plans", Class: Page, Optional: true, Condition: "server.features.billing.enabled", Auth: "operator session", Purpose: "Save billing plans", PairedAPI: "PUT /api/v1/server/administration/billing/plans"},
 	}
 	if !reflect.DeepEqual(routes, want) {
 		t.Fatalf("ParseIDEAPageRoutes() = %#v, want %#v", routes, want)
 	}
 }
 
-func TestParseIDEAPageRoutesExcludesAttachments(t *testing.T) {
-	idea := "### Page routes\n\n| Path | Method | Description |\n|------|--------|-------------|\n| `/orgs/{slug}/security/audit/export/{id}` | GET | Download a finished audit export (an attachment, not a page) |\n"
+func TestParseIDEAPageRoutesTreatsGETRowsAsRenderedPages(t *testing.T) {
+	idea := "### Page routes\n\n| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route |\n|------|--------|----------------|------|---------|-------------|------------------|\n| `/orgs/{slug}/security/audit` | GET | Organization audit | owner | Review organization audit events | N/A | N/A |\n"
+	routes, err := ParseIDEAPageRoutes(idea, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 1 || !routes[0].RenderedPage {
+		t.Fatalf("page route metadata = %#v, want one rendered page", routes)
+	}
+}
+
+func TestParseIDEAPageRoutesDoesNotTreatGETDownloadAsRenderedPage(t *testing.T) {
+	idea := "### Page routes\n\n| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route |\n|------|--------|----------------|------|---------|-------------|------------------|\n| `/users/billing/invoices/{invoice_id}/export` | GET | Download invoice file | Regular-user session | Export an owned invoice file | N/A | N/A |\n"
 	routes, err := ParseIDEAPageRoutes(idea, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(routes) != 1 || routes[0].RenderedPage {
-		t.Fatalf("attachment route metadata = %#v, want one non-page route", routes)
+		t.Fatalf("download route metadata = %#v, want one non-page route", routes)
+	}
+}
+
+func TestParseIDEAPageRoutesHonorsMountedWhenColumnAndMultiplePairs(t *testing.T) {
+	idea := "### Page routes\n\n| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route | x-mounted-when |\n|------|--------|----------------|------|---------|-------------|------------------|----------------|\n| `/server/{admin_path}/federation/peers` | POST | Add or rotate peer | Server Admin session | Save a peer key | csrf_token, action | `POST /api/{api_version}/server/{admin_path}/federation/peers` for add; `POST /api/{api_version}/server/{admin_path}/federation/peers/key` for rotate | server.features.federation.enabled |\n"
+	routes, err := ParseIDEAPageRoutes(idea, Options{APIVersion: "v1", AdminPath: "administration", EnabledOptional: map[string]bool{"server.features.federation.enabled": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPair := "POST /api/v1/server/administration/federation/peers; POST /api/v1/server/administration/federation/peers/key"
+	if len(routes) != 1 || routes[0].PairedAPI != wantPair || routes[0].Condition != "server.features.federation.enabled" {
+		t.Fatalf("conditional multi-pair page action = %#v, want pair %q", routes, wantPair)
+	}
+	filtered, err := ParseIDEAPageRoutes(idea, Options{APIVersion: "v1", AdminPath: "administration", EnabledOptional: map[string]bool{}})
+	if err != nil || len(filtered) != 0 {
+		t.Fatalf("disabled conditional page action = %#v, %v; want none", filtered, err)
 	}
 }
 
 func TestParseIDEAPageRoutesConditionOrganizationBillingOnAPIRoute(t *testing.T) {
-	page := "### Page routes\n\n| Path | Method | Description |\n|------|--------|-------------|\n| `/orgs/{slug}/billing` | GET | Billing; only when IDEA.md defines organization billing |\n"
+	page := "### Page routes\n\n| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route |\n|------|--------|----------------|------|---------|-------------|------------------|\n| `/orgs/{slug}/billing` | GET | Page | owner | Billing; only when IDEA.md defines organization billing | N/A | N/A |\n"
 	withoutAPI := "### API routes\n\nNo project-defined routes.\n\n"
 	routes, err := ParseIDEAPageRoutes(withoutAPI+page, Options{APIVersion: "v1"})
 	if err != nil || len(routes) != 0 {
@@ -594,7 +845,7 @@ func TestParseIDEAPageRoutesRejectsMissingOrImplicitMethods(t *testing.T) {
 	if _, err := ParseIDEAPageRoutes("## Business logic\n", Options{}); err == nil {
 		t.Fatal("missing Page routes subsection was accepted")
 	}
-	idea := "### Page routes\n\n| Path | Method | Description |\n|------|--------|-------------|\n| `/example` |  | Example page |\n"
+	idea := "### Page routes\n\n| Path | Method | Page or action | Auth | Purpose | Form fields | Paired API route |\n|------|--------|----------------|------|---------|-------------|------------------|\n| `/example` |  | Page | public | Example page | N/A | N/A |\n"
 	if _, err := ParseIDEAPageRoutes(idea, Options{}); err == nil {
 		t.Fatal("page route without an explicit method was accepted")
 	}
@@ -687,6 +938,55 @@ func TestParseIDEAExcludesAdminBearerRoutesFromListedSurfaces(t *testing.T) {
 	}
 }
 
+func TestParseIDEAHonorsMountAndListingMetadata(t *testing.T) {
+	idea := `### API routes
+
+- GET /api/v1/optional: auth: public; purpose: optional resource; x-mounted-when: feature.optional.enabled; request/response: resource
+- GET /api/v1/operator-feed: auth: public; purpose: operator-only feed; x-listed: false; request/response: feed
+`
+	filtered, err := ParseIDEA(idea, Options{EnabledOptional: map[string]bool{"feature.optional.enabled": false}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered) != 1 || filtered[0].Path != "/api/v1/operator-feed" || filtered[0].Listed {
+		t.Fatalf("disabled/hidden IDEA routes = %#v, want only unlisted operator feed", filtered)
+	}
+	enabled, err := ParseIDEA(idea, Options{EnabledOptional: map[string]bool{"feature.optional.enabled": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(enabled) != 2 {
+		t.Fatalf("enabled IDEA route inventory = %#v, want both routes", enabled)
+	}
+	for _, route := range enabled {
+		if route.Path == "/api/v1/optional" && (!route.Optional || route.Condition != "feature.optional.enabled") {
+			t.Fatalf("conditional route metadata = %#v", route)
+		}
+		if route.Path == "/api/v1/operator-feed" && route.Listed {
+			t.Fatalf("x-listed:false route was exposed: %#v", route)
+		}
+	}
+}
+
+func TestCompareChecksHTMLActionPairedAPIContract(t *testing.T) {
+	action := Route{Method: "POST", Path: "/server/settings", Class: Page, PairedAPI: "PATCH /api/v1/settings"}
+	api := Route{Method: "PATCH", Path: "/api/v1/settings", Class: API, Listed: true}
+	if err := Compare([]Route{action, api}, []Route{action, api}, []Route{api}, nil); err != nil {
+		t.Fatalf("matching page/API action pair rejected: %v", err)
+	}
+	if err := Compare([]Route{action}, []Route{action}, nil, nil); err == nil || !strings.Contains(err.Error(), "missing from the API route inventory or router") {
+		t.Fatalf("missing paired API route was accepted: %v", err)
+	}
+}
+
+func TestComparePairsConcreteAPIRouteWithGenericPageParameter(t *testing.T) {
+	pageAction := Route{Method: "POST", Path: "/server/admin/pages/about", Class: Page, PairedAPI: "PATCH /api/v1/server/admin/pages/{page}"}
+	apiRoute := Route{Method: "PATCH", Path: "/api/v1/server/admin/pages/about", Class: API}
+	if err := Compare([]Route{pageAction, apiRoute}, []Route{pageAction, apiRoute}, nil, nil); err != nil {
+		t.Fatalf("Compare() rejected a declared concrete API path paired with a generic route: %v", err)
+	}
+}
+
 func TestCompareAcceptsParameterizedRouteForDeclaredConcretePaths(t *testing.T) {
 	contract := []Route{
 		{Method: "POST", Path: "/api/v1/server/reports/csp", Class: API, Listed: true},
@@ -720,6 +1020,54 @@ func TestCompareRequiresConcretePrefixInventory(t *testing.T) {
 	}
 	if err := Compare(contract, registered, nil, pageRegistry); err == nil || !strings.Contains(err.Error(), "missing from AI.md or IDEA.md") {
 		t.Fatalf("unlisted route under prefix drift error = %v", err)
+	}
+}
+
+func TestCompareRejectsUnlistedPageRoutesAndRegistryEntries(t *testing.T) {
+	contract := []Route{{Method: "GET", Path: "/server/admin/settings", Class: Page, RenderedPage: true}}
+	validPage := Route{Method: "GET", Path: "/server/admin/settings", Class: Page, RenderedPage: true}
+	extraPage := Route{Method: "GET", Path: "/server/admin/unlisted", Class: Page, RenderedPage: true}
+
+	t.Run("registered page route", func(t *testing.T) {
+		registered := ExpandGETRoutesWithHEAD([]Route{validPage, extraPage})
+		if err := Compare(contract, registered, nil, []Route{validPage}); err == nil || !strings.Contains(err.Error(), "registered but missing") {
+			t.Fatalf("unlisted page route drift error = %v", err)
+		}
+	})
+
+	t.Run("page registry entry", func(t *testing.T) {
+		registered := ExpandGETRoutesWithHEAD([]Route{validPage})
+		if err := Compare(contract, registered, nil, []Route{validPage, extraPage}); err == nil || !strings.Contains(err.Error(), "page registry") {
+			t.Fatalf("unlisted page registry drift error = %v", err)
+		}
+	})
+}
+
+func TestExpandFinitePageValues(t *testing.T) {
+	got := expandFinitePageValues([]string{"/server/admin/pages/{page}"}, "Edit content; {page} is `about`, privacy, contact, help or terms (five rows).")
+	want := []string{
+		"/server/admin/pages/about",
+		"/server/admin/pages/privacy",
+		"/server/admin/pages/contact",
+		"/server/admin/pages/help",
+		"/server/admin/pages/terms",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expandFinitePageValues() = %#v, want %#v", got, want)
+	}
+}
+
+func TestRoutePathMatchesHonorsRouterConstraints(t *testing.T) {
+	pattern := "/server/admin/pages/{page:about|privacy|terms}"
+	for _, path := range []string{"/server/admin/pages/about", "/server/admin/pages/privacy", "/server/admin/pages/terms"} {
+		if !RoutePathMatches(pattern, path) {
+			t.Errorf("RoutePathMatches(%q, %q) = false, want true", pattern, path)
+		}
+	}
+	for _, path := range []string{"/server/admin/pages/header", "/server/admin/pages/footer", "/server/admin/pages/help"} {
+		if RoutePathMatches(pattern, path) {
+			t.Errorf("RoutePathMatches(%q, %q) = true, want false", pattern, path)
+		}
 	}
 }
 
@@ -801,10 +1149,14 @@ func TestParseTemplateReadsRouteRowsAfterInterveningTable(t *testing.T) {
 		"|---|---|---|",
 		"| `/api/{api_version}/server/{admin_path}/nodes/join` | POST | Join |",
 		"",
-		"| Web action | Fields | API |",
+		"### Node Web Actions",
+		"| Web action | Fields | Paired API route |",
 		"|---|---|---|",
-		"| `POST /server/{admin_path}/nodes/add` | label | API |",
+		"| `POST /server/{admin_path}/nodes/add` | label | `POST /api/{api_version}/server/{admin_path}/nodes/join` |",
 		"",
+		"### Cluster API Endpoints Continued",
+		"| Endpoint | Method | Description |",
+		"|---|---|---|",
 		"| `/api/{api_version}/server/{admin_path}/nodes/leave` | POST | Leave |",
 		"| `/api/{api_version}/server/{admin_path}/nodes/{node}` | GET | Detail |",
 	}, "\n")
@@ -819,6 +1171,7 @@ func TestParseTemplateReadsRouteRowsAfterInterveningTable(t *testing.T) {
 	for _, want := range []string{
 		"POST /api/v1/server/admin/nodes/leave",
 		"GET /api/v1/server/admin/nodes/{}",
+		"POST /server/admin/nodes/add",
 	} {
 		if !got[want] {
 			t.Errorf("ParseTemplate() omitted %s", want)
@@ -829,9 +1182,9 @@ func TestParseTemplateReadsRouteRowsAfterInterveningTable(t *testing.T) {
 func TestParseTemplateIgnoresRouteShapedRowsOutsideAPISection(t *testing.T) {
 	markdown := strings.Join([]string{
 		"## User web actions",
-		"| Web action | Fields | API route |",
-		"|---|---|---|",
-		"| `/api/{api_version}/users` | none | POST user action |",
+		"| Feature | Backend API | Frontend behavior |",
+		"|---------|------------|-------------------|",
+		"| User settings | `POST /api/{api_version}/users/settings` | Form posts changed fields |",
 	}, "\n")
 	routes, err := ParseTemplate(markdown, Options{APIVersion: "v1"})
 	if err != nil {

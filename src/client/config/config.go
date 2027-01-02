@@ -8,12 +8,14 @@ import (
 	"runtime"
 	"strings"
 
+	serverconfig "github.com/webappsgo/caslink/src/config"
 	"gopkg.in/yaml.v3"
 )
 
 // CLIConfig is the persistent configuration for caslink-cli.
 type CLIConfig struct {
-	ConfigPath string `yaml:"-"`
+	ConfigPath     string `yaml:"-"`
+	AppSpecVersion string `yaml:"-"`
 	// Server is the primary caslink server URL (e.g. https://link.caslink.test).
 	Server string `yaml:"-"`
 	// Cluster is the full list of cluster node URLs populated from
@@ -38,7 +40,8 @@ type CLIConfig struct {
 	UserContext string `yaml:"-"`
 	// Display holds display preferences.
 	Display struct {
-		Mode string `yaml:"mode"` // "auto", "cli", "tui"
+		// Mode is "auto", "gui" or "tui".
+		Mode string `yaml:"mode"`
 	} `yaml:"-"`
 	OutputFormat string            `yaml:"-"`
 	Pager        string            `yaml:"-"`
@@ -59,8 +62,7 @@ type CLIConfig struct {
 	Defaults     map[string]string `yaml:"-"`
 	// Update holds auto-update preferences.
 	Update struct {
-		Auto          bool   `yaml:"auto"`
-		CheckInterval string `yaml:"check_interval"`
+		Auto bool `yaml:"auto_install"`
 	} `yaml:"-"`
 	// Lang is the preferred language code (e.g. "en", "fr").
 	Lang string `yaml:"-"`
@@ -127,25 +129,33 @@ func defaultConfig() CLIConfig {
 	cfg.CacheTTL = "5m"
 	cfg.CacheMaxSize = "100MB"
 	cfg.Update.Auto = false
-	cfg.Update.CheckInterval = "per_invocation"
 	cfg.APIVersion = "v1"
 	cfg.AdminPath = "administration"
 	cfg.Timeout = "30s"
 	cfg.Retry = 3
 	cfg.RetryDelay = "1s"
-	cfg.Lang = "en"
+	cfg.Lang = "auto"
 	cfg.Color = "auto"
 	return cfg
 }
 
+func withLanguageDefault(defaults map[string]string, lang string) map[string]string {
+	result := make(map[string]string, len(defaults)+1)
+	for key, value := range defaults {
+		if key != "lang" {
+			result[key] = value
+		}
+	}
+	result["lang"] = lang
+	return result
+}
+
 type serverConfigYAML struct {
-	Primary    string   `yaml:"primary"`
+	URL        string   `yaml:"url"`
 	Cluster    []string `yaml:"cluster"`
 	APIVersion string   `yaml:"api_version"`
 	AdminPath  string   `yaml:"admin_path"`
 	Timeout    string   `yaml:"timeout"`
-	Retry      int      `yaml:"retry"`
-	RetryDelay string   `yaml:"retry_delay"`
 }
 
 type authConfigYAML struct {
@@ -155,11 +165,14 @@ type authConfigYAML struct {
 
 type outputConfigYAML struct {
 	Format  string `yaml:"format"`
-	Color   string `yaml:"color"`
-	Emoji   *bool  `yaml:"emoji,omitempty"`
-	Pager   string `yaml:"pager"`
 	Quiet   bool   `yaml:"quiet"`
 	Verbose bool   `yaml:"verbose"`
+}
+
+type terminalConfigYAML struct {
+	Color string `yaml:"color"`
+	Emoji *bool  `yaml:"emoji,omitempty"`
+	Pager string `yaml:"pager"`
 }
 
 type tuiConfigYAML struct {
@@ -170,70 +183,62 @@ type tuiConfigYAML struct {
 }
 
 type updateConfigYAML struct {
-	Auto          bool   `yaml:"auto"`
-	CheckInterval string `yaml:"check_interval"`
+	AutoInstall bool `yaml:"auto_install"`
 }
 
 type loggingConfigYAML struct {
-	Level  string `yaml:"level"`
-	File   string `yaml:"file"`
-	Rotate string `yaml:"rotate"`
-	Keep   string `yaml:"keep"`
+	Level     string `yaml:"level"`
+	File      string `yaml:"file"`
+	Rotate    string `yaml:"rotate"`
+	Retention string `yaml:"retention"`
 }
 
 type cacheConfigYAML struct {
-	Enabled bool   `yaml:"enabled"`
-	TTL     string `yaml:"ttl"`
-	MaxSize string `yaml:"max_size"`
+	ResponseExpiry string `yaml:"response_expiry"`
+	MaxSize        string `yaml:"max_size"`
+}
+
+type appConfigYAML struct {
+	SpecVersion string `yaml:"spec_version,omitempty"`
+}
+
+type cliConfigKeySchema struct {
+	Server   serverConfigYAML   `yaml:"server"`
+	App      appConfigYAML      `yaml:"app"`
+	Auth     authConfigYAML     `yaml:"auth"`
+	Output   outputConfigYAML   `yaml:"output"`
+	Terminal terminalConfigYAML `yaml:"terminal"`
+	TUI      tuiConfigYAML      `yaml:"tui"`
+	Display  struct {
+		Mode string `yaml:"mode"`
+	} `yaml:"display"`
+	Update   updateConfigYAML  `yaml:"update"`
+	Logging  loggingConfigYAML `yaml:"logging"`
+	Cache    cacheConfigYAML   `yaml:"cache"`
+	Debug    bool              `yaml:"debug"`
+	Defaults map[string]string `yaml:"defaults"`
 }
 
 func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 	var raw struct {
-		Server           yaml.Node         `yaml:"server"`
-		Auth             yaml.Node         `yaml:"auth"`
-		Output           yaml.Node         `yaml:"output"`
-		TUI              yaml.Node         `yaml:"tui"`
-		Update           yaml.Node         `yaml:"update"`
-		Logging          yaml.Node         `yaml:"logging"`
-		Cache            yaml.Node         `yaml:"cache"`
-		Lang             string            `yaml:"lang"`
-		Debug            bool              `yaml:"debug"`
-		Defaults         map[string]string `yaml:"defaults"`
-		LegacyCluster    []string          `yaml:"cluster"`
-		LegacyAPIVersion string            `yaml:"api_version"`
-		LegacyToken      string            `yaml:"token"`
-		LegacyColor      string            `yaml:"color"`
-		LegacyDisplay    struct {
-			Mode string `yaml:"mode"`
-		} `yaml:"display"`
-		LegacyRefresh int64 `yaml:"cluster_refreshed_at"`
+		Server   yaml.Node         `yaml:"server"`
+		App      yaml.Node         `yaml:"app"`
+		Auth     yaml.Node         `yaml:"auth"`
+		Output   yaml.Node         `yaml:"output"`
+		Terminal yaml.Node         `yaml:"terminal"`
+		TUI      yaml.Node         `yaml:"tui"`
+		Display  yaml.Node         `yaml:"display"`
+		Update   yaml.Node         `yaml:"update"`
+		Logging  yaml.Node         `yaml:"logging"`
+		Cache    yaml.Node         `yaml:"cache"`
+		Debug    bool              `yaml:"debug"`
+		Defaults map[string]string `yaml:"defaults"`
 	}
 	if err := node.Decode(&raw); err != nil {
 		return err
 	}
 	*c = defaultConfig()
 	c.Debug, c.Defaults = raw.Debug, raw.Defaults
-	if raw.Lang != "" {
-		c.Lang = raw.Lang
-	}
-	if raw.LegacyCluster != nil {
-		c.Cluster = raw.LegacyCluster
-	}
-	if raw.LegacyAPIVersion != "" {
-		c.APIVersion = raw.LegacyAPIVersion
-	}
-	if raw.LegacyToken != "" {
-		c.Token = raw.LegacyToken
-	}
-	if raw.LegacyColor != "" {
-		c.Color = raw.LegacyColor
-	}
-	if raw.LegacyRefresh != 0 {
-		c.ClusterRefreshedAt = raw.LegacyRefresh
-	}
-	if raw.LegacyDisplay.Mode != "" {
-		c.Display.Mode = raw.LegacyDisplay.Mode
-	}
 	switch raw.Server.Kind {
 	case yaml.ScalarNode:
 		c.Server = raw.Server.Value
@@ -242,7 +247,7 @@ func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 		if err := raw.Server.Decode(&server); err != nil {
 			return err
 		}
-		c.Server, c.Cluster = server.Primary, server.Cluster
+		c.Server, c.Cluster = server.URL, server.Cluster
 		if server.APIVersion != "" {
 			c.APIVersion = server.APIVersion
 		}
@@ -252,11 +257,14 @@ func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 		if server.Timeout != "" {
 			c.Timeout = server.Timeout
 		}
-		if server.Retry != 0 {
-			c.Retry = server.Retry
+	}
+	if raw.App.Kind == yaml.MappingNode {
+		var app map[string]any
+		if err := raw.App.Decode(&app); err != nil {
+			return err
 		}
-		if server.RetryDelay != "" {
-			c.RetryDelay = server.RetryDelay
+		if version := app["spec_version"]; version != nil {
+			c.AppSpecVersion = strings.TrimSpace(fmt.Sprint(version))
 		}
 	}
 	if raw.Auth.Kind == yaml.MappingNode {
@@ -274,15 +282,21 @@ func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 		if output.Format != "" {
 			c.OutputFormat = output.Format
 		}
-		if output.Color != "" {
-			c.Color = output.Color
-			c.ColorSet = output.Color != "auto"
-		}
-		c.Emoji = output.Emoji
-		if output.Pager != "" {
-			c.Pager = output.Pager
-		}
 		c.Quiet, c.Verbose = output.Quiet, output.Verbose
+	}
+	if raw.Terminal.Kind == yaml.MappingNode {
+		var terminal terminalConfigYAML
+		if err := raw.Terminal.Decode(&terminal); err != nil {
+			return err
+		}
+		if terminal.Color != "" {
+			c.Color = terminal.Color
+			c.ColorSet = terminal.Color != "auto"
+		}
+		c.Emoji = terminal.Emoji
+		if terminal.Pager != "" {
+			c.Pager = terminal.Pager
+		}
 	}
 	if raw.TUI.Kind == yaml.MappingNode {
 		var tui struct {
@@ -306,16 +320,13 @@ func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 		if tui.Unicode != nil {
 			c.TUIUnicode = *tui.Unicode
 		}
-		if !c.TUIEnabled {
-			c.Display.Mode = "cli"
-		}
 	}
 	if raw.Update.Kind == yaml.MappingNode {
 		var update updateConfigYAML
 		if err := raw.Update.Decode(&update); err != nil {
 			return err
 		}
-		c.Update.Auto, c.Update.CheckInterval = update.Auto, update.CheckInterval
+		c.Update.Auto = update.AutoInstall
 	}
 	if raw.Logging.Kind == yaml.MappingNode {
 		var logging loggingConfigYAML
@@ -329,24 +340,29 @@ func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 		if logging.Rotate != "" {
 			c.LogRotate = logging.Rotate
 		}
-		if logging.Keep != "" {
-			c.LogKeep = logging.Keep
+		if logging.Retention != "" {
+			c.LogKeep = logging.Retention
+		}
+	}
+	if raw.Display.Kind == yaml.MappingNode {
+		var display struct {
+			Mode string `yaml:"mode"`
+		}
+		if err := raw.Display.Decode(&display); err != nil {
+			return err
+		}
+		if display.Mode != "" {
+			c.Display.Mode = display.Mode
 		}
 	}
 	if raw.Cache.Kind == yaml.MappingNode {
-		var cache struct {
-			Enabled *bool  `yaml:"enabled"`
-			TTL     string `yaml:"ttl"`
-			MaxSize string `yaml:"max_size"`
-		}
+		var cache cacheConfigYAML
 		if err := raw.Cache.Decode(&cache); err != nil {
 			return err
 		}
-		if cache.Enabled != nil {
-			c.CacheEnabled = *cache.Enabled
-		}
-		if cache.TTL != "" {
-			c.CacheTTL = cache.TTL
+		if cache.ResponseExpiry != "" {
+			c.CacheTTL = cache.ResponseExpiry
+			c.CacheEnabled = cache.ResponseExpiry != "0"
 		}
 		if cache.MaxSize != "" {
 			c.CacheMaxSize = cache.MaxSize
@@ -355,8 +371,8 @@ func (c *CLIConfig) UnmarshalYAML(node *yaml.Node) error {
 	if c.Display.Mode == "" {
 		c.Display.Mode = "auto"
 	}
-	if c.Update.CheckInterval == "" {
-		c.Update.CheckInterval = "per_invocation"
+	if lang := c.Defaults["lang"]; lang != "" {
+		c.Lang = lang
 	}
 	return nil
 }
@@ -383,29 +399,39 @@ func (c CLIConfig) MarshalYAML() (any, error) {
 		}
 	}
 	mode := c.Display.Mode
-	if !c.TUIEnabled {
-		mode = "cli"
+	var app *appConfigYAML
+	if c.AppSpecVersion != "" {
+		app = &appConfigYAML{SpecVersion: c.AppSpecVersion}
 	}
 	return struct {
-		Server   serverConfigYAML  `yaml:"server"`
-		Auth     authConfigYAML    `yaml:"auth"`
-		Output   outputConfigYAML  `yaml:"output"`
-		TUI      tuiConfigYAML     `yaml:"tui"`
+		Server   serverConfigYAML   `yaml:"server"`
+		Auth     authConfigYAML     `yaml:"auth"`
+		App      *appConfigYAML     `yaml:"app,omitempty"`
+		Output   outputConfigYAML   `yaml:"output"`
+		Terminal terminalConfigYAML `yaml:"terminal"`
+		TUI      tuiConfigYAML      `yaml:"tui"`
+		Display  struct {
+			Mode string `yaml:"mode"`
+		} `yaml:"display"`
 		Update   updateConfigYAML  `yaml:"update"`
 		Logging  loggingConfigYAML `yaml:"logging"`
 		Cache    cacheConfigYAML   `yaml:"cache"`
-		Lang     string            `yaml:"lang"`
 		Debug    bool              `yaml:"debug"`
 		Defaults map[string]string `yaml:"defaults,omitempty"`
 	}{
-		Server:  serverConfigYAML{Primary: c.Server, Cluster: c.Cluster, APIVersion: c.APIVersion, AdminPath: c.AdminPath, Timeout: c.Timeout, Retry: c.Retry, RetryDelay: c.RetryDelay},
-		Auth:    authConfigYAML{Token: c.Token, TokenFile: c.TokenFile},
-		Output:  outputConfigYAML{Format: c.OutputFormat, Color: c.Color, Emoji: c.Emoji, Pager: c.Pager, Quiet: c.Quiet, Verbose: c.Verbose},
-		TUI:     tuiConfigYAML{Enabled: mode != "cli", Theme: c.TUITheme, Mouse: c.TUIMouse, Unicode: c.TUIUnicode},
-		Update:  updateConfigYAML{Auto: c.Update.Auto, CheckInterval: c.Update.CheckInterval},
-		Logging: loggingConfigYAML{Level: c.LogLevel, File: c.LogFile, Rotate: c.LogRotate, Keep: c.LogKeep},
-		Cache:   cacheConfigYAML{Enabled: c.CacheEnabled, TTL: c.CacheTTL, MaxSize: c.CacheMaxSize},
-		Lang:    c.Lang, Debug: c.Debug, Defaults: c.Defaults,
+		Server:   serverConfigYAML{URL: c.Server, Cluster: c.Cluster, APIVersion: c.APIVersion, AdminPath: c.AdminPath, Timeout: c.Timeout},
+		Auth:     authConfigYAML{Token: c.Token, TokenFile: c.TokenFile},
+		App:      app,
+		Output:   outputConfigYAML{Format: c.OutputFormat, Quiet: c.Quiet, Verbose: c.Verbose},
+		Terminal: terminalConfigYAML{Color: c.Color, Emoji: c.Emoji, Pager: c.Pager},
+		TUI:      tuiConfigYAML{Enabled: mode != "cli", Theme: c.TUITheme, Mouse: c.TUIMouse, Unicode: c.TUIUnicode},
+		Display: struct {
+			Mode string `yaml:"mode"`
+		}{Mode: mode},
+		Update:  updateConfigYAML{AutoInstall: c.Update.Auto},
+		Logging: loggingConfigYAML{Level: c.LogLevel, File: c.LogFile, Rotate: c.LogRotate, Retention: c.LogKeep},
+		Cache:   cacheConfigYAML{ResponseExpiry: c.CacheTTL, MaxSize: c.CacheMaxSize},
+		Debug:   c.Debug, Defaults: withLanguageDefault(c.Defaults, c.Lang),
 	}, nil
 }
 
@@ -464,29 +490,30 @@ func LoadCLIConfig(configName ...string) (*CLIConfig, error) {
 		return nil, err
 	}
 
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
+	target, info, err := resolveClientConfigFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat %s: %w", path, err)
+	}
+	if info == nil {
 		cfg := defaultConfig()
 		cfg.ConfigPath = path
+		cfg.AppSpecVersion = serverconfig.RecordedSpecVersion()
 		if err := SaveCLIConfig(&cfg); err != nil {
 			return nil, fmt.Errorf("create default CLI config: %w", err)
 		}
 		return &cfg, nil
 	}
-	if err != nil {
-		return nil, fmt.Errorf("stat %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("config path %s is not a regular file", path)
-	}
-
-	if err := validatePrivateFile(path, info); err != nil {
+	if err := validatePrivateFile(target, info); err != nil {
 		return nil, err
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(target)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", target, err)
+	}
+	data, err = pruneUnknownCLIConfig(target, data)
+	if err != nil {
+		return nil, fmt.Errorf("clean unknown keys from %s: %w", target, err)
 	}
 
 	cfg := defaultConfig()
@@ -497,6 +524,24 @@ func LoadCLIConfig(configName ...string) (*CLIConfig, error) {
 	cfg.CachedToken = cfg.Token
 
 	return &cfg, nil
+}
+
+func pruneUnknownCLIConfig(path string, data []byte) ([]byte, error) {
+	knownConfig := defaultConfig()
+	knownConfig.AppSpecVersion = serverconfig.RecordedSpecVersion()
+	knownBytes, err := yaml.Marshal(&knownConfig)
+	if err != nil {
+		return nil, err
+	}
+	var known map[string]any
+	if err := yaml.Unmarshal(knownBytes, &known); err != nil {
+		return nil, err
+	}
+	cleaned, removed := serverconfig.PruneUnknownYAML(path, data, cliConfigKeySchema{}, known)
+	if len(removed) == 0 || cleaned == nil {
+		return data, nil
+	}
+	return yaml.Marshal(cleaned)
 }
 
 // ReadTokenFile validates private-file permissions before reading a standalone credential.
@@ -518,9 +563,6 @@ func ReadTokenFile(path string) (string, error) {
 // SaveCLIConfig writes cfg to cli.yml with 0600 permissions.
 // The directory is created with 0700 if it does not exist.
 func SaveCLIConfig(cfg *CLIConfig) error {
-	if cfg.Update.CheckInterval == "" {
-		cfg.Update.CheckInterval = "per_invocation"
-	}
 	path := cfg.ConfigPath
 	if path == "" {
 		var err error
@@ -530,13 +572,17 @@ func SaveCLIConfig(cfg *CLIConfig) error {
 		}
 	}
 
-	dir := filepath.Dir(path)
+	target, _, err := resolveClientConfigFile(path)
+	if err != nil {
+		return fmt.Errorf("resolve config write target: %w", err)
+	}
+	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create config dir %s: %w", dir, err)
 	}
 	defaultDir, defaultErr := GetConfigDir()
 	if defaultErr == nil {
-		rel, relErr := filepath.Rel(defaultDir, dir)
+		rel, relErr := filepath.Rel(defaultDir, filepath.Dir(path))
 		if relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
 			if err := securePrivateDir(dir); err != nil {
 				return fmt.Errorf("secure config dir %s: %w", dir, err)
@@ -575,10 +621,10 @@ func SaveCLIConfig(cfg *CLIConfig) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close temporary config: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := os.Rename(tmpPath, target); err != nil {
 		return fmt.Errorf("replace config file: %w", err)
 	}
-	if err := securePrivateFile(path); err != nil {
+	if err := securePrivateFile(target); err != nil {
 		return fmt.Errorf("secure config file: %w", err)
 	}
 	directory, err := os.Open(dir)

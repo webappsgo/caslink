@@ -24,6 +24,7 @@ var UsernameBlocklist = []string{
 	"firewall", "localhost", "local", "internal", "external", "public",
 	"private", "network", "database", "db", "cache", "redis", "mysql",
 	"postgres", "mongodb", "elastic", "nginx", "apache", "docker",
+	"healthz", "metrics", "swagger",
 
 	// Application & Service Names
 	"app", "application", "bot", "robot", "crawler", "spider", "scraper",
@@ -50,11 +51,13 @@ var UsernameBlocklist = []string{
 	"true", "false", "test", "testing", "debug", "demo", "example",
 	"sample", "temp", "temporary", "tmp", "backup", "archive", "log",
 	"logs", "audit", "report", "reports", "analytics", "stats", "status",
+	"about", "contact", "privacy", "terms", "docs",
 
 	// API & Endpoints
 	"api", "rest", "graphql", "grpc", "websocket", "ws", "wss", "http",
 	"https", "endpoint", "endpoints", "route", "routes", "path", "url",
 	"uri", "callback", "hook", "hooks", "event", "events", "stream",
+	"autodiscover",
 
 	// Content & Media
 	"blog", "news", "article", "articles", "post", "posts", "page", "pages",
@@ -131,6 +134,12 @@ func ValidateAdminRouteUsername(username string) error {
 
 // ValidateUsername validates a username per AI.md PART 23 rules
 func ValidateUsername(username string, isAdmin bool) error {
+	return ValidateUsernameWithCustomNames(username, isAdmin, nil)
+}
+
+// ValidateUsernameWithCustomNames applies the configured regular-user-only
+// additions after the built-in username blocklist.
+func ValidateUsernameWithCustomNames(username string, isAdmin bool, customNames []string) error {
 	// Apply the shared namespace normalization before reserved-name or
 	// collision checks, so compatibility forms cannot bypass the reservation.
 	username = NormalizeNameCandidate(username)
@@ -166,6 +175,12 @@ func ValidateUsername(username string, isAdmin bool) error {
 	for _, blocked := range UsernameBlocklist {
 		if username == strings.ToLower(blocked) {
 			return fmt.Errorf("username contains blocked word: %s", blocked)
+		}
+	}
+	for _, blocked := range customNames {
+		blocked = NormalizeNameCandidate(blocked)
+		if blocked != "" && username == blocked {
+			return fmt.Errorf("username is unavailable")
 		}
 	}
 

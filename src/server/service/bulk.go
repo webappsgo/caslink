@@ -29,7 +29,11 @@ type BulkRow struct {
 // BulkService handles bulk CSV/JSON import and export.
 type BulkService struct {
 	store      *store.Store
-	urlService *URLService
+	urlService bulkURLService
+}
+
+type bulkURLService interface {
+	CreateURLForUser(context.Context, int64, *model.CreateURLRequest) (*model.URL, error)
 }
 
 // NewBulkService creates a new BulkService.
@@ -86,7 +90,7 @@ func (s *BulkService) fetchExportRows(ctx context.Context, userID int64) ([]expo
 // ExportCSV returns a CSV of all URLs owned by userID.
 // Columns: short_code, destination_url, title, clicks, created_at, expires_at
 func (s *BulkService) ExportCSV(ctx context.Context, userID int64) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 
 	exportRows, err := s.fetchExportRows(ctx, userID)
@@ -120,7 +124,7 @@ func (s *BulkService) ExportCSV(ctx context.Context, userID int64) ([]byte, erro
 
 // ExportJSON returns a JSON array of URL objects for userID.
 func (s *BulkService) ExportJSON(ctx context.Context, userID int64) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 
 	exportRows, err := s.fetchExportRows(ctx, userID)
@@ -205,10 +209,16 @@ func (s *BulkService) ImportJSON(ctx context.Context, userID int64, jsonData []b
 
 // importRows creates URLs for each BulkRow, returning success count and error rows.
 func (s *BulkService) importRows(ctx context.Context, userID int64, rows []BulkRow) (int, []string, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
 	var errorRows []string
 	success := 0
 
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return success, errorRows, err
+		}
 		if strings.TrimSpace(row.URL) == "" {
 			continue
 		}
@@ -225,11 +235,14 @@ func (s *BulkService) importRows(ctx context.Context, userID int64, rows []BulkR
 			Title:      title,
 		}
 
-		rowCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rowCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, err := s.urlService.CreateURLForUser(rowCtx, userID, req)
 		cancel()
 
 		if err != nil {
+			if ctx.Err() != nil {
+				return success, errorRows, ctx.Err()
+			}
 			errorRows = append(errorRows, fmt.Sprintf("%s: %v", row.URL, err))
 			continue
 		}

@@ -94,8 +94,8 @@ func TestRecordEventAppendsAuthoritativeAuditBeforeDatabaseMirror(t *testing.T) 
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &event); err != nil {
 		t.Fatalf("decode authoritative event: %v", err)
 	}
-	if event.Event != "admin.settings_changed" || event.Actor.Type != "admin" || event.Actor.ID != "12" || event.Actor.IP != "203.0.113.8" || event.Source != "web" {
-		t.Errorf("authoritative audit event = %+v", event)
+	if event.Event != "admin.settings_changed" || event.Actor.Type != "admin" || event.Actor.ID != "12" || event.Actor.IP != "" || event.Source != "web" {
+		t.Errorf("authoritative audit event fields: event=%q actor_type=%q actor_id=%q actor_ip=%q source=%q", event.Event, event.Actor.Type, event.Actor.ID, event.Actor.IP, event.Source)
 	}
 	var mirroredDetails, mirroredResource, category, level, actorType, actorID, actorIP, targetType, targetID string
 	var timestamp int64
@@ -113,7 +113,7 @@ func TestRecordEventAppendsAuthoritativeAuditBeforeDatabaseMirror(t *testing.T) 
 	if mirrorPayload["audit_id"] != event.ID {
 		t.Errorf("database mirror details %q do not contain authoritative ULID %q", mirroredDetails, event.ID)
 	}
-	if timestamp == 0 || level != "info" || category != "configuration" || actorType != "admin" || actorID != "12" || actorIP != "203.0.113.8" || targetType != "contact" || targetID != "j***n@e***.com" || success != 1 {
+	if timestamp == 0 || level != "info" || category != "configuration" || actorType != "admin" || actorID != "12" || actorIP != "" || targetType != "contact" || targetID != "j***n@e***.com" || success != 1 {
 		t.Errorf("queryable audit schema fields = %d/%q/%q/%q/%q/%q/%q/%q/%d", timestamp, level, category, actorType, actorID, actorIP, targetType, targetID, success)
 	}
 	for _, forbidden := range []string{"john@example.com", "jane@example.org", "secret-value"} {
@@ -338,7 +338,7 @@ func TestListComplianceEventsCursorFiltersAndPaginates(t *testing.T) {
 	if len(first.Entries) != 1 || first.Entries[0].Action != "compliance.second" || !first.HasMore || first.NextCursor == "" {
 		t.Fatalf("first compliance page = %#v", first)
 	}
-	if first.Entries[0].IPAddress != "192.0.2.9" || first.Entries[0].UserAgent != "audit-test-agent" {
+	if first.Entries[0].IPAddress != "" || first.Entries[0].UserAgent != "audit-test-agent" {
 		t.Fatalf("compliance event request metadata = (%q, %q)", first.Entries[0].IPAddress, first.Entries[0].UserAgent)
 	}
 	filter.Cursor = first.NextCursor

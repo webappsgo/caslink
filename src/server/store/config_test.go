@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -32,25 +33,133 @@ func TestConfigWritesAdvanceRevisionAndDatabaseVersionAtomically(t *testing.T) {
 	if err := st.CompareAndSwapConfigValue(context.Background(), "web.title", `"Stale"`, "node:node-b", &revision); !errors.Is(err, ErrConfigRevisionConflict) {
 		t.Fatalf("stale config write error = %v, want revision conflict", err)
 	}
+	if err := st.CompareAndSwapConfigValue(context.Background(), "web.title", `"Unobserved"`, "node:node-c", nil); !errors.Is(err, ErrConfigRevisionConflict) {
+		t.Fatalf("unobserved config write error = %v, want revision conflict", err)
+	}
+	if err := st.CompareAndSwapConfigValue(context.Background(), "web.description", `"Created"`, "node:node-a", nil); err != nil {
+		t.Fatalf("insert absent config key with nil revision: %v", err)
+	}
 	if err := st.ServerDB.QueryRow(`SELECT revision FROM config WHERE key=?`, "web.title").Scan(&revision); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.ServerDB.QueryRow(`SELECT version FROM config_meta WHERE id=1`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if revision != 2 || version != 2 {
-		t.Fatalf("config revision/version after stale write = %d/%d, want 2/2", revision, version)
+	if revision != 2 || version != 3 {
+		t.Fatalf("config revision/version after conflicts and insert = %d/%d, want 2/3", revision, version)
 	}
 }
 
-func TestParseSecretUpdatedAtAcceptsPostgreSQLTimestampOffset(t *testing.T) {
-	got, err := parseSecretUpdatedAt("2026-12-21 02:39:55.480039+00")
+func TestSetConfigValuesWritesAllRowsAndAdvancesDatabaseVersionOnce(t *testing.T) {
+	st := newSchemaTestStore(t)
+	values := map[string]string{"geoip.unknown": `"block"`, "geoip.tor": `"allow"`}
+	if err := st.SetConfigValues(values, "admin"); err != nil {
+		t.Fatalf("insert config values: %v", err)
+	}
+	for key, want := range values {
+		got, ok, err := st.GetConfigValue(key)
+		if err != nil || !ok || got != want {
+			t.Errorf("inserted %s = %q, ok=%v err=%v; want %q", key, got, ok, err, want)
+		}
+		var revision int64
+		if err := st.ServerDB.QueryRow(`SELECT revision FROM config WHERE key=?`, key).Scan(&revision); err != nil || revision != 1 {
+			t.Errorf("inserted %s revision = %d, err=%v; want 1", key, revision, err)
+		}
+	}
+	var version int64
+	if err := st.ServerDB.QueryRow(`SELECT version FROM config_meta WHERE id=1`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("config version after bulk insert = %d, err=%v; want 1", version, err)
+	}
+
+	values["geoip.unknown"] = `"allow"`
+	if err := st.SetConfigValues(values, "admin"); err != nil {
+		t.Fatalf("update config values: %v", err)
+	}
+	for key := range values {
+		var revision int64
+		if err := st.ServerDB.QueryRow(`SELECT revision FROM config WHERE key=?`, key).Scan(&revision); err != nil || revision != 2 {
+			t.Errorf("updated %s revision = %d, err=%v; want 2", key, revision, err)
+		}
+	}
+	if err := st.ServerDB.QueryRow(`SELECT version FROM config_meta WHERE id=1`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("config version after bulk update = %d, err=%v; want 2", version, err)
+	}
+}
+
+func TestSetConfigValuesRollsBackOnAnyKeyFailure(t *testing.T) {
+	st := newSchemaTestStore(t)
+	if _, err := st.ServerDB.Exec(`CREATE TRIGGER fail_geoip_unknown BEFORE INSERT ON config WHEN NEW.key='geoip.unknown' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`); err != nil {
+		t.Fatalf("create fixture trigger: %v", err)
+	}
+	err := st.SetConfigValues(map[string]string{"geoip.tor": `"block"`, "geoip.unknown": `"deny"`}, "admin")
+	if err == nil {
+		t.Fatal("bulk config write unexpectedly succeeded")
+	}
+	for _, key := range []string{"geoip.tor", "geoip.unknown"} {
+		if value, ok, err := st.GetConfigValue(key); err != nil || ok {
+			t.Errorf("failed bulk write left %s=%q, found=%v err=%v", key, value, ok, err)
+		}
+	}
+	var version int64
+	if err := st.ServerDB.QueryRow(`SELECT version FROM config_meta WHERE id=1`).Scan(&version); err != nil || version != 0 {
+		t.Fatalf("config version after rollback = %d, err=%v; want 0", version, err)
+	}
+}
+
+func TestClusterConfigInitializationRejectsSingleInstanceStore(t *testing.T) {
+	st := newSchemaTestStore(t)
+	if _, err := st.SeedClusterConfigIfEmpty(context.Background(), map[string]string{"server.branding.title": `"Caslink"`}, "node:node-a"); err == nil {
+		t.Fatal("single-instance store accepted cluster configuration seeding")
+	}
+	if err := st.WithClusterInitializationLock(context.Background(), func(context.Context) error { return nil }); err == nil {
+		t.Fatal("single-instance store acquired a cluster initialization lock")
+	}
+}
+
+func TestParseAppSecretTimestampAcceptsPostgreSQLTimestampOffset(t *testing.T) {
+	got, err := ParseAppSecretTimestamp("2026-12-21 02:39:55.480039+00")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := time.Date(2026, time.December, 21, 2, 39, 55, 480039000, time.UTC)
 	if !got.Equal(want) {
-		t.Fatalf("parseSecretUpdatedAt() = %s, want %s", got, want)
+		t.Fatalf("ParseAppSecretTimestamp() = %s, want %s", got, want)
+	}
+}
+
+func TestAppSecretRevocationTimestampUsesSharedParser(t *testing.T) {
+	st := newSchemaTestStore(t)
+	tests := []struct {
+		name      string
+		timestamp string
+		want      time.Time
+	}{
+		{name: "int32 maximum", timestamp: "2038-01-19T03:14:07Z", want: time.Date(2038, time.January, 19, 3, 14, 7, 0, time.UTC)},
+		{name: "after int32 maximum", timestamp: "2038-01-19T03:14:08Z", want: time.Date(2038, time.January, 19, 3, 14, 8, 0, time.UTC)},
+		{name: "2040", timestamp: "2040-01-01T00:00:00Z", want: time.Date(2040, time.January, 1, 0, 0, 0, 0, time.UTC)},
+		{name: "year 9999", timestamp: "9999-12-31T23:59:59Z", want: time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)},
+	}
+	for index, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			nodeID := fmt.Sprintf("node-%d", index)
+			if _, err := st.ServerDB.Exec(`INSERT INTO app_secret_revocations(name,version,node_id,revoked_at) VALUES(?,?,?,?)`, "cookie_signing_key", index+1, nodeID, test.timestamp); err != nil {
+				t.Fatalf("insert revocation timestamp: %v", err)
+			}
+			var stored, storageType string
+			if err := st.ServerDB.QueryRow(`SELECT revoked_at,typeof(revoked_at) FROM app_secret_revocations WHERE name=? AND version=? AND node_id=?`, "cookie_signing_key", index+1, nodeID).Scan(&stored, &storageType); err != nil {
+				t.Fatalf("read revocation timestamp: %v", err)
+			}
+			if storageType != "text" {
+				t.Fatalf("revoked_at storage type = %q, want text", storageType)
+			}
+			got, err := ParseAppSecretTimestamp(stored)
+			if err != nil {
+				t.Fatalf("parse revocation timestamp %q: %v", stored, err)
+			}
+			if !got.Equal(test.want) {
+				t.Fatalf("parsed revocation timestamp = %s, want %s", got, test.want)
+			}
+		})
 	}
 }
 
@@ -63,7 +172,8 @@ func TestInstallationSecretGraceExpiresAtRecordedTimestamp(t *testing.T) {
 		{"installation_secret_previous", secret},
 		{"installation_secret_previous_until", until.Format(time.RFC3339)},
 	} {
-		if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value) VALUES(?,?)`, row.name, row.value); err != nil {
+		updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?)`, row.name, row.value, updatedAt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -136,9 +246,12 @@ func TestGeneratedAppSecretsAndCSRFRotation(t *testing.T) {
 		t.Fatalf("EnsureGeneratedAppSecrets: %v", err)
 	}
 	for _, name := range []string{"installation_secret", "cookie_signing_key", "csrf_token_secret"} {
-		var encoded string
-		if err := st.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name=?`, name).Scan(&encoded); err != nil {
+		var encoded, updatedAt string
+		if err := st.ServerDB.QueryRowContext(ctx, `SELECT value,updated_at FROM app_secrets WHERE name=?`, name).Scan(&encoded, &updatedAt); err != nil {
 			t.Fatalf("read %s: %v", name, err)
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, updatedAt); err != nil || parsed.Location() != time.UTC {
+			t.Fatalf("%s updated_at = %q (parse error %v), want RFC3339 UTC text", name, updatedAt, err)
 		}
 		secret, err := base64.StdEncoding.DecodeString(encoded)
 		if err != nil || len(secret) != 32 {
@@ -191,6 +304,17 @@ func TestRestoreAppSecretsReplacesSQLiteRows(t *testing.T) {
 		if want := wantByName[row.Name]; row != want {
 			t.Errorf("restored row %q = %+v, want %+v", row.Name, row, want)
 		}
+	}
+}
+
+func TestValidateRequiredAppSecretsRejectsNonUTCUpdatedAt(t *testing.T) {
+	secrets := []AppSecret{
+		{Name: "installation_secret", Value: "installation", Version: 1, UpdatedAt: "2026-12-01T00:00:00Z"},
+		{Name: "cookie_signing_key", Value: "cookie", Version: 1, UpdatedAt: "2026-12-01T00:00:00+00:00"},
+		{Name: "csrf_token_secret", Value: "csrf", Version: 1, UpdatedAt: "2026-12-01T00:00:00Z"},
+	}
+	if err := validateRequiredAppSecrets(secrets); err == nil {
+		t.Fatal("non-Z application-secret timestamp was accepted")
 	}
 }
 
@@ -297,7 +421,8 @@ func TestCleanupExpiredPreviousAppSecretsRetainsKeysUntilGraceEnds(t *testing.T)
 		until time.Time
 	}{{"cookie_signing_key", now.Add(-time.Second)}, {"csrf_token_secret", now.Add(time.Hour)}} {
 		for _, row := range []struct{ suffix, value string }{{"_previous", "cHJldmlvdXM="}, {"_previous_until", item.until.Format(time.RFC3339)}} {
-			if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value) VALUES(?,?)`, item.name+row.suffix, row.value); err != nil {
+			updatedAt := now.UTC().Format(time.RFC3339Nano)
+			if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?)`, item.name+row.suffix, row.value, updatedAt); err != nil {
 				t.Fatal(err)
 			}
 		}

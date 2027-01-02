@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -340,33 +341,65 @@ func getEnvOrDefault(key, defaultValue string) string {
 
 // EnsureDir creates a directory with appropriate permissions if it doesn't exist
 func EnsureDir(path string) error {
-	isRoot := isRunningAsRoot()
-
-	perm := os.FileMode(0700) // User-only by default
-	if isRoot {
-		perm = 0755 // World-readable for root
-	}
-
-	if err := os.MkdirAll(path, perm); err != nil {
-		return err
-	}
-
-	// Verify directory is writable
-	testFile := filepath.Join(path, ".write-test")
-	if err := os.WriteFile(testFile, []byte{}, 0600); err != nil {
-		return err
-	}
-	if err := os.Remove(testFile); err != nil {
-		return fmt.Errorf("remove directory write-test file: %w", err)
-	}
-
-	return nil
+	_, err := EnsureDirectory(path)
+	return err
 }
 
 // EnsurePIDFile creates the directory for a PID file if it doesn't exist
 func EnsurePIDFile(pidPath string) error {
 	dir := filepath.Dir(pidPath)
 	return EnsureDir(dir)
+}
+
+// CleanupApplicationTempFiles removes only stale, app-owned regular files
+// beneath the application's cache temporary directory.
+func CleanupApplicationTempFiles(root string, now time.Time) (int, error) {
+	if strings.TrimSpace(root) == "" {
+		return 0, fmt.Errorf("application temporary directory is empty")
+	}
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return 0, fmt.Errorf("resolve application temporary directory: %w", err)
+	}
+	rootInfo, err := os.Lstat(absoluteRoot)
+	if err != nil {
+		return 0, fmt.Errorf("inspect application temporary directory %s: %w", absoluteRoot, err)
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return 0, fmt.Errorf("application temporary path %s is not a real directory", absoluteRoot)
+	}
+	removed := 0
+	err = filepath.WalkDir(absoluteRoot, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == absoluteRoot || entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
+			return nil
+		}
+		relative, err := filepath.Rel(absoluteRoot, path)
+		if err != nil {
+			return err
+		}
+		if relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("temporary cleanup path escaped %s", absoluteRoot)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || !strings.HasPrefix(filepath.Base(path), projectName+"-") || now.Sub(info.ModTime()) <= 24*time.Hour {
+			return nil
+		}
+		if err := os.Remove(path); err != nil {
+			return err
+		}
+		removed++
+		return nil
+	})
+	if err != nil {
+		return removed, fmt.Errorf("clean application temporary files in %s: %w", absoluteRoot, err)
+	}
+	return removed, nil
 }
 
 // ExpandPath expands ~ and environment variables in a path

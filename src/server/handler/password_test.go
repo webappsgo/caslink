@@ -106,7 +106,7 @@ func TestForgotPasswordAuditOmitsAccountIdentifier(t *testing.T) {
 		if event.Action != "user.password_reset_requested" {
 			continue
 		}
-		if event.UserID != nil || event.UserType != "anonymous" || event.Details != "" || event.IPAddress != "192.0.2.4" {
+		if event.UserID != nil || event.UserType != "anonymous" || event.Details != "" || event.IPAddress != "" {
 			t.Fatalf("reset-request event leaks identity or lacks IP: %+v", event)
 		}
 		return
@@ -167,20 +167,30 @@ func TestResetPasswordPageInvalidToken(t *testing.T) {
 	}
 }
 
-// TestResetPasswordJSONMismatch verifies password/confirm mismatch is
-// rejected with 400 over the JSON API.
+// TestResetPasswordJSONMismatch verifies an optional confirmation mismatch is
+// rejected with 422 over the JSON API.
 func TestResetPasswordJSONMismatch(t *testing.T) {
 	h, _, _ := newPasswordTestHandler(t)
 
-	body := `{"password":"aaaaaaaa","password_confirm":"bbbbbbbb"}`
+	body := `{"password":"aaaaaaaa","confirm_password":"bbbbbbbb"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset/tok", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r = withChiURLParam(r, "token", "tok")
 	w := httptest.NewRecorder()
 	h.ResetPassword(w, r)
 
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422, got %d: %s", w.Code, w.Body.String())
+	}
+
+	nullBody := `{"password":"aaaaaaaa","confirm_password":null}`
+	nullRequest := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset/tok", strings.NewReader(nullBody))
+	nullRequest.Header.Set("Content-Type", "application/json")
+	nullRequest = withChiURLParam(nullRequest, "token", "tok")
+	nullResponse := httptest.NewRecorder()
+	h.ResetPassword(nullResponse, nullRequest)
+	if nullResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("explicit null confirmation expected 422, got %d: %s", nullResponse.Code, nullResponse.Body.String())
 	}
 }
 
@@ -189,7 +199,7 @@ func TestResetPasswordJSONMismatch(t *testing.T) {
 func TestResetPasswordJSONTooShort(t *testing.T) {
 	h, _, _ := newPasswordTestHandler(t)
 
-	body := `{"password":"short","password_confirm":"short"}`
+	body := `{"password":"short","confirm_password":"short"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset/tok", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r = withChiURLParam(r, "token", "tok")
@@ -206,7 +216,7 @@ func TestResetPasswordJSONTooShort(t *testing.T) {
 func TestResetPasswordJSONInvalidToken(t *testing.T) {
 	h, _, _ := newPasswordTestHandler(t)
 
-	body := `{"password":"longenoughpw","password_confirm":"longenoughpw"}`
+	body := `{"password":"longenoughpw","confirm_password":"longenoughpw"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset/nope", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r = withChiURLParam(r, "token", "nope")
@@ -232,7 +242,7 @@ func TestResetPasswordJSONSuccess(t *testing.T) {
 		t.Fatal("expected a non-empty reset token")
 	}
 
-	body := `{"token":"` + token + `","password":"a-new-strong-password","password_confirm":"a-new-strong-password"}`
+	body := `{"token":"` + token + `","password":"a-new-strong-password"}`
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/password/reset", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()

@@ -10,7 +10,7 @@ import (
 // AccountPageMetadata returns metadata for rendered user, organization, billing,
 // and custom-domain pages enabled by the current configuration.
 func AccountPageMetadata(cfg *config.ServerConfig) []routecontract.PageMetadata {
-	if cfg == nil || !cfg.Server.Users.Enabled {
+	if cfg == nil {
 		return nil
 	}
 	pages := []routecontract.PageMetadata{
@@ -50,7 +50,6 @@ func AccountPageMetadata(cfg *config.ServerConfig) []routecontract.PageMetadata 
 			routecontract.PageMetadata{Method: http.MethodGet, Path: "/users/domains/{domain}/dns", Title: "users.domains.dns_title", Navigation: "user", Section: "domains", Exclude: true},
 			routecontract.PageMetadata{Method: http.MethodGet, Path: "/users/domains/{domain}/ssl", Title: "users.domains.ssl_title", Navigation: "user", Section: "domains", Exclude: true},
 			routecontract.PageMetadata{Method: http.MethodGet, Path: "/users/domains/{domain}/delete", Title: "users.domains.delete_page_title", Navigation: "user", Section: "domains", Exclude: true},
-			routecontract.PageMetadata{Method: http.MethodGet, Path: "/users/domains/{domain}/verify", Title: "users.domains.ownership_verification", Navigation: "user", Section: "domains", Exclude: true},
 		)
 	}
 	if cfg.Server.Orgs.Enabled {
@@ -79,7 +78,6 @@ func AccountPageMetadata(cfg *config.ServerConfig) []routecontract.PageMetadata 
 			routecontract.PageMetadata{Method: http.MethodGet, Path: "/orgs/{slug}/domains/{domain}/dns", Title: "users.domains.dns_title", Navigation: "organization", Section: "domains", Exclude: true},
 			routecontract.PageMetadata{Method: http.MethodGet, Path: "/orgs/{slug}/domains/{domain}/ssl", Title: "users.domains.ssl_title", Navigation: "organization", Section: "domains", Exclude: true},
 			routecontract.PageMetadata{Method: http.MethodGet, Path: "/orgs/{slug}/domains/{domain}/delete", Title: "users.domains.delete_page_title", Navigation: "organization", Section: "domains", Exclude: true},
-			routecontract.PageMetadata{Method: http.MethodGet, Path: "/orgs/{slug}/domains/{domain}/verify", Title: "users.domains.ownership_verification", Navigation: "organization", Section: "domains", Exclude: true},
 		)
 	}
 	return pages

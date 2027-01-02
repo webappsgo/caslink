@@ -76,3 +76,15 @@ func TestSecretRotationRecoveryLockSkipsOnlyHealthGate(t *testing.T) {
 		t.Fatalf("recovery lock should serialize without applying fresh-rotation health gate: %v", err)
 	}
 }
+
+func TestFreshSecretRotationIsRefusedWhileDatabaseIsDegraded(t *testing.T) {
+	st := newSchemaTestStore(t)
+	st.degraded.Store(true)
+	err := st.runSecretRotation(context.Background(), func(context.Context) error { return nil }, true)
+	if err == nil || !strings.Contains(err.Error(), "database is degraded") {
+		t.Fatalf("secret rotation error = %v, want degraded database refusal", err)
+	}
+	if err := st.runSecretRotation(context.Background(), func(context.Context) error { return nil }, false); err != nil {
+		t.Fatalf("durable recovery operation was blocked while degraded: %v", err)
+	}
+}

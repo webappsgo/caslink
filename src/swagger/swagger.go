@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -82,6 +83,9 @@ func SpecHandlerWithRoutes(version, apiBasePath, adminPath string, routes chi.Ro
 		}
 		if routes != nil {
 			operations := MountedOpenAPIOperations(routes, apiBasePath, adminPath)
+			if len(configs) > 0 && configs[0] != nil {
+				operations = filterProviderOperations(operations, configs[0])
+			}
 			if len(configs) > 0 && configs[0] != nil && !hasBackchannelLogoutProvider(configs[0]) {
 				filtered := operations[:0]
 				for _, operation := range operations {
@@ -98,6 +102,40 @@ func SpecHandlerWithRoutes(version, apiBasePath, adminPath string, routes chi.Ro
 		w.WriteHeader(http.StatusOK)
 		_ = jsonutil.Write(w, spec)
 	}
+}
+
+func filterProviderOperations(operations []Operation, cfg *config.ServerConfig) []Operation {
+	conditions := map[string]bool{
+		"OIDC provider {provider} enabled":         false,
+		"LDAP provider {provider} enabled":         false,
+		"at least one LDAP provider enabled":       false,
+		"SAML provider {provider} enabled":         false,
+		"at least one SAML provider enabled":       false,
+		"any OIDC, LDAP, or SAML provider enabled": false,
+	}
+	if cfg == nil {
+		return operations
+	}
+	for _, provider := range cfg.Server.Auth.OIDC.Providers {
+		conditions["OIDC provider {provider} enabled"] = conditions["OIDC provider {provider} enabled"] || cfg.Server.Auth.OIDC.Enabled && provider.IsEnabled()
+	}
+	for _, provider := range cfg.Server.Auth.LDAP.Providers {
+		conditions["LDAP provider {provider} enabled"] = conditions["LDAP provider {provider} enabled"] || cfg.Server.Auth.LDAP.Enabled && provider.IsEnabled()
+	}
+	for _, provider := range cfg.Server.Auth.SAML.Providers {
+		conditions["SAML provider {provider} enabled"] = conditions["SAML provider {provider} enabled"] || cfg.Server.Auth.SAML.Enabled && provider.IsEnabled()
+	}
+	conditions["at least one LDAP provider enabled"] = conditions["LDAP provider {provider} enabled"]
+	conditions["at least one SAML provider enabled"] = conditions["SAML provider {provider} enabled"]
+	conditions["any OIDC, LDAP, or SAML provider enabled"] = conditions["OIDC provider {provider} enabled"] || conditions["LDAP provider {provider} enabled"] || conditions["SAML provider {provider} enabled"]
+	filtered := operations[:0]
+	for _, operation := range operations {
+		if enabled, conditional := conditions[operation.MountedWhen]; conditional && !enabled {
+			continue
+		}
+		filtered = append(filtered, operation)
+	}
+	return filtered
 }
 
 func hasBackchannelLogoutProvider(cfg *config.ServerConfig) bool {
@@ -230,8 +268,12 @@ func AddOperations(spec map[string]interface{}, operations []Operation) {
 		}
 		if op.Response != nil {
 			responseSchema := schemaForModel(op.Response)
+			status := op.ResponseStatus
+			if status == 0 {
+				status = http.StatusOK
+			}
 			definition["responses"] = map[string]interface{}{
-				"200": map[string]interface{}{
+				strconv.Itoa(status): map[string]interface{}{
 					"description": "Successful response",
 					"content": map[string]interface{}{
 						"application/json": map[string]interface{}{"schema": responseSchema},

@@ -63,6 +63,10 @@ RELDIR ?= $(PROJECT_TMP_DIR)/go/release
 # GO_BUILD: compile cache — scoped per project to prevent corruption when multiple projects build concurrently
 GO_CACHE  ?= $(PROJECT_TMP_DIR)/go/mod
 GO_BUILD  ?= $(PROJECT_TMP_DIR)/go/build
+# Size cap for the project-scoped compile cache, in megabytes.
+GO_BUILD_MAX_MB ?= 20480
+# Clear an oversized compile cache inside the toolchain container before building.
+TRIM_GO_BUILD = { [ $$(du -sm $$GOCACHE | cut -f1) -lt $(GO_BUILD_MAX_MB) ] || go clean -cache; }
 
 # Build targets (space-separated — consumed by shell for-loops; all 8 platforms)
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 freebsd/amd64 freebsd/arm64
@@ -86,7 +90,7 @@ GO_DOCKER_OUTPUT_MOUNT := $(if $(filter /%,$(BINDIR)),-v $(abspath $(BINDIR)):$(
 # --rm: never leave an exited container behind; --no-healthcheck: the toolchain image's service HEALTHCHECK must not poll a one-shot build container;
 # timeout: a hung run is stopped after DOCKER_TIMEOUT seconds (the signal is forwarded to the container, which stops)
 GO_DOCKER_RUN := timeout -k 30 $(DOCKER_TIMEOUT) docker run --rm --no-healthcheck \
-	--name $(PROJECT_NAME)-$$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n') \
+	--name $(PROJECT_NAME)-$$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8) \
 	--memory=$(DOCKER_MEM) --cpus=$(DOCKER_CPUS) --cpu-shares=$(DOCKER_CPU_SHARES) \
 	$(GO_DOCKER_OUTPUT_MOUNT) \
 	-v $(GO_CACHE):/usr/local/share/go/pkg/mod \
@@ -100,7 +104,7 @@ GO_DOCKER := $(GO_DOCKER_RUN) casjaysdev/go:latest
 # CGO_ENABLED=0 and GOFLAGS=-buildvcs=false are casjaysdev/go:latest defaults; set explicitly for clarity
 
 .DEFAULT_GOAL := help
-.PHONY: build release docker test clean help
+.PHONY: build release docker test lint clean help
 
 # =============================================================================
 # BUILD - Debug binaries for all platforms (via Docker with cached modules)
@@ -118,6 +122,7 @@ build: clean
 	tar -C "$(CURDIR)" --ignore-failed-read --warning=no-failed-read -cf - --null -T "$$RUN_DIR/source-files.list" | tar -C "$$SOURCE_DIR" -xf -; \
 	$(GO_DOCKER_RUN) -v "$$SOURCE_DIR:/app" -e BUILD_LDFLAGS="$(DEBUG_LDFLAGS)" -e BUILD_GCFLAGS="$(DEBUG_GCFLAGS)" casjaysdev/go:latest sh -c ' \
 		set -e; \
+		$(TRIM_GO_BUILD); \
 		go mod tidy; \
 		go mod download; \
 		echo "Building $(PROJECT_NAME) (local platform)..."; \
@@ -162,6 +167,7 @@ release:
 	tar -C "$(CURDIR)" --ignore-failed-read --warning=no-failed-read -cf - --null -T "$$RUN_DIR/source-files.list" | tar -C "$$SOURCE_DIR" -xf -; \
 	$(GO_DOCKER_RUN) -v "$$SOURCE_DIR:/app" -v "$(abspath $(RELDIR)):$(abspath $(RELDIR))" -e BUILD_LDFLAGS="$(LDFLAGS)" casjaysdev/go:latest sh -c ' \
 		set -e; \
+		$(TRIM_GO_BUILD); \
 		go mod tidy; \
 		go mod download; \
 		for platform in $$(echo "$(PLATFORMS)" | tr "," " "); do \
@@ -211,6 +217,24 @@ docker:
 	@echo "Docker build complete: $(REGISTRY):$(VERSION)"
 
 # =============================================================================
+# LINT - Static analysis and shell checks without running tests
+# =============================================================================
+lint:
+	@mkdir -p $(GO_CACHE) $(GO_BUILD)
+	@echo "Running Go and shell lint checks..."
+	@umask 077 && mkdir -p "$(PROJECT_TMP_DIR)/runs" && \
+	RUN_DIR=$$(mktemp -d "$(PROJECT_TMP_DIR)/runs/$(INTERNAL_NAME)-XXXXXX") && \
+	trap 'if [ -d "$$RUN_DIR" ]; then rm -r -- "$$RUN_DIR" || exit 1; fi' EXIT INT TERM && \
+	SOURCE_DIR="$$RUN_DIR/source" && mkdir -p "$$SOURCE_DIR" && \
+	git -C "$(CURDIR)" ls-files -co --exclude-standard -z >"$$RUN_DIR/source-files.list" && \
+	tar -C "$(CURDIR)" --ignore-failed-read --warning=no-failed-read -cf - --null -T "$$RUN_DIR/source-files.list" | tar -C "$$SOURCE_DIR" -xf - && \
+	$(GO_DOCKER_RUN) -v "$$SOURCE_DIR:/app" casjaysdev/go:latest sh -c ' \
+		go mod download && \
+		go vet ./... && \
+		staticcheck ./... && \
+		if ls tests/*.sh >/dev/null 2>&1; then shellcheck tests/*.sh && shfmt -d -i 2 -ci tests/*.sh; fi'
+
+# =============================================================================
 # TEST - Run all tests with coverage enforcement (via Docker)
 # =============================================================================
 test:
@@ -226,12 +250,13 @@ test:
 	COVDIR="$$RUN_DIR/coverage" && \
 	mkdir -p "$$COVDIR/data" && \
 	$(GO_DOCKER_RUN) -v "$$SOURCE_DIR:/app" -v "$$RUN_DIR:$$RUN_DIR" --tmpfs "$$RUN_DIR/test-tmp:rw,exec,size=2g" -e COVDIR="$$COVDIR" -e TMPDIR="$$RUN_DIR/test-tmp" casjaysdev/go:latest sh -c ' \
+		$(TRIM_GO_BUILD) && \
 		go mod download && \
 		go vet ./... && \
 		staticcheck ./... && \
 		GOMEMLIMIT=4GiB govulncheck ./... && \
 		if ls tests/*.sh >/dev/null 2>&1; then shellcheck tests/*.sh && shfmt -d -i 2 -ci tests/*.sh; fi && \
-		go test -p=2 -timeout 30m -cover ./... -args -test.gocoverdir="$$COVDIR/data" && \
+		go test -p=1 -timeout 30m -cover ./... -args -test.gocoverdir="$$COVDIR/data" && \
 		go tool covdata textfmt -i="$$COVDIR/data" -o="$$COVDIR/coverage.out" && \
 		COVERAGE=$$(go tool cover -func="$$COVDIR/coverage.out" | grep "^total:" | awk "{print \$$3}" | sed "s/%//") && \
 		echo "Coverage: $$COVERAGE%" && \
@@ -239,7 +264,7 @@ test:
 			echo "ERROR: Coverage is $$COVERAGE%, must be >= 60%"; exit 1; \
 		fi && \
 		echo "Tests complete - Coverage: $$COVERAGE% (>= 60% required) ✓"' && \
-	./tests/run_tests.sh
+	cd "$(CURDIR)" && ./tests/run_tests.sh
 
 # =============================================================================
 # CLEAN - Remove build artifacts
@@ -254,6 +279,7 @@ clean:
 help:
 	@echo "Targets:"
 	@echo "  build    Debug binaries for all platforms to $(BINDIR)/"
+	@echo "  lint     Go and shell static checks without tests"
 	@echo "  test     Lint, vulnerability scan, unit tests, then binary checks"
 	@echo "  release  Production binaries, source archive, and checksums to $(RELDIR)/"
 	@echo "  docker   Host-platform container image (no push)"

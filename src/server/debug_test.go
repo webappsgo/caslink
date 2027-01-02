@@ -27,6 +27,11 @@ func TestDebugRoutesRequireFlagAndOperatorToken(t *testing.T) {
 			if router.Match(chi.NewRouteContext(), http.MethodGet, request.URL.Path) {
 				t.Fatal("debug route was registered without the explicit debug flag")
 			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusNotFound {
+				t.Fatalf("debug request without the explicit flag returned %d, want %d", response.Code, http.StatusNotFound)
+			}
 			continue
 		}
 		unauthorized := httptest.NewRecorder()
@@ -152,6 +157,9 @@ func TestDebugComponentGalleryRendersSharedCatalogInBothThemesAndDirections(t *t
 		t.Fatalf("gallery cache control = %q, want no-store", response.Header().Get("Cache-Control"))
 	}
 	body := response.Body.String()
+	if !strings.Contains(body, "debug-gallery.js") {
+		t.Fatal("component gallery did not load its declared scoped script")
+	}
 	if !strings.Contains(body, `href="/server/preferences#language"`) || !strings.Contains(body, ">English</a>") {
 		t.Fatal("component gallery footer is missing the active language link")
 	}
@@ -235,14 +243,14 @@ func TestDebugCmdlineOnlyReturnsBinaryName(t *testing.T) {
 	}
 }
 
-func TestDebugVarsCmdlineOnlyReturnsBinaryName(t *testing.T) {
+func TestDebugVarsOmitsCmdlineAndProcessArguments(t *testing.T) {
 	original := os.Args
 	os.Args = []string{"/opt/caslink/caslink", "--token", "sensitive-value"}
 	t.Cleanup(func() { os.Args = original })
 	response := httptest.NewRecorder()
 	(&Server{}).handleDebugVars(response, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
 	body := response.Body.String()
-	if !strings.Contains(body, `"cmdline": "caslink"`) || strings.Contains(body, "sensitive-value") || strings.Contains(body, "--token") {
-		t.Fatalf("debug vars leaked process arguments: %s", body)
+	if strings.Contains(body, `"cmdline"`) || strings.Contains(body, "sensitive-value") || strings.Contains(body, "--token") {
+		t.Fatalf("debug vars included cmdline or leaked process arguments: %s", body)
 	}
 }

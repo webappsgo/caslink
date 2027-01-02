@@ -45,6 +45,34 @@ The container image sets `DATABASE_DIR=/data/db/sqlite`. Outside an
 application container, SQLite files default to `{data_dir}/db`; set
 `DATABASE_DIR` to choose another SQLite directory.
 
+## Automatic reconfiguration reset
+
+When an installation's recorded spec version is older than the enabled reset
+cutoff, a normal server start resets it without asking for confirmation. A
+stale database has Caslink's application tables dropped from the configured
+primary and each database-cluster member. The reset then clears the app-owned
+config, data, database, cache, log, and backup contents. Local SQLite database
+files and journals are kept when their database record is current. It keeps
+the database connection settings, `{config_dir}/instance.lock`, config
+`ssl/`, config and data `tor/` and `i2p/`, and `audit.log`, its `.anchor`, and
+`{log_dir}/audit/`. App-path symlinks stay in place and are handled at their
+resolved paths. Symlinks found inside an app tree are removed without
+following them. Configured data, cache, log, database, and backup paths outside
+the app-owned tree are left untouched and named in a warning. There is no
+reset backup to restore afterwards; run setup again and reconfigure the
+installation.
+
+The required `caslink-cli` records its own spec version in `cli.yml`. Before
+doing work, it resets stale client profiles and tokens, its response cache,
+and its CLI logs, then starts with default settings and no saved server
+connection. Run it again and configure the client. `--help`, `--version`, and
+shell completions do not read, create, or reset client state. The client reset
+also has no backup to restore.
+
+If any configured remote database member cannot be reached, the reset deletes
+nothing and startup enters maintenance mode. Starting again retries the
+operation after connectivity is restored.
+
 ## Binary
 
 Download the release binary for your platform from [GitHub Releases](https://github.com/webappsgo/caslink/releases/latest).
@@ -146,7 +174,7 @@ On the very first start (before any admin account exists), requests to `/` and `
 
 1. **Primary administrator** — choose the username and email. The default username is `steward`; the wizard generates a secure password that you can copy, or you can replace it with a custom password and confirm it. Passwords are stored as Argon2id hashes.
 2. **API token** — create and copy the administrator's API token. It is displayed once and cannot be recovered later.
-3. **Server configuration** — set the application name, public `DOMAIN`, operating mode, and scheduler timezone. `server.fqdn` is reference-only and does not configure public URLs.
+3. **Server configuration** — set the application name, optional public origin, and operating mode. The process timezone is displayed read-only and comes from `TZ` (default `America/New_York`); configure it in the service or container environment. An empty public origin follows `DOMAIN`.
 4. **Security** — optionally set a backup-encryption password and enable TOTP for the primary administrator. TOTP enrollment requires a valid six-digit code and acknowledgment that the one-time recovery keys were saved.
 5. **Optional services** — review HTTPS and certificate settings, and choose whether to enable regular-user accounts. Let's Encrypt requires a valid contact email and supported challenge; DNS-01 credentials are entered later on the Server Admin SSL page and stored encrypted. Manual certificates are checked before they are saved. Enabling HTTPS requires a server restart to take effect.
 6. **Complete** — save the configuration, consume the setup token, create the administrator's browser session, and open the admin panel.
@@ -161,4 +189,4 @@ The setup token is disclosed only on an interactive terminal. If the command ran
 
 ## Installable web app
 
-Caslink serves its install manifest at `https://caslink.casapps.us/manifest.json` and its service worker at `https://caslink.casapps.us/sw.js`. Both URLs follow the configured `server.baseurl`; when Caslink is mounted under a path prefix, the manifest, worker, and worker scope use that prefix. Browsers require HTTPS for service-worker installation, except on loopback development hosts such as `localhost`. The service worker caches versioned static assets and cookie-free public information pages for offline reading; it does not cache authenticated pages or queue form submissions. When a new worker is ready, use the update prompt to activate it. On iOS, use Safari's Share menu and choose **Add to Home Screen**.
+Caslink serves its install manifest at `https://caslink.casapps.us/manifest.json` and its service worker at `https://caslink.casapps.us/sw.js`. Both URLs follow the configured `server.base_path`; when Caslink is mounted under a path prefix, the manifest, worker, and worker scope use that prefix. Browsers require HTTPS for service-worker installation, except on loopback development hosts such as `localhost`. The service worker caches versioned static assets and cookie-free public information pages for offline reading; it does not cache authenticated pages or queue form submissions. When a new worker is ready, use the update prompt to activate it. On iOS, use Safari's Share menu and choose **Add to Home Screen**.

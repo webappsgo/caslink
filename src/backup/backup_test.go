@@ -42,6 +42,16 @@ func setupDirs(t *testing.T) (configDir, dataDir, backupDir string) {
 	return configDir, dataDir, backupDir
 }
 
+func backupArchiveEntries(entries []os.DirEntry) []os.DirEntry {
+	archives := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tar.gz") || strings.HasSuffix(entry.Name(), ".tar.gz.enc") {
+			archives = append(archives, entry)
+		}
+	}
+	return archives
+}
+
 func TestRestoreLimitsFromValuesParsesSizesAndDefaultsInvalidValues(t *testing.T) {
 	limits := RestoreLimitsFromValues("2GB", "512MB", 20, 1024)
 	if limits.MaxArchiveSize != 2<<30 || limits.MaxExpandedSize != 512<<20 || limits.MaxFiles != 20 || limits.MaxPathLength != 1024 {
@@ -146,25 +156,124 @@ func TestRunBackupUnencrypted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read backup dir: %v", err)
 	}
-	var archives int
-	for _, e := range entries {
+	archives := backupArchiveEntries(entries)
+	for _, e := range archives {
 		switch {
 		case filepath.Ext(e.Name()) == ".enc":
 			t.Fatalf("expected unencrypted output, found %q", e.Name())
-		default:
-			archives++
 		}
 	}
-	if archives != 1 {
-		t.Fatalf("expected 1 embedded-manifest archive, got %d archives", archives)
+	if len(archives) != 1 {
+		t.Fatalf("expected 1 embedded-manifest archive, got %d archives", len(archives))
 	}
-	archive := filepath.Join(backupDir, entries[0].Name())
+	archive := filepath.Join(backupDir, archives[0].Name())
 	manifest, err := readManifest(archive)
 	if err != nil || manifest.Type != "full" || manifest.SHA256 == "" {
 		t.Fatalf("embedded manifest = %+v, err=%v", manifest, err)
 	}
 	if err := Verify(archive, ""); err != nil {
 		t.Fatalf("Verify embedded manifest: %v", err)
+	}
+}
+
+func TestBackupSelectsOnlySpecifiedConfigAndRedactsSecrets(t *testing.T) {
+	configDir, dataDir, backupDir := setupDirs(t)
+	if err := os.MkdirAll(filepath.Join(configDir, "server.d"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "server.d", "cluster.yml"), []byte("cluster: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, ".service-account-created"), []byte("marker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "secrets.yml"), []byte("server:\n  token: secret-token\nbackup:\n  encryption:\n    password: secret-password\nsecurity:\n  encryption_key: keep-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(backupDir, "selected.tar.gz")
+	if err := RunBackup(configDir, dataDir, backupDir, archive, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	files := readArchiveFiles(t, archive)
+	if _, ok := files["config/.service-account-created"]; ok {
+		t.Fatal("unselected config marker was archived")
+	}
+	if _, ok := files["config/server.d/cluster.yml"]; !ok {
+		t.Fatal("server.d drop-in was not archived")
+	}
+	secrets := string(files["config/secrets.yml"])
+	if strings.Contains(secrets, "secret-token") || strings.Contains(secrets, "secret-password") {
+		t.Fatalf("backup secrets retained a value that must be blanked: %s", secrets)
+	}
+	if !strings.Contains(secrets, "keep-key") {
+		t.Fatalf("backup secrets lost unrelated key: %s", secrets)
+	}
+}
+
+func TestBackupStagesInApplicationCacheTemporaryDirectory(t *testing.T) {
+	configDir, dataDir, backupDir := setupDirs(t)
+	tempDir := filepath.Join(t.TempDir(), "cache", "tmp")
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(backupDir, "staged.tar.gz")
+	if err := RunBackup(configDir, dataDir, backupDir, archive, Options{TempDir: tempDir, DiskThreshold: 100}); err != nil {
+		t.Fatalf("RunBackup: %v", err)
+	}
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging files remain after successful backup: %v", entries)
+	}
+	info, err := os.Stat(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("archive mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	missingTemp := filepath.Join(tempDir, "missing")
+	if err := RunBackup(configDir, dataDir, backupDir, filepath.Join(backupDir, "missing-temp.tar.gz"), Options{TempDir: missingTemp, DiskThreshold: 100}); err == nil || !strings.Contains(err.Error(), missingTemp) {
+		t.Fatalf("RunBackup with missing cache temp dir = %v, want an error naming %s", err, missingTemp)
+	}
+}
+
+func readArchiveFiles(t *testing.T, path string) map[string][]byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := gz.Close(); err != nil {
+			t.Errorf("close gzip archive reader: %v", err)
+		}
+	}()
+	tr := tar.NewReader(gz)
+	files := make(map[string][]byte)
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			return files
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Name == "manifest.json" {
+			continue
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[header.Name] = data
 	}
 }
 
@@ -398,10 +507,11 @@ func TestBackupIncludesAndResolvesApplicationSecrets(t *testing.T) {
 		t.Fatalf("create full backup: %v", err)
 	}
 	entries, err := os.ReadDir(backupDir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("list full backup: entries=%d err=%v", len(entries), err)
+	archives := backupArchiveEntries(entries)
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("list full backup: archives=%d err=%v", len(archives), err)
 	}
-	basePath := filepath.Join(backupDir, entries[0].Name())
+	basePath := filepath.Join(backupDir, archives[0].Name())
 	got, err := ReadAppSecrets(basePath, "")
 	if err != nil || !reflect.DeepEqual(got, baseSecrets) {
 		t.Fatalf("full backup secrets = %#v, err=%v", got, err)
@@ -487,6 +597,55 @@ func TestRunBackupEncryptedRoundTrip(t *testing.T) {
 	// produce garbage output.
 	if err := RunRestore(encPath, filepath.Join(t.TempDir(), "c2"), filepath.Join(t.TempDir(), "d2"), ""); err == nil {
 		t.Fatal("expected RunRestore to fail without a password for an encrypted backup")
+	}
+}
+
+func TestRestoreWritesThroughConfigAndDataDirectorySymlinks(t *testing.T) {
+	sourceConfig, sourceData, backupDir := setupDirs(t)
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(backupDir, "symlink-targets.tar.gz")
+	if err := RunBackup(sourceConfig, sourceData, backupDir, archive, Options{}); err != nil {
+		t.Fatalf("create restore fixture: %v", err)
+	}
+
+	root := t.TempDir()
+	configTarget := filepath.Join(root, "external-config")
+	dataTarget := filepath.Join(root, "external-data")
+	configLink := filepath.Join(root, "config")
+	dataLink := filepath.Join(root, "data")
+	for _, target := range []string{configTarget, dataTarget} {
+		if err := os.Mkdir(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(configTarget, configLink); err != nil {
+		t.Skipf("symbolic links unavailable: %v", err)
+	}
+	if err := os.Symlink(dataTarget, dataLink); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RunRestore(archive, configLink, dataLink, ""); err != nil {
+		t.Fatalf("restore through app-directory symlinks: %v", err)
+	}
+	for _, link := range []string{configLink, dataLink} {
+		info, err := os.Lstat(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("restore replaced app-directory symlink %s", link)
+		}
+	}
+	configData, err := os.ReadFile(filepath.Join(configTarget, "server.yml"))
+	if err != nil || string(configData) != "server: {}\n" {
+		t.Fatalf("restored server.yml = %q, err = %v", configData, err)
+	}
+	databaseData, err := os.ReadFile(filepath.Join(dataTarget, "db", "server.db"))
+	if err != nil || string(databaseData) != "fake-sqlite-data" {
+		t.Fatalf("restored database bytes = %q, err = %v", databaseData, err)
 	}
 }
 
@@ -842,10 +1001,11 @@ func TestRunBackupAlwaysIncludesApplicationSecrets(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("read backup dir: %v", readErr)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("expected one backup containing app_secrets.json, found %d entries", len(entries))
+	archives := backupArchiveEntries(entries)
+	if len(archives) != 1 {
+		t.Fatalf("expected one backup containing app_secrets.json, found %d archives", len(archives))
 	}
-	secrets, err := ReadAppSecrets(filepath.Join(backupDir, entries[0].Name()), "")
+	secrets, err := ReadAppSecrets(filepath.Join(backupDir, archives[0].Name()), "")
 	if err != nil || len(secrets) != 3 {
 		t.Fatalf("empty-source app_secrets = %#v, err=%v", secrets, err)
 	}

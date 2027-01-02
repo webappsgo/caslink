@@ -36,16 +36,16 @@
     <h2 id="setup-token-title">{{t .Lang "admin.setup.step_api_token"}}</h2>
     <p>{{t .Lang "admin.setup.token_once"}}</p>
     <div class="api-token" tabindex="0" role="region" aria-label="{{t .Lang "admin.setup.step_api_token"}}"><code id="setup-api-token" data-setup-api-token class="copy-value break-anywhere"></code></div>
-    <button class="btn btn-secondary copy-btn" type="button" data-js-copy aria-controls="setup-api-token" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    <button class="btn btn-secondary copy-btn" type="button" data-js-copy aria-controls="setup-api-token" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
     <button class="btn btn-primary" type="button" data-setup-next>{{t .Lang "common.next"}}</button>
   </section>
   <section class="section-card" data-setup-step="3" aria-labelledby="setup-config-title" hidden>
     <h2 id="setup-config-title">{{t .Lang "admin.setup.step_server"}}</h2>
     <form data-setup-action="config">
       <div class="form-group"><label for="setup-app-name">{{t .Lang "admin.setup.app_name"}}</label><input class="input" id="setup-app-name" name="app_name" value="{{.AppName}}" maxlength="100"></div>
-      <div class="form-group"><label for="setup-domain">{{t .Lang "admin.setup.domain_fqdn"}}</label><input class="input" id="setup-domain" name="domain" value=""></div>
+      <div class="form-group"><label for="setup-public-origin">{{t .Lang "admin.urls.fixed_public_origin"}}</label><input class="input" id="setup-public-origin" name="public_origin" type="url" value="{{.PublicOrigin}}" maxlength="512"><div class="form-group-help">{{t .Lang "admin.urls.fixed_public_origin_help"}}</div></div>
       <div class="form-group"><label for="setup-mode">{{t .Lang "health.mode"}}</label><select class="input" id="setup-mode" name="mode"><option value="production">{{t .Lang "health.production"}}</option><option value="development">{{t .Lang "health.development"}}</option></select></div>
-      <div class="form-group"><label for="setup-timezone">{{t .Lang "admin.setup.timezone"}}</label><input class="input" id="setup-timezone" name="timezone" value="UTC" list="setup-timezones"><datalist id="setup-timezones"><option value="UTC"></datalist></div>
+      <div class="form-group"><label for="setup-timezone">{{t .Lang "admin.setup.timezone"}}</label><input class="input" id="setup-timezone" value="{{.Timezone}}" readonly></div>
       <button class="btn btn-primary" type="submit">{{t .Lang "common.next"}}</button>
     </form>
   </section>
@@ -73,15 +73,12 @@
   </section>
   <section class="section-card" data-setup-step="5" aria-labelledby="setup-services-title" hidden>
     <h2 id="setup-services-title">{{t .Lang "admin.setup.step_optional"}}</h2>
-    <div class="form-group"><label class="check"><input id="setup-multi-user" name="multi_user" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.nav.users"}}</span></label></div>
-    <div class="form-group"><label for="setup-enable-https">{{t .Lang "admin.ssl.enable_https"}}</label><select class="input" id="setup-enable-https" name="https_enabled"><option value="false">{{t .Lang "common.no"}}</option><option value="true">{{t .Lang "common.yes"}}</option></select></div>
-    <div class="form-group"><label for="setup-certificate-source">{{t .Lang "admin.ssl.certificate_source"}}</label><select class="input" id="setup-certificate-source" name="certificate_source"><option value="letsencrypt">{{t .Lang "admin.ssl.lets_encrypt"}}</option><option value="manual">{{t .Lang "admin.ssl.manual_certificate"}}</option></select></div>
-    <div class="form-group"><label for="setup-certificate-email">{{t .Lang "admin.ssl.contact_email"}}</label><input class="input" id="setup-certificate-email" name="certificate_email" type="email" autocomplete="email"></div>
-    <div class="form-group"><label for="setup-certificate-challenge">{{t .Lang "admin.ssl.challenge_type"}}</label><select class="input" id="setup-certificate-challenge" name="certificate_challenge"><option value="http-01">{{t .Lang "admin.ssl.http01"}}</option><option value="tls-alpn-01">{{t .Lang "admin.ssl.tls_alpn01"}}</option></select></div>
-    <div class="form-group"><label class="check"><input id="setup-certificate-staging" name="certificate_staging" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "admin.ssl.staging_server"}}</span></label></div>
-    <div class="form-group"><label for="setup-certificate-path">{{t .Lang "admin.ssl.certificate"}}</label><input class="input" id="setup-certificate-path" name="certificate_path" autocomplete="off"></div>
-    <div class="form-group"><label for="setup-private-key-path">{{t .Lang "admin.ssl.private_key"}}</label><input class="input" id="setup-private-key-path" name="private_key_path" autocomplete="off"></div>
-    <p class="form-group-help">{{t .Lang "admin.ssl.restart_required"}}</p>
+    <div class="form-group"><label for="setup-enable-https">{{t .Lang "admin.ssl.enable_https"}}</label><select class="input" id="setup-enable-https" name="https_enabled"><option value="false" {{if not .HTTPSConfigured}}selected{{end}}>{{t .Lang "common.no"}}</option><option value="true" {{if .HTTPSConfigured}}selected{{end}}>{{t .Lang "common.yes"}}</option></select></div>
+    <div class="form-group"><label class="check"><input id="setup-letsencrypt-enabled" name="letsencrypt_enabled" type="checkbox" {{if .LetsEncrypt}}checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "admin.ssl.lets_encrypt"}}</span></label></div>
+    <div class="form-group"><label for="setup-certificate-email">{{t .Lang "admin.ssl.contact_email"}}</label><input class="input" id="setup-certificate-email" name="letsencrypt_email" type="email" autocomplete="email" value="{{.CertificateEmail}}"></div>
+    <div class="form-group"><label for="setup-certificate-challenge">{{t .Lang "admin.ssl.challenge_type"}}</label><select class="input" id="setup-certificate-challenge" name="letsencrypt_challenge"><option value="http-01" {{if eq .Challenge "http-01"}}selected{{end}}>HTTP-01</option><option value="tls-alpn-01" {{if eq .Challenge "tls-alpn-01"}}selected{{end}}>TLS-ALPN-01</option><option value="dns-01" {{if eq .Challenge "dns-01"}}selected{{end}}>DNS-01</option></select></div>
+    <div class="form-group"><label class="check"><input id="setup-certificate-staging" name="letsencrypt_staging" type="checkbox" {{if .Staging}}checked{{end}}><span class="check-box"></span><span class="check-label">{{t .Lang "admin.ssl.staging_server"}}</span></label></div>
+    <p class="form-group-help">{{t .Lang "admin.ssl.enable_https"}}: {{if .HTTPSConfigured}}{{t .Lang "common.yes"}}{{else}}{{t .Lang "common.no"}}{{end}}</p>
     <button class="btn btn-primary" type="button" data-setup-action="services">{{t .Lang "common.next"}}</button>
   </section>
   <section class="section-card" data-setup-step="6" aria-labelledby="setup-complete-title" hidden>

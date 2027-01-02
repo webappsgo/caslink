@@ -27,6 +27,19 @@ func SetServerValue(configDir string, keys []string, value any) error {
 	return SetConfigValues(configDir, map[string]any{strings.Join(keys, "."): value})
 }
 
+// ConfigValueSource returns the project-relative file that supplies a setting.
+func ConfigValueSource(configDir, key string) (string, error) {
+	path, err := configValueSource(configDir, key)
+	if err != nil {
+		return "", err
+	}
+	relative, err := filepath.Rel(configDir, path)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", errors.New("configuration source is outside the configuration directory")
+	}
+	return filepath.ToSlash(relative), nil
+}
+
 // SetDropInValue writes one nested setting to a named YAML area file.
 func SetDropInValue(configDir, filename string, keys []string, value any) error {
 	for _, key := range keys {
@@ -79,7 +92,7 @@ func SetConfigValues(configDir string, values map[string]any) error {
 }
 
 func containsConfigCredential(path string, value any) bool {
-	if (path == "db.url" || path == "cache.url") && IsConnectionURLSecret(fmt.Sprint(value)) {
+	if (path == "db.url" || path == "db.cache.url") && IsConnectionURLSecret(fmt.Sprint(value)) {
 		return true
 	}
 	if isConfigCredentialPath(path) {
@@ -138,44 +151,34 @@ func yamlNodeCredentialPresent(node *yaml.Node) bool {
 
 func isConfigCredentialPath(path string) bool {
 	if _, ok := map[string]struct{}{
-		"server.token":                                         {},
-		"metrics.prometheus.token":                             {},
-		"metrics.grafana.token":                                {},
-		"metrics.loki.token.pull":                              {},
-		"security.encryption_key":                              {},
-		"security.encryption_key_version":                      {},
-		"notify.email.smtp_password":                           {},
-		"cache.password":                                       {},
-		"builds.egress_proxy_token":                            {},
-		"page.contact.captcha_secret_key":                      {},
-		"backup.encryption.password":                           {},
-		"auth.oidc.providers[].client_secret":                  {},
-		"auth.ldap.providers[].bind_password":                  {},
-		"auth.saml.providers[].sp_private_key_pem":             {},
-		"auth.saml.providers[].sp_private_key_pem_next":        {},
-		"server.notifications.email.smtp.password":             {},
-		"server.cache.password":                                {},
-		"server.builds.egress_proxy_token":                     {},
-		"db.password":                                          {},
-		"db.token":                                             {},
-		"server.pages.contact.captcha_secret_key":              {},
-		"ssl.letsencrypt.dns_credentials":                      {},
-		"data.cve.api_key":                                     {},
-		"server.backup.encryption_password":                    {},
-		"server.auth.oidc.providers[].client_secret":           {},
-		"server.auth.ldap.providers[].bind_password":           {},
-		"server.auth.saml.providers[].sp_private_key_pem":      {},
-		"server.auth.saml.providers[].sp_private_key_pem_next": {},
+		"server.operator_token":                         {},
+		"security.encryption_key":                       {},
+		"security.encryption_key_version":               {},
+		"notify.email.smtp.password":                    {},
+		"db.cache.password":                             {},
+		"builds.egress_proxy_token":                     {},
+		"page.contact.captcha.secret_key":               {},
+		"backup.encryption.password":                    {},
+		"auth.oidc.providers[].client_secret":           {},
+		"auth.ldap.providers[].bind_password":           {},
+		"auth.saml.providers[].sp_private_key_pem":      {},
+		"auth.saml.providers[].sp_private_key_pem_next": {},
+		"db.password":                                   {},
+		"db.token":                                      {},
+		"metric.prometheus.token":                       {},
+		"metric.grafana.token":                          {},
+		"metric.loki.push_token":                        {},
+		"metric.loki.status_token":                      {},
+		"metric.loki.user":                              {},
+		"metric.loki.password":                          {},
+		"ssl.letsencrypt.dns.credentials":               {},
 	}[path]; ok {
 		return true
 	}
-	if strings.HasPrefix(path, "server.metrics.auth.tokens.") || strings.HasPrefix(path, "metrics.prometheus.token") || strings.HasPrefix(path, "metrics.grafana.token") || strings.HasPrefix(path, "metrics.loki.token.") {
+	if strings.HasPrefix(path, "contact.") && strings.Contains(path, ".webhooks.") {
 		return true
 	}
-	if strings.HasPrefix(path, "server.logs.remote.loki.auth.") {
-		return true
-	}
-	if strings.HasPrefix(path, "server.contact.") && strings.Contains(path, ".webhooks.") && (strings.HasSuffix(path, ".url") || strings.HasSuffix(path, "_secret")) {
+	if strings.HasPrefix(path, "ssl.letsencrypt.dns.credentials.") || strings.HasPrefix(path, "webhooks.") && strings.HasSuffix(path, ".secret") {
 		return true
 	}
 	if strings.HasSuffix(path, ".url") && strings.Contains(path, ".webhooks.") {
@@ -198,25 +201,12 @@ func configValueSource(configDir, key string) (string, error) {
 			}
 			return path, nil
 		}
-		if strings.HasPrefix(key, "metrics.") {
-			if _, exists := configPathValue(values, "server."+key); exists {
-				if filepath.Base(path) == "cluster.yml" {
-					return "", fmt.Errorf("shared configuration key %q must be changed through the cluster database", key)
-				}
-				return path, nil
-			}
-		}
 	}
 	serverPath := filepath.Join(configDir, "server.yml")
 	values, err := readConfigMap(serverPath)
 	if err == nil {
 		if _, exists := configPathValue(values, key); exists {
 			return serverPath, nil
-		}
-		if strings.HasPrefix(key, "metrics.") {
-			if _, exists := configPathValue(values, "server."+key); exists {
-				return serverPath, nil
-			}
 		}
 	}
 	return serverPath, nil
@@ -227,10 +217,6 @@ func readConfigMap(path string) (map[string]any, error) {
 	if !ok {
 		return nil, errors.New("configuration file is unavailable")
 	}
-	normalizeMetricsLayer(values)
-	configDir := filepath.Dir(path)
-	files := append([]string{filepath.Join(configDir, "server.yml")}, loadDropInFiles(configDir)...)
-	normalizeLegacyDatabaseLayer(values, databaseCanonicalDestinations(files))
 	return values, nil
 }
 

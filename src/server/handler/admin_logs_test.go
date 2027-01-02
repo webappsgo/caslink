@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
@@ -34,25 +36,72 @@ func TestAdminLogSettingsFormUsesFlexibleBooleanValues(t *testing.T) {
 	page := AdminLogSettingsPageData{}
 	request := httptest.NewRequest(http.MethodPost, "/server/admin/logs/settings", nil)
 	request.Form = url.Values{
-		"log.compress":               {"yes"},
-		"log.syslog.enabled":         {"on"},
-		"log.syslog.forward_debug":   {"enabled"},
-		"log.syslog.tls_verify_peer": {"affirmative"},
+		"logging.compress":          {"yes"},
+		"logging.syslog.debug":      {"enabled"},
+		"logging.syslog.tls.verify": {"affirmative"},
 	}
 	page.applySubmittedForm(request)
-	if !page.Compress || !page.Syslog.Enabled || !page.Syslog.ForwardDebug || !page.Syslog.TLSVerifyPeer {
+	if !page.Compress || !page.Syslog.ForwardDebug || !page.Syslog.TLSVerifyPeer {
 		t.Fatalf("flexible boolean form values were not applied: compress=%t syslog=%+v", page.Compress, page.Syslog)
 	}
 }
 
+func TestAdminLogSettingsFormUsesCanonicalLoggingKeysWithoutJavaScript(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/logs/settings", nil)
+	page := h.AdminLogSettingsData(request)
+	rendered, err := h.renderer.RenderContent("template/admin/log_settings.tmpl", page)
+	if err != nil {
+		t.Fatalf("render log settings form: %v", err)
+	}
+	body := string(rendered)
+	for _, key := range []string{
+		`name="logging.dir"`, `name="logging.level"`, `name="logging.retention"`,
+		`name="logging.access_log.format"`, `name="logging.server_log.file"`,
+		`name="logging.error_log.file"`, `name="logging.security_log.format"`,
+		`name="logging.audit_log.format"`, `name="logging.syslog.address"`,
+		`value="apache_common"`, `value="ocsf"`, `method="post"`,
+	} {
+		if !strings.Contains(body, key) {
+			t.Errorf("rendered log settings form is missing %q", key)
+		}
+	}
+	if strings.Contains(body, `name="log.`) {
+		t.Fatalf("rendered log settings form contains a noncanonical logging key: %s", body)
+	}
+}
+
 func TestAdminLogSettingsJSONUsesFlexibleBooleanValues(t *testing.T) {
-	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/logs/settings", strings.NewReader(`{"log":{"compress":"enabled"}}`))
+	request := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/logs/settings", strings.NewReader(`{"logging":{"compress":"enabled"}}`))
 	updates, err := parseLogSettingsRequest(httptest.NewRecorder(), request)
 	if err != nil {
 		t.Fatalf("parse flexible JSON boolean: %v", err)
 	}
-	if enabled, ok := updates["log.compress"].(bool); !ok || !enabled {
-		t.Fatalf("parsed log.compress = %#v, want true", updates["log.compress"])
+	if enabled, ok := updates["logging.compress"].(bool); !ok || !enabled {
+		t.Fatalf("parsed logging.compress = %#v, want true", updates["logging.compress"])
+	}
+}
+
+func TestAdminLogFormatSampleWithoutJavaScriptRendersJSONError(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	cookie := seedAdminSession(t, h, authService)
+	form := url.Values{"kind": {"error"}, "sample_type": {"json"}}
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/logs/test-format", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	if _, err := h.renderer.RenderContent("template/admin/log_settings.tmpl", h.AdminLogSettingsData(request)); err != nil {
+		t.Fatalf("render log settings form: %v", err)
+	}
+	response := httptest.NewRecorder()
+	h.AdminLogFormatTestPage(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", response.Code, response.Body.String())
+	}
+	body := html.UnescapeString(response.Body.String())
+	if !strings.Contains(body, `"level":"ERROR"`) || !strings.Contains(body, `"msg":"Database connection failed"`) || !strings.Contains(body, `"error":"timeout"`) {
+		t.Fatalf("no-JavaScript JSON error sample is missing documented fields: %s", body)
 	}
 }
 
@@ -171,7 +220,7 @@ func TestAdminLogPagesRenderInEveryLocale(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte("server event\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	auditRecord := `{"id":"01J00000000000000000000001","time":"2026-12-06T12:00:00Z","event":"admin.login","category":"authentication","severity":"info","actor":{"type":"admin","id":"steward","ip":"192.0.2.1"},"target":{"type":"session","id":"one"},"details":{},"result":"success","prev":"0000000000000000000000000000000000000000000000000000000000000000"}` + "\n"
+	auditRecord := `{"class_uid":3002,"class_name":"Authentication","category_uid":3,"activity_id":1,"type_uid":300201,"time":1796558400000,"time_dt":"2026-12-06T12:00:00Z","severity_id":1,"status_id":1,"metadata":{"uid":"01J00000000000000000000001","event_code":"admin.login","version":"1.10.0","product":{"name":"caslink","vendor_name":"webappsgo","version":"1.0.0"}},"actor":{"user":{"type":"admin","uid":"steward"}},"user":{"type":"admin","uid":"steward"},"service":{"name":"caslink"},"unmapped":{"category":"authentication","target":{"type":"session","id":"one"},"details":{},"prev":"0000000000000000000000000000000000000000000000000000000000000000"}}` + "\n"
 	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "audit.log"), []byte(auditRecord), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -219,19 +268,25 @@ func TestAdminLogPagesRenderInEveryLocale(t *testing.T) {
 	}
 }
 
-func TestAPIAdminLogEntriesReturnsNewestBoundedPage(t *testing.T) {
+func TestAPIAdminLogEntriesReturnsNewestCursorPages(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Paths.Log = t.TempDir()
 	var content strings.Builder
-	for i := 1; i <= 250; i++ {
-		content.WriteString("line-")
-		content.WriteString(strconv.Itoa(i))
+	for i := 1; i <= 600; i++ {
+		line, err := json.Marshal(map[string]string{
+			"time":    time.Date(2026, time.January, 1, 0, 0, i, 0, time.UTC).Format(time.RFC3339Nano),
+			"message": "line-" + strconv.Itoa(i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		content.Write(line)
 		content.WriteByte('\n')
 	}
 	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte(content.String()), 0600); err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?limit=100", nil)
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?limit=500", nil)
 	r = withLogParam(r, "type", "server")
 	w := httptest.NewRecorder()
 	h.APIAdminLogEntries(w, r)
@@ -240,26 +295,173 @@ func TestAPIAdminLogEntriesReturnsNewestBoundedPage(t *testing.T) {
 	}
 	var response struct {
 		Data struct {
-			Page    int      `json:"page"`
-			Limit   int      `json:"limit"`
-			Total   int      `json:"total"`
-			Entries []string `json:"entries"`
+			Entries    []string `json:"entries"`
+			NextCursor *string  `json:"next_cursor"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if response.Data.Page != 1 || response.Data.Limit != 100 || response.Data.Total != 250 || len(response.Data.Entries) != 100 {
-		t.Fatalf("unexpected page metadata: %+v", response.Data)
+	if len(response.Data.Entries) != 500 || response.Data.NextCursor == nil || *response.Data.NextCursor == "" {
+		t.Fatalf("unexpected first cursor page: entries=%d next_cursor=%v", len(response.Data.Entries), response.Data.NextCursor)
 	}
-	if response.Data.Entries[0] != "line-151" || response.Data.Entries[99] != "line-250" {
-		t.Fatalf("page should contain newest 100 lines in chronological order: first=%q last=%q", response.Data.Entries[0], response.Data.Entries[99])
+	if !strings.Contains(response.Data.Entries[0], "line-600") || !strings.Contains(response.Data.Entries[499], "line-101") {
+		t.Fatalf("first page must contain the newest 500 entries in newest-first order: first=%q last=%q", response.Data.Entries[0], response.Data.Entries[499])
+	}
+
+	query := url.Values{"limit": {"500"}, "cursor": {*response.Data.NextCursor}}
+	secondRequest := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?"+query.Encode(), nil)
+	secondRequest = withLogParam(secondRequest, "type", "server")
+	secondResponse := httptest.NewRecorder()
+	h.APIAdminLogEntries(secondResponse, secondRequest)
+	if secondResponse.Code != http.StatusOK {
+		t.Fatalf("second cursor page status = %d, body=%s", secondResponse.Code, secondResponse.Body.String())
+	}
+	var second struct {
+		Data struct {
+			Entries    []string `json:"entries"`
+			NextCursor *string  `json:"next_cursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(secondResponse.Body.Bytes(), &second); err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Data.Entries) != 100 || second.Data.NextCursor != nil {
+		t.Fatalf("unexpected final cursor page: entries=%d next_cursor=%v", len(second.Data.Entries), second.Data.NextCursor)
+	}
+	if !strings.Contains(second.Data.Entries[0], "line-100") || !strings.Contains(second.Data.Entries[99], "line-1") {
+		t.Fatalf("second page must contain the remaining entries in newest-first order: first=%q last=%q", second.Data.Entries[0], second.Data.Entries[99])
+	}
+}
+
+func TestAPIAdminLogEntriesFiltersCaseInsensitivelyByUTCWindow(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	var content strings.Builder
+	for i, message := range []string{"other", "Beta second", "BETA third", "beta fourth", "beta excluded", "other"} {
+		line, err := json.Marshal(map[string]string{
+			"time":    time.Date(2026, time.January, 1, 0, 0, i, 0, time.UTC).Format(time.RFC3339Nano),
+			"message": message,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		content.Write(line)
+		content.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte(content.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?limit=10&q=bEtA&since=2026-01-01T00%3A00%3A01Z&until=2026-01-01T00%3A00%3A04Z", nil)
+	r = withLogParam(r, "type", "server")
+	w := httptest.NewRecorder()
+	h.APIAdminLogEntries(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Entries    []string `json:"entries"`
+			NextCursor *string  `json:"next_cursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Entries) != 3 || response.Data.NextCursor != nil {
+		t.Fatalf("filtered response = %+v", response.Data)
+	}
+	for i, expected := range []string{"beta fourth", "BETA third", "Beta second"} {
+		if !strings.Contains(response.Data.Entries[i], expected) {
+			t.Errorf("entry %d = %q, want %q", i, response.Data.Entries[i], expected)
+		}
+	}
+}
+
+func TestAPIAdminLogEntriesDefaultsTo100Entries(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	var content strings.Builder
+	for i := 1; i <= 150; i++ {
+		content.WriteString("line-")
+		content.WriteString(strconv.Itoa(i))
+		content.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte(content.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server", nil)
+	r = withLogParam(r, "type", "server")
+	w := httptest.NewRecorder()
+	h.APIAdminLogEntries(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	var response struct {
+		Data struct {
+			Entries    []string `json:"entries"`
+			NextCursor *string  `json:"next_cursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Data.Entries) != 100 || response.Data.NextCursor == nil {
+		t.Fatalf("default page = %d entries, next_cursor=%v; want 100 entries and a cursor", len(response.Data.Entries), response.Data.NextCursor)
+	}
+	if response.Data.Entries[0] != "line-150" || response.Data.Entries[99] != "line-51" {
+		t.Fatalf("default page is not newest-first: first=%q last=%q", response.Data.Entries[0], response.Data.Entries[99])
+	}
+}
+
+func TestAPIAdminLogEntriesRejectsInvalidFiltersAndCursor(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte("entry-1\nentry-2\nentry-3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"?limit=501",
+		"?since=not-a-time",
+		"?since=2026-01-01T00%3A00%3A00%2B01%3A00",
+		"?since=2026-01-02T00%3A00%3A00Z&until=2026-01-01T00%3A00%3A00Z",
+		"?cursor=not-a-cursor",
+		"?page=2",
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server"+target, nil)
+		r = withLogParam(r, "type", "server")
+		w := httptest.NewRecorder()
+		h.APIAdminLogEntries(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("query %q status = %d, want %d; body=%s", target, w.Code, http.StatusBadRequest, w.Body.String())
+		}
+	}
+	firstQuery := url.Values{"limit": {"1"}, "q": {"entry"}}
+	firstRequest := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?"+firstQuery.Encode(), nil)
+	firstRequest = withLogParam(firstRequest, "type", "server")
+	firstResponse := httptest.NewRecorder()
+	h.APIAdminLogEntries(firstResponse, firstRequest)
+	var first struct {
+		Data struct {
+			NextCursor *string `json:"next_cursor"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(firstResponse.Body.Bytes(), &first); err != nil || first.Data.NextCursor == nil {
+		t.Fatalf("first page omitted its cursor: status=%d body=%s err=%v", firstResponse.Code, firstResponse.Body.String(), err)
+	}
+	changedQuery := url.Values{"cursor": {*first.Data.NextCursor}, "limit": {"1"}, "q": {"different"}}
+	changedRequest := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?"+changedQuery.Encode(), nil)
+	changedRequest = withLogParam(changedRequest, "type", "server")
+	changedResponse := httptest.NewRecorder()
+	h.APIAdminLogEntries(changedResponse, changedRequest)
+	if changedResponse.Code != http.StatusBadRequest {
+		t.Fatalf("cursor accepted changed filters: status=%d body=%s", changedResponse.Code, changedResponse.Body.String())
 	}
 }
 
 func TestAPIAdminLogEntriesLocalizesErrorMessages(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?lang=fr&page=1000001", nil)
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/logs/server?lang=fr&limit=501", nil)
 	request = withLogParam(request, "type", "server")
 	response := httptest.NewRecorder()
 	i18n.LanguageMiddleware(http.HandlerFunc(h.APIAdminLogEntries)).ServeHTTP(response, request)
@@ -320,6 +522,9 @@ func TestAdminLogEntriesEscapesLogContentAndShowsNoTruncateForAudit(t *testing.T
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `<div class="form-actions"><button class="btn" type="submit">`) {
+		t.Fatalf("log export submit button is not in its shared action row: %s", w.Body.String())
+	}
 	if strings.Contains(w.Body.String(), "<script>") || !strings.Contains(w.Body.String(), "&lt;script&gt;") {
 		t.Fatalf("log content was not escaped: %s", w.Body.String())
 	}
@@ -348,6 +553,120 @@ func TestAdminSecurityLogUsesLocalizedPageTitle(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "<title>Security — Caslink</title>") || !strings.Contains(w.Body.String(), `<h1 class="page-title">Security</h1>`) {
 		t.Fatalf("security log page title is not localized: %s", w.Body.String())
+	}
+}
+
+func TestAdminLogEntriesAutoRefreshUsesAccessibleLinkAndMetaRefresh(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Log = t.TempDir()
+	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte("needle first\nneedle second\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cookie := seedAdminSession(t, h, authService)
+	requestPage := func(query string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodGet, "/server/admin/logs/server?"+query, nil)
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		h.AdminLogEntries(response, request)
+		return response
+	}
+	linkQuery := func(body, label string) url.Values {
+		t.Helper()
+		marker := html.EscapeString(i18n.T("en", label)) + `</a>`
+		markerIndex := strings.Index(body, marker)
+		if markerIndex < 0 {
+			t.Fatalf("auto-refresh link %q is missing: %s", marker, body)
+		}
+		hrefStart := strings.LastIndex(body[:markerIndex], `href="`)
+		if hrefStart < 0 {
+			t.Fatalf("auto-refresh link %q has no href", marker)
+		}
+		hrefStart += len(`href="`)
+		hrefEnd := strings.Index(body[hrefStart:], `"`)
+		if hrefEnd < 0 {
+			t.Fatalf("auto-refresh link %q has an unterminated href", marker)
+		}
+		parsed, err := url.Parse(html.UnescapeString(body[hrefStart : hrefStart+hrefEnd]))
+		if err != nil {
+			t.Fatalf("parse auto-refresh link: %v", err)
+		}
+		return parsed.Query()
+	}
+
+	enabled := requestPage("page=4&limit=25&q=needle&since=2026-01-01T00%3A00%3A00Z&until=2026-01-02T00%3A00%3A00Z&type=server&refresh=30")
+	if enabled.Code != http.StatusOK {
+		t.Fatalf("enabled auto-refresh page status = %d: %s", enabled.Code, enabled.Body.String())
+	}
+	if enabled.Header().Get("Refresh") != "" || !strings.Contains(enabled.Body.String(), `<meta http-equiv="refresh" content="30">`) {
+		t.Fatalf("enabled auto-refresh response has incorrect refresh mechanism: header=%q", enabled.Header().Get("Refresh"))
+	}
+	if !strings.Contains(enabled.Body.String(), "Page 1 of") {
+		t.Error("auto-refresh did not render the newest first page")
+	}
+	offQuery := linkQuery(enabled.Body.String(), "admin.logs.auto_refresh_on")
+	if offQuery.Get("refresh") != "" || offQuery.Get("q") != "needle" || offQuery.Get("since") != "2026-01-01T00:00:00Z" || offQuery.Get("until") != "2026-01-02T00:00:00Z" || offQuery.Get("limit") != "25" || offQuery.Get("type") != "server" || offQuery.Get("page") != "1" {
+		t.Errorf("turn-off link query = %v; want refresh removed and the current filters preserved at page 1", offQuery)
+	}
+
+	disabled := requestPage("page=3&limit=25&q=needle&since=2026-01-01T00%3A00%3A00Z&until=2026-01-02T00%3A00%3A00Z&type=server")
+	if disabled.Code != http.StatusOK {
+		t.Fatalf("disabled auto-refresh page status = %d: %s", disabled.Code, disabled.Body.String())
+	}
+	if disabled.Header().Get("Refresh") != "" || strings.Contains(disabled.Body.String(), `<meta http-equiv="refresh"`) {
+		t.Error("disabled auto-refresh response still refreshes")
+	}
+	onQuery := linkQuery(disabled.Body.String(), "admin.logs.auto_refresh_off")
+	if onQuery.Get("refresh") != "30" || onQuery.Get("q") != "needle" || onQuery.Get("since") != "2026-01-01T00:00:00Z" || onQuery.Get("until") != "2026-01-02T00:00:00Z" || onQuery.Get("limit") != "25" || onQuery.Get("type") != "server" || onQuery.Get("page") != "1" {
+		t.Errorf("turn-on link query = %v; want refresh=30 and the current filters preserved at page 1", onQuery)
+	}
+	if invalid := requestPage("refresh=60"); invalid.Code != http.StatusBadRequest {
+		t.Errorf("invalid refresh interval status = %d, want %d", invalid.Code, http.StatusBadRequest)
+	}
+}
+
+func TestAdminLogEntriesRendersUTCFiltersAndNewestFirst(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	h.cfg.Paths.Log = t.TempDir()
+	var content strings.Builder
+	for i, message := range []string{"other", "Beta second", "BETA third", "beta fourth", "beta excluded", "other"} {
+		line, err := json.Marshal(map[string]string{
+			"time":    time.Date(2026, time.January, 1, 0, 0, i, 0, time.UTC).Format(time.RFC3339Nano),
+			"message": message,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		content.Write(line)
+		content.WriteByte('\n')
+	}
+	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "server.log"), []byte(content.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/logs/server?type=server&q=bEtA&since=2026-01-01T00%3A00%3A01Z&until=2026-01-01T00%3A00%3A04Z", nil)
+	r.AddCookie(cookie)
+	r = withLogParam(r, "type", "server")
+	w := httptest.NewRecorder()
+	h.AdminLogEntries(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	for _, input := range []string{
+		`name="q" maxlength="200" value="bEtA"`,
+		`name="since" maxlength="35" inputmode="text" value="2026-01-01T00:00:01Z"`,
+		`name="until" maxlength="35" inputmode="text" value="2026-01-01T00:00:04Z"`,
+	} {
+		if !strings.Contains(body, input) {
+			t.Errorf("log page does not preserve filter %q", input)
+		}
+	}
+	positions := []int{strings.Index(body, "beta fourth"), strings.Index(body, "BETA third"), strings.Index(body, "Beta second")}
+	if positions[0] < 0 || positions[1] <= positions[0] || positions[2] <= positions[1] {
+		t.Fatalf("log page entries are not newest-first: positions=%v", positions)
+	}
+	if strings.Contains(body, "beta excluded") {
+		t.Fatal("log page included the exclusive until boundary")
 	}
 }
 
@@ -420,8 +739,8 @@ func TestAdminLogAuditFiltersJSONLAndExportsCSV(t *testing.T) {
 	h.cfg.Paths.Log = t.TempDir()
 	h.cfg.Logs.Audit.Keep = "30d"
 	logData := strings.Join([]string{
-		`{"id":"01J00000000000000000000001","time":"2026-11-29T10:00:00.000Z","event":"admin.login","category":"authentication","severity":"info","actor":{"type":"admin","id":"steward","ip":"192.0.2.1"},"target":{"type":"session","id":"one"},"details":{"mfa_used":true},"result":"success","prev":"0000000000000000000000000000000000000000000000000000000000000000"}`,
-		`{"id":"01J00000000000000000000002","time":"2026-11-29T11:00:00.000Z","event":"security.ip_blocked","category":"security","severity":"warn","actor":{"type":"system","id":"","ip":"192.0.2.2"},"target":{"type":"ip","id":"192.0.2.2"},"details":{"reason":"failed logins"},"result":"failure","prev":"0000000000000000000000000000000000000000000000000000000000000000"}`,
+		`{"class_uid":3002,"class_name":"Authentication","category_uid":3,"activity_id":1,"type_uid":300201,"time":1795946400000,"time_dt":"2026-11-29T10:00:00Z","severity_id":1,"status_id":1,"metadata":{"uid":"01J00000000000000000000001","event_code":"admin.login","version":"1.10.0","product":{"name":"caslink","vendor_name":"webappsgo","version":"1.0.0"}},"actor":{"user":{"type":"admin","uid":"steward"}},"user":{"type":"admin","uid":"steward"},"service":{"name":"caslink"},"unmapped":{"category":"authentication","target":{"type":"session","id":"one"},"details":{"mfa_used":true},"prev":"0000000000000000000000000000000000000000000000000000000000000000"}}`,
+		`{"class_uid":3004,"class_name":"Entity Management","category_uid":3,"activity_id":1,"type_uid":300401,"time":1795950000000,"time_dt":"2026-11-29T11:00:00Z","severity_id":3,"status_id":2,"metadata":{"uid":"01J00000000000000000000002","event_code":"security.ip_blocked","version":"1.10.0","product":{"name":"caslink","vendor_name":"webappsgo","version":"1.0.0"}},"actor":{"user":{"type":"system"}},"service":{"name":"caslink"},"entity":{"type":"ip","uid":"192.0.2.2"},"unmapped":{"category":"security","target":{"type":"ip","id":"192.0.2.2"},"details":{"reason":"failed logins"},"prev":"0000000000000000000000000000000000000000000000000000000000000000"}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(h.cfg.Paths.Log, "audit.log"), []byte(logData), 0600); err != nil {
 		t.Fatal(err)

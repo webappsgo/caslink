@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -46,6 +47,35 @@ type AuthUserHandler struct {
 	passkeysEnabled         bool
 	operatorTokenHashSource func() []byte
 	oidcRPLogout            func(context.Context, *http.Request, string, string) string
+}
+
+func sharedLoginProviderLinks(cfg *config.ServerConfig) []oidcProviderLink {
+	links := oidcProviderLinks(cfg)
+	if cfg == nil {
+		return links
+	}
+	ldapEnabled := cfg.Server.Auth.LDAP.Enabled
+	if ldapEnabled {
+		ldapEnabled = false
+		for _, provider := range cfg.Server.Auth.LDAP.Providers {
+			if _, ok := resolveLDAPProvider(cfg, provider); ok {
+				ldapEnabled = true
+				break
+			}
+		}
+	}
+	if ldapEnabled {
+		links = append(links, oidcProviderLink{DisplayName: "LDAP", URL: "/server/auth/ldap"})
+	}
+	if cfg.Server.Auth.SAML.Enabled {
+		for _, provider := range cfg.Server.Auth.SAML.Providers {
+			if provider.IsEnabled() {
+				links = append(links, oidcProviderLink{DisplayName: "SAML", URL: "/server/auth/saml"})
+				break
+			}
+		}
+	}
+	return links
 }
 
 // SetOIDCRPLogout installs the OIDC redirect callback used after local logout.
@@ -199,21 +229,39 @@ func NewAuthUserHandler(authService *service.AuthService, inviteService *service
 // unavailable under the current registration mode (PART 34).
 func (h *AuthUserHandler) registrationClosedMessage(r *http.Request) string {
 	lang := i18n.LangFromContext(r.Context())
-	switch h.cfg.Server.Users.Registration.NormalizedMode() {
-	case "invite":
-		return i18n.T(lang, "auth.registration_invite_only")
-	case "admin_only":
-		return i18n.T(lang, "auth.registration_admin_only")
-	default:
-		return i18n.T(lang, "auth.registration_closed")
+	return i18n.T(lang, "auth.registration_closed")
+}
+
+func registrationEmailDomainAllowed(email string, allowed, blocked []string) bool {
+	_, domain, ok := strings.Cut(email, "@")
+	if !ok {
+		return false
 	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		return false
+	}
+	normalize := func(value string) string {
+		return strings.ToLower(strings.TrimSpace(strings.TrimPrefix(value, "@")))
+	}
+	for _, candidate := range blocked {
+		if domain == normalize(candidate) {
+			return false
+		}
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, candidate := range allowed {
+		if domain == normalize(candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 // RegisterPage renders the registration page
 func (h *AuthUserHandler) RegisterPage(w http.ResponseWriter, r *http.Request) {
-	inviteToken := strings.TrimSpace(r.URL.Query().Get("invite"))
-	// A valid user-registration invite permits account creation even when public
-	// self-registration is closed (invite / admin_only modes, PART 34).
 	if !h.cfg.Server.Users.Registration.PublicSelfRegistrationAllowed() {
 		http.NotFound(w, r)
 		return
@@ -224,28 +272,10 @@ func (h *AuthUserHandler) RegisterPage(w http.ResponseWriter, r *http.Request) {
 		Error    string
 		Username string
 		Email    string
-		Invite   string
 	}{
-		Data:   newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.register"), nil),
-		Invite: inviteToken,
+		Data: newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.register"), nil),
 	}
 	h.renderer.Render(w, "template/auth/register.tmpl", data)
-}
-
-// hasValidRegistrationInvite reports whether the supplied plaintext token is a
-// currently-consumable user-registration invite (PART 34). An empty token or an
-// unconfigured invite service returns false.
-func (h *AuthUserHandler) hasValidRegistrationInvite(r *http.Request, token string) bool {
-	if token == "" || h.inviteService == nil {
-		return false
-	}
-	// disabled mode rejects every existing unused invite/activation link,
-	// even one that is otherwise still valid (PART 34).
-	if !h.cfg.Server.Users.Registration.InviteAcceptanceAllowed() {
-		return false
-	}
-	_, err := h.inviteService.ValidateInvite(r.Context(), token, service.InviteKindUserRegistration)
-	return err == nil
 }
 
 // Register handles user registration (JSON and form)
@@ -253,7 +283,8 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	isForm := strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded")
 
-	var username, email, password, inviteToken string
+	var username, email, password, confirmPassword string
+	confirmationProvided := isForm
 
 	if isForm {
 		if err := r.ParseForm(); err != nil {
@@ -263,42 +294,20 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 		username = r.PostFormValue("username")
 		email = r.PostFormValue("email")
 		password = r.PostFormValue("password")
-		inviteToken = strings.TrimSpace(r.PostFormValue("invite"))
+		confirmPassword = r.PostFormValue("confirm_password")
 	} else {
 		var req model.RegisterUserRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != nil || decoder.Decode(new(any)) != io.EOF {
 			http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_request_body"), http.StatusBadRequest)
 			return
 		}
 		username = req.Username
 		email = req.Email
 		password = req.Password
-		inviteToken = strings.TrimSpace(req.Invite)
 	}
 
-	// Registration is permitted when public self-registration is open, OR the
-	// caller presents a valid user-registration invite (invite / admin_only
-	// modes, PART 34). The invite is only consumed after the account is created.
-	hasInvite := h.hasValidRegistrationInvite(r, inviteToken)
-	if hasInvite {
-		inv, err := h.inviteService.ValidateInvite(ctx, inviteToken, service.InviteKindUserRegistration)
-		if err != nil || inv.Username == "" || validate.NormalizeNameCandidate(username) != inv.Username {
-			if isForm {
-				data := struct {
-					tmpl.Data
-					Error, Username, Email, Invite string
-				}{
-					Data:  newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.register"), nil),
-					Error: i18n.Tr(r, "errors.bad_request"), Username: username, Email: email, Invite: inviteToken,
-				}
-				w.WriteHeader(http.StatusUnprocessableEntity)
-				h.renderer.Render(w, "template/auth/register.tmpl", data)
-				return
-			}
-			respondError(w, http.StatusBadRequest, i18n.Tr(r, "errors.bad_request"))
-			return
-		}
-	}
 	if !h.cfg.Server.Users.Registration.PublicSelfRegistrationAllowed() {
 		if isForm {
 			data := struct {
@@ -306,7 +315,6 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 				Error    string
 				Username string
 				Email    string
-				Invite   string
 			}{
 				Data:  newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.register"), nil),
 				Error: h.registrationClosedMessage(r),
@@ -318,6 +326,23 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, h.registrationClosedMessage(r))
 		return
 	}
+	if confirmationProvided && password != confirmPassword {
+		message := i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch")
+		if isForm {
+			data := struct {
+				tmpl.Data
+				Error, Username, Email string
+			}{
+				Data:  newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.register"), nil),
+				Error: message, Username: username, Email: email,
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			h.renderer.Render(w, "template/auth/register.tmpl", data)
+			return
+		}
+		respondError(w, http.StatusUnprocessableEntity, message)
+		return
+	}
 
 	renderErr := func(msg, savedUser, savedEmail string) {
 		data := struct {
@@ -325,19 +350,17 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 			Error    string
 			Username string
 			Email    string
-			Invite   string
 		}{
 			Data:     newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.register"), nil),
 			Error:    msg,
 			Username: savedUser,
 			Email:    savedEmail,
-			Invite:   inviteToken,
 		}
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		h.renderer.Render(w, "template/auth/register.tmpl", data)
 	}
 
-	if err := validate.ValidateUsername(username, false); err != nil {
+	if err := validate.ValidateUsernameWithCustomNames(username, false, h.cfg.Server.Users.ReservedNames); err != nil {
 		if isForm {
 			renderErr(localizedRegistrationValidationError(r, err), username, email)
 			return
@@ -351,6 +374,14 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respondError(w, http.StatusBadRequest, localizedRegistrationValidationError(r, err))
+		return
+	}
+	if !registrationEmailDomainAllowed(email, h.cfg.Server.Users.Registration.AllowedEmailDomains, h.cfg.Server.Users.Registration.BlockedEmailDomains) {
+		if isForm {
+			renderErr(i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"), username, email)
+			return
+		}
+		respondError(w, http.StatusUnprocessableEntity, i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
 		return
 	}
 	if len(password) < 8 {
@@ -371,21 +402,8 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.registration_failed"))
 		return
 	}
-	registrationMethod := "form"
-	if hasInvite {
-		registrationMethod = "invite"
-	}
 	if h.adminHandler != nil {
-		recordUserEvent(r, h.adminHandler.auditService, user.ID, "user.registered", "user:"+strconv.FormatInt(user.ID, 10), "registration_method="+registrationMethod)
-	}
-
-	// Consume the invite now that the account exists. A consumption failure here
-	// (e.g. the invite was used concurrently) must not orphan the created
-	// account, so it is logged best-effort rather than surfaced to the user.
-	if hasInvite && h.inviteService != nil {
-		if _, cerr := h.inviteService.ConsumeInvite(ctx, inviteToken, service.InviteKindUserRegistration, user.ID); cerr != nil {
-			log.Printf("[register] failed to consume invite for user %d: %v", user.ID, cerr)
-		}
+		recordUserEvent(r, h.adminHandler.auditService, user.ID, "user.registered", "user:"+strconv.FormatInt(user.ID, 10), "registration_method=form")
 	}
 
 	sessionID, _, err := h.authService.CreateUserSessionWithMetadata(ctx, user.ID, false, realClientIP(r), r.UserAgent())
@@ -425,12 +443,24 @@ func (h *AuthUserHandler) Register(w http.ResponseWriter, r *http.Request) {
 func (h *AuthUserHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 	mustChange := false
 	if cookie, err := r.Cookie(h.authService.SessionCookieName("user")); err == nil {
-		if _, sessionErr := h.authService.ValidateUserSession(r.Context(), cookie.Value); sessionErr == nil {
+		var sessionErr error
+		if r.Method == http.MethodHead {
+			_, sessionErr = h.authService.ValidateUserSessionReadOnly(r.Context(), cookie.Value)
+		} else {
+			_, sessionErr = h.authService.ValidateUserSession(r.Context(), cookie.Value)
+		}
+		if sessionErr == nil {
 			mustChange, _ = h.authService.SessionMustChangePassword(r.Context(), "user", cookie.Value)
 		}
 	}
 	if cookie, err := r.Cookie(h.authService.SessionCookieName("admin")); err == nil {
-		if _, sessionErr := h.authService.ValidateSession(r.Context(), cookie.Value); sessionErr == nil {
+		var sessionErr error
+		if r.Method == http.MethodHead {
+			_, sessionErr = h.authService.ValidateSessionReadOnly(r.Context(), cookie.Value)
+		} else {
+			_, sessionErr = h.authService.ValidateSession(r.Context(), cookie.Value)
+		}
+		if sessionErr == nil {
 			mustChange, _ = h.authService.SessionMustChangePassword(r.Context(), "admin", cookie.Value)
 		}
 	}
@@ -443,7 +473,7 @@ func (h *AuthUserHandler) LoginPage(w http.ResponseWriter, r *http.Request) {
 		PasskeysEnabled bool
 	}{
 		Data:            newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.login"), nil),
-		OIDCProviders:   oidcProviderLinks(h.cfg),
+		OIDCProviders:   sharedLoginProviderLinks(h.cfg),
 		MustChange:      mustChange,
 		PasskeysEnabled: h.passkeysEnabled,
 	}
@@ -477,11 +507,25 @@ func (h *AuthUserHandler) ChangeRequiredPasswordPage(w http.ResponseWriter, r *h
 			continue
 		}
 		if kind == "admin" {
-			if _, err := h.authService.ValidateSession(r.Context(), cookie.Value); err != nil {
+			var err error
+			if r.Method == http.MethodHead {
+				_, err = h.authService.ValidateSessionReadOnly(r.Context(), cookie.Value)
+			} else {
+				_, err = h.authService.ValidateSession(r.Context(), cookie.Value)
+			}
+			if err != nil {
 				continue
 			}
-		} else if _, err := h.authService.ValidateUserSession(r.Context(), cookie.Value); err != nil {
-			continue
+		} else {
+			var err error
+			if r.Method == http.MethodHead {
+				_, err = h.authService.ValidateUserSessionReadOnly(r.Context(), cookie.Value)
+			} else {
+				_, err = h.authService.ValidateUserSession(r.Context(), cookie.Value)
+			}
+			if err != nil {
+				continue
+			}
 		}
 		required, err := h.authService.SessionMustChangePassword(r.Context(), kind, cookie.Value)
 		if err == nil && required {
@@ -590,7 +634,7 @@ func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.
 		}
 		return
 	}
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	if accountKind == "user" && h.adminHandler != nil {
 		recordUserEvent(r, h.adminHandler.auditService, accountID, "user.password_changed", "user:"+strconv.FormatInt(accountID, 10), "method=direct")
 	}
@@ -601,7 +645,7 @@ func (h *AuthUserHandler) ChangeRequiredPassword(w http.ResponseWriter, r *http.
 			return
 		}
 		secure, httpOnly, sameSite := sessionCookieSettings(r, h.cfg.Server.Session)
-		if !writeSignedSessionCookie(w, r, h.authService, accountKind, &http.Cookie{Name: h.authService.SessionCookieName(accountKind), Value: rotated.ID, Path: "/", MaxAge: int(h.authService.SessionMaxAge(accountKind).Seconds()), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite}) {
+		if !writeSignedSessionCookie(w, r, h.authService, accountKind, &http.Cookie{Name: h.authService.SessionCookieName(accountKind), Value: rotated.Token, Path: "/", MaxAge: int(h.authService.SessionMaxAge(accountKind).Seconds()), HttpOnly: httpOnly, Secure: secure, SameSite: sameSite}) {
 			return
 		}
 	}
@@ -653,7 +697,7 @@ func (h *AuthUserHandler) Login(w http.ResponseWriter, r *http.Request) {
 			Data:            newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.login"), nil),
 			Error:           msg,
 			Identifier:      savedID,
-			OIDCProviders:   oidcProviderLinks(h.cfg),
+			OIDCProviders:   sharedLoginProviderLinks(h.cfg),
 			PasskeysEnabled: h.passkeysEnabled,
 		}
 		w.WriteHeader(http.StatusUnauthorized)
@@ -724,7 +768,7 @@ func (h *AuthUserHandler) Login(w http.ResponseWriter, r *http.Request) {
 					OIDCProviders     []oidcProviderLink
 					MustChange        bool
 					PasskeysEnabled   bool
-				}{Data: newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.login"), nil), Error: message, Identifier: identifier, OIDCProviders: oidcProviderLinks(h.cfg), PasskeysEnabled: h.passkeysEnabled}
+				}{Data: newPageData(h.cfg, r, i18n.T(i18n.LangFromContext(r.Context()), "auth.login"), nil), Error: message, Identifier: identifier, OIDCProviders: sharedLoginProviderLinks(h.cfg), PasskeysEnabled: h.passkeysEnabled}
 				w.WriteHeader(http.StatusTooManyRequests)
 				h.renderer.Render(w, "template/auth/login.tmpl", data)
 				return
@@ -915,7 +959,7 @@ func (h *AuthUserHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 
 	if r.Header.Get("Accept") == "application/json" {
 		respondJSON(w, http.StatusOK, map[string]bool{"success": true})
@@ -941,7 +985,7 @@ func (h *AuthUserHandler) APILogout(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, i18n.T(i18n.LangFromContext(r.Context()), "user_security.internal_error"))
 		return
 	}
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataTokenRevocation)
+	setClearSiteDataHeader(w, clearSiteDataTokenRevocation)
 	respondJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1013,7 +1057,7 @@ func (h *AuthUserHandler) APIRefreshSession(w http.ResponseWriter, r *http.Reque
 	secure, httpOnly, sameSite := sessionCookieSettings(r, h.cfg.Server.Session)
 	if !writeSignedSessionCookie(w, r, h.authService, userType, &http.Cookie{
 		Name:     cookieName,
-		Value:    refreshed.ID,
+		Value:    refreshed.Token,
 		Path:     "/",
 		MaxAge:   maxAge,
 		Expires:  refreshed.AbsoluteExpiresAt,

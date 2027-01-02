@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // projectTempDir creates an isolated temp directory under the project's
@@ -65,6 +66,28 @@ func TestGetConfigDir(t *testing.T) {
 	}
 	if got != want {
 		t.Errorf("GetConfigDir() = %q, want %q", got, want)
+	}
+}
+
+func TestRetryPolicyDefaultsAndConfiguredValues(t *testing.T) {
+	tests := []struct {
+		name       string
+		config     *CLIConfig
+		wantCount  int
+		wantPeriod time.Duration
+	}{
+		{name: "nil config", wantCount: 3, wantPeriod: time.Second},
+		{name: "defaults", config: &CLIConfig{}, wantCount: 3, wantPeriod: time.Second},
+		{name: "configured", config: &CLIConfig{Retry: 4, RetryDelay: "250ms"}, wantCount: 4, wantPeriod: 250 * time.Millisecond},
+		{name: "invalid delay", config: &CLIConfig{Retry: 2, RetryDelay: "invalid"}, wantCount: 2, wantPeriod: time.Second},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			count, period := test.config.RetryPolicy()
+			if count != test.wantCount || period != test.wantPeriod {
+				t.Fatalf("RetryPolicy() = (%d, %s), want (%d, %s)", count, period, test.wantCount, test.wantPeriod)
+			}
+		})
 	}
 }
 
@@ -171,11 +194,8 @@ func TestLoadCLIConfig_MissingFileReturnsDefaults(t *testing.T) {
 	if cfg.Update.Auto != false {
 		t.Errorf("Update.Auto = %v, want false", cfg.Update.Auto)
 	}
-	if cfg.Update.CheckInterval != "per_invocation" {
-		t.Errorf("Update.CheckInterval = %q, want %q", cfg.Update.CheckInterval, "per_invocation")
-	}
-	if cfg.Lang != "en" {
-		t.Errorf("Lang = %q, want %q", cfg.Lang, "en")
+	if cfg.Lang != "auto" {
+		t.Errorf("Lang = %q, want %q", cfg.Lang, "auto")
 	}
 	if cfg.Color != "auto" {
 		t.Errorf("Color = %q, want %q", cfg.Color, "auto")
@@ -227,7 +247,7 @@ func TestLoadCLIConfigUsesNestedPART33Schema(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	data := "server:\n  primary: https://primary.example.test\n  cluster: [https://node.example.test]\n  api_version: v2\nauth:\n  token: usr_secret\n  token_file: /tmp/token\noutput:\n  format: json\n  color: no\ntui:\n  enabled: false\nupdate:\n  auto: true\n"
+	data := "server:\n  url: https://primary.example.test\n  cluster: [https://node.example.test]\n  api_version: v2\nauth:\n  token: usr_secret\n  token_file: /tmp/token\noutput:\n  format: json\nterminal:\n  color: no\ntui:\n  enabled: false\nupdate:\n  auto_install: true\n"
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -243,13 +263,52 @@ func TestLoadCLIConfigUsesNestedPART33Schema(t *testing.T) {
 	}
 }
 
+func TestLoadCLIConfigRemovesUnknownKeysWithSecureBackup(t *testing.T) {
+	dir := withConfigHome(t)
+	path := filepath.Join(dir, "webappsgo", "caslink", "cli.yml")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := "# client settings\nserver:\n  url: https://primary.example.test\n  obsolete_option: remove-me\napp:\n  spec_version: 202701010244\nfuture_section:\n  value: remove-me\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCLIConfig(); err != nil {
+		t.Fatalf("LoadCLIConfig: %v", err)
+	}
+	cleaned, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cleaned), "obsolete_option") || strings.Contains(string(cleaned), "future_section") {
+		t.Fatalf("unknown client settings remained on disk: %s", cleaned)
+	}
+	if !strings.Contains(string(cleaned), "# client settings") {
+		t.Fatalf("client config comment was not preserved: %s", cleaned)
+	}
+	backup, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("read client config backup: %v", err)
+	}
+	if string(backup) != original {
+		t.Fatalf("backup = %q, want original bytes %q", backup, original)
+	}
+	info, err := os.Stat(path + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("backup permissions = %04o, want 0600", info.Mode().Perm())
+	}
+}
+
 func TestLoadCLIConfigPreservesExplicitOutputPreferences(t *testing.T) {
 	dir := withConfigHome(t)
 	path := filepath.Join(dir, "webappsgo", "caslink", "cli.yml")
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	data := "output:\n  color: yes\n  emoji: false\n"
+	data := "terminal:\n  color: yes\n  emoji: false\n"
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +348,7 @@ func TestResolveConfigPathExpandsHomeAndExistingYAMLExtension(t *testing.T) {
 	}
 }
 
-func TestLoadCLIConfigIgnoresLegacyUpdateChannel(t *testing.T) {
+func TestLoadCLIConfigPersistsCanonicalUpdateSettings(t *testing.T) {
 	withConfigHome(t)
 	path, err := configFilePath()
 	if err != nil {
@@ -298,15 +357,15 @@ func TestLoadCLIConfigIgnoresLegacyUpdateChannel(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatalf("create CLI config directory: %v", err)
 	}
-	if err := os.WriteFile(path, []byte("update:\n  channel: daily\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("update:\n  auto_install: true\n"), 0o600); err != nil {
 		t.Fatalf("write CLI config: %v", err)
 	}
 	cfg, err := LoadCLIConfig()
 	if err != nil {
 		t.Fatalf("LoadCLIConfig(): %v", err)
 	}
-	if cfg.Update.CheckInterval != "per_invocation" {
-		t.Fatalf("check interval = %q, want per_invocation", cfg.Update.CheckInterval)
+	if !cfg.Update.Auto {
+		t.Fatal("canonical update.auto_install was not loaded")
 	}
 	if err := SaveCLIConfig(cfg); err != nil {
 		t.Fatalf("SaveCLIConfig(): %v", err)
@@ -315,8 +374,8 @@ func TestLoadCLIConfigIgnoresLegacyUpdateChannel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read saved CLI config: %v", err)
 	}
-	if strings.Contains(string(data), "channel:") {
-		t.Fatalf("legacy channel setting was retained: %s", data)
+	if !strings.Contains(string(data), "auto_install: true") {
+		t.Fatalf("saved config does not use canonical update settings: %s", data)
 	}
 }
 
@@ -329,9 +388,9 @@ func TestSaveThenLoadCLIConfig_RoundTrip(t *testing.T) {
 		Lang:   "fr",
 		Color:  "yes",
 	}
-	cfg.Display.Mode = "cli"
+	cfg.Display.Mode = "tui"
+	cfg.TUIEnabled = true
 	cfg.Update.Auto = true
-	cfg.Update.CheckInterval = "per_invocation"
 	cfg.Cluster = []string{"https://a.caslink.test", "https://b.caslink.test"}
 	cfg.ClusterRefreshedAt = 123456
 
@@ -365,9 +424,6 @@ func TestSaveThenLoadCLIConfig_RoundTrip(t *testing.T) {
 	if got.Update.Auto != cfg.Update.Auto {
 		t.Errorf("Update.Auto = %v, want %v", got.Update.Auto, cfg.Update.Auto)
 	}
-	if got.Update.CheckInterval != cfg.Update.CheckInterval {
-		t.Errorf("Update.CheckInterval = %q, want %q", got.Update.CheckInterval, cfg.Update.CheckInterval)
-	}
 	if len(got.Cluster) != 2 || got.Cluster[0] != cfg.Cluster[0] || got.Cluster[1] != cfg.Cluster[1] {
 		t.Errorf("Cluster = %v, want %v", got.Cluster, cfg.Cluster)
 	}
@@ -382,7 +438,7 @@ func TestSaveThenLoadCLIConfig_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "server:\n    primary:") || !strings.Contains(string(data), "auth:\n    token:") || strings.Contains(string(data), "cluster_refreshed_at:") {
+	if !strings.Contains(string(data), "server:\n    url:") || !strings.Contains(string(data), "auth:\n    token:") || strings.Contains(string(data), "cluster_refreshed_at:") {
 		t.Fatalf("config does not use the PART 33 nested schema: %s", data)
 	}
 }

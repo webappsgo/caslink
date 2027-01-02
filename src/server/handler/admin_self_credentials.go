@@ -14,13 +14,14 @@ import (
 )
 
 type adminCredentialChange struct {
-	CurrentPassword string `json:"current_password"`
-	NewPassword     string `json:"new_password"`
-	ExistingToken   string `json:"existing_token"`
-	Code            string `json:"code"`
-	TOTPCode        string `json:"totp_code"`
-	RecoveryKey     string `json:"recovery_key"`
-	Name            string `json:"name"`
+	CurrentPassword string          `json:"current_password"`
+	NewPassword     string          `json:"new_password"`
+	ConfirmPassword json.RawMessage `json:"confirm_password"`
+	ExistingToken   string          `json:"existing_token"`
+	Code            string          `json:"code"`
+	TOTPCode        string          `json:"totp_code"`
+	RecoveryKey     string          `json:"recovery_key"`
+	Name            string          `json:"name"`
 }
 
 func (h *AdminHandler) readAdminCredentialChange(w http.ResponseWriter, r *http.Request) (adminCredentialChange, error) {
@@ -34,6 +35,13 @@ func (h *AdminHandler) readAdminCredentialChange(w http.ResponseWriter, r *http.
 	}
 	in.CurrentPassword = r.FormValue("current_password")
 	in.NewPassword = r.FormValue("new_password")
+	if _, present := r.Form["confirm_password"]; present {
+		confirmation, err := json.Marshal(r.FormValue("confirm_password"))
+		if err != nil {
+			return in, err
+		}
+		in.ConfirmPassword = confirmation
+	}
 	in.ExistingToken = strings.TrimSpace(r.FormValue("existing_token"))
 	in.Code = strings.TrimSpace(r.FormValue("code"))
 	in.TOTPCode = strings.TrimSpace(r.FormValue("totp_code"))
@@ -86,6 +94,25 @@ func (h *AdminHandler) verifyAdminCurrentFactor(admin *service.Admin, code, reco
 	return recoveryKey != "" && h.totpService.UseRecoveryKeyFor("admin", admin.ID, recoveryKey) == nil
 }
 
+func (h *AdminHandler) renderAdminPasswordError(w http.ResponseWriter, r *http.Request, admin *service.Admin, status int, message string) {
+	if h.isAdminAPIRequest(r) || h.renderer == nil {
+		h.respondAdminSelfError(w, r, status, message)
+		return
+	}
+	w.WriteHeader(status)
+	data := h.adminTemplateData(r, admin, i18n.T(i18n.LangFromContext(r.Context()), "admin.profile.title"), "profile")
+	data.Flash = message
+	tokens, _ := h.tokenService.ListTokens(r.Context(), "admin", admin.ID)
+	notificationEmail, _ := h.adminNotificationEmail(r.Context(), admin.ID)
+	h.renderer.Render(w, "template/admin/profile.tmpl", struct {
+		adminPageData
+		Admin             *service.Admin
+		Tokens            []adminTokenView
+		NewToken          string
+		NotificationEmail string
+	}{data, admin, maskedAdminTokens(tokens), "", notificationEmail})
+}
+
 // AdminSelfPassword changes only the authenticated administrator's password.
 func (h *AdminHandler) AdminSelfPassword(w http.ResponseWriter, r *http.Request) {
 	admin, ok := h.selfAdmin(w, r)
@@ -99,6 +126,10 @@ func (h *AdminHandler) AdminSelfPassword(w http.ResponseWriter, r *http.Request)
 	in, err := h.readAdminCredentialChange(w, r)
 	if err != nil {
 		h.respondAdminSelfError(w, r, http.StatusBadRequest, "Invalid credential change request")
+		return
+	}
+	if (!h.isAdminAPIRequest(r) && in.ConfirmPassword == nil) || (in.ConfirmPassword != nil && !passwordConfirmationMatches(in.ConfirmPassword, in.NewPassword)) {
+		h.renderAdminPasswordError(w, r, admin, http.StatusUnprocessableEntity, i18n.Tr(r, "auth.password_mismatch"))
 		return
 	}
 	if err := h.authService.VerifyAdminPassword(r.Context(), admin.ID, in.CurrentPassword); err != nil {
@@ -123,7 +154,7 @@ func (h *AdminHandler) AdminSelfPassword(w http.ResponseWriter, r *http.Request)
 		h.respondAdminSelfError(w, r, http.StatusInternalServerError, "Unable to change password")
 		return
 	}
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 	h.recordAudit(r, &admin.ID, "admin.password_changed", "admin:"+admin.Username, "admin_username="+admin.Username+";self_service=true")
 	currentSession := ""
 	if cookie, err := r.Cookie(h.authService.SessionCookieName("admin")); err == nil {

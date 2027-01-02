@@ -1,0 +1,1 @@
+{{define "partial/admin/breadcrumb"}}{{if .Breadcrumb}}<nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}">{{range $index, $item := .Breadcrumb}}{{if $index}} &gt; {{end}}{{if $item.URL}}<a href="{{$item.URL}}">{{$item.Label}}</a>{{else}}<span{{if $item.Current}} aria-current="page"{{end}}>{{$item.Label}}</span>{{end}}{{end}}</nav>{{end}}{{end}}

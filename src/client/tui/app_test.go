@@ -45,6 +45,44 @@ func TestFetchLinksCmd_UsesServerURLContract(t *testing.T) {
 	}
 }
 
+func TestRequestJSONUsesConfiguredAPIVersion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/urls" {
+			t.Errorf("request path = %q, want configured v2 API path", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"urls":[]}}`))
+	}))
+	defer server.Close()
+
+	cfg := &config.CLIConfig{Server: server.URL, APIVersion: "v2"}
+	if _, err := requestJSON(cfg, "/urls"); err != nil {
+		t.Fatalf("request with configured API version: %v", err)
+	}
+}
+
+func TestRequestJSONRetriesTruncatedResponseBody(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"data":`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"urls":[]}}`))
+	}))
+	defer server.Close()
+
+	data, err := requestJSON(&config.CLIConfig{Server: server.URL}, "/urls")
+	if err != nil {
+		t.Fatalf("requestJSON() error = %v", err)
+	}
+	if requests != 2 || string(data) != `{"urls":[]}` {
+		t.Fatalf("requestJSON() requests=%d data=%s, want 2 requests and empty URL list", requests, data)
+	}
+}
+
 func TestFetchStatsCmd_UsesServerStatsContract(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/urls/abc/stats" {

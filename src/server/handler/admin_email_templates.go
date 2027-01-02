@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -128,7 +129,9 @@ func (h *AdminHandler) APIAdminEmailTemplateTestAPI(w http.ResponseWriter, r *ht
 		return
 	}
 	var admin service.Admin
-	if err := h.store.UsersDB.QueryRowContext(r.Context(), `SELECT id, username, email FROM admins WHERE id=?`, record.OwnerID).Scan(&admin.ID, &admin.Username, &admin.Email); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := h.store.UsersDB.QueryRowContext(ctx, `SELECT id, username, email FROM admins WHERE id=?`, record.OwnerID).Scan(&admin.ID, &admin.Username, &admin.Email); err != nil {
 		jsonAdminErr(w, http.StatusUnauthorized, "UNAUTHORIZED", "Authenticated administrator not found.")
 		return
 	}

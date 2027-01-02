@@ -259,6 +259,16 @@ func TestSetupPageRenders(t *testing.T) {
 			t.Errorf("setup wizard page is missing %q", want)
 		}
 	}
+	for _, want := range []string{`name="https_enabled"`, `name="letsencrypt_enabled"`, `name="letsencrypt_email"`, `name="letsencrypt_challenge"`, `name="letsencrypt_staging"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("setup wizard TLS review is missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{`name="multi_user"`, `name="certificate_source"`, `name="certificate_path"`, `name="private_key_path"`} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("setup wizard exposes unsupported service control %q", forbidden)
+		}
+	}
 }
 
 func TestSetupWizardUsesOnlyDeclaredAPITargetSuffixes(t *testing.T) {
@@ -347,15 +357,15 @@ func TestSetupNoJSCompletesOrderedWizard(t *testing.T) {
 		t.Fatalf("no-JS account page must show matching generated password fields without scripts: status=%d password=%q confirmation=%q account_html=%q", verified.Code, generatedPassword, confirmedPassword, pageBody[start:end])
 	}
 
-	account := post(url.Values{"step": {"account"}, "username": {"steward"}, "email": {"steward@example.test"}, "password": {"strong-password-123"}, "password_confirm": {"strong-password-123"}}, session)
+	account := post(url.Values{"step": {"account"}, "username": {"steward"}, "email": {"steward@example.test"}, "password": {"strong-password-123"}, "confirm_password": {"strong-password-123"}}, session)
 	if account.Code != http.StatusOK || !strings.Contains(account.Body.String(), `id="setup-nojs-token-title"`) {
 		t.Fatalf("account step did not render the one-time token step: status=%d body=%s", account.Code, account.Body.String())
 	}
 	if !strings.Contains(account.Body.String(), "nojs_base") && strings.Contains(account.Body.String(), "<script") {
 		t.Fatal("no-JS setup page rendered a script element")
 	}
-	backupMismatch := post(url.Values{"step": {"security"}, "enable_2fa": {"false"}, "backup_encryption_password": {"first-password"}, "backup_encryption_password_confirm": {"different-password"}}, session)
-	if backupMismatch.Code != http.StatusOK || !strings.Contains(backupMismatch.Body.String(), "Passwords do not match") {
+	backupMismatch := post(url.Values{"step": {"security"}, "two_factor": {"false"}, "backup_password": {"first-password"}, "confirm_password": {"different-password"}}, session)
+	if backupMismatch.Code != http.StatusUnprocessableEntity || !strings.Contains(backupMismatch.Body.String(), "Passwords do not match") {
 		t.Fatalf("backup password mismatch was not rejected: status=%d body=%s", backupMismatch.Code, backupMismatch.Body.String())
 	}
 
@@ -385,14 +395,17 @@ func TestSetupNoJSCompletesOrderedWizard(t *testing.T) {
 		form url.Values
 		want int
 	}{
-		{"config", url.Values{"step": {"config"}, "token_ack": {"1"}, "app_name": {"Caslink Test"}, "domain": {"caslink.example.test"}, "mode": {"development"}}, http.StatusOK},
-		{"security", url.Values{"step": {"security"}, "enable_2fa": {"false"}}, http.StatusOK},
-		{"services", url.Values{"step": {"services"}, "https_enabled": {"false"}}, http.StatusOK},
-		{"complete", url.Values{"step": {"complete"}}, http.StatusOK},
+		{"config", url.Values{"step": {"config"}, "token_ack": {"1"}, "app_name": {"Caslink Test"}, "public_origin": {"https://caslink.example.com"}, "mode": {"development"}}, http.StatusOK},
+		{"security", url.Values{"step": {"security"}, "two_factor": {"false"}}, http.StatusOK},
+		{"services", url.Values{"step": {"services"}}, http.StatusOK},
+		{"complete", url.Values{"step": {"complete"}}, http.StatusSeeOther},
 	} {
 		w := post(step.form, session)
 		if w.Code != step.want {
 			t.Fatalf("%s step status = %d, want %d: %s", step.name, w.Code, step.want, w.Body.String())
+		}
+		if step.name == "complete" && w.Header().Get("Location") != "/server/auth/login" {
+			t.Fatalf("setup completion location = %q, want /server/auth/login", w.Header().Get("Location"))
 		}
 	}
 	if _, err := os.Stat(filepath.Join(configDir, "setup_token.txt")); !os.IsNotExist(err) {
@@ -472,7 +485,7 @@ func TestSetupNoJSTOTPRequiresVerifiedCodeAndRecoveryAcknowledgement(t *testing.
 		}
 	}
 	session := &http.Cookie{Value: setupToken}
-	if w := post(url.Values{"step": {"account"}, "username": {"steward"}, "email": {"steward@example.test"}, "password": {"Strong-password-123!"}, "password_confirm": {"Strong-password-123!"}}, session); w.Code != http.StatusOK {
+	if w := post(url.Values{"step": {"account"}, "username": {"steward"}, "email": {"steward@example.test"}, "password": {"Strong-password-123!"}, "confirm_password": {"Strong-password-123!"}}, session); w.Code != http.StatusOK {
 		t.Fatalf("account = %d: %s", w.Code, w.Body.String())
 	}
 	if w := post(url.Values{"step": {"token"}}, session); w.Code != http.StatusOK {
@@ -481,10 +494,10 @@ func TestSetupNoJSTOTPRequiresVerifiedCodeAndRecoveryAcknowledgement(t *testing.
 	if w := post(url.Values{"step": {"config"}, "token_ack": {"1"}}, session); w.Code != http.StatusOK {
 		t.Fatalf("token acknowledgment = %d: %s", w.Code, w.Body.String())
 	}
-	if w := post(url.Values{"step": {"config"}, "token_ack": {"1"}, "app_name": {"Caslink"}, "domain": {"caslink.example.test"}, "mode": {"development"}}, session); w.Code != http.StatusOK {
+	if w := post(url.Values{"step": {"config"}, "token_ack": {"1"}, "app_name": {"Caslink"}, "public_origin": {"https://caslink.example.com"}, "mode": {"development"}}, session); w.Code != http.StatusOK {
 		t.Fatalf("config = %d: %s", w.Code, w.Body.String())
 	}
-	security := post(url.Values{"step": {"security"}, "enable_2fa": {"true"}, "current_password": {"Strong-password-123!"}}, session)
+	security := post(url.Values{"step": {"security"}, "two_factor": {"true"}}, session)
 	if security.Code != http.StatusOK || !strings.Contains(security.Body.String(), `name="setup_token"`) {
 		t.Fatalf("security step did not render TOTP setup action: status=%d body=%s", security.Code, security.Body.String())
 	}
@@ -520,11 +533,11 @@ func TestSetupNoJSTOTPRequiresVerifiedCodeAndRecoveryAcknowledgement(t *testing.
 	if confirmed.Code != http.StatusOK || !strings.Contains(confirmed.Body.String(), `id="setup-nojs-services-title"`) {
 		t.Fatalf("recovery confirmation = %d: %s", confirmed.Code, confirmed.Body.String())
 	}
-	if w := post(url.Values{"step": {"services"}, "https_enabled": {"false"}}, session); w.Code != http.StatusOK {
+	if w := post(url.Values{"step": {"services"}}, session); w.Code != http.StatusOK {
 		t.Fatalf("services = %d: %s", w.Code, w.Body.String())
 	}
-	if w := post(url.Values{"step": {"complete"}}, session); w.Code != http.StatusOK {
-		t.Fatalf("complete = %d: %s", w.Code, w.Body.String())
+	if w := post(url.Values{"step": {"complete"}}, session); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/server/auth/login" {
+		t.Fatalf("complete = %d location=%q: %s", w.Code, w.Header().Get("Location"), w.Body.String())
 	}
 	admin, err := auth.GetAdminByID(t.Context(), state.adminID)
 	if err != nil || !admin.TOTPEnabled {

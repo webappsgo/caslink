@@ -86,6 +86,29 @@ func TestTorHealthStatusSnapshot(t *testing.T) {
 	}
 }
 
+func TestTorExplicitlyDisabledSkipsAvailableProvider(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tor")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatalf("write Tor fixture: %v", err)
+	}
+	tm := NewTorManager(context.Background(), 8080, &config.TorConfig{EnabledSet: true, Enabled: false, Binary: path}, t.TempDir(), t.TempDir())
+	listenerReady := false
+	tm.SetBackendListenerReady(func(net.Listener) error {
+		listenerReady = true
+		return nil
+	})
+	if err := tm.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if status := tm.HealthStatus(); status.Enabled || status.Status != "disabled" || status.State != "disabled" {
+		t.Fatalf("explicitly disabled Tor status = %+v", status)
+	}
+	if listenerReady {
+		t.Fatal("disabled Tor started its backend listener")
+	}
+}
+
 // TestEnsureTorDirsCreatesAllSubdirs verifies all three required directories
 // (config, data/tor/data, data/tor/site) are created with 0700 permissions.
 func TestEnsureTorDirsCreatesAllSubdirs(t *testing.T) {

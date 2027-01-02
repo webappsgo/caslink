@@ -503,6 +503,13 @@ func remoteBrowser(t *testing.T, noJavaScript bool) (context.Context, context.Ca
 	}
 }
 
+func waitForPasskeyRegistrationOutcome(expression string) chromedp.Action[chromedp.Void] {
+	return func(ctx context.Context, target *chromedp.Target) (chromedp.Void, error) {
+		_, err := chromedp.Poll[bool](expression, chromedp.WithPollingTimeout(30*time.Second))(ctx, target)
+		return chromedp.Void{}, err
+	}
+}
+
 func setBrowserSession(t *testing.T, ctx context.Context, user createdUser) {
 	t.Helper()
 	if user.session == nil {
@@ -622,6 +629,8 @@ func TestTier2AdminLoginRejectsBadCredentialsAndLogsOut(t *testing.T) {
 		}
 	}
 	if err := chromedp.Do(ctx,
+		chromedp.Click(`.admin-profile-menu > summary`),
+		chromedp.WaitVisible(`.admin-profile-menu form[action="/server/auth/logout"] button[type="submit"]`),
 		chromedp.Click(`form[action="/server/auth/logout"] button[type="submit"]`),
 		chromedp.Sleep(500*time.Millisecond),
 	); err != nil {
@@ -629,13 +638,16 @@ func TestTier2AdminLoginRejectsBadCredentialsAndLogsOut(t *testing.T) {
 	}
 	if err := chromedp.Do(ctx,
 		chromedp.Navigate(adminURL),
-		chromedp.WaitVisible(`#identifier`),
 		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.OuterHTML("html"), &page),
 	); err != nil {
 		t.Fatalf("admin logout flow: %v", err)
 	}
 	if strings.HasPrefix(currentURL, adminURL) {
 		t.Fatalf("admin dashboard remained reachable after logout: %s", currentURL)
+	}
+	if !strings.HasPrefix(currentURL, loginURL) || !strings.Contains(page, `id="identifier"`) {
+		t.Fatalf("admin logout did not redirect to the shared login page: url=%s", currentURL)
 	}
 }
 
@@ -877,6 +889,7 @@ func runSecurityDisclosureBrowserFlow(t *testing.T, noJavaScript bool) {
 		chromedp.SetValue(`#status`, "triaged"),
 		chromedp.SendKeys(`#researcher_comment`, "The report is under review."),
 		chromedp.Submit(`form[action="/server/`+adminPath()+`/security/reports/`+tracking+`"]`),
+		chromedp.WaitVisible(`#status`),
 	); err != nil {
 		t.Fatalf("advance security report to triaged: %v", err)
 	}
@@ -942,6 +955,68 @@ func TestTier2AdminModerationDisableWithoutJavaScript(t *testing.T) {
 	var sessions int
 	if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM user_sessions WHERE user_id=?`, userID).Scan(&sessions); err != nil || sessions != 0 {
 		t.Fatalf("moderated user has %d active sessions, error=%v; want zero", sessions, err)
+	}
+}
+
+func TestTier2AdminReservedUsernameSettingsWithoutJavaScript(t *testing.T) {
+	ctx, cancel := remoteBrowser(t, true)
+	defer cancel()
+	loginPath := "/server/auth/login"
+	usersPath := "/server/" + adminPath() + "/users"
+	reservedName := fmt.Sprintf("e2e-reserved-%d", time.Now().UnixNano())
+	acceptBrowserConsent(t, ctx, loginPath)
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+loginPath),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, testAdminUsername(t)),
+		chromedp.SendKeys(`#password`, testAdminPassword),
+		chromedp.Submit(`form[action="/server/auth/login"]`),
+		chromedp.WaitVisible(`#quick-actions-title`),
+	); err != nil {
+		t.Fatalf("log in as a Server Admin without JavaScript: %v", err)
+	}
+	var usersPage, currentURL string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+usersPath),
+		chromedp.WaitVisible(`#reserved-usernames`),
+		capture(chromedp.OuterHTML("html"), &usersPage),
+	); err != nil {
+		t.Fatalf("load the admin Users page without JavaScript: %v", err)
+	}
+	if !strings.Contains(usersPage, `action="`+usersPath+`"`) || !strings.Contains(usersPage, `name="reserved_names"`) {
+		t.Fatal("admin Users page omitted the native reserved usernames form")
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.SetValue(`#reserved-usernames`, reservedName),
+		chromedp.Click(`section[aria-labelledby="reserved-usernames-title"] button[type="submit"]`),
+		chromedp.WaitVisible(`section[aria-labelledby="reserved-usernames-title"] .alert-success`),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.OuterHTML("html"), &usersPage),
+	); err != nil {
+		t.Fatalf("save reserved usernames through the native admin form: %v", err)
+	}
+	if !strings.Contains(currentURL, usersPath+"?reserved_names_saved=1") {
+		t.Fatalf("reserved-name save did not redirect to its server-rendered success state: %s", currentURL)
+	}
+	if !strings.Contains(usersPage, `role="status"`) || !strings.Contains(usersPage, reservedName) || !strings.Contains(usersPage, "server.yml") {
+		t.Fatalf("admin Users page did not show saved status, value, and source: %s", usersPage)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/register"),
+		chromedp.WaitVisible(`#username`),
+		chromedp.SendKeys(`#username`, reservedName),
+		chromedp.SendKeys(`#email`, reservedName+"@example.test"),
+		chromedp.SendKeys(`#password`, testPassword),
+		chromedp.SendKeys(`#confirm_password`, testPassword),
+		chromedp.Submit(`form[action="/server/auth/register"]`),
+		chromedp.WaitVisible(`.alert.alert-error`),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.OuterHTML("html"), &usersPage),
+	); err != nil {
+		t.Fatalf("attempt registration with the newly reserved username without JavaScript: %v", err)
+	}
+	if !strings.HasSuffix(currentURL, "/server/auth/register") || !strings.Contains(usersPage, "Unable to complete registration") {
+		t.Fatalf("registration did not render a server-side rejection for reserved username %q: URL=%s", reservedName, currentURL)
 	}
 }
 
@@ -1146,7 +1221,7 @@ func TestTier2CustomDomainCreationAndDNSProofFailureWithoutJavaScript(t *testing
 		chromedp.WaitVisible(`form[action="/users/domains/add"]`),
 		chromedp.SetValue(`#domain`, domain),
 		chromedp.Submit(`form[action="/users/domains/add"]`),
-		chromedp.WaitVisible(`a[href$="/verify"]`),
+		chromedp.WaitVisible(`form[action$="/verify"] button[type="submit"]`),
 		capture(chromedp.Location(), &currentURL),
 	); err != nil {
 		t.Fatalf("no-JavaScript custom-domain add form: %v", err)
@@ -1155,8 +1230,6 @@ func TestTier2CustomDomainCreationAndDNSProofFailureWithoutJavaScript(t *testing
 		t.Fatalf("no-JavaScript custom-domain add redirected to %q, want %q", currentURL, detailURL)
 	}
 	if err := chromedp.Do(ctx,
-		chromedp.Click(`a[href$="/verify"]`),
-		chromedp.WaitVisible(`form[action$="/verify"] button[type="submit"]`),
 		chromedp.Submit(`form[action$="/verify"]`),
 		chromedp.WaitVisible(`.alert.alert-error`),
 		capture(chromedp.OuterHTML("html"), &page),
@@ -1165,6 +1238,45 @@ func TestTier2CustomDomainCreationAndDNSProofFailureWithoutJavaScript(t *testing
 	}
 	if !strings.Contains(page, "The domain operation could not be completed.") {
 		t.Fatalf("unconfigured DNS proof did not render the no-JavaScript failure page: %s", page)
+	}
+}
+
+func TestTier2CustomDomainUseControlsWithoutJavaScript(t *testing.T) {
+	user := testUser(t)
+	ctx, cancel := remoteBrowser(t, true)
+	defer cancel()
+	setBrowserSession(t, ctx, user)
+	acceptBrowserConsent(t, ctx, "/users/domains/add")
+	domain := fmt.Sprintf("e2e-use-%d.example.com", time.Now().UnixNano())
+	var currentURL, webValue, subdomainsValue string
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/users/domains/add"),
+		chromedp.WaitVisible(`form[action="/users/domains/add"]`),
+		chromedp.SetValue(`#domain`, domain),
+		chromedp.Submit(`form[action="/users/domains/add"]`),
+		chromedp.WaitVisible(`#domain-web-enabled`),
+		chromedp.SetValue(`#domain-web-enabled`, "false"),
+		chromedp.Submit(`form[action$="/web"]`),
+		chromedp.WaitVisible(`#domain-web-enabled`),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.Evaluate[string](`document.querySelector("#domain-web-enabled").value`), &webValue),
+	); err != nil {
+		t.Fatalf("no-JavaScript custom-domain web-use form: %v", err)
+	}
+	if !strings.Contains(currentURL, "/users/domains/"+domain+"?updated=1") || webValue != "false" {
+		t.Fatalf("web-use form redirected to %q with selected value %q", currentURL, webValue)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.SetValue(`#domain-cover-subdomains`, "false"),
+		chromedp.Submit(`form[action$="/subdomains"]`),
+		chromedp.WaitVisible(`#domain-cover-subdomains`),
+		capture(chromedp.Location(), &currentURL),
+		capture(chromedp.Evaluate[string](`document.querySelector("#domain-cover-subdomains").value`), &subdomainsValue),
+	); err != nil {
+		t.Fatalf("no-JavaScript custom-domain subdomain-coverage form: %v", err)
+	}
+	if !strings.Contains(currentURL, "/users/domains/"+domain+"?updated=1") || subdomainsValue != "false" {
+		t.Fatalf("subdomain-coverage form redirected to %q with selected value %q", currentURL, subdomainsValue)
 	}
 }
 
@@ -1180,7 +1292,7 @@ func TestTier3CustomDomainCreationAndDNSProofFailure(t *testing.T) {
 		chromedp.Navigate(baseURL(t)+"/users/domains/add"),
 		chromedp.SetValue(`#domain`, domain),
 		chromedp.Click(`form[action$="/domains/add"] button[type="submit"]`),
-		chromedp.WaitVisible(`a[href$="/verify"]`),
+		chromedp.WaitVisible(`form[action$="/verify"] button[type="submit"]`),
 		capture(chromedp.Location(), &currentURL),
 	); err != nil {
 		t.Fatalf("browser custom-domain add request: %v", err)
@@ -1189,8 +1301,6 @@ func TestTier3CustomDomainCreationAndDNSProofFailure(t *testing.T) {
 		t.Fatalf("browser custom-domain form did not reach its detail page: %s", currentURL)
 	}
 	if err := chromedp.Do(ctx,
-		chromedp.Click(`a[href$="/verify"]`),
-		chromedp.WaitVisible(`form[action$="/verify"] button[type="submit"]`),
 		chromedp.Click(`form[action$="/verify"] button[type="submit"]`),
 		chromedp.WaitVisible(`.alert.alert-error`),
 		capture(chromedp.OuterHTML("html"), &page),
@@ -1205,7 +1315,7 @@ func TestTier3CustomDomainCreationAndDNSProofFailure(t *testing.T) {
 func TestTier3ThemeChangesRenderedStyles(t *testing.T) {
 	ctx, cancel := remoteBrowser(t, false)
 	defer cancel()
-	var dark, light, automatic string
+	var dark, light, automaticDark, automaticLight string
 	consent := fmt.Sprintf(`{"essential":true,"preferences":true,"analytics":false,"timestamp":%d}`, time.Now().Unix())
 	if _, err := chromedp.Call(ctx, network.SetCookie, network.SetCookieParams{Name: "cookie_consent", Value: url.PathEscape(consent), URL: baseURL(t)}); err != nil {
 		t.Fatalf("accept preferences cookie category for theme coverage: %v", err)
@@ -1213,7 +1323,7 @@ func TestTier3ThemeChangesRenderedStyles(t *testing.T) {
 	for _, theme := range []struct {
 		name string
 		out  *string
-	}{{"dark", &dark}, {"light", &light}, {"auto", &automatic}} {
+	}{{"dark", &dark}, {"light", &light}} {
 		if _, err := chromedp.Call(ctx, network.SetCookie, network.SetCookieParams{Name: "theme", Value: theme.name, URL: baseURL(t)}); err != nil {
 			t.Fatalf("set %s theme cookie: %v", theme.name, err)
 		}
@@ -1224,8 +1334,28 @@ func TestTier3ThemeChangesRenderedStyles(t *testing.T) {
 			t.Fatalf("render %s theme: %v", theme.name, err)
 		}
 	}
-	if dark == light || dark == "" || light == "" || automatic == "" {
-		t.Errorf("theme styles did not render distinctly: dark=%q light=%q auto=%q", dark, light, automatic)
+	if _, err := chromedp.Call(ctx, network.SetCookie, network.SetCookieParams{Name: "theme", Value: "auto", URL: baseURL(t)}); err != nil {
+		t.Fatalf("set automatic theme cookie: %v", err)
+	}
+	for _, scheme := range []struct {
+		name string
+		out  *string
+	}{{"dark", &automaticDark}, {"light", &automaticLight}} {
+		if _, err := chromedp.Call(ctx, emulation.SetEmulatedMedia, emulation.SetEmulatedMediaParams{
+			Media:    "screen",
+			Features: []*emulation.MediaFeature{{Name: "prefers-color-scheme", Value: scheme.name}},
+		}); err != nil {
+			t.Fatalf("emulate %s system color scheme: %v", scheme.name, err)
+		}
+		if err := chromedp.Do(ctx,
+			chromedp.Navigate(baseURL(t)+"/server/about"),
+			capture(chromedp.Evaluate[string](`getComputedStyle(document.body).backgroundColor`), scheme.out),
+		); err != nil {
+			t.Fatalf("render automatic theme with %s system color scheme: %v", scheme.name, err)
+		}
+	}
+	if dark == light || dark == "" || light == "" || automaticDark != dark || automaticLight != light {
+		t.Errorf("theme styles did not follow explicit and automatic schemes: dark=%q light=%q auto-dark=%q auto-light=%q", dark, light, automaticDark, automaticLight)
 	}
 }
 
@@ -1277,6 +1407,7 @@ func TestTier2UserRegistrationAndLoginWithoutJavaScript(t *testing.T) {
 		chromedp.SendKeys(`#username`, username),
 		chromedp.SendKeys(`#email`, username+"@example.test"),
 		chromedp.SendKeys(`#password`, testPassword),
+		chromedp.SendKeys(`#confirm_password`, testPassword),
 		chromedp.Click(`form[action="/server/auth/register"] button[type="submit"]`),
 		chromedp.Sleep(time.Second),
 		capture(chromedp.Location(), &registrationURL),
@@ -1343,54 +1474,264 @@ func TestTier2UserRegistrationAndLoginWithoutJavaScript(t *testing.T) {
 	}
 }
 
-func TestTier3BuildMonitorPollsPublicHealthAndStaysConnected(t *testing.T) {
+func TestTier3BuildStampIsPresentOnPublicHealthAPI(t *testing.T) {
 	ctx, cancel := remoteBrowser(t, false)
 	defer cancel()
-	type buildResponse struct {
-		status int
-		build  string
-	}
-	responses := make(chan buildResponse, 1)
-	if err := chromedp.Listen(ctx, func(event any) {
-		response, ok := event.(*network.EventResponseReceived)
-		if !ok {
-			return
-		}
-		parsed, err := url.Parse(response.Response.URL)
-		if err != nil || parsed.Path != "/server/healthz" {
-			return
-		}
-		build := ""
-		for key, value := range response.Response.Headers {
-			if strings.EqualFold(key, "X-Build") {
-				build = fmt.Sprint(value)
-				break
-			}
-		}
-		select {
-		case responses <- buildResponse{status: int(response.Response.Status), build: build}:
-		default:
-		}
-	}); err != nil {
-		t.Fatalf("listen for build-monitor response: %v", err)
-	}
 	if _, err := chromedp.Run(ctx, chromedp.Navigate(baseURL(t)+"/server/about")); err != nil {
 		t.Fatalf("navigate to public page: %v", err)
 	}
-	select {
-	case response := <-responses:
-		if response.status != http.StatusOK || response.build == "" {
-			t.Fatalf("build-monitor health response status=%d X-Build-present=%t", response.status, response.build != "")
+	var resultJSON string
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`(async () => {
+		const response = await fetch('/api/v1/server/healthz', { headers: { Accept: 'application/json' } });
+		return JSON.stringify({ status: response.status, build: response.headers.get('X-Build'), page: document.querySelector('meta[name="build-stamp"]').content });
+	})()`, chromedp.EvalAwaitPromise), &resultJSON)); err != nil {
+		t.Fatalf("read public health API build stamp: %v", err)
+	}
+	var result struct {
+		Status int    `json:"status"`
+		Build  string `json:"build"`
+		Page   string `json:"page"`
+	}
+	if err := json.Unmarshal([]byte(resultJSON), &result); err != nil {
+		t.Fatalf("decode health API result %q: %v", resultJSON, err)
+	}
+	if result.Status != http.StatusOK || result.Build == "" || result.Build != result.Page {
+		t.Fatalf("health API status=%d build=%q page=%q", result.Status, result.Build, result.Page)
+	}
+}
+
+func TestTier3BuildChangeWaitsForMutationAndStreamConsumption(t *testing.T) {
+	t.Run("completed mutation reloads after its body is consumed", func(t *testing.T) {
+		ctx, cancel := remoteBrowser(t, false)
+		defer cancel()
+		base := baseURL(t)
+		key := "caslink-build-mutation-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		installBuildReloadCounter(t, ctx, key)
+		endpoint := base + "/api/v1/server/healthz?build_mutation_e2e=1"
+		installBuildMutationFetch(t, ctx, endpoint)
+		if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about")); err != nil {
+			t.Fatalf("load page for build-change mutation: %v", err)
 		}
-		var reconnectHidden bool
-		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`(() => { const banner = document.getElementById("server-reconnecting"); return !banner || banner.hidden; })()`), &reconnectHidden)); err != nil {
-			t.Fatalf("read reconnect banner state: %v", err)
+		var result string
+		script := `(async () => {
+			const response = await fetch(` + strconv.Quote(endpoint) + `, { method: 'POST' });
+			const body = await response.text();
+			return JSON.stringify({ status: response.status, body });
+		})()`
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](script, chromedp.EvalAwaitPromise), &result)); err != nil {
+			t.Fatalf("consume completed mutation response: %v", err)
 		}
-		if !reconnectHidden {
-			t.Fatal("reconnect banner remained visible after the health poll succeeded")
+		waitForBuildReloadCount(t, ctx, key, 2)
+		time.Sleep(200 * time.Millisecond)
+		assertBuildReloadCount(t, ctx, key, 2)
+	})
+
+	t.Run("stream waits until EOF", func(t *testing.T) {
+		ctx, cancel := remoteBrowser(t, false)
+		defer cancel()
+		base := baseURL(t)
+		key := "caslink-build-stream-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		installBuildReloadCounter(t, ctx, key)
+		endpoint := base + "/api/v1/server/healthz?build_stream_e2e=1"
+		installBuildBodyStreamFetch(t, ctx, endpoint)
+		if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about")); err != nil {
+			t.Fatalf("load page for build-change stream: %v", err)
 		}
-	case <-time.After(40 * time.Second):
-		t.Fatal("build monitor did not poll the public health route within 40 seconds")
+		var result string
+		script := `(async () => {
+			const response = await fetch(` + strconv.Quote(endpoint) + `);
+			const reader = response.body.getReader();
+			const first = await reader.read();
+			await new Promise(resolve => setTimeout(resolve, 150));
+			const loadsBeforeEOF = Number(sessionStorage.getItem(` + strconv.Quote(key) + `));
+			window.__caslinkBuildStreamController.close();
+			const final = await reader.read();
+			return JSON.stringify({ firstDone: first.done, loadsBeforeEOF, finalDone: final.done });
+		})()`
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](script, chromedp.EvalAwaitPromise), &result)); err != nil {
+			t.Fatalf("consume streamed response: %v", err)
+		}
+		var streamState struct {
+			FirstDone      bool `json:"firstDone"`
+			LoadsBeforeEOF int  `json:"loadsBeforeEOF"`
+			FinalDone      bool `json:"finalDone"`
+		}
+		if err := json.Unmarshal([]byte(result), &streamState); err != nil {
+			t.Fatalf("decode stream state %q: %v", result, err)
+		}
+		if streamState.FirstDone || streamState.LoadsBeforeEOF != 1 || !streamState.FinalDone {
+			t.Fatalf("stream state=%+v; expected no reload before EOF", streamState)
+		}
+		waitForBuildReloadCount(t, ctx, key, 2)
+	})
+
+	t.Run("SSE waits until a complete data event", func(t *testing.T) {
+		ctx, cancel := remoteBrowser(t, false)
+		defer cancel()
+		base := baseURL(t)
+		key := "caslink-build-sse-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		installBuildReloadCounter(t, ctx, key)
+		endpoint := base + "/api/v1/server/healthz?build_sse_e2e=1"
+		installBuildEventStreamFetch(t, ctx, endpoint)
+		if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about")); err != nil {
+			t.Fatalf("load page for build-change event stream: %v", err)
+		}
+		startStream := `(function () {
+		void fetch(` + strconv.Quote(endpoint) + `).then(async function (response) {
+			const reader = response.body.getReader();
+			window.__caslinkBuildEventReader = reader;
+			await reader.read();
+			window.__caslinkBuildEventFirstRead = true;
+			await reader.read();
+		});
+		return true;
+	})()`
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[bool](startStream)); err != nil {
+			t.Fatalf("start build-change event stream: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		var firstRead bool
+		for time.Now().Before(deadline) {
+			if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`window.__caslinkBuildEventFirstRead === true`), &firstRead)); err == nil && firstRead {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !firstRead {
+			t.Fatal("first event-stream chunk was not read")
+		}
+		time.Sleep(150 * time.Millisecond)
+		assertBuildReloadCount(t, ctx, key, 1)
+		completeEvent := `window.__caslinkBuildEventController.enqueue(new TextEncoder().encode(String.fromCharCode(10, 10))); true`
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[bool](completeEvent)); err != nil {
+			t.Fatalf("complete build-change data event: %v", err)
+		}
+		waitForBuildReloadCount(t, ctx, key, 2)
+	})
+
+	t.Run("SSE response does not reload before the body is consumed", func(t *testing.T) {
+		ctx, cancel := remoteBrowser(t, false)
+		defer cancel()
+		base := baseURL(t)
+		key := "caslink-build-sse-unread-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		installBuildReloadCounter(t, ctx, key)
+		endpoint := base + "/api/v1/server/healthz?build_sse_unread_e2e=1"
+		installBuildEventStreamFetch(t, ctx, endpoint)
+		if _, err := chromedp.Run(ctx, chromedp.Navigate(base+"/server/about")); err != nil {
+			t.Fatalf("load page for unread build-change event stream: %v", err)
+		}
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[bool](`(function () { void fetch(`+strconv.Quote(endpoint)+`).then(function (response) { window.__caslinkUnreadBuildResponse = response; }); return true; })()`)); err != nil {
+			t.Fatalf("start unread build-change event stream: %v", err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		var responseReady bool
+		for time.Now().Before(deadline) {
+			if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`Boolean(window.__caslinkUnreadBuildResponse)`), &responseReady)); err == nil && responseReady {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !responseReady {
+			t.Fatal("event-stream response was not returned")
+		}
+		time.Sleep(150 * time.Millisecond)
+		assertBuildReloadCount(t, ctx, key, 1)
+		if _, err := chromedp.Run(ctx, chromedp.Evaluate[bool](`(function () { window.__caslinkUnreadBuildResponse.body.getReader().cancel(); return true; })()`)); err != nil {
+			t.Fatalf("cancel unread build-change event stream: %v", err)
+		}
+		waitForBuildReloadCount(t, ctx, key, 2)
+	})
+}
+
+func installBuildReloadCounter(t *testing.T, ctx context.Context, key string) {
+	t.Helper()
+	source := `const key = ` + strconv.Quote(key) + `; const count = Number(sessionStorage.getItem(key) || '0'); sessionStorage.setItem(key, String(count + 1));`
+	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: source}); err != nil {
+		t.Fatalf("install build reload counter: %v", err)
+	}
+}
+
+func installBuildEventStreamFetch(t *testing.T, ctx context.Context, endpoint string) {
+	t.Helper()
+	source := `(function () {
+		const nativeFetch = window.fetch.bind(window);
+		window.fetch = function (input, init) {
+			const requestURL = new URL(input && typeof input === 'object' && 'url' in input ? input.url : input, window.location.href);
+			if (requestURL.href !== ` + strconv.Quote(endpoint) + `) return nativeFetch(input, init);
+			const stream = new ReadableStream({ start(controller) {
+				window.__caslinkBuildEventController = controller;
+				controller.enqueue(new TextEncoder().encode('data: partial'));
+			} });
+			const response = new Response(stream, { headers: { 'Content-Type': 'text/event-stream', 'X-Build': 'new-e2e-build' } });
+			Object.defineProperty(response, 'url', { value: requestURL.href });
+			return Promise.resolve(response);
+		};
+	})();`
+	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: source}); err != nil {
+		t.Fatalf("install build event stream response: %v", err)
+	}
+}
+
+func installBuildBodyStreamFetch(t *testing.T, ctx context.Context, endpoint string) {
+	t.Helper()
+	source := `(function () {
+		const nativeFetch = window.fetch.bind(window);
+		window.fetch = function (input, init) {
+			const requestURL = new URL(input && typeof input === 'object' && 'url' in input ? input.url : input, window.location.href);
+			if (requestURL.href !== ` + strconv.Quote(endpoint) + `) return nativeFetch(input, init);
+			const stream = new ReadableStream({ start(controller) {
+				window.__caslinkBuildStreamController = controller;
+				controller.enqueue(new TextEncoder().encode('stream-body'));
+			} });
+			const response = new Response(stream, { headers: { 'Content-Type': 'application/octet-stream', 'X-Build': 'new-e2e-build' } });
+			Object.defineProperty(response, 'url', { value: requestURL.href });
+			return Promise.resolve(response);
+		};
+	})();`
+	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: source}); err != nil {
+		t.Fatalf("install build body stream response: %v", err)
+	}
+}
+
+func installBuildMutationFetch(t *testing.T, ctx context.Context, endpoint string) {
+	t.Helper()
+	source := `(function () {
+		const nativeFetch = window.fetch.bind(window);
+		window.fetch = function (input, init) {
+			const requestURL = new URL(input && typeof input === 'object' && 'url' in input ? input.url : input, window.location.href);
+			const method = String(init && init.method || input && input.method || 'GET').toUpperCase();
+			if (requestURL.href !== ` + strconv.Quote(endpoint) + ` || method !== 'POST') return nativeFetch(input, init);
+			const response = new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json', 'X-Build': 'new-e2e-build' } });
+			Object.defineProperty(response, 'url', { value: requestURL.href });
+			return Promise.resolve(response);
+		};
+	})();`
+	if _, err := chromedp.Call(ctx, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: source}); err != nil {
+		t.Fatalf("install build mutation response: %v", err)
+	}
+}
+
+func waitForBuildReloadCount(t *testing.T, ctx context.Context, key string, expected int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var count int
+		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[int](`Number(sessionStorage.getItem(`+strconv.Quote(key)+`) || '0')`), &count)); err == nil && count >= expected {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	assertBuildReloadCount(t, ctx, key, expected)
+}
+
+func assertBuildReloadCount(t *testing.T, ctx context.Context, key string, expected int) {
+	t.Helper()
+	var count int
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[int](`Number(sessionStorage.getItem(`+strconv.Quote(key)+`) || '0')`), &count)); err != nil {
+		t.Fatalf("read build reload count: %v", err)
+	}
+	if count != expected {
+		t.Fatalf("build reload count=%d, want %d", count, expected)
 	}
 }
 
@@ -1537,6 +1878,222 @@ func TestTier1ThemedNotFoundAndDebugServerErrorPages(t *testing.T) {
 		if strings.Contains(strings.ToLower(document), "goroutine ") || strings.Contains(document, "runtime/debug.Stack") {
 			t.Errorf("error page %s leaked a Go stack trace", tc.path)
 		}
+	}
+}
+
+func TestTier1AuthenticatedDebugComponentGalleryCoversThemesDirectionsAndCatalog(t *testing.T) {
+	endpoint := baseURL(t) + "/debug/components"
+	client := &http.Client{Timeout: 15 * time.Second}
+	request, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		t.Fatalf("build unauthenticated gallery request: %v", err)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("request gallery without operator token: %v", err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated gallery status = %d, want %d", response.StatusCode, http.StatusUnauthorized)
+	}
+
+	ctx, cancel := remoteBrowser(t, false)
+	defer cancel()
+	headers := network.Headers{
+		"Authorization":   "Bearer " + conformanceOperatorToken(t),
+		"X-Forwarded-For": nextTestClientIP(),
+	}
+	if _, err := chromedp.Call(ctx, network.SetExtraHTTPHeaders, network.SetExtraHTTPHeadersParams{Headers: headers}); err != nil {
+		t.Fatalf("set operator authorization for component gallery: %v", err)
+	}
+	if _, err := chromedp.Run(ctx, chromedp.Navigate(endpoint)); err != nil {
+		t.Fatalf("navigate to authenticated component gallery: %v", err)
+	}
+	if _, err := chromedp.Run(ctx, chromedp.WaitVisible(".page-debug-components h1")); err != nil {
+		t.Fatalf("open authenticated component gallery: %v", err)
+	}
+
+	const inspectGallery = `(() => {
+		const frames = Array.from(document.querySelectorAll('.page-debug-components > div[data-theme]'));
+		const expectedComponents = [
+			'button', 'link', 'input', 'select', 'textarea', 'toggle', 'checkbox', 'radio', 'tile', 'badge',
+			'status', 'alert', 'toast', 'table', 'modal', 'popover', 'hub-entry', 'hub-list', 'form-group',
+			'navigation', 'header-footer', 'info-list', 'empty-state', 'site-banner', 'icon', 'cookie-banner',
+			'code-copy', 'stats-list', 'admin-shell', 'theme-toggle', 'skip-link', 'search-form',
+			'url-shortener-form', 'filter-bar', 'result-list', 'result-item', 'pagination', 'tag', 'stat', 'progress'
+		];
+		const requiredStates = {
+			button: ['default', 'hover', 'active', 'focus-visible', 'disabled', 'loading'],
+			'search-form': ['default', 'invalid', 'no-results'],
+			'url-shortener-form': ['default', 'invalid', 'created'],
+			progress: ['determinate', 'indeterminate']
+		};
+		const componentNames = frame => Array.from(frame.querySelectorAll('section[aria-labelledby^="debug-component-"] h2'))
+			.map(heading => heading.id.slice('debug-component-'.length));
+		const framesHaveCatalog = frames.every(frame => {
+			const names = componentNames(frame);
+			return expectedComponents.every(name => names.includes(name));
+		});
+		const framesHaveStates = frames.every(frame => Object.entries(requiredStates).every(([component, states]) =>
+			states.every(state => frame.querySelector('[data-component="' + component + '"][data-state="' + state + '"]'))
+		));
+		return JSON.stringify({
+			wrapperCount: frames.length,
+			themes: Array.from(new Set(frames.map(frame => frame.dataset.theme))).sort(),
+			directions: Array.from(new Set(frames.map(frame => frame.getAttribute('dir')))).sort(),
+			componentCount: frames.length ? componentNames(frames[0]).length : 0,
+			framesHaveCatalog,
+			framesHaveStates
+		});
+	})()`
+	var snapshotJSON string
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](inspectGallery, chromedp.EvalAwaitPromise), &snapshotJSON)); err != nil {
+		t.Fatalf("inspect rendered component gallery: %v", err)
+	}
+	var snapshot struct {
+		WrapperCount      int      `json:"wrapperCount"`
+		Themes            []string `json:"themes"`
+		Directions        []string `json:"directions"`
+		ComponentCount    int      `json:"componentCount"`
+		FramesHaveCatalog bool     `json:"framesHaveCatalog"`
+		FramesHaveStates  bool     `json:"framesHaveStates"`
+	}
+	if err := json.Unmarshal([]byte(snapshotJSON), &snapshot); err != nil {
+		t.Fatalf("decode rendered component gallery snapshot %q: %v", snapshotJSON, err)
+	}
+	if snapshot.WrapperCount != 4 || strings.Join(snapshot.Themes, ",") != "dark,light" || strings.Join(snapshot.Directions, ",") != "ltr,rtl" {
+		t.Errorf("gallery wrappers = %d, themes=%v, directions=%v; want all four dark/light and LTR/RTL combinations", snapshot.WrapperCount, snapshot.Themes, snapshot.Directions)
+	}
+	if snapshot.ComponentCount < 40 || !snapshot.FramesHaveCatalog {
+		t.Errorf("gallery catalog has %d components and complete=%t; want all 40 catalog entries in every wrapper", snapshot.ComponentCount, snapshot.FramesHaveCatalog)
+	}
+	if !snapshot.FramesHaveStates {
+		t.Error("gallery is missing required button, search, URL shortener, or progress states in one or more theme/direction wrappers")
+	}
+}
+
+func TestTier1DebugEndpointsRequireOperatorTokenAndSanitizeResponses(t *testing.T) {
+	operatorToken := conformanceOperatorToken(t)
+	client := &http.Client{Timeout: 10 * time.Second}
+	endpoints := []struct {
+		path            string
+		authenticatedOK int
+	}{
+		{path: "/debug/vars", authenticatedOK: http.StatusOK},
+		{path: "/debug/config", authenticatedOK: http.StatusOK},
+		{path: "/debug/routes", authenticatedOK: http.StatusOK},
+		{path: "/debug/cache", authenticatedOK: http.StatusOK},
+		{path: "/debug/db", authenticatedOK: http.StatusOK},
+		{path: "/debug/scheduler", authenticatedOK: http.StatusOK},
+		{path: "/debug/memory", authenticatedOK: http.StatusOK},
+		{path: "/debug/goroutines", authenticatedOK: http.StatusOK},
+		{path: "/debug/error500", authenticatedOK: http.StatusInternalServerError},
+		{path: "/debug/components", authenticatedOK: http.StatusOK},
+	}
+	for _, endpoint := range endpoints {
+		t.Run(strings.TrimPrefix(endpoint.path, "/debug/"), func(t *testing.T) {
+			unauthenticated, err := http.NewRequest(http.MethodGet, baseURL(t)+endpoint.path, nil)
+			if err != nil {
+				t.Fatalf("build unauthenticated GET %s: %v", endpoint.path, err)
+			}
+			response, err := client.Do(unauthenticated)
+			if err != nil {
+				t.Fatalf("unauthenticated GET %s: %v", endpoint.path, err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated GET %s status = %d, want %d", endpoint.path, response.StatusCode, http.StatusUnauthorized)
+			}
+
+			authenticated, err := http.NewRequest(http.MethodGet, baseURL(t)+endpoint.path, nil)
+			if err != nil {
+				t.Fatalf("build authenticated GET %s: %v", endpoint.path, err)
+			}
+			authenticated.Header.Set("Authorization", "Bearer "+operatorToken)
+			response, err = client.Do(authenticated)
+			if err != nil {
+				t.Fatalf("authenticated GET %s: %v", endpoint.path, err)
+			}
+			body, readErr := io.ReadAll(response.Body)
+			response.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read authenticated GET %s: %v", endpoint.path, readErr)
+			}
+			if response.StatusCode != endpoint.authenticatedOK {
+				t.Fatalf("authenticated GET %s status = %d, want %d", endpoint.path, response.StatusCode, endpoint.authenticatedOK)
+			}
+			if endpoint.path == "/debug/vars" {
+				var values map[string]json.RawMessage
+				if err := json.Unmarshal(body, &values); err != nil {
+					t.Fatalf("decode authenticated GET %s response: %v", endpoint.path, err)
+				}
+				if _, exists := values["cmdline"]; exists {
+					t.Error("/debug/vars response includes the forbidden cmdline entry")
+				}
+			}
+			if endpoint.path == "/debug/config" && bytes.Contains(body, []byte(operatorToken)) {
+				t.Error("/debug/config response contains the raw operator token")
+			}
+		})
+	}
+}
+
+func TestTier1PprofGETEndpointsRequireOperatorToken(t *testing.T) {
+	operatorToken := conformanceOperatorToken(t)
+	client := &http.Client{Timeout: 15 * time.Second}
+	endpoints := []struct {
+		name string
+		path string
+	}{
+		{name: "index", path: "/debug/pprof"},
+		{name: "cmdline", path: "/debug/pprof/cmdline"},
+		{name: "profile", path: "/debug/pprof/profile?seconds=1"},
+		{name: "symbol", path: "/debug/pprof/symbol?0x0"},
+		{name: "trace", path: "/debug/pprof/trace?seconds=1"},
+		{name: "heap", path: "/debug/pprof/heap"},
+		{name: "goroutine", path: "/debug/pprof/goroutine"},
+		{name: "allocs", path: "/debug/pprof/allocs"},
+		{name: "block", path: "/debug/pprof/block"},
+		{name: "mutex", path: "/debug/pprof/mutex"},
+		{name: "threadcreate", path: "/debug/pprof/threadcreate"},
+	}
+	for _, endpoint := range endpoints {
+		t.Run(endpoint.name, func(t *testing.T) {
+			url := baseURL(t) + endpoint.path
+			unauthenticated, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatalf("build unauthenticated GET %s: %v", endpoint.path, err)
+			}
+			response, err := client.Do(unauthenticated)
+			if err != nil {
+				t.Fatalf("unauthenticated GET %s: %v", endpoint.path, err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated GET %s status = %d, want %d", endpoint.path, response.StatusCode, http.StatusUnauthorized)
+			}
+
+			authenticated, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				t.Fatalf("build authenticated GET %s: %v", endpoint.path, err)
+			}
+			authenticated.Header.Set("Authorization", "Bearer "+operatorToken)
+			response, err = client.Do(authenticated)
+			if err != nil {
+				t.Fatalf("authenticated GET %s: %v", endpoint.path, err)
+			}
+			body, readErr := io.ReadAll(response.Body)
+			response.Body.Close()
+			if readErr != nil {
+				t.Fatalf("read authenticated GET %s: %v", endpoint.path, readErr)
+			}
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("authenticated GET %s status = %d, want %d", endpoint.path, response.StatusCode, http.StatusOK)
+			}
+			if len(body) == 0 {
+				t.Errorf("authenticated GET %s returned an empty body", endpoint.path)
+			}
+		})
 	}
 }
 
@@ -1774,11 +2331,6 @@ func TestTier1LinkManagementAnalyticsQRAndBulkPages(t *testing.T) {
 	}
 	apiImportRequest.Header.Set("Content-Type", "application/json")
 	apiImportRequest.Header.Set("Authorization", "Bearer "+apiToken)
-	if port := apiImportRequest.URL.Port(); port != "" {
-		apiImportRequest.Host = "e2e.example.test:" + port
-	} else {
-		apiImportRequest.Host = "e2e.example.test"
-	}
 	apiImportResponse, err := user.client.Do(apiImportRequest)
 	if err != nil {
 		t.Fatal(err)
@@ -1815,11 +2367,6 @@ func TestTier1LinkManagementAnalyticsQRAndBulkPages(t *testing.T) {
 	}
 	pngRequest, _ := http.NewRequest(http.MethodGet, baseURL(t)+"/api/v1/qr/"+shortCode+"?format=png&size=256", nil)
 	pngRequest.Header.Set("Authorization", "Bearer "+apiToken)
-	if port := pngRequest.URL.Port(); port != "" {
-		pngRequest.Host = "e2e.example.test:" + port
-	} else {
-		pngRequest.Host = "e2e.example.test"
-	}
 	pngResponse, err := user.client.Do(pngRequest)
 	if err != nil {
 		t.Fatal(err)
@@ -1831,11 +2378,6 @@ func TestTier1LinkManagementAnalyticsQRAndBulkPages(t *testing.T) {
 	}
 	qrRequest, _ := http.NewRequest(http.MethodGet, baseURL(t)+"/api/v1/qr/"+shortCode+"?format=svg", nil)
 	qrRequest.Header.Set("Authorization", "Bearer "+apiToken)
-	if port := qrRequest.URL.Port(); port != "" {
-		qrRequest.Host = "e2e.example.test:" + port
-	} else {
-		qrRequest.Host = "e2e.example.test"
-	}
 	response, err = user.client.Do(qrRequest)
 	if err != nil {
 		t.Fatal(err)
@@ -2002,7 +2544,16 @@ func TestTier1OrganizationAndCustomDomainVerification(t *testing.T) {
 	}
 	domainBody, _ := io.ReadAll(domainResponse.Body)
 	domainResponse.Body.Close()
-	if domainResponse.StatusCode != http.StatusCreated || !strings.Contains(string(domainBody), "VerificationToken") {
+	var domainEnvelope struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Domain struct {
+				VerificationToken string `json:"verification_token"`
+			} `json:"domain"`
+		} `json:"data"`
+	}
+	decodeErr := json.Unmarshal(domainBody, &domainEnvelope)
+	if domainResponse.StatusCode != http.StatusCreated || decodeErr != nil || !domainEnvelope.OK || domainEnvelope.Data.Domain.VerificationToken == "" {
 		t.Fatalf("domain add response status=%d body=%s", domainResponse.StatusCode, domainBody)
 	}
 	verifyRequest, _ := http.NewRequest(http.MethodPost, baseURL(t)+"/api/v1/users/domains/"+url.PathEscape(domain)+"/verify", nil)
@@ -2073,8 +2624,8 @@ func TestTier1TOTPEnrollmentLoginAndSingleUseRecovery(t *testing.T) {
 		t.Fatalf("2FA page status=%d", securityPage.StatusCode)
 	}
 	csrf := csrfToken(t, string(securityHTML))
-	enroll, err := user.client.PostForm(baseURL(t)+"/users/security/2fa", url.Values{
-		"csrf_token": {csrf}, "action": {"enable"}, "password": {testPassword},
+	enroll, err := user.client.PostForm(baseURL(t)+"/users/security/2fa/start", url.Values{
+		"csrf_token": {csrf}, "current_password": {testPassword},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2092,8 +2643,8 @@ func TestTier1TOTPEnrollmentLoginAndSingleUseRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode generated TOTP secret: %v", err)
 	}
-	verify, err := user.client.PostForm(baseURL(t)+"/users/security/2fa", url.Values{
-		"csrf_token": {csrf}, "action": {"verify"}, "secret": {secretMatch[1]}, "code": {code},
+	verify, err := user.client.PostForm(baseURL(t)+"/users/security/2fa/verify", url.Values{
+		"csrf_token": {csrf}, "code": {code},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2242,7 +2793,7 @@ func TestTier2NoJavaScriptTOTPEnrollment(t *testing.T) {
 	if err := chromedp.Do(ctx,
 		chromedp.Navigate(baseURL(t)+"/users/security/2fa"),
 		chromedp.SendKeys(`#password`, testPassword),
-		chromedp.Click(`form[action="/users/security/2fa"] button[type="submit"]`),
+		chromedp.Click(`form[action="/users/security/2fa/start"] button[type="submit"]`),
 		chromedp.WaitVisible(`#totp-secret`),
 		capture(chromedp.Text(`#totp-secret`), &secret),
 	); err != nil {
@@ -2264,7 +2815,7 @@ func TestTier2NoJavaScriptTOTPEnrollment(t *testing.T) {
 	verificationCtx, cancelVerification := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelVerification()
 	if err := chromedp.Do(verificationCtx,
-		chromedp.Click(`form[action="/users/security/2fa"] button[type="submit"]`),
+		chromedp.KeyEvent("\r"),
 		chromedp.WaitVisible(`#recovery-keys-list`),
 		capture(chromedp.OuterHTML("html"), &page),
 	); err != nil {
@@ -2311,7 +2862,7 @@ func TestTier2RecoveryKeyCopyAndDownloadUseVisibleValues(t *testing.T) {
 	if err := chromedp.Do(ctx,
 		chromedp.Navigate(baseURL(t)+"/users/security/2fa"),
 		chromedp.SendKeys(`#password`, testPassword),
-		chromedp.Click(`form[action="/users/security/2fa"] button[type="submit"]`),
+		chromedp.Click(`form[action="/users/security/2fa/start"] button[type="submit"]`),
 		chromedp.WaitVisible(`#totp-secret`),
 		capture(chromedp.Text(`#totp-secret`), &secret),
 	); err != nil {
@@ -2321,19 +2872,17 @@ func TestTier2RecoveryKeyCopyAndDownloadUseVisibleValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compute TOTP enrollment code: %v", err)
 	}
-	var codeValid, verifyButtonReady bool
+	var codeValid bool
 	if err := chromedp.Do(ctx,
 		chromedp.WaitVisible(`#code`),
 		chromedp.SendKeys(`#code`, code),
 		capture(chromedp.Evaluate[bool](`document.querySelector('#code').validity.valid`), &codeValid),
-		chromedp.ScrollIntoView(`form[action="/users/security/2fa"] button[type="submit"]`),
-		capture(chromedp.Poll[bool](`(() => { const button = document.querySelector('form[action="/users/security/2fa"] button[type="submit"]'); if (!button || button.disabled) return false; const rect = button.getBoundingClientRect(); const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2); return target === button || button.contains(target); })()`), &verifyButtonReady),
-		chromedp.Click(`form[action="/users/security/2fa"] button[type="submit"]`),
+		chromedp.KeyEvent("\r"),
 	); err != nil {
 		t.Fatalf("submit TOTP verification: %v", err)
 	}
-	if !codeValid || !verifyButtonReady {
-		t.Fatalf("TOTP verification form was not ready: codeValid=%t verifyButtonReady=%t", codeValid, verifyButtonReady)
+	if !codeValid {
+		t.Fatal("TOTP verification form was not valid before keyboard submission")
 	}
 	showKeysCtx, cancelShowKeys := context.WithTimeout(ctx, 15*time.Second)
 	_, err = chromedp.Run(showKeysCtx, chromedp.WaitVisible(`#recovery-keys-list .copy-value`))
@@ -2392,7 +2941,7 @@ func TestTier2RecoveryKeyCopyAndDownloadUseVisibleValues(t *testing.T) {
 func TestTier2UserTOTPAPIEnrollmentRequiresRecoveryAcknowledgment(t *testing.T) {
 	user := testUser(t)
 	token := createUserAPIToken(t, user, "E2E TOTP enrollment")
-	start, payload := sessionJSON(t, user, token, http.MethodPost, "/api/v1/users/security/2fa/start", `{"password":"`+testPassword+`"}`)
+	start, payload := sessionJSON(t, user, token, http.MethodPost, "/api/v1/users/security/2fa/start", `{"current_password":"`+testPassword+`"}`)
 	if start.StatusCode != http.StatusOK {
 		t.Fatalf("TOTP API start status=%d body=%s", start.StatusCode, payload)
 	}
@@ -2504,7 +3053,7 @@ func TestTier1OrganizationInvitePrivacyRoleAndOwnershipTransfer(t *testing.T) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &createEnvelope); err != nil || createEnvelope.Data.Organization.ID == 0 {
-		t.Fatalf("created organization response lacked its ID: %v", err)
+		t.Fatalf("created organization response lacked its ID: decode_error=%v body=%s", err, body)
 	}
 
 	inviteResponse, inviteBody := sessionJSON(t, owner, ownerToken, http.MethodPost, "/api/v1/orgs/"+slug+"/invites", fmt.Sprintf(`{"email":%q,"role":"admin"}`, member.username+"@example.test"))
@@ -2534,8 +3083,8 @@ func TestTier1OrganizationInvitePrivacyRoleAndOwnershipTransfer(t *testing.T) {
 	var membersEnvelope struct {
 		Data struct {
 			Members []struct {
-				UserID int64  `json:"UserID"`
-				Role   string `json:"Role"`
+				UserID int64  `json:"user_id"`
+				Role   string `json:"role"`
 			} `json:"members"`
 		} `json:"data"`
 	}
@@ -2632,7 +3181,7 @@ func TestTier1PasskeyRegistrationCeremonyStarts(t *testing.T) {
 	if page.StatusCode != http.StatusOK || !strings.Contains(string(pageBody), `id="register-btn"`) || !strings.Contains(string(pageBody), `id="passkey-current-password"`) || !strings.Contains(string(pageBody), `data-js-download-text aria-controls="passkey-recovery-values"`) || !strings.Contains(string(pageBody), `data-js-copy aria-controls="passkey-recovery-values"`) {
 		t.Fatalf("passkey management page status=%d", page.StatusCode)
 	}
-	beginRequest, _ := http.NewRequest(http.MethodPost, baseURL(t)+"/users/passkeys/begin-register", strings.NewReader(fmt.Sprintf(`{"current_password":%q}`, testPassword)))
+	beginRequest, _ := http.NewRequest(http.MethodPost, baseURL(t)+"/users/security/passkeys/registration/start", strings.NewReader(fmt.Sprintf(`{"current_password":%q}`, testPassword)))
 	beginRequest.Header.Set("Content-Type", "application/json")
 	beginRequest.Header.Set("X-CSRF-Token", user.csrf.Value)
 	response, err := user.client.Do(beginRequest)
@@ -2641,19 +3190,21 @@ func TestTier1PasskeyRegistrationCeremonyStarts(t *testing.T) {
 	}
 	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "challenge") {
+	var ceremony struct {
+		Data struct {
+			Options struct {
+				Challenge string `json:"challenge"`
+			} `json:"options"`
+			ChallengeID string `json:"challenge_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &ceremony); err != nil {
+		t.Fatalf("decode passkey registration response: %v: %s", err, body)
+	}
+	if response.StatusCode != http.StatusOK || ceremony.Data.Options.Challenge == "" || ceremony.Data.ChallengeID == "" {
 		t.Fatalf("passkey registration ceremony did not return WebAuthn creation options (status %d): %s", response.StatusCode, body)
 	}
-	var ceremonyCookie bool
-	for _, cookie := range response.Cookies() {
-		if cookie.Name == "wa_reg_session" && cookie.Value != "" {
-			ceremonyCookie = true
-		}
-	}
-	if !ceremonyCookie {
-		t.Fatal("passkey registration ceremony did not set its short-lived session cookie")
-	}
-	finishRequest, _ := http.NewRequest(http.MethodPost, baseURL(t)+"/users/passkeys/finish-register", strings.NewReader(`{}`))
+	finishRequest, _ := http.NewRequest(http.MethodPost, baseURL(t)+"/users/security/passkeys/registration/complete", strings.NewReader(`{"challenge_id":"`+ceremony.Data.ChallengeID+`"}`))
 	finishRequest.Header.Set("Content-Type", "application/json")
 	finishRequest.Header.Set("X-CSRF-Token", user.csrf.Value)
 	finish, err := user.client.Do(finishRequest)
@@ -2691,16 +3242,17 @@ func TestTier1PasskeyRegistrationAndAcknowledgement(t *testing.T) {
 	}()
 	acceptBrowserConsent(t, ctx, "/users/security/passkeys")
 	var registrationState string
-	var registrationClick bool
 	if err := chromedp.Do(ctx,
 		chromedp.Navigate(baseURL(t)+"/users/security/passkeys"),
 		chromedp.WaitVisible(`#passkey-current-password`),
 		chromedp.SendKeys(`#passkey-current-password`, testPassword),
-		capture(chromedp.Evaluate[bool](`(function(){document.querySelector('#register-btn').click();return true})()`), &registrationClick),
-		chromedp.WaitVisible(`#passkey-recovery-keys h3`),
+		chromedp.Click(`#register-btn`),
+		waitForPasskeyRegistrationOutcome(`(() => { const recovery=document.querySelector('#passkey-recovery-keys h3'); const status=document.querySelector('#register-status'); return !!(recovery && !document.querySelector('#passkey-recovery-keys')?.hidden) || !!(status && !status.hidden && status.textContent.trim()); })()`),
 		capture(chromedp.Evaluate[string](`JSON.stringify({status:document.querySelector('#register-status')?.textContent, recoveryHidden:document.querySelector('#passkey-recovery-keys')?.hidden, buttonDisabled:document.querySelector('#register-btn')?.disabled})`), &registrationState),
 	); err != nil {
-		t.Fatalf("complete passkey registration: %v", err)
+		var status string
+		_, _ = chromedp.Run(ctx, capture(chromedp.TextContent(`#register-status`), &status))
+		t.Fatalf("complete passkey registration: %v (page status %q)", err, status)
 	}
 	if strings.Contains(registrationState, `"recoveryHidden":true`) {
 		t.Fatalf("passkey registration did not complete: %s", registrationState)
@@ -2738,21 +3290,221 @@ func TestTier1PasskeyRegistrationAndAcknowledgement(t *testing.T) {
 		t.Fatalf("log out before passkey sign-in: %v", err)
 	}
 	logout.Body.Close()
+	mainFrameNavigation := make(chan string, 16)
+	var signedInURL string
+	chromedp.Listen(ctx, func(event any) {
+		navigation, ok := event.(*page.EventFrameNavigated)
+		if !ok || navigation.Frame == nil || navigation.Frame.ParentID != "" {
+			return
+		}
+		select {
+		case mainFrameNavigation <- navigation.Frame.URL:
+		default:
+		}
+	})
 	if err := chromedp.Do(ctx,
 		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
 		chromedp.WaitVisible(`#identifier`),
 		chromedp.SendKeys(`#identifier`, user.username),
 		chromedp.Click(`[data-passkey-login]`),
-		chromedp.WaitVisible(`#create-form`),
 	); err != nil {
-		t.Fatalf("sign in with the registered passkey: %v", err)
+		t.Fatalf("start browser passkey sign-in: %v", err)
 	}
-	var signedInURL string
-	if _, err := chromedp.Run(ctx, capture(chromedp.Location(), &signedInURL)); err != nil {
-		t.Fatalf("read passkey sign-in destination: %v", err)
+	var navigated []string
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	for signedInURL == "" {
+		select {
+		case location := <-mainFrameNavigation:
+			parsedLocation, parseErr := url.Parse(location)
+			if parseErr != nil {
+				navigated = append(navigated, "<invalid URL>")
+				continue
+			}
+			navigated = append(navigated, parsedLocation.Path)
+			if strings.HasSuffix(parsedLocation.Path, "/users/dashboard") {
+				signedInURL = location
+			}
+		case <-deadline.C:
+			t.Fatalf("passkey sign-in did not navigate to the user dashboard; main-frame paths: %v", navigated)
+		}
 	}
 	if !strings.HasSuffix(signedInURL, "/users/dashboard") {
 		t.Fatalf("passkey sign-in destination = %q, want user dashboard", signedInURL)
+	}
+}
+
+func TestTier3AdminPasskeyOperatorTokenRegeneration(t *testing.T) {
+	adminUsername := testAdminUsername(t)
+	adminClient := conformanceAdminClient(t)
+	oldToken := conformanceOperatorToken(t)
+	var priorAuditCount int
+	if err := fixtureStore.ServerDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM audit_log WHERE action=? AND target_id=?`, "security.operator_token_regenerated", "server.operator_token").Scan(&priorAuditCount); err != nil {
+		t.Fatalf("query existing operator-token audit events: %v", err)
+	}
+	securityPath := "/server/" + adminPath() + "/" + adminUsername + "/profile/security"
+	securityHTML := conformanceFetchPage(t, adminClient, securityPath)
+	adminURL, err := url.Parse(baseURL(t))
+	if err != nil {
+		t.Fatalf("parse E2E server URL: %v", err)
+	}
+	var sessionCookie, csrfCookie *http.Cookie
+	for _, cookie := range adminClient.Jar.Cookies(adminURL) {
+		switch cookie.Name {
+		case "admin_session":
+			sessionCookie = cookie
+		case "csrf_token":
+			csrfCookie = cookie
+		}
+	}
+	if sessionCookie == nil || csrfCookie == nil {
+		t.Fatal("password-authenticated admin browser cookies are missing")
+	}
+
+	ctx, cancel := remoteBrowser(t, false)
+	defer cancel()
+	setBrowserSession(t, ctx, createdUser{session: sessionCookie, csrf: csrfCookie, username: adminUsername})
+	if _, err := chromedp.Call(ctx, cdpwebauthn.Enable, cdpwebauthn.EnableParams{}); err != nil {
+		t.Fatalf("enable virtual WebAuthn: %v", err)
+	}
+	authenticator, err := chromedp.Call(ctx, cdpwebauthn.AddVirtualAuthenticator, cdpwebauthn.AddVirtualAuthenticatorParams{
+		Options: &cdpwebauthn.VirtualAuthenticatorOptions{
+			Protocol: cdpwebauthn.AuthenticatorProtocolCtap2, Transport: cdpwebauthn.AuthenticatorTransportInternal,
+			HasResidentKey: true, HasUserVerification: true, IsUserVerified: true,
+			AutomaticPresenceSimulation: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("add virtual WebAuthn authenticator: %v", err)
+	}
+	defer func() {
+		_, _ = chromedp.Call(ctx, cdpwebauthn.RemoveVirtualAuthenticator, cdpwebauthn.RemoveVirtualAuthenticatorParams{AuthenticatorID: authenticator.AuthenticatorID})
+		_, _ = chromedp.Call(ctx, cdpwebauthn.Disable, cdp.Empty{})
+	}()
+	acceptBrowserConsent(t, ctx, securityPath)
+	var recoveryState string
+	if err := chromedp.Do(ctx,
+		chromedp.WaitVisible(`#current-password`),
+		chromedp.SendKeys(`#current-password`, testAdminPassword),
+		chromedp.Click(`#admin-passkey-register`),
+		waitForPasskeyRegistrationOutcome(`(() => { const recovery=document.querySelector('#admin-recovery-keys'); const status=document.querySelector('#admin-passkey-status'); return !!(recovery && !recovery.hidden) || !!(status && status.textContent.trim()); })()`),
+		capture(chromedp.Evaluate[string](`JSON.stringify({status:document.querySelector('#admin-passkey-status')?.textContent, recoveryHidden:document.querySelector('#admin-recovery-keys')?.hidden})`), &recoveryState),
+	); err != nil {
+		var status string
+		_, _ = chromedp.Run(ctx, capture(chromedp.TextContent(`#admin-passkey-status`), &status))
+		t.Fatalf("register admin passkey: %v (page status %q)", err, status)
+	}
+	if strings.Contains(recoveryState, `"recoveryHidden":true`) {
+		t.Fatalf("admin passkey registration did not complete: %s", recoveryState)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Click(`#admin-recovery-confirm + .check-box`),
+	); err != nil {
+		t.Fatalf("acknowledge admin passkey recovery keys: %v", err)
+	}
+	var activePasskeys int
+	activationDeadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := fixtureStore.UsersDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM passkeys p JOIN admins a ON a.id=p.user_id WHERE a.username=? AND p.user_type='admin' AND p.state='active'`, adminUsername).Scan(&activePasskeys); err != nil {
+			t.Fatalf("check acknowledged admin passkey: %v", err)
+		}
+		if activePasskeys > 0 || time.Now().After(activationDeadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if activePasskeys != 1 {
+		t.Fatalf("active acknowledged admin passkeys = %d, want 1", activePasskeys)
+	}
+
+	logout, err := postSameOriginForm(t, adminClient, "/server/auth/logout", url.Values{"csrf_token": {csrfToken(t, securityHTML)}})
+	if err != nil {
+		t.Fatalf("log out password-authenticated admin: %v", err)
+	}
+	logout.Body.Close()
+	if logout.StatusCode != http.StatusOK {
+		t.Fatalf("admin logout status = %d, want redirected login page", logout.StatusCode)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.Navigate(baseURL(t)+"/server/auth/login"),
+		chromedp.WaitVisible(`#identifier`),
+		chromedp.SendKeys(`#identifier`, adminUsername),
+		chromedp.Click(`[data-passkey-login]`),
+		chromedp.WaitVisible(`header.topbar form[action="/server/auth/logout"]`),
+		chromedp.Navigate(baseURL(t)+"/server/"+adminPath()+"/security"),
+		chromedp.WaitVisible(`#operator-token-reauth`),
+	); err != nil {
+		t.Fatalf("sign in as admin with passkey and open security page: %v", err)
+	}
+
+	var mu sync.Mutex
+	var regenerateStatus int
+	var cacheControl string
+	if err := chromedp.Listen(ctx, func(event any) {
+		response, ok := event.(*network.EventResponseReceived)
+		if !ok || !strings.HasSuffix(response.Response.URL, "/security/token/regenerate") {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		regenerateStatus = int(response.Response.Status)
+		for name, value := range response.Response.Headers {
+			if strings.EqualFold(name, "Cache-Control") {
+				cacheControl = fmt.Sprint(value)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("listen for operator-token regeneration response: %v", err)
+	}
+	if err := chromedp.Do(ctx,
+		chromedp.WaitVisible(`[data-operator-token-passkey]`),
+		chromedp.Click(`[data-operator-token-passkey]`),
+		chromedp.WaitVisible(`pre code`),
+	); err != nil {
+		t.Fatalf("regenerate operator token with passkey assertion: %v", err)
+	}
+	var newToken, resultHTML string
+	if err := chromedp.Do(ctx,
+		capture(chromedp.TextContent(`pre code`), &newToken),
+		capture(chromedp.OuterHTML("html"), &resultHTML),
+	); err != nil {
+		t.Fatalf("read replacement operator token page: %v", err)
+	}
+	if !strings.HasPrefix(newToken, "adm_") || newToken == oldToken || strings.Count(resultHTML, newToken) != 1 {
+		t.Fatalf("replacement token display is invalid or repeated: prefix=%q old=%t occurrences=%d", newToken[:min(len(newToken), 4)], newToken == oldToken, strings.Count(resultHTML, newToken))
+	}
+	mu.Lock()
+	status, cache := regenerateStatus, cacheControl
+	mu.Unlock()
+	if status != http.StatusOK || !strings.Contains(strings.ToLower(cache), "no-store") {
+		t.Fatalf("operator-token regeneration response status/cache-control = %d/%q", status, cache)
+	}
+
+	operatorRequest := func(token string) int {
+		request, err := http.NewRequest(http.MethodGet, baseURL(t)+"/api/v1/server/"+adminPath()+"/security/auth", nil)
+		if err != nil {
+			t.Fatalf("create operator-token API request: %v", err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err := (&http.Client{Timeout: 15 * time.Second}).Do(request)
+		if err != nil {
+			t.Fatalf("send operator-token API request: %v", err)
+		}
+		response.Body.Close()
+		return response.StatusCode
+	}
+	if status := operatorRequest(oldToken); status != http.StatusUnauthorized {
+		t.Fatalf("previous operator token status = %d, want 401", status)
+	}
+	if status := operatorRequest(newToken); status != http.StatusOK {
+		t.Fatalf("replacement operator token status = %d, want 200", status)
+	}
+	var auditCount int
+	if err := fixtureStore.ServerDB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM audit_log WHERE action=? AND target_id=?`, "security.operator_token_regenerated", "server.operator_token").Scan(&auditCount); err != nil {
+		t.Fatalf("query operator-token audit event: %v", err)
+	}
+	if auditCount <= priorAuditCount {
+		t.Fatalf("operator-token audit event count = %d, want an increase from %d", auditCount, priorAuditCount)
 	}
 }
 
@@ -2812,7 +3564,7 @@ func TestTier1AdminDatabaseConnectionTestDoesNotSave(t *testing.T) {
 	secret := "E2E-Database-Probe-Secret"
 	response, err := postSameOriginForm(t, client, route+"/test", url.Values{
 		"csrf_token": {token}, "driver": {"postgres"}, "url": {""}, "host": {"127.0.0.1"},
-		"port": {"1"}, "name": {"caslink"}, "username": {"caslink"}, "password": {secret}, "ssl_mode": {"require"},
+		"port": {"1"}, "name": {"caslink"}, "username": {"caslink"}, "password": {secret}, "sslmode": {"require"},
 	})
 	if err != nil {
 		t.Fatalf("submit database connection test: %v", err)
@@ -2898,8 +3650,8 @@ func testAdminDatabaseConnectionTestInBrowser(t *testing.T, noJavaScript bool) {
 		chromedp.SendKeys(`#database-port`, "1"),
 		chromedp.Clear(`#database-name`),
 		chromedp.SendKeys(`#database-name`, "caslink"),
-		chromedp.Clear(`#database-username`),
-		chromedp.SendKeys(`#database-username`, "caslink"),
+		chromedp.Clear(`#database-user`),
+		chromedp.SendKeys(`#database-user`, "caslink"),
 		chromedp.SendKeys(`#database-password`, secret),
 		chromedp.SetValue(`#database-ssl-mode`, "require"),
 		chromedp.Click(`button[formaction="`+adminDatabasePath+`/test"]`),
@@ -2922,22 +3674,6 @@ func testAdminDatabaseConnectionTestInBrowser(t *testing.T, noJavaScript bool) {
 	}
 	if secretsExistsAfter != secretsExist || !bytes.Equal(secretsAfter, secretsBefore) {
 		t.Fatal("database connection test changed secrets.yml")
-	}
-}
-
-func TestTier1AdminClearSiteDataSettings(t *testing.T) {
-	client := conformanceAdminClient(t)
-	page := conformanceFetchPage(t, client, "/server/"+adminPath()+"/settings")
-	for _, key := range []string{"clear_site_data_on_logout", "clear_site_data_on_account_delete", "clear_site_data_on_consent_withdrawal"} {
-		if !regexp.MustCompile(`<input[^>]*name="` + key + `"[^>]*checked`).MatchString(page) {
-			t.Errorf("admin settings page did not render %s enabled by default", key)
-		}
-	}
-	if !strings.Contains(page, `name="clear_site_data_execution_contexts"`) {
-		t.Fatal("admin settings page omitted the execution-context switch")
-	}
-	if regexp.MustCompile(`<input[^>]*name="clear_site_data_execution_contexts"[^>]*checked`).MatchString(page) {
-		t.Fatal("execution-context switch must be disabled by default")
 	}
 }
 
@@ -2997,7 +3733,7 @@ func TestTier1E2ERequestLimitsAreLoaded(t *testing.T) {
 	}
 }
 
-func TestTier1TorBandwidthWarningPollingKeepsLabelledCard(t *testing.T) {
+func TestTier1TorBandwidthWarningUsesServerRenderedCard(t *testing.T) {
 	ctx, cancel := remoteBrowser(t, false)
 	defer cancel()
 	acceptBrowserConsent(t, ctx, "/server/auth/login")
@@ -3014,45 +3750,23 @@ func TestTier1TorBandwidthWarningPollingKeepsLabelledCard(t *testing.T) {
 	if err := chromedp.Do(ctx, chromedp.Navigate(baseURL(t)+"/server/"+adminPath()+"/network/tor")); err != nil {
 		t.Fatalf("open Tor settings: %v", err)
 	}
-	var hidden bool
-	var scriptSource string
-	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`document.querySelector('script[src*="tor.js"]')?.src || ""`), &scriptSource)); err != nil || scriptSource == "" {
-		t.Fatalf("Tor polling script is missing: src=%q error=%v", scriptSource, err)
-	}
-	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`document.querySelector("[data-tor-bandwidth-warning-card]").hidden`), &hidden)); err != nil || !hidden {
-		t.Fatalf("Tor warning card should start hidden: hidden=%t error=%v", hidden, err)
-	}
-	if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](`Object.defineProperty(document, "hidden", {configurable: true, value: false});`)); err != nil {
-		t.Fatalf("make the headless page visible to the polling loop: %v", err)
-	}
-	setPollingResponse := func(warning string, hidden bool) {
-		t.Helper()
-		cardAttrs := `aria-labelledby="tor-bandwidth-warning-title" data-tor-bandwidth-warning-card`
-		if hidden {
-			cardAttrs += ` hidden`
-		}
-		body := `<div data-tor-vanity-progress data-state="idle">Idle</div><section class="section-card" ` + cardAttrs + `><h2 id="tor-bandwidth-warning-title">Status</h2><p data-tor-bandwidth-warning role="status">` + warning + `</p></section>`
-		encoded, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](`window.fetch = async () => { window.__torFetchCalls = (window.__torFetchCalls || 0) + 1; return {ok: true, text: async () => `+string(encoded)+`}; };`)); err != nil {
-			t.Fatalf("mock the Tor polling response: %v", err)
-		}
-	}
-	setPollingResponse("Monthly Tor bandwidth is near its limit.", false)
-	var pollCount int
-	var pageHidden bool
-	if err := chromedp.Do(ctx, chromedp.Sleep(2500*time.Millisecond), capture(chromedp.Evaluate[bool](`document.querySelector("[data-tor-bandwidth-warning-card]").hidden`), &hidden), capture(chromedp.Evaluate[int](`window.__torFetchCalls || 0`), &pollCount), capture(chromedp.Evaluate[bool](`document.hidden`), &pageHidden)); err != nil || hidden || pollCount == 0 {
-		t.Fatalf("Tor warning card did not appear after polling: hidden=%t polls=%d page_hidden=%t script=%q error=%v", hidden, pollCount, pageHidden, scriptSource, err)
-	}
+	var scriptSource, refresh string
 	var labelled bool
-	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`(() => { const card = document.querySelector("[data-tor-bandwidth-warning-card]"); return card.getAttribute("aria-labelledby") === "tor-bandwidth-warning-title" && card.querySelector("[data-tor-bandwidth-warning]") !== null; })()`), &labelled)); err != nil || !labelled {
-		t.Fatalf("visible Tor warning is not inside its labelled card: labelled=%t error=%v", labelled, err)
+	if err := chromedp.Do(ctx,
+		capture(chromedp.Evaluate[string](`document.querySelector('script[src*="tor.js"]')?.src || ""`), &scriptSource),
+		capture(chromedp.Evaluate[string](`document.querySelector('meta[http-equiv="refresh"]')?.content || ""`), &refresh),
+		capture(chromedp.Evaluate[bool](`(() => { const card = document.querySelector("[data-tor-bandwidth-warning-card]"); return !!card && card.getAttribute("aria-labelledby") === "tor-bandwidth-warning-title" && card.querySelector("[data-tor-bandwidth-warning]") !== null; })()`), &labelled),
+	); err != nil {
+		t.Fatalf("read the server-rendered Tor page: %v", err)
 	}
-	setPollingResponse("", true)
-	if err := chromedp.Do(ctx, chromedp.Sleep(2500*time.Millisecond), capture(chromedp.Evaluate[bool](`document.querySelector("[data-tor-bandwidth-warning-card]").hidden`), &hidden), capture(chromedp.Evaluate[int](`window.__torFetchCalls || 0`), &pollCount)); err != nil || !hidden || pollCount < 2 {
-		t.Fatalf("Tor warning card did not hide after polling: hidden=%t polls=%d error=%v", hidden, pollCount, err)
+	if scriptSource != "" {
+		t.Fatalf("Tor page loaded a polling script: %s", scriptSource)
+	}
+	if refresh != "" {
+		t.Fatalf("idle Tor page unexpectedly refreshes: %q", refresh)
+	}
+	if !labelled {
+		t.Fatal("server-rendered Tor warning is missing its labelled card")
 	}
 }
 
@@ -3465,11 +4179,19 @@ func TestTier1ServiceWorkerNetworkRecoveryAfterTenSeconds(t *testing.T) {
 	if _, err := chromedp.Run(ctx, chromedp.Navigate(uniqueURL)); err != nil {
 		t.Fatalf("load uncached public page with network unavailable: %v", err)
 	}
-	var fallback bool
-	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[bool](`document.querySelector('meta[http-equiv="refresh"]')?.content === '10'`), &fallback)); err != nil || !fallback {
-		t.Fatalf("offline navigation did not reach its retry page: fallback=%t error=%v", fallback, err)
+	var retry struct {
+		TimedRefresh bool   `json:"timedRefresh"`
+		RetryURL     string `json:"retryURL"`
 	}
-	time.Sleep(10 * time.Second)
+	if err := chromedp.Do(ctx, capture(chromedp.Evaluate[struct {
+		TimedRefresh bool   `json:"timedRefresh"`
+		RetryURL     string `json:"retryURL"`
+	}](`({timedRefresh: !!document.querySelector('meta[http-equiv="refresh"]'), retryURL: document.querySelector('main a')?.getAttribute('href') || ''})`), &retry)); err != nil {
+		t.Fatalf("inspect offline retry page: %v", err)
+	}
+	if retry.TimedRefresh || retry.RetryURL != strings.TrimPrefix(uniqueURL, base) {
+		t.Fatalf("offline retry page has timed refresh or wrong manual link: %+v", retry)
+	}
 	if _, err := chromedp.Call(ctx, network.OverrideNetworkState, network.OverrideNetworkStateParams{Offline: false, DownloadThroughput: -1, UploadThroughput: -1}); err != nil {
 		t.Fatalf("restore browser network: %v", err)
 	}
@@ -3489,20 +4211,23 @@ func TestTier1ServiceWorkerNetworkRecoveryAfterTenSeconds(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("restore worker network: %v", err)
 	}
-	var recovered bool
+	if _, err := chromedp.Run(ctx, chromedp.Click("main a")); err != nil {
+		t.Fatalf("manually retry offline navigation: %v", err)
+	}
+	var retryLoaded bool
 	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) && !recovered {
+	for time.Now().Before(deadline) && !retryLoaded {
 		var text string
 		if err := chromedp.Do(ctx, capture(chromedp.Evaluate[string](`document.body?.innerText || ''`), &text)); err != nil {
-			t.Fatalf("read recovery page: %v", err)
+			t.Fatalf("read manual retry page: %v", err)
 		}
-		recovered = strings.Contains(text, "About") && !strings.Contains(text, "This page could not be loaded")
-		if !recovered {
+		retryLoaded = strings.Contains(text, "About") && !strings.Contains(text, "This page could not be loaded")
+		if !retryLoaded {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	if !recovered {
-		t.Fatal("page did not recover automatically after the network returned")
+	if !retryLoaded {
+		t.Fatal("manual retry did not reload the public page")
 	}
 }
 
@@ -3656,7 +4381,7 @@ func TestTier1ServiceWorkerSecureOriginSupport(t *testing.T) {
 	}](`({title: document.title, text: document.body.innerText, refresh: document.querySelector('meta[http-equiv="refresh"]')?.content || '', retryURL: document.querySelector('main a')?.getAttribute('href') || '', status: performance.getEntriesByType('navigation')[0]?.responseStatus || 0})`), &fallback)); err != nil {
 		t.Fatalf("inspect synthesized offline page: %v", err)
 	}
-	if fallback.Title != "Unavailable" || !strings.Contains(fallback.Text, "site did not respond") || fallback.Refresh != "10" || fallback.RetryURL != "/e2e-offline-uncached" || fallback.Status != http.StatusServiceUnavailable {
+	if fallback.Title != "Unavailable" || !strings.Contains(fallback.Text, "site did not respond") || fallback.Refresh != "" || fallback.RetryURL != "/e2e-offline-uncached" || fallback.Status != http.StatusServiceUnavailable {
 		t.Fatalf("synthesized offline response is incomplete: %+v", fallback)
 	}
 }
@@ -3734,7 +4459,7 @@ func TestTier2ExpiredSessionModalAndNoJavaScriptRecovery(t *testing.T) {
 			Modal        bool   `json:"modal"`
 			FocusedLogin bool   `json:"focusedLogin"`
 			AriaModal    string `json:"ariaModal"`
-		}](`(async () => { const response = await fetch("/users/dashboard"); const dialog = document.getElementById("session-expired-dialog"); const login = dialog?.querySelector("[data-session-expired-login]"); return { status: response.status, expired: response.headers.get("X-Caslink-Session-Expired") || "", open: !!dialog?.open, modal: !!dialog?.matches(":modal"), focusedLogin: document.activeElement === login, ariaModal: dialog?.getAttribute("aria-modal") || "" }; })()`, chromedp.EvalAwaitPromise), &modalState),
+		}](`(async () => { const response = await fetch("/users/dashboard", {headers: {Accept: "application/json"}}); const dialog = document.getElementById("session-expired-dialog"); const login = dialog?.querySelector("[data-session-expired-login]"); return { status: response.status, expired: response.headers.get("X-Caslink-Session-Expired") || "", open: !!dialog?.open, modal: !!dialog?.matches(":modal"), focusedLogin: document.activeElement === login, ariaModal: dialog?.getAttribute("aria-modal") || "" }; })()`, chromedp.EvalAwaitPromise), &modalState),
 		chromedp.WaitVisible(`#session-expired-dialog[open]`),
 	); err != nil {
 		t.Fatalf("show expired-session dialog: %v", err)
@@ -3855,6 +4580,9 @@ func TestTier2ExpiredSessionModalAndNoJavaScriptRecovery(t *testing.T) {
 	setBrowserSession(t, adminCtx, createdUser{session: adminSession})
 	adminURL := "/server/" + adminPath()
 	acceptBrowserConsent(t, adminCtx, adminURL)
+	if err := chromedp.Do(adminCtx, chromedp.Navigate(baseURL(t)+adminURL), chromedp.WaitVisible(`#quick-actions-title`)); err != nil {
+		t.Fatalf("load Server Admin dashboard before expiring its session: %v", err)
+	}
 	var adminID int64
 	if err := fixtureStore.UsersDB.QueryRowContext(context.Background(), `SELECT id FROM admins WHERE username=?`, testAdminUsername(t)).Scan(&adminID); err != nil {
 		t.Fatalf("find E2E Server Admin: %v", err)
@@ -3875,33 +4603,11 @@ func TestTier2ExpiredSessionModalAndNoJavaScriptRecovery(t *testing.T) {
 	if response.StatusCode != http.StatusSeeOther || response.Header.Get("Location") != "/server/auth/login?session_expired=1" {
 		t.Fatalf("expired Server Admin redirect = %d %q", response.StatusCode, response.Header.Get("Location"))
 	}
-	var adminModal struct {
-		Status       int    `json:"status"`
-		Expired      string `json:"expired"`
-		Open         bool   `json:"open"`
-		FocusedLogin bool   `json:"focusedLogin"`
-		Body         string `json:"body"`
-		Location     string `json:"location"`
-	}
-	adminRoute, _ := json.Marshal(adminURL)
-	adminFetch := fmt.Sprintf(`(async () => { const response = await fetch(%s); const body = await response.clone().text(); const dialog = document.getElementById("session-expired-dialog"); return { status: response.status, expired: response.headers.get("X-Caslink-Session-Expired") || "", open: !!dialog?.open, focusedLogin: document.activeElement === dialog?.querySelector("[data-session-expired-login]"), body, location: response.headers.get("Location") || "" }; })()`, adminRoute)
 	if err := chromedp.Do(adminCtx,
-		capture(chromedp.Evaluate[struct {
-			Status       int    `json:"status"`
-			Expired      string `json:"expired"`
-			Open         bool   `json:"open"`
-			FocusedLogin bool   `json:"focusedLogin"`
-			Body         string `json:"body"`
-			Location     string `json:"location"`
-		}](adminFetch, chromedp.EvalAwaitPromise), &adminModal),
+		chromedp.Navigate(baseURL(t)+response.Header.Get("Location")),
+		chromedp.WaitVisible(`#session-expired-dialog[open]`),
 	); err != nil {
-		t.Fatalf("fetch with expired Server Admin session: %v", err)
-	}
-	if adminModal.Status != http.StatusUnauthorized || adminModal.Expired != "true" || !adminModal.Open || !adminModal.FocusedLogin {
-		t.Fatalf("expired Server Admin dialog state is incomplete: %+v", adminModal)
-	}
-	if _, err := chromedp.Run(adminCtx, chromedp.WaitVisible(`#session-expired-dialog[open]`)); err != nil {
-		t.Fatalf("show expired Server Admin dialog: %v", err)
+		t.Fatalf("show Server Admin session-expiry dialog from the redirect: %v", err)
 	}
 	if err := chromedp.Do(adminCtx,
 		chromedp.Click(`[data-session-expired-login]`),

@@ -47,7 +47,7 @@
       <strong>{{t .Lang "pages.save_token_warning"}}</strong>
     </div>
     <code class="copy-value break-anywhere" id="new-token">{{.NewToken}}</code>
-    <button class="btn copy-btn mt-2" type="button" data-js-copy aria-controls="new-token" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    <button class="btn copy-btn mt-2" type="button" data-js-copy aria-controls="new-token" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
   </section>
   {{end}}
 

@@ -90,8 +90,8 @@ func TestAdminServerInvitePageSupportsConfiguredUseLimits(t *testing.T) {
 	postRequest.AddCookie(cookie)
 	postResponse := httptest.NewRecorder()
 	h.AdminServerInvitePage(postResponse, postRequest)
-	if postResponse.Code != http.StatusCreated {
-		t.Fatalf("POST status = %d, want %d", postResponse.Code, http.StatusCreated)
+	if postResponse.Code != http.StatusOK {
+		t.Fatalf("POST status = %d, want %d", postResponse.Code, http.StatusOK)
 	}
 	if postResponse.Header().Get("Cache-Control") != "no-store" || postResponse.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("unsafe invite response headers: %#v", postResponse.Header())
@@ -142,8 +142,8 @@ func TestAdminServerInvitePageSupportsConfiguredUseLimits(t *testing.T) {
 	defaultRequest.AddCookie(cookie)
 	defaultResponse := httptest.NewRecorder()
 	h.AdminServerInvitePage(defaultResponse, defaultRequest)
-	if defaultResponse.Code != http.StatusCreated {
-		t.Fatalf("default invite status = %d, want %d: %s", defaultResponse.Code, http.StatusCreated, defaultResponse.Body.String())
+	if defaultResponse.Code != http.StatusOK {
+		t.Fatalf("default invite status = %d, want %d: %s", defaultResponse.Code, http.StatusOK, defaultResponse.Body.String())
 	}
 	defaultBody := defaultResponse.Body.String()
 	defaultStart := strings.LastIndex(defaultBody, marker)
@@ -155,8 +155,8 @@ func TestAdminServerInvitePageSupportsConfiguredUseLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate default invite: %v", err)
 	}
-	if defaultInvite.MaxUses != 1 {
-		t.Fatalf("default max uses = %d, want 1", defaultInvite.MaxUses)
+	if defaultInvite.MaxUses != 1 || defaultInvite.HasExpiry || !strings.Contains(defaultBody, "Never expires") {
+		t.Fatalf("default invite has max uses %d, expiry %v, and expected no-expiry label", defaultInvite.MaxUses, defaultInvite.HasExpiry)
 	}
 }
 

@@ -1,10 +1,10 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.security_encryption.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_encryption.intro"}}</p></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{t .Lang "admin.security_encryption.title"}}</h1><p class="page-lead">{{t .Lang "admin.security_encryption.intro"}}</p></header>
 <section class="section-card" aria-labelledby="encryption-key-status">
   <h2 id="encryption-key-status">{{t .Lang "admin.security_encryption.status_title"}}</h2>
   {{if .Error}}<p class="alert alert-error" role="alert">{{.Error}}</p>{{end}}
   {{if .Success}}<p class="alert alert-success" role="status">{{.Success}}</p>{{end}}
-  <dl class="info-list"><dt>{{t .Lang "admin.security_encryption.version"}}</dt><dd>{{.Version}}</dd><dt>{{t .Lang "admin.security_encryption.fingerprint"}}</dt><dd><code>{{if .Fingerprint}}{{.Fingerprint}}{{else}}{{t .Lang "admin.security_encryption.unavailable"}}{{end}}</code></dd></dl>
+  <dl class="info-list"><dt>{{t .Lang "admin.security_encryption.version"}}</dt><dd>{{.Version}}</dd><dt>{{t .Lang "admin.security_encryption.last_rotated"}}</dt><dd>{{if .RotatedAt}}{{.RotatedAt}}{{else}}{{t .Lang "admin.security_encryption.never_rotated"}}{{end}}</dd><dt>{{t .Lang "admin.security_encryption.fingerprint"}}</dt><dd><code>{{if .Fingerprint}}{{.Fingerprint}}{{else}}{{t .Lang "admin.security_encryption.unavailable"}}{{end}}</code></dd></dl>
 </section>
 <section class="section-card" aria-labelledby="rotate-encryption-key">
   <h2 id="rotate-encryption-key">{{t .Lang "admin.security_encryption.rotate_title"}}</h2>

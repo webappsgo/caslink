@@ -33,6 +33,7 @@ var emailTemplateVariables = map[string]bool{
 	"security_url": true, "mfa_setup_url": true, "support_url": true,
 	"app_version": true, "project_name": true, "organization": true, "role": true,
 	"year": true, "onion_url": true, "onion_address": true, "i2p_url": true, "i2p_address": true,
+	"outage_duration": true, "replayed_writes": true, "conflicts": true,
 	"time": true, "device": true, "event": true, "details": true, "event_type": true, "event_details": true,
 	"login_url": true, "profile_url": true, "admin_url": true, "admin_username": true, "dismiss_reminders_url": true,
 	"invite_url": true, "expires_at": true, "recovered_at": true,

@@ -27,7 +27,7 @@ func (s *Server) applyReloadableSettings(updated *config.ServerConfig) error {
 		}
 		audit := updated.Logs.Audit
 		s.log.ConfigureAudit(logger.AuditConfig{
-			Enabled: audit.Enabled, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
+			Enabled: audit.Enabled, Format: audit.Format, ProductVersion: updated.Version, PCIEnabled: updated.Server.Compliance.PCIDSS, Compliance: updated.Server.Compliance, Events: audit.Events, MaskUsernames: audit.MaskUsernames,
 			IncludeUserAgent: audit.IncludeUserAgent, Rotate: audit.Rotate, Keep: audit.Keep, Compress: audit.AuditCompression(updated.Logs.Compress),
 		})
 	}
@@ -41,6 +41,29 @@ func (s *Server) applyReloadableSettings(updated *config.ServerConfig) error {
 		s.trustedProxies.UpdateAdditional(updated.Server.TrustedProxies.Additional)
 		s.trustedProxies.UpdateClientIPHeader(updated.Server.TrustedProxies.ClientIPHeader)
 	}
+	webHeaders := updated.Web.Headers
+	s.webHeaders.Store(&webHeaders)
+	if s.store != nil {
+		if s.allowlist == nil {
+			s.allowlist = NewAllowlistLookup()
+		}
+		if err := s.reloadAllowlistFrom(updated); err != nil {
+			return err
+		}
+		if s.config != nil {
+			s.config.Security.Allowlist = append([]config.AllowlistConfigEntry{}, updated.Security.Allowlist...)
+			s.config.Server.Security.Allowlist = append([]config.AllowlistConfigEntry{}, updated.Server.Security.Allowlist...)
+		}
+	}
+	if s.authService != nil {
+		s.authService.SetReservedUsernames(updated.User.ReservedNames)
+	}
+	if s.config != nil {
+		s.config.Healthz = updated.Healthz
+		s.config.User.ReservedNames = append([]string(nil), updated.User.ReservedNames...)
+		s.config.Server.Users.ReservedNames = append([]string(nil), updated.User.ReservedNames...)
+	}
+	s.rootHealthAlias.Store(updated.Healthz.RootAlias)
 	config.ConfigureURLDetection(updated.Server.URLDetection, updated.Server.Domains...)
 	return nil
 }
@@ -53,22 +76,40 @@ func unappliedReloadConfigKeys(current, updated *config.ServerConfig) []string {
 	for _, candidate := range []*config.ServerConfig{&before, &after} {
 		candidate.Server.Port = 0
 		candidate.Server.Address = ""
+		candidate.Server.Mode = ""
 		candidate.Server.Daemonize = false
 		candidate.Server.PIDFile = false
+		candidate.Data.Dir = ""
+		candidate.CacheDir = nil
+		candidate.Backup.Dir = ""
+		candidate.Healthz = config.HealthzConfig{}
 		candidate.Server.SSL.Enabled = false
+		candidate.Server.SSL.EnabledMode = ""
 		candidate.Server.SSL.Cert = ""
 		candidate.Server.SSL.Key = ""
 		candidate.Server.SSL.MinVersion = ""
 		candidate.SSL.Enabled = false
+		candidate.SSL.EnabledMode = ""
 		candidate.SSL.Cert = ""
 		candidate.SSL.Key = ""
 		candidate.SSL.MinVersion = ""
 		candidate.Server.Database = config.DatabaseConfig{}
 		candidate.Database = config.DatabaseConfig{}
+		candidate.User.ReservedNames = nil
+		candidate.Server.Users.ReservedNames = nil
 		candidate.RateLimit = config.RateLimitConfig{}
 		candidate.Proxy = config.ProxyConfig{}
 		candidate.Server.URLDetection = config.URLDetectionConfig{}
+		candidate.Security.Allowlist = nil
+		candidate.Server.Security.Allowlist = nil
+		candidate.Web.Headers.COOP = ""
+		candidate.Web.Headers.COEP = ""
+		candidate.Web.Headers.CORP = ""
+		candidate.Web.Headers.OriginAgentCluster = false
+		candidate.Web.Headers.CrossDomainPolicies = ""
+		candidate.Web.Headers.DNSPrefetchControl = ""
 		candidate.Logs.Level = ""
+		candidate.Logs.Dir = ""
 		candidate.Logs.Custom = ""
 		candidate.Logs.Rotate = ""
 		candidate.Logs.Keep = ""
@@ -76,7 +117,7 @@ func unappliedReloadConfigKeys(current, updated *config.ServerConfig) []string {
 		candidate.Logs.Access = config.AccessLogConfig{}
 		candidate.Logs.Server = config.LogTypeConfig{}
 		candidate.Logs.Error = config.ErrorLogConfig{}
-		candidate.Logs.Security = config.LogTypeConfig{}
+		candidate.Logs.Security = config.SecurityLogConfig{}
 		candidate.Logs.Syslog = config.SyslogLogConfig{}
 		candidate.Logs.Debug = config.DebugLogConfig{}
 		candidate.Logs.Audit.Enabled = false
@@ -146,13 +187,16 @@ func restartRequiredConfigChanges(initial, updated *config.ServerConfig) []strin
 	if initial.Server.Address != updated.Server.Address {
 		changes = append(changes, "server.address")
 	}
+	if initial.Server.Mode != updated.Server.Mode {
+		changes = append(changes, "server.mode")
+	}
 	if initial.Server.Daemonize != updated.Server.Daemonize {
 		changes = append(changes, "server.daemonize")
 	}
 	if initial.Server.PIDFile != updated.Server.PIDFile {
-		changes = append(changes, "server.pid")
+		changes = append(changes, "server.pid_file")
 	}
-	if initial.Server.SSL.Enabled != updated.Server.SSL.Enabled {
+	if initial.Server.SSL.Enabled != updated.Server.SSL.Enabled || initial.Server.SSL.EnabledMode != updated.Server.SSL.EnabledMode {
 		changes = append(changes, "ssl.enabled")
 	}
 	if initial.Server.SSL.Cert != updated.Server.SSL.Cert {
@@ -172,10 +216,10 @@ func restartRequiredConfigChanges(initial, updated *config.ServerConfig) []strin
 		}
 	}
 	if initial.Logs.Audit.Group != updated.Logs.Audit.Group {
-		changes = append(changes, "log.audit.group")
+		changes = append(changes, "logging.audit_log.group")
 	}
 	if initial.Logs.Audit.Filename != updated.Logs.Audit.Filename {
-		changes = append(changes, "log.audit.file")
+		changes = append(changes, "logging.audit_log.file")
 	}
 	for _, path := range []struct {
 		key         string
@@ -185,7 +229,7 @@ func restartRequiredConfigChanges(initial, updated *config.ServerConfig) []strin
 		{key: "config.dir", initialPath: initial.Paths.Config, updatedPath: updated.Paths.Config},
 		{key: "data.dir", initialPath: initial.Paths.Data, updatedPath: updated.Paths.Data},
 		{key: "cache.dir", initialPath: initial.Paths.Cache, updatedPath: updated.Paths.Cache},
-		{key: "log.dir", initialPath: initial.Paths.Log, updatedPath: updated.Paths.Log},
+		{key: "logging.dir", initialPath: initial.Paths.Log, updatedPath: updated.Paths.Log},
 		{key: "backup.dir", initialPath: initial.Paths.Backup, updatedPath: updated.Paths.Backup},
 	} {
 		if path.initialPath != path.updatedPath {

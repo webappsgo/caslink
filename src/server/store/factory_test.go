@@ -1,11 +1,14 @@
 package store
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"database/sql"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -116,6 +119,119 @@ func TestOpenStoreWithSQLiteConnectionPath(t *testing.T) {
 	}
 }
 
+func TestOpenRemoteStoreStartsDegradedFromCompleteMirror(t *testing.T) {
+	directory := t.TempDir()
+	cachePath := filepath.Join(directory, "db", "cache.db")
+	seed, err := openSQLiteMirror(filepath.Join(directory, "seed", "source.db"), true, &dbMetricsObserver{role: "server"}, &dbMetricsObserver{role: "users"})
+	if err != nil {
+		t.Fatalf("open mirror source: %v", err)
+	}
+	if _, err := seed.store.ServerDB.Exec(`INSERT INTO app_secrets (name,value,version,updated_at) VALUES (?,?,?,?)`, "encryption_key", "enc:v1:cached", 1, "2026-12-26T00:00:00Z"); err != nil {
+		_ = seed.Close()
+		t.Fatalf("seed encrypted app secret: %v", err)
+	}
+	mirror, err := openSQLiteMirror(cachePath, true, &dbMetricsObserver{role: "server"}, &dbMetricsObserver{role: "users"})
+	if err != nil {
+		_ = seed.Close()
+		t.Fatalf("open preexisting mirror: %v", err)
+	}
+	if err := mirror.SyncFrom(context.Background(), seed.store); err != nil {
+		_ = mirror.Close()
+		_ = seed.Close()
+		t.Fatalf("populate mirror snapshot: %v", err)
+	}
+	if err := mirror.Close(); err != nil {
+		_ = seed.Close()
+		t.Fatalf("close seeded mirror: %v", err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatalf("close mirror source: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve unavailable PostgreSQL port: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatalf("release PostgreSQL port: %v", err)
+	}
+	remote, err := OpenStoreWithRuntimeConfig(config.DatabaseConfig{
+		Driver: "postgres", Host: "127.0.0.1", Port: port, Name: "caslink", Username: "caslink",
+	}, config.CacheConfig{}, "", directory)
+	if err != nil {
+		t.Fatalf("open remote store with complete local mirror: %v", err)
+	}
+	defer func() { _ = remote.Close() }()
+	if !remote.Degraded() || !remote.HasMirror() || !remote.mirrorActive.Load() {
+		t.Fatalf("remote store degraded=%t mirror=%t active=%t, want degraded with active mirror", remote.Degraded(), remote.HasMirror(), remote.mirrorActive.Load())
+	}
+	var value string
+	if err := remote.ServerDB.QueryRow(`SELECT value FROM app_secrets WHERE name = ?`, "encryption_key").Scan(&value); err != nil {
+		t.Fatalf("read cached secret while remote is unavailable: %v", err)
+	}
+	if value != "enc:v1:cached" {
+		t.Fatalf("cached secret = %q, want encrypted value", value)
+	}
+}
+
+func TestSQLiteMirrorRolesShareOneNamespacedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db", "cache.db")
+	serverDB, err := openSQLiteMirrorRole(path, ServerRole, &dbMetricsObserver{role: "server"})
+	if err != nil {
+		t.Fatalf("open server mirror: %v", err)
+	}
+	defer func() { _ = serverDB.Close() }()
+	usersDB, err := openSQLiteMirrorRole(path, UsersRole, &dbMetricsObserver{role: "users"})
+	if err != nil {
+		t.Fatalf("open users mirror: %v", err)
+	}
+	defer func() { _ = usersDB.Close() }()
+	for _, db := range []*sql.DB{serverDB, usersDB} {
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS mirror_namespace_probe (id TEXT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create role-scoped mirror table: %v", err)
+		}
+	}
+
+	physicalDB, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open mirror for namespace inspection: %v", err)
+	}
+	defer func() { _ = physicalDB.Close() }()
+	rows, err := physicalDB.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%mirror_namespace_probe' ORDER BY name`)
+	if err != nil {
+		t.Fatalf("list namespaced mirror tables: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan namespaced mirror table: %v", err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read namespaced mirror tables: %v", err)
+	}
+	if strings.Join(names, ",") != "srv_mirror_namespace_probe,usr_mirror_namespace_probe" {
+		t.Fatalf("physical mirror tables = %v, want server and users namespaced tables", names)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat mirror database: %v", err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("mirror database permissions = %04o, want 0600", info.Mode().Perm())
+	}
+	info, err = os.Stat(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("stat mirror directory: %v", err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Fatalf("mirror directory permissions = %04o, want 0700", info.Mode().Perm())
+	}
+}
+
 func TestParseUnixCacheURL(t *testing.T) {
 	options, err := parseUnixCacheURL("unix://cache-user:cache-pass@/run/valkey/valkey.sock?db=4")
 	if err != nil {
@@ -220,7 +336,7 @@ func TestBuildMySQLDSNDefaultPort(t *testing.T) {
 
 func TestBuildSQLServerDSNEscapesSpecialCharacters(t *testing.T) {
 	password := testStringFromBytes(0x70, 0x40, 0x73, 0x73, 0x20, 0x77, 0x3a, 0x6f, 0x72, 0x64, 0x2f, 0x78)
-	dsn := buildSQLServerDSN("db.caslink.test", 1433, "caslink", "app_user", password)
+	dsn := buildSQLServerDSN("db.caslink.test", 1433, "caslink", "app_user", password, "")
 
 	u, err := url.Parse(dsn)
 	if err != nil {
@@ -242,9 +358,62 @@ func TestBuildSQLServerDSNEscapesSpecialCharacters(t *testing.T) {
 }
 
 func TestBuildSQLServerDSNDefaultPort(t *testing.T) {
-	dsn := buildSQLServerDSN("localhost", 0, "caslink", "app", "secret")
+	dsn := buildSQLServerDSN("localhost", 0, "caslink", "app", "secret", "")
 	if !strings.Contains(dsn, "localhost:1433") {
 		t.Fatalf("expected default port 1433, got: %s", dsn)
+	}
+}
+
+func TestSQLServerURLTLSModesReachDriverDSN(t *testing.T) {
+	for _, test := range []struct {
+		mode        string
+		wantEncrypt string
+		wantTrust   string
+	}{
+		{mode: "", wantEncrypt: "", wantTrust: ""},
+		{mode: "disable", wantEncrypt: "disable", wantTrust: ""},
+		{mode: "require", wantEncrypt: "true", wantTrust: "true"},
+		{mode: "verify-full", wantEncrypt: "true", wantTrust: "false"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			dsn := buildSQLServerDSN("localhost", 1433, "caslink", "app", "secret", test.mode)
+			parsed, err := url.Parse(dsn)
+			if err != nil {
+				t.Fatalf("parse SQL Server DSN: %v", err)
+			}
+			if got := parsed.Query().Get("encrypt"); got != test.wantEncrypt {
+				t.Errorf("encrypt = %q, want %q", got, test.wantEncrypt)
+			}
+			if got := parsed.Query().Get("TrustServerCertificate"); got != test.wantTrust {
+				t.Errorf("TrustServerCertificate = %q, want %q", got, test.wantTrust)
+			}
+		})
+	}
+}
+
+func TestParseSQLServerURLTLSModes(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		url  string
+		want string
+	}{
+		{name: "disabled", url: "sqlserver://db.example/app?encrypt=disable", want: "disable"},
+		{name: "encrypted and unverified", url: "sqlserver://db.example/app?encrypt=true", want: "require"},
+		{name: "encrypted and verified", url: "sqlserver://db.example/app?Encrypt=true&TrustServerCertificate=false", want: "verify-full"},
+		{name: "explicit ssl mode", url: "sqlserver://db.example/app?sslmode=verify-full", want: "verify-full"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parseDatabaseURL(test.url)
+			if err != nil {
+				t.Fatalf("parse SQL Server URL: %v", err)
+			}
+			if got.sslMode != test.want {
+				t.Errorf("sslMode = %q, want %q", got.sslMode, test.want)
+			}
+		})
+	}
+	if _, err := parseDatabaseURL("sqlserver://db.example/app?encrypt=optional"); err == nil {
+		t.Fatal("unsupported SQL Server encrypt option was accepted")
 	}
 }
 

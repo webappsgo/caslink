@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"strconv"
 	"strings"
@@ -82,7 +83,7 @@ func (s *TOTPService) encryptSecret(plaintext string) (stored string, keyVersion
 	return "enc:v1:" + ciphertext, version, nil
 }
 
-func (s *TOTPService) decryptSecret(stored string, _ int) (string, error) {
+func (s *TOTPService) decryptSecret(stored, userType string, userID, rowID int64, state string) (string, error) {
 	if !strings.HasPrefix(stored, "enc:v1:") {
 		return "", errors.New("TOTP secret is not encrypted")
 	}
@@ -91,10 +92,70 @@ func (s *TOTPService) decryptSecret(stored string, _ int) (string, error) {
 		return "", errors.New("TOTP secret is encrypted but no encryption key is configured")
 	}
 	plaintext, err := appcrypto.DecryptGCM(key, strings.TrimPrefix(stored, "enc:v1:"))
-	if err != nil {
+	if err == nil {
+		return string(plaintext), nil
+	}
+	previous, previousErr := s.previousEncryptionKey(key)
+	logFailure := func() {
+		log.Printf("WARN security.decrypt_failed table=totp_secrets row_id=%d user_type=%s", rowID, userType)
+	}
+	if previousErr != nil || len(previous) != 32 {
+		logFailure()
 		return "", fmt.Errorf("failed to decrypt TOTP secret: %w", err)
 	}
+	plaintext, err = appcrypto.DecryptGCM(previous, strings.TrimPrefix(stored, "enc:v1:"))
+	if err != nil {
+		logFailure()
+		return "", fmt.Errorf("failed to decrypt TOTP secret: %w", err)
+	}
+	upgraded, err := appcrypto.EncryptGCM(key, plaintext)
+	if err != nil {
+		return "", fmt.Errorf("re-encrypt TOTP secret: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		query := `UPDATE totp_secrets SET secret=? WHERE user_type=? AND user_id=? AND state=? AND secret=?`
+		args := []any{"enc:v1:" + upgraded, userType, userID, state, stored}
+		if state == "pending_setup" {
+			query += ` AND pending_expires_at>?`
+			args = append(args, time.Now().Unix())
+		}
+		_, err := tx.ExecContext(ctx, query, args...)
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("upgrade TOTP secret encryption: %w", err)
+	}
 	return string(plaintext), nil
+}
+
+func (s *TOTPService) previousEncryptionKey(current []byte) ([]byte, error) {
+	if s == nil || s.store == nil || s.store.ServerDB == nil {
+		return nil, errors.New("previous encryption key is unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var wrapped, expires string
+	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='encryption_key_previous_until' WHERE p.name='encryption_key_previous'`).Scan(&wrapped, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	until, err := time.Parse(time.RFC3339, expires)
+	if err != nil || !time.Now().UTC().Before(until) {
+		return nil, errors.New("previous encryption key grace has expired")
+	}
+	if !strings.HasPrefix(wrapped, "enc:v1:") {
+		return nil, errors.New("previous encryption key is not wrapped")
+	}
+	previous, err := appcrypto.DecryptGCM(current, strings.TrimPrefix(wrapped, "enc:v1:"))
+	if err != nil || len(previous) != 32 {
+		return nil, errors.New("previous encryption key cannot be opened")
+	}
+	return previous, nil
 }
 
 // GenerateTOTPSecret generates a new TOTP secret per PART 23
@@ -150,15 +211,21 @@ func (s *TOTPService) GetPendingTOTPFor(userType string, userID int64) (string, 
 	if s == nil || s.store == nil || s.store.UsersDB == nil || (userType != "user" && userType != "admin") || userID <= 0 {
 		return "", fmt.Errorf("invalid TOTP account")
 	}
-	if _, err := s.store.UsersDB.Exec(`DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at<=strftime('%s','now')`, userType, userID); err != nil {
+	writeCtx, writeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err := s.store.UsersDB.ExecContext(writeCtx, `DELETE FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at<=strftime('%s','now')`, userType, userID)
+	writeCancel()
+	if err != nil {
 		return "", fmt.Errorf("discard expired pending TOTP setup: %w", err)
 	}
+	readCtx, readCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer readCancel()
 	var stored string
-	err := s.store.UsersDB.QueryRow(`SELECT secret FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at>strftime('%s','now')`, userType, userID).Scan(&stored)
+	var rowID int64
+	err = s.store.UsersDB.QueryRowContext(readCtx, `SELECT id,secret FROM totp_secrets WHERE user_type=? AND user_id=? AND state='pending_setup' AND pending_expires_at>strftime('%s','now')`, userType, userID).Scan(&rowID, &stored)
 	if err != nil {
 		return "", err
 	}
-	return s.decryptSecret(stored, 1)
+	return s.decryptSecret(stored, userType, userID, rowID, "pending_setup")
 }
 
 // PrepareTOTPActivationFor verifies the administrator's intent and stores
@@ -404,9 +471,6 @@ func (s *TOTPService) HashRecoveryKey(key string) (string, error) {
 func (s *TOTPService) VerifyRecoveryKey(key, hash string) bool {
 	// Normalize: case-insensitive per PART 23 line 20030
 	key = strings.ToLower(strings.TrimSpace(key))
-	if strings.HasPrefix(hash, "$argon2id$") {
-		return verifyPasswordArgon2id(key, hash)
-	}
 	actual := sha256.Sum256([]byte(key))
 	return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(actual[:])), []byte(strings.ToLower(hash))) == 1
 }
@@ -642,8 +706,10 @@ func (s *TOTPService) GetRemainingRecoveryKeyCountFor(userType string, userID in
 	if (userType != "user" && userType != "admin") || userID <= 0 {
 		return 0, fmt.Errorf("invalid recovery account")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var count int
-	err := s.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM recovery_keys WHERE user_type=? AND user_id=? AND state='active' AND used_at IS NULL`, userType, userID).Scan(&count)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_keys WHERE user_type=? AND user_id=? AND state='active' AND used_at IS NULL`, userType, userID).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("count recovery keys: %w", err)
 	}
@@ -658,17 +724,22 @@ func (s *TOTPService) GetTOTPSecret(userID int64) (string, error) {
 
 // GetTOTPSecretFor retrieves an enabled TOTP secret for either account type.
 func (s *TOTPService) GetTOTPSecretFor(userType string, userID int64) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var secret string
-	err := s.store.UsersDB.QueryRow(`SELECT secret FROM totp_secrets WHERE user_type=? AND user_id=? AND state='active'`, userType, userID).Scan(&secret)
+	var rowID int64
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,secret FROM totp_secrets WHERE user_type=? AND user_id=? AND state='active'`, userType, userID).Scan(&rowID, &secret)
 	if err != nil {
 		return "", fmt.Errorf("no active TOTP secret found")
 	}
-	return s.decryptSecret(secret, 1)
+	return s.decryptSecret(secret, userType, userID, rowID, "active")
 }
 
 // HasTOTP checks if a user has TOTP enabled
 func (s *TOTPService) HasTOTP(userID int64) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var count int
-	err := s.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=? AND state='active'`, userID).Scan(&count)
+	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM totp_secrets WHERE user_type='user' AND user_id=? AND state='active'`, userID).Scan(&count)
 	return err == nil && count > 0
 }

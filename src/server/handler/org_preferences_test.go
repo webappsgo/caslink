@@ -52,7 +52,7 @@ func TestOrganizationSettingsExposeAndUpdateMemberPreferences(t *testing.T) {
 func TestOrganizationInvitePreferenceBlocksAdminInvites(t *testing.T) {
 	h, orgs, auth, st := newOrgTestHandler(t)
 	owner := registerTestUser(t, auth, "org-invite-owner", "org-invite-owner@caslink.test")
-	admin := registerTestUser(t, auth, "org-invite-admin", "org-invite-admin@caslink.test")
+	admin := registerTestUser(t, auth, "org-invite-nina", "org-invite-nina@caslink.test")
 	org, err := orgs.CreateOrganization(context.Background(), owner.ID, "Invite Policy", "invite-policy")
 	if err != nil {
 		t.Fatal(err)

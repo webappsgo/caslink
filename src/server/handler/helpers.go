@@ -28,6 +28,11 @@ type torCircuitContextKey struct{}
 
 type offlineVariantContextKey struct{}
 
+const (
+	platformRepositoryURL = "https://github.com/webappsgo/caslink"
+	projectDocsURL        = "https://github.com/webappsgo/caslink/tree/main/docs"
+)
+
 func WithOfflineVariant(r *http.Request, variant string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), offlineVariantContextKey{}, variant))
 }
@@ -130,6 +135,7 @@ type APIResponse struct {
 	Pagination *Pagination `json:"pagination,omitempty"`
 	Error      string      `json:"error,omitempty"`
 	Message    string      `json:"message,omitempty"`
+	Details    interface{} `json:"details,omitempty"`
 }
 
 // Pagination holds list pagination metadata per AI.md PART 9.
@@ -181,6 +187,12 @@ func respondError(w http.ResponseWriter, status int, message string) {
 
 func respondErrorCode(w http.ResponseWriter, status int, code, message string) {
 	if err := writeIndentedJSON(w, status, APIResponse{OK: false, Error: code, Message: message}); err != nil {
+		http.Error(w, i18n.T(i18n.DefaultLanguage(), "errors.server_error"), http.StatusInternalServerError)
+	}
+}
+
+func respondErrorWithDetails(w http.ResponseWriter, status int, code, message string, details interface{}) {
+	if err := writeIndentedJSON(w, status, APIResponse{OK: false, Error: code, Message: message, Details: details}); err != nil {
 		http.Error(w, i18n.T(i18n.DefaultLanguage(), "errors.server_error"), http.StatusInternalServerError)
 	}
 }
@@ -322,17 +334,32 @@ func newPageData(cfg *config.ServerConfig, r *http.Request, title string, user *
 
 	// Resolve locale direction for the document root.
 	activeLang := i18n.LangFromContext(r.Context())
-	langs := i18n.Languages()
+	allLanguages := i18n.Languages()
+	langs := allLanguages
+	if len(cfg.Server.I18n.AvailableLanguages) > 0 {
+		available := make(map[string]struct{}, len(cfg.Server.I18n.AvailableLanguages))
+		for _, code := range cfg.Server.I18n.AvailableLanguages {
+			available[strings.ToLower(strings.TrimSpace(code))] = struct{}{}
+		}
+		langs = make([]i18n.LanguageInfo, 0, len(available))
+		for _, language := range allLanguages {
+			if _, enabled := available[language.Code]; enabled {
+				langs = append(langs, language)
+			}
+		}
+	}
 	direction := "ltr"
 	activeLanguageName := activeLang
 	var opts []tmpl.LangOption
-	for _, l := range langs {
+	for _, l := range allLanguages {
 		if l.Code == activeLang && l.Direction == "rtl" {
 			direction = "rtl"
 		}
 		if l.Code == activeLang {
 			activeLanguageName = l.NativeName
 		}
+	}
+	for _, l := range langs {
 		opts = append(opts, tmpl.LangOption{
 			Code:       l.Code,
 			NativeName: l.NativeName,
@@ -360,7 +387,7 @@ func newPageData(cfg *config.ServerConfig, r *http.Request, title string, user *
 		}
 	}
 
-	theme := cfg.Web.UI.Theme
+	theme := cfg.Server.Branding.DefaultTheme
 	if theme != "dark" && theme != "light" && theme != "auto" {
 		theme = "dark"
 	}
@@ -396,9 +423,11 @@ func newPageData(cfg *config.ServerConfig, r *http.Request, title string, user *
 		AppDesc:              appDesc,
 		BuildStamp:           r.Header.Get("X-Build"),
 		OfflineVariant:       OfflineVariantFromRequest(r),
-		RuntimeCSSURL:        tmpl.RuntimeCSSURL(baseURL, cfg.Web.UI.Accent, cfg.Server.Notifications.WebUI.Duration, cfg.Server.Notifications.WebUI.WarningDuration),
+		RuntimeCSSURL:        tmpl.RuntimeCSSURL(baseURL, cfg.Server.Branding.PrimaryColor, cfg.Server.Notifications.WebUI.Duration, cfg.Server.Notifications.WebUI.WarningDuration),
 		ToastDuration:        cfg.Server.Notifications.WebUI.Duration,
 		ToastWarningDuration: cfg.Server.Notifications.WebUI.WarningDuration,
+		PlatformRepoURL:      platformRepositoryURL,
+		DocsURL:              projectDocsURL,
 		ThemeColor:           "#282a36",
 		RobotsNoIndex:        r.URL.Path == "/server/contact" || r.URL.Path == "/server/contact/",
 		Title:                title,
@@ -411,8 +440,12 @@ func newPageData(cfg *config.ServerConfig, r *http.Request, title string, user *
 		FontSize:             userFontSize(user),
 		ReduceMotion:         userReduceMotion(user),
 		Direction:            direction,
-		RegistrationOpen:     cfg.Server.Users.Enabled && cfg.Server.Users.Registration.PublicSelfRegistrationAllowed(),
-		MultiUserEnabled:     cfg.Server.Users.Enabled,
+		TorEnabled:           cfg.Server.Tor.Enabled,
+		TorExpose:            cfg.Server.Tor.Expose,
+		I2PEnabled:           cfg.Server.I2P.Enabled,
+		I2PExpose:            cfg.Server.I2P.Expose,
+		RegistrationOpen:     cfg.Server.Users.Registration.PublicSelfRegistrationAllowed(),
+		MultiUserEnabled:     true,
 		SignedIn:             user != nil,
 		FederationEnabled:    cfg.Server.Features.Federation.Enabled,
 		ThemeNext:            themeNext,
@@ -431,6 +464,24 @@ func newPageData(cfg *config.ServerConfig, r *http.Request, title string, user *
 	}
 	if theme == "light" {
 		data.ThemeColor = "#ffffff"
+	}
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/server/auth/login"), strings.HasSuffix(r.URL.Path, "/server/auth/2fa"):
+		data.PageScripts = []string{"auth-passkey-login"}
+	case strings.HasSuffix(r.URL.Path, "/users/security/passkeys"):
+		data.PageScripts = []string{"user-security-passkeys", "recovery-key-download"}
+	case strings.HasSuffix(r.URL.Path, "/profile/security"),
+		strings.HasSuffix(r.URL.Path, "/profile/security/totp/setup"),
+		strings.HasSuffix(r.URL.Path, "/profile/security/passkey/setup"),
+		strings.HasSuffix(r.URL.Path, "/profile/security/totp/verify"),
+		strings.HasSuffix(r.URL.Path, "/profile/security/totp/recovery-keys"):
+		data.PageScripts = []string{"admin-security-passkeys", "recovery-key-download"}
+	case strings.HasSuffix(r.URL.Path, "/"+cfg.Server.AdminPath+"/security"):
+		data.PageScripts = []string{"admin-token-reauth"}
+	case strings.HasSuffix(r.URL.Path, "/"+cfg.Server.AdminPath+"/nodes"):
+		data.PageScripts = []string{"admin-cluster-key-reauth"}
+	case strings.HasSuffix(r.URL.Path, "/debug/components"):
+		data.PageScripts = []string{"debug-gallery"}
 	}
 	if cfg.Server.Tor.Expose {
 		host := strings.ToLower(hostnameOnly(r.Host))
@@ -466,7 +517,7 @@ func OfflineVariant(cfg *config.ServerConfig, r *http.Request) string {
 	if cfg == nil || r == nil {
 		return ""
 	}
-	theme := cfg.Web.UI.Theme
+	theme := cfg.Server.Branding.DefaultTheme
 	if theme != "dark" && theme != "light" && theme != "auto" {
 		theme = "dark"
 	}
@@ -532,9 +583,6 @@ func userReduceMotion(user *service.User) bool {
 }
 
 func activeAnnouncements(cfg *config.ServerConfig, r *http.Request) []tmpl.AnnouncementView {
-	if !cfg.Web.Announcements.Enabled {
-		return nil
-	}
 	dismissed := map[string]bool{}
 	if cookie, err := r.Cookie("dismissed_announcements"); err == nil {
 		value, _ := url.QueryUnescape(cookie.Value)
@@ -544,7 +592,7 @@ func activeAnnouncements(cfg *config.ServerConfig, r *http.Request) []tmpl.Annou
 	}
 	now := time.Now().UTC()
 	views := make([]tmpl.AnnouncementView, 0)
-	for _, item := range cfg.Web.Announcements.Messages {
+	for _, item := range cfg.Announcements.Messages {
 		if dismissed[item.ID] {
 			continue
 		}

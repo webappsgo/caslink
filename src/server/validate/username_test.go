@@ -77,3 +77,30 @@ func TestValidUsername(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateUsernameWithCustomNames(t *testing.T) {
+	custom := []string{"  Ｒeserved-name  ", "blocked-handle"}
+	for _, tc := range []struct {
+		name    string
+		user    string
+		admin   bool
+		wantErr bool
+	}{
+		{name: "normalized custom exact match", user: "reserved-name", wantErr: true},
+		{name: "custom names do not block substrings", user: "my-blocked-handle", wantErr: false},
+		{name: "admin is exempt from custom names", user: "blocked-handle", admin: true, wantErr: false},
+		{name: "built in blocklist still applies", user: "admin", wantErr: true},
+		{name: "health route is reserved", user: "healthz", wantErr: true},
+		{name: "metrics route is reserved", user: "metrics", wantErr: true},
+		{name: "swagger route is reserved", user: "swagger", wantErr: true},
+		{name: "autodiscovery route is reserved", user: "autodiscover", wantErr: true},
+		{name: "public about page is reserved", user: "about", wantErr: true},
+		{name: "documentation route is reserved", user: "docs", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateUsernameWithCustomNames(tc.user, tc.admin, custom); (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateUsernameWithCustomNames(%q, %t) error = %v, wantErr %t", tc.user, tc.admin, err, tc.wantErr)
+			}
+		})
+	}
+}

@@ -16,12 +16,19 @@ import (
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/server/service"
 )
 
 type ipBlockView struct {
 	service.IPBlock
 	BlockedAtText, ExpiresAtText, ReleasedAtText, CountdownText string
+}
+
+// IPBlockBulkResponse reports the blocked addresses released by one bulk operation.
+type IPBlockBulkResponse struct {
+	Unblocked int      `json:"unblocked"`
+	NotFound  []string `json:"not_found"`
 }
 
 func (h *AdminHandler) ConfigBlockedIPs(w http.ResponseWriter, r *http.Request) {
@@ -442,7 +449,7 @@ func (h *AdminHandler) APIIPBlockBulk(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "admin.ip_blocks.load_failed"))
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]any{"unblocked": unblocked, "not_found": notFound})
+	respondJSON(w, http.StatusOK, IPBlockBulkResponse{Unblocked: unblocked, NotFound: notFound})
 }
 
 func (h *AdminHandler) IPBlockExport(w http.ResponseWriter, r *http.Request) {
@@ -479,7 +486,7 @@ func (h *AdminHandler) writeIPBlockExport(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	if format == "json" {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		_ = json.NewEncoder(w).Encode(blocks)
+		_ = jsonutil.Write(w, blocks)
 		return
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")

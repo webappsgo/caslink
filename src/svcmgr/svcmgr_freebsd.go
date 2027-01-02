@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 )
 
 const rcdPath = "/usr/local/etc/rc.d/caslink"
 
 // RestartsAfterExit75 reports daemon(8)'s restart policy used by the rc.d service.
 func RestartsAfterExit75() bool { return true }
+
+func hasUserService(string) bool { return false }
 
 const rcdScript = `#!/bin/sh
 
@@ -47,6 +50,27 @@ func checkStatus(name string) string {
 		return "running"
 	}
 	return "unknown"
+}
+
+func serviceHelpStatusFor(name string) helpStatus {
+	status := helpStatus{state: "stopped", autoStart: "disabled", pid: "not_running"}
+	if _, err := os.Stat(rcdPath); err != nil {
+		return status
+	}
+	status.installed = true
+	if output, err := exec.Command("service", name, "status").CombinedOutput(); err == nil {
+		status.state = "running"
+		status.pid = "unknown"
+		for _, field := range strings.Fields(string(output)) {
+			if strings.HasPrefix(field, "pid:") {
+				status.pid = strings.TrimPrefix(field, "pid:")
+			}
+		}
+	}
+	if output, err := exec.Command("sysrc", "-n", name+"_enable").Output(); err == nil && strings.TrimSpace(string(output)) == "YES" {
+		status.autoStart = "enabled"
+	}
+	return status
 }
 
 func install(m *Manager) error {

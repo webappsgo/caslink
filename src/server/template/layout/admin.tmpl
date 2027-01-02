@@ -1,9 +1,12 @@
 {{define "body"}}
+{{if not .MaintenanceShell}}<input type="checkbox" id="admin-nav-toggle" class="nav-checkbox visually-hidden" aria-label="{{t .Lang "nav.open_menu"}}">{{end}}
 {{template "partial/admin/header" .}}
+{{if databaseDegraded}}<div class="alert alert-error" role="alert">{{databaseDegradedMessage}}</div>{{end}}
 {{if not .MaintenanceShell}}
 {{template "partial/admin/sidebar" .}}
+<label for="admin-nav-toggle" class="nav-overlay"></label>
 {{end}}
-<main id="main-content" class="site-main{{if not .MaintenanceShell}} container container-md{{end}}">
+<main id="main-content" class="site-main{{if not .MaintenanceShell}} page-admin container container-md{{end}}">
 {{template "content" .}}
 </main>
 {{template "partial/admin/footer" .}}

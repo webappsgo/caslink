@@ -2,7 +2,10 @@
 
 package metrics
 
-import "syscall"
+import (
+	"fmt"
+	"syscall"
+)
 
 // diskCapacity returns total and free bytes for the filesystem containing path.
 func diskCapacity(path string) (total, free uint64, err error) {
@@ -20,4 +23,12 @@ func diskCapacity(path string) (total, free uint64, err error) {
 		bavail = 0
 	}
 	return stat.Blocks * bsize, uint64(bavail) * bsize, nil
+}
+
+func diskVolumeID(path string) (string, error) {
+	var stat syscall.Stat_t
+	if err := syscall.Stat(path, &stat); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d", stat.Dev), nil
 }

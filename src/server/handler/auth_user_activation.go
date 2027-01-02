@@ -56,7 +56,17 @@ func (h *AuthUserHandler) CompleteUserActivationWeb(w http.ResponseWriter, r *ht
 		http.Error(w, i18n.Tr(r, "auth.activation_invalid"), http.StatusBadRequest)
 		return
 	}
+	for key, values := range r.PostForm {
+		if key != "password" && key != "confirm_password" && key != "csrf_token" || len(values) != 1 {
+			h.renderActivationPage(w, r, token, i18n.Tr(r, "auth.activation_invalid"), http.StatusBadRequest)
+			return
+		}
+	}
 	password := r.PostFormValue("password")
+	if password != r.PostFormValue("confirm_password") {
+		h.renderActivationPage(w, r, token, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"), http.StatusUnprocessableEntity)
+		return
+	}
 	if reason := NewSetupHandler(h.authService, h.cfg, "").validatePassword(password, i18n.LangFromContext(r.Context())); reason != "" {
 		h.renderActivationPage(w, r, token, reason, http.StatusUnprocessableEntity)
 		return
@@ -114,7 +124,8 @@ func (h *AuthUserHandler) APIActivateUser(w http.ResponseWriter, r *http.Request
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	var request struct {
-		Password string `json:"password"`
+		Password        string          `json:"password"`
+		ConfirmPassword json.RawMessage `json:"confirm_password"`
 	}
 	if err := decoder.Decode(&request); err != nil {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "auth.activation_invalid"))
@@ -123,6 +134,10 @@ func (h *AuthUserHandler) APIActivateUser(w http.ResponseWriter, r *http.Request
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		respondError(w, http.StatusBadRequest, i18n.Tr(r, "auth.activation_invalid"))
+		return
+	}
+	if request.ConfirmPassword != nil && !passwordConfirmationMatches(request.ConfirmPassword, request.Password) {
+		respondError(w, http.StatusUnprocessableEntity, i18n.Tr(r, "auth.password_mismatch"))
 		return
 	}
 	if reason := NewSetupHandler(h.authService, h.cfg, "").validatePassword(request.Password, i18n.LangFromContext(r.Context())); reason != "" {

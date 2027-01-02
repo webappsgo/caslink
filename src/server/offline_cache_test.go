@@ -22,6 +22,7 @@ func TestOfflinePublicPageCachesOnlySafePreferenceCookies(t *testing.T) {
 		{name: "cookie free", method: http.MethodGet, wantCached: true},
 		{name: "render preferences and csrf", method: http.MethodGet, cookies: []*http.Cookie{{Name: "theme", Value: "light"}, {Name: "lang", Value: "fr"}, {Name: "cookie_consent", Value: "invalid"}, {Name: "csrf_token", Value: "token"}}, wantCached: true},
 		{name: "consent choice", method: http.MethodGet, cookies: []*http.Cookie{{Name: "ccpa_opt_out", Value: "1"}}, wantCached: true},
+		{name: "public build stamp", method: http.MethodGet, cookies: []*http.Cookie{{Name: buildStampCookieName, Value: "1.2.3-abc"}}, wantCached: true},
 		{name: "admin session", method: http.MethodGet, cookies: []*http.Cookie{{Name: "admin_session", Value: "session"}}},
 		{name: "owner token", method: http.MethodGet, cookies: []*http.Cookie{{Name: "owner_token", Value: "owner"}}},
 		{name: "unknown personalization", method: http.MethodGet, cookies: []*http.Cookie{{Name: "personalization", Value: "value"}}},

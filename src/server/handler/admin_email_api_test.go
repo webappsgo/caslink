@@ -13,7 +13,7 @@ import (
 func TestAPIAdminEmailSettingsRedactsPasswordAndUpdatesPartialFields(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Server.Notifications.Email.SMTP.Password = "smtp-secret"
-	if err := config.SetSecretValue(h.configDir, "notify.email.smtp_password", "smtp-secret"); err != nil {
+	if err := config.SetSecretValue(h.configDir, "notify.email.smtp.password", "smtp-secret"); err != nil {
 		t.Fatal(err)
 	}
 	get := httptest.NewRecorder()
@@ -22,11 +22,11 @@ func TestAPIAdminEmailSettingsRedactsPasswordAndUpdatesPartialFields(t *testing.
 		t.Fatalf("GET status=%d body=%s", get.Code, get.Body.String())
 	}
 	patch := httptest.NewRecorder()
-	h.APIAdminEmailSettings(patch, httptest.NewRequest(http.MethodPatch, "/email", strings.NewReader(`{"smtp":{"host":"smtp.example.test"},"from":{"name":"Example"}}`)))
+	h.APIAdminEmailSettings(patch, httptest.NewRequest(http.MethodPatch, "/email", strings.NewReader(`{"smtp":{"host":"smtp.example.test","user":"mailer","tls":{"mode":"starttls"}},"from":{"name":"Example","address":"mailer@example.test"}}`)))
 	if patch.Code != http.StatusOK || !strings.Contains(patch.Body.String(), `"host": "smtp.example.test"`) || strings.Contains(patch.Body.String(), "smtp-secret") {
 		t.Fatalf("PATCH status=%d body=%s", patch.Code, patch.Body.String())
 	}
-	if h.cfg.Server.Notifications.Email.SMTP.Host != "smtp.example.test" || h.cfg.Server.Notifications.Email.SMTP.Password != "smtp-secret" {
+	if h.cfg.Server.Notifications.Email.SMTP.Host != "smtp.example.test" || h.cfg.Server.Notifications.Email.SMTP.Username != "mailer" || h.cfg.Server.Notifications.Email.SMTP.TLS != "starttls" || h.cfg.Server.Notifications.Email.From.Email != "mailer@example.test" || h.cfg.Server.Notifications.Email.SMTP.Password != "smtp-secret" {
 		t.Fatal("partial update did not preserve existing secret or apply host")
 	}
 }

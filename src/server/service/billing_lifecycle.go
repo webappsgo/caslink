@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/server/store"
 )
 
@@ -59,7 +58,9 @@ type billingRenewalRow struct {
 
 func (s *BillingService) processBillingRenewals(ctx context.Context) error {
 	now := time.Now().UTC()
-	rows, err := s.db.QueryContext(ctx, `SELECT b.id,b.account_id,b.plan_id,b.state,b.cycle,b.currency,b.period_start,b.period_end,b.trial_end,b.cancel_at_period_end,p.monthly_minor,p.yearly_minor,p.grace_days,p.name,COALESCE((SELECT MAX(i.due_at) FROM billing_invoices i WHERE i.subscription_id=b.id),0),b.pending_plan_id,COALESCE(np.name,''),COALESCE(np.monthly_minor,0),COALESCE(np.yearly_minor,0) FROM billing_subscriptions b JOIN billing_plans p ON p.id=b.plan_id LEFT JOIN billing_plans np ON np.id=b.pending_plan_id WHERE b.state IN ('ACTIVE','TRIALING','PAST_DUE','PENDING_ACTIVATION') ORDER BY b.id`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT b.id,b.account_id,b.plan_id,b.state,b.cycle,b.currency,b.period_start,b.period_end,b.trial_end,b.cancel_at_period_end,p.monthly_minor,p.yearly_minor,p.grace_days,p.name,COALESCE((SELECT MAX(i.due_at) FROM billing_invoices i WHERE i.subscription_id=b.id),0),b.pending_plan_id,COALESCE(np.name,''),COALESCE(np.monthly_minor,0),COALESCE(np.yearly_minor,0) FROM billing_subscriptions b JOIN billing_plans p ON p.id=b.plan_id LEFT JOIN billing_plans np ON np.id=b.pending_plan_id WHERE b.state IN ('ACTIVE','TRIALING','PAST_DUE','PENDING_ACTIVATION') ORDER BY b.id`)
 	if err != nil {
 		return err
 	}
@@ -167,7 +168,9 @@ func (s *BillingService) applyPendingSubscriptionPlan(ctx context.Context, sub *
 func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRenewalRow, now time.Time) error {
 	var invoiceID, currency string
 	var total, paid, credited int64
-	err := s.db.QueryRowContext(ctx, `SELECT id,currency,total_minor,paid_minor,credited_minor FROM billing_invoices WHERE subscription_id=? AND state NOT IN ('PAID','VOID','CREDITED') ORDER BY issued_at DESC,id DESC LIMIT 1`, sub.id).Scan(&invoiceID, &currency, &total, &paid, &credited)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT id,currency,total_minor,paid_minor,credited_minor FROM billing_invoices WHERE subscription_id=? AND state NOT IN ('PAID','VOID','CREDITED') ORDER BY issued_at DESC,id DESC LIMIT 1`, sub.id).Scan(&invoiceID, &currency, &total, &paid, &credited)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -186,7 +189,10 @@ func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRen
 		return nil
 	}
 	var unresolved int
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM billing_payment_attempts WHERE subscription_id=? AND invoice_id=? AND state IN ('CREATING','PENDING','UNKNOWN')`, sub.id, invoiceID).Scan(&unresolved); err != nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.db.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM billing_payment_attempts WHERE subscription_id=? AND invoice_id=? AND state IN ('CREATING','PENDING','UNKNOWN')`, sub.id, invoiceID).Scan(&unresolved)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	if unresolved > 0 {
@@ -194,7 +200,10 @@ func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRen
 	}
 	var failedAttempts int
 	var firstFailure sql.NullInt64
-	if err = s.db.QueryRowContext(ctx, `SELECT COUNT(*),MIN(created_at) FROM billing_payment_attempts WHERE subscription_id=? AND invoice_id=? AND state='FAILED'`, sub.id, invoiceID).Scan(&failedAttempts, &firstFailure); err != nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.db.QueryRowContext(queryCtx, `SELECT COUNT(*),MIN(created_at) FROM billing_payment_attempts WHERE subscription_id=? AND invoice_id=? AND state='FAILED'`, sub.id, invoiceID).Scan(&failedAttempts, &firstFailure)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	attemptNumber, due := billingRetryAttempt(failedAttempts, firstFailure, now)
@@ -222,7 +231,9 @@ func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRen
 		}
 		var methodID, encrypted string
 		var testMode bool
-		err = s.db.QueryRowContext(ctx, `SELECT m.id,m.provider_reference,p.test_mode FROM billing_payment_methods m JOIN billing_providers p ON p.id=m.provider_id WHERE m.account_id=? AND m.provider_id=? AND p.enabled=1 AND p.state='ACTIVE' ORDER BY m.is_default DESC,m.created_at DESC LIMIT 1`, sub.accountID, providerID).Scan(&methodID, &encrypted, &testMode)
+		queryCtx, cancelQuery = context.WithTimeout(ctx, 15*time.Second)
+		err = s.db.QueryRowContext(queryCtx, `SELECT m.id,m.provider_reference,p.test_mode FROM billing_payment_methods m JOIN billing_providers p ON p.id=m.provider_id WHERE m.account_id=? AND m.provider_id=? AND p.enabled=1 AND p.state='ACTIVE' ORDER BY m.is_default DESC,m.created_at DESC LIMIT 1`, sub.accountID, providerID).Scan(&methodID, &encrypted, &testMode)
+		cancelQuery()
 		if err == sql.ErrNoRows {
 			continue
 		}
@@ -239,7 +250,9 @@ func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRen
 	providerID, charger, methodID, encrypted, testMode := candidate.providerID, candidate.charger, candidate.methodID, candidate.encrypted, candidate.testMode
 	idem := fmt.Sprintf("billing:retry:%s:%d:%s:%s", sub.id, day, providerID, methodID)
 	var attemptID, attemptState string
-	lookupErr := s.db.QueryRowContext(ctx, `SELECT id,state FROM billing_payment_attempts WHERE idempotency_key=?`, idem).Scan(&attemptID, &attemptState)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	lookupErr := s.db.QueryRowContext(queryCtx, `SELECT id,state FROM billing_payment_attempts WHERE idempotency_key=?`, idem).Scan(&attemptID, &attemptState)
+	cancelQuery()
 	if lookupErr == nil {
 		if attemptState == "UNKNOWN" || attemptState == "SUCCEEDED" || attemptState == "PENDING" {
 			return nil
@@ -264,7 +277,7 @@ func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRen
 			return txErr
 		}
 	}
-	plain, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), encrypted)
+	plain, err := s.decryptStoredBillingValue(ctx, "billing_payment_methods", "provider_reference", methodID, encrypted)
 	if err != nil {
 		return err
 	}
@@ -278,19 +291,19 @@ func (s *BillingService) retryPastDuePayment(ctx context.Context, sub billingRen
 	}
 	providerRef, chargeErr := charger.ChargeRecurring(ctx, BillingRecurringChargeRequest{AccountID: sub.accountID, InvoiceID: invoiceID, CustomerReference: customerID, PaymentMethodReference: paymentMethodID, AmountMinor: amount, Currency: currency, IdempotencyKey: idem}, credentials, testMode)
 	if errors.Is(chargeErr, ErrBillingDeclined) {
-		if _, err = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='FAILED',error_code='PAYMENT_DECLINED',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID); err != nil {
+		if _, err = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='FAILED',error_code='PAYMENT_DECLINED',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID); err != nil {
 			return err
 		}
 		return nil
 	}
 	if errors.Is(chargeErr, ErrBillingActionRequired) {
-		if _, err = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='PENDING',provider_reference=?,error_code='CUSTOMER_ACTION_REQUIRED',updated_at=? WHERE id=? AND state='CREATING'`, providerRef, now.Unix(), attemptID); err != nil {
+		if _, err = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='PENDING',provider_reference=?,error_code='CUSTOMER_ACTION_REQUIRED',updated_at=? WHERE id=? AND state='CREATING'`, providerRef, now.Unix(), attemptID); err != nil {
 			return err
 		}
 		return nil
 	}
 	if chargeErr != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='UNKNOWN',error_code='PROVIDER_OUTCOME_UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID)
+		_, _ = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='UNKNOWN',error_code='PROVIDER_OUTCOME_UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID)
 		return chargeErr
 	}
 	return s.recordRecurringChargeSuccess(ctx, sub, invoiceID, attemptID, providerID, providerRef, amount, now.Unix())
@@ -317,7 +330,9 @@ func billingRetryAttempt(failedAttempts int, firstFailure sql.NullInt64, now tim
 func (s *BillingService) resumeCreatingRecurringCharge(ctx context.Context, sub billingRenewalRow, invoiceID, currency string, now time.Time) (bool, error) {
 	var attemptID, providerID, key, methodID string
 	var amount int64
-	err := s.db.QueryRowContext(ctx, `SELECT id,provider_id,idempotency_key,amount_minor FROM billing_payment_attempts WHERE subscription_id=? AND invoice_id=? AND state='CREATING' ORDER BY created_at LIMIT 1`, sub.id, invoiceID).Scan(&attemptID, &providerID, &key, &amount)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT id,provider_id,idempotency_key,amount_minor FROM billing_payment_attempts WHERE subscription_id=? AND invoice_id=? AND state='CREATING' ORDER BY created_at LIMIT 1`, sub.id, invoiceID).Scan(&attemptID, &providerID, &key, &amount)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -339,10 +354,13 @@ func (s *BillingService) resumeCreatingRecurringCharge(ctx context.Context, sub 
 	}
 	var encrypted string
 	var testMode bool
-	if err = s.db.QueryRowContext(ctx, `SELECT m.provider_reference,p.test_mode FROM billing_payment_methods m JOIN billing_providers p ON p.id=m.provider_id WHERE m.id=? AND m.account_id=? AND m.provider_id=?`, methodID, sub.accountID, providerID).Scan(&encrypted, &testMode); err != nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 15*time.Second)
+	err = s.db.QueryRowContext(queryCtx, `SELECT m.provider_reference,p.test_mode FROM billing_payment_methods m JOIN billing_providers p ON p.id=m.provider_id WHERE m.id=? AND m.account_id=? AND m.provider_id=?`, methodID, sub.accountID, providerID).Scan(&encrypted, &testMode)
+	cancelQuery()
+	if err != nil {
 		return false, err
 	}
-	plain, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), encrypted)
+	plain, err := s.decryptStoredBillingValue(ctx, "billing_payment_methods", "provider_reference", methodID, encrypted)
 	if err != nil {
 		return false, err
 	}
@@ -356,15 +374,15 @@ func (s *BillingService) resumeCreatingRecurringCharge(ctx context.Context, sub 
 	}
 	providerRef, chargeErr := charger.ChargeRecurring(ctx, BillingRecurringChargeRequest{AccountID: sub.accountID, InvoiceID: invoiceID, CustomerReference: customerID, PaymentMethodReference: paymentMethodID, AmountMinor: amount, Currency: currency, IdempotencyKey: key}, credentials, testMode)
 	if errors.Is(chargeErr, ErrBillingDeclined) {
-		_, err = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='FAILED',error_code='PAYMENT_DECLINED',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID)
+		_, err = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='FAILED',error_code='PAYMENT_DECLINED',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID)
 		return true, err
 	}
 	if errors.Is(chargeErr, ErrBillingActionRequired) {
-		_, err = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='PENDING',provider_reference=?,error_code='CUSTOMER_ACTION_REQUIRED',updated_at=? WHERE id=? AND state='CREATING'`, providerRef, now.Unix(), attemptID)
+		_, err = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='PENDING',provider_reference=?,error_code='CUSTOMER_ACTION_REQUIRED',updated_at=? WHERE id=? AND state='CREATING'`, providerRef, now.Unix(), attemptID)
 		return true, err
 	}
 	if chargeErr != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE billing_payment_attempts SET state='UNKNOWN',error_code='PROVIDER_OUTCOME_UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID)
+		_, _ = s.writeExecContext(ctx, `UPDATE billing_payment_attempts SET state='UNKNOWN',error_code='PROVIDER_OUTCOME_UNKNOWN',updated_at=? WHERE id=? AND state='CREATING'`, now.Unix(), attemptID)
 		return true, chargeErr
 	}
 	return true, s.recordRecurringChargeSuccess(ctx, sub, invoiceID, attemptID, providerID, providerRef, amount, now.Unix())
@@ -623,7 +641,9 @@ func (s *BillingService) deliverBillingNotifications(ctx context.Context, limit 
 	if limit < 1 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT n.id,a.email,a.locale,n.event_type,n.reference FROM billing_notification_events n JOIN billing_accounts a ON a.id=n.account_id WHERE n.state='PENDING' ORDER BY n.created_at,n.id LIMIT ?`, limit)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT n.id,a.email,a.locale,n.event_type,n.reference FROM billing_notification_events n JOIN billing_accounts a ON a.id=n.account_id WHERE n.state='PENDING' ORDER BY n.created_at,n.id LIMIT ?`, limit)
 	if err != nil {
 		return err
 	}
@@ -645,18 +665,18 @@ func (s *BillingService) deliverBillingNotifications(ctx context.Context, limit 
 	var failures []error
 	for _, row := range pending {
 		if row.email == "" {
-			_, err = s.db.ExecContext(ctx, `UPDATE billing_notification_events SET state='SKIPPED',delivered_at=? WHERE id=? AND state='PENDING'`, nowUnix(), row.id)
+			_, err = s.writeExecContext(ctx, `UPDATE billing_notification_events SET state='SKIPPED',delivered_at=? WHERE id=? AND state='PENDING'`, nowUnix(), row.id)
 			if err != nil {
 				failures = append(failures, err)
 			}
 			continue
 		}
 		if err = s.notifier(ctx, row.email, row.locale, row.event, row.reference); err != nil {
-			_, _ = s.db.ExecContext(ctx, `UPDATE billing_notification_events SET attempts=attempts+1 WHERE id=? AND state='PENDING'`, row.id)
+			_, _ = s.writeExecContext(ctx, `UPDATE billing_notification_events SET attempts=attempts+1 WHERE id=? AND state='PENDING'`, row.id)
 			failures = append(failures, fmt.Errorf("billing notification %s failed", row.event))
 			continue
 		}
-		if _, err = s.db.ExecContext(ctx, `UPDATE billing_notification_events SET state='DELIVERED',attempts=attempts+1,delivered_at=? WHERE id=? AND state='PENDING'`, nowUnix(), row.id); err != nil {
+		if _, err = s.writeExecContext(ctx, `UPDATE billing_notification_events SET state='DELIVERED',attempts=attempts+1,delivered_at=? WHERE id=? AND state='PENDING'`, nowUnix(), row.id); err != nil {
 			failures = append(failures, err)
 		}
 	}

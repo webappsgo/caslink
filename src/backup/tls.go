@@ -111,10 +111,13 @@ func backupYAMLChild(node *yaml.Node, name string) *yaml.Node {
 }
 
 func includeBackupDataPath(path string, includeAll bool) bool {
+	if path == "db/server.db" || path == "db/users.db" {
+		return true
+	}
 	if includeAll {
 		return true
 	}
-	return path == "assets" || strings.HasPrefix(path, "assets/") || path == "db/server.db" || path == "db/users.db"
+	return path == "assets" || strings.HasPrefix(path, "assets/")
 }
 
 func addBackupFile(files map[string][]byte, entries *[]FileEntry, sourcePath, archivePath string) error {

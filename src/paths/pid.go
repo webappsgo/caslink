@@ -51,6 +51,28 @@ func CheckPIDFile(pidPath, binaryName string) (int, error) {
 	return pid, ErrAlreadyRunning
 }
 
+func CheckPIDFileReadOnly(pidPath, binaryName string) (int, error) {
+	info, err := os.Lstat(pidPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("inspect pid file: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return 0, fmt.Errorf("pid path is not a regular file")
+	}
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0, fmt.Errorf("read pid file: %w", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 || !processAlive(pid, binaryName) {
+		return 0, nil
+	}
+	return pid, ErrAlreadyRunning
+}
+
 // WritePIDFile writes the current process PID to pidPath, creating parent
 // directories as needed.
 func WritePIDFile(pidPath string) error {

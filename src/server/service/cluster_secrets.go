@@ -58,7 +58,10 @@ func (s *ClusterService) SyncSecrets(ctx context.Context) error {
 		value, err := config.DecryptSecretValue(key, row.ValueEnc)
 		if err != nil {
 			var wrapped string
-			if readErr := s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&wrapped); readErr == nil && strings.HasPrefix(wrapped, "enc:v1:") {
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			readErr := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&wrapped)
+			cancelQuery()
+			if readErr == nil && strings.HasPrefix(wrapped, "enc:v1:") {
 				if old, openErr := crypto.DecryptGCM(key, strings.TrimPrefix(wrapped, "enc:v1:")); openErr == nil {
 					value, err = config.DecryptSecretValue(old, row.ValueEnc)
 				}
@@ -67,15 +70,11 @@ func (s *ClusterService) SyncSecrets(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("decrypt cluster encryption-key rotation: %w", err)
 		}
-		var encodedKey string
-		if err := yaml.Unmarshal([]byte(value), &encodedKey); err != nil {
-			return fmt.Errorf("decode cluster encryption-key rotation: %w", err)
-		}
-		decodedKey, err := crypto.DecodeKey(encodedKey)
+		secrets, secretNames, decodedKey, err := decodeEncryptionKeyRotation(value, row.Version)
 		if err != nil {
-			return fmt.Errorf("validate cluster encryption-key rotation: %w", err)
+			return err
 		}
-		if err := config.ApplySecretsSnapshot(s.configDir, map[string]any{"security.encryption_key": encodedKey, "security.encryption_key_version": row.Version}, []string{"security.encryption_key", "security.encryption_key_version"}); err != nil {
+		if err := config.ApplySecretsSnapshot(s.configDir, secrets, secretNames); err != nil {
 			return fmt.Errorf("apply cluster encryption-key rotation: %w", err)
 		}
 		key = decodedKey
@@ -171,16 +170,62 @@ func (s *ClusterService) SyncSecrets(ctx context.Context) error {
 	return nil
 }
 
+func decodeEncryptionKeyRotation(value string, rowVersion int64) (map[string]any, []string, []byte, error) {
+	var encodedKey, rotatedAt string
+	var payload map[string]any
+	if err := yaml.Unmarshal([]byte(value), &payload); err == nil && payload != nil {
+		encodedKey, _ = payload["security.encryption_key"].(string)
+		rotatedAt = clusterYAMLTimestamp(payload["security.encryption_key_rotated_at"])
+		if payloadVersion, ok := payload["security.encryption_key_version"].(int); !ok || int64(payloadVersion) != rowVersion {
+			return nil, nil, nil, errors.New("cluster encryption-key rotation version does not match its envelope")
+		}
+	} else if err := yaml.Unmarshal([]byte(value), &encodedKey); err != nil {
+		return nil, nil, nil, fmt.Errorf("decode cluster encryption-key rotation: %w", err)
+	}
+	decodedKey, err := crypto.DecodeKey(encodedKey)
+	if err != nil || len(decodedKey) != 32 {
+		return nil, nil, nil, errors.New("cluster encryption-key rotation contains an invalid key")
+	}
+	if rowVersion < 1 {
+		return nil, nil, nil, errors.New("cluster encryption-key rotation has an invalid version")
+	}
+	secrets := map[string]any{"security.encryption_key": encodedKey, "security.encryption_key_version": rowVersion}
+	names := []string{"security.encryption_key", "security.encryption_key_version"}
+	if rotatedAt != "" {
+		if _, err := time.Parse(time.RFC3339, rotatedAt); err != nil {
+			return nil, nil, nil, fmt.Errorf("validate cluster encryption-key rotation timestamp: %w", err)
+		}
+		secrets["security.encryption_key_rotated_at"] = rotatedAt
+		names = append(names, "security.encryption_key_rotated_at")
+	}
+	return secrets, names, decodedKey, nil
+}
+
+func clusterYAMLTimestamp(value any) string {
+	switch timestamp := value.(type) {
+	case string:
+		return timestamp
+	case time.Time:
+		return timestamp.UTC().Format(time.RFC3339)
+	default:
+		return ""
+	}
+}
+
 func (s *ClusterService) cleanupEncryptionKeyRotation(ctx context.Context) error {
 	var target int64
-	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT version FROM srv_secrets WHERE key='security.encryption_key_rotation'`).Scan(&target)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT version FROM srv_secrets WHERE key='security.encryption_key_rotation'`).Scan(&target)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	rows, err := s.store.ServerDB.QueryContext(ctx, `SELECT id,server_security_encryption_key_version FROM srv_nodes WHERE status<>'offline' ORDER BY id`)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.ServerDB.QueryContext(queryCtx, `SELECT id,server_security_encryption_key_version FROM srv_nodes WHERE status<>'offline' ORDER BY id`)
 	if err != nil {
 		return err
 	}

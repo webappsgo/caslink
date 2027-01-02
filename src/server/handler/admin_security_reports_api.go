@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 )
@@ -57,7 +56,7 @@ func (h *AdminHandler) APISecurityReports(w http.ResponseWriter, r *http.Request
 	}
 	items := make([]map[string]string, 0, end-start)
 	for _, report := range reports[start:end] {
-		plain, decryptErr := h.decryptSecurityReport(securityReportFromDetail(report))
+		plain, decryptErr := h.decryptSecurityReportWithContext(r.Context(), securityReportFromDetail(report))
 		if decryptErr != nil {
 			jsonAdminErr(w, http.StatusInternalServerError, "REPORT_DECRYPT_FAILED", "Unable to read security report summaries")
 			return
@@ -83,7 +82,7 @@ func (h *AdminHandler) APISecurityReport(w http.ResponseWriter, r *http.Request)
 			jsonAdminErr(w, http.StatusNotFound, "NOT_FOUND", "Security report not found")
 			return
 		}
-		plain, err := h.decryptSecurityReport(securityReportFromDetail(report))
+		plain, err := h.decryptSecurityReportWithContext(r.Context(), securityReportFromDetail(report))
 		if err != nil {
 			jsonAdminErr(w, http.StatusInternalServerError, "REPORT_DECRYPT_FAILED", "Unable to decrypt security report")
 			return
@@ -172,11 +171,7 @@ func (h *AdminHandler) sendSecurityReportStatusNotice(report store.SecurityRepor
 	if report.ContactEncrypted == "" || h.emailService == nil || !h.emailService.SMTPConfigured() {
 		return
 	}
-	key, err := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
-	if err != nil {
-		return
-	}
-	contactBytes, err := appcrypto.DecryptGCM(key, report.ContactEncrypted)
+	contactBytes, err := h.decryptSecurityReportValue(context.Background(), report.TrackingID, "contact_enc", report.ContactEncrypted)
 	if err != nil {
 		return
 	}

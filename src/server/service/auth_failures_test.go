@@ -60,7 +60,7 @@ func TestAccountLockoutEscalationAndAdminUnlock(t *testing.T) {
 
 func TestAllowlistedIPBypassesAccountLockoutButStillAuditsFailures(t *testing.T) {
 	st := newFullSchemaStore(t)
-	if err := st.SetConfigValue("security.allowlist_ips", "10.20.0.0/16\n192.0.2.8", "admin"); err != nil {
+	if _, err := st.ServerDB.Exec(`INSERT INTO security_allowlist(cidr,description,added_at,added_by) VALUES(?,?,?,?)`, "10.20.0.0/16", "test allowlist", time.Now().UTC().Format(time.RFC3339), "test"); err != nil {
 		t.Fatal(err)
 	}
 	svc := NewAuthService(st)

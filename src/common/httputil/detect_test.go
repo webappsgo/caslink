@@ -61,6 +61,7 @@ func TestAcceptsMediaTypeMatchesExactRangeAndQuality(t *testing.T) {
 		{header: "application/json", target: "application/json", want: true},
 		{header: "Application/JSON; charset=utf-8", target: "application/json", want: true},
 		{header: "application/json;q=0.5", target: "application/json", want: true},
+		{header: "application/json;q=0.5;q=0.8", target: "application/json"},
 		{header: "application/json;q=0", target: "application/json"},
 		{header: "application/json;q=bogus", target: "application/json"},
 		{header: "application/jsonp", target: "application/json"},

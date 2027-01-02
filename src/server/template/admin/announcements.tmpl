@@ -1,11 +1,8 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "announcements.title"}}</h1><p class="page-lead">{{t .Lang "announcements.description"}}</p></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{t .Lang "announcements.title"}}</h1><p class="page-lead">{{t .Lang "announcements.description"}}</p></header>
 {{if .Message}}<p class="alert {{if eq .Message (t .Lang "announcements.invalid")}}alert-error{{else}}alert-success{{end}}" role="status">{{.Message}}</p>{{end}}
 <form method="post" action="{{path .BasePath "/announcements"}}">
 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
-<section class="section-card" aria-labelledby="announcement-settings"><h2 id="announcement-settings">{{t .Lang "announcements.settings"}}</h2>
-<label for="announcements-enabled">{{t .Lang "announcements.enabled"}}</label><select id="announcements-enabled" name="enabled" class="input"><option value="true" {{if .Config.Enabled}}selected{{end}}>{{t .Lang "common.enabled"}}</option><option value="false" {{if not .Config.Enabled}}selected{{end}}>{{t .Lang "common.disabled"}}</option></select>
-</section>
 <section class="section-card" aria-labelledby="announcement-list"><h2 id="announcement-list">{{t .Lang "announcements.list"}}</h2>
 {{range .Messages}}<fieldset><legend>{{.ID}}</legend>
 <label>{{t $.Lang "announcements.id"}} <input class="input" name="id" required maxlength="64" value="{{.ID}}"></label>

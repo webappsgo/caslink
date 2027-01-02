@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
@@ -24,8 +25,34 @@ type proxyTrustContext struct {
 	peer               string
 	trusted            bool
 	requestURL         string
+	resolvedHost       string
 	overlayHost        string
 	onionAdvertisement string
+}
+
+// WithResolvedHost records a host that middleware has already accepted as
+// either the primary application host or an active custom domain.
+func WithResolvedHost(ctx context.Context, host string) context.Context {
+	value, _ := ctx.Value(proxyTrustContextKey{}).(proxyTrustContext)
+	value.resolvedHost = validRequestHost(host)
+	return context.WithValue(ctx, proxyTrustContextKey{}, value)
+}
+
+// RequestHostCandidate returns the host presented by the request, honoring a
+// forwarded host only when the original peer is trusted. It never supplies a
+// configured fallback, so callers can safely decide whether a host is known.
+func RequestHostCandidate(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if IsTrustedRequest(r) {
+		for _, name := range []string{"X-Forwarded-Host", "X-Real-Host", "X-Original-Host"} {
+			if host := validRequestHost(strings.Split(r.Header.Get(name), ",")[0]); host != "" {
+				return host
+			}
+		}
+	}
+	return validRequestHost(r.Host)
 }
 
 var domainLearning = struct {
@@ -388,7 +415,7 @@ func RequestFQDN(r *http.Request, configured string) string {
 }
 
 // StartupFQDN resolves the public host for startup output when no request
-// exists. server.fqdn is intentionally excluded because it is reference-only.
+// exists, using configured domains and validated runtime fallbacks.
 func StartupFQDN(domains []string, appMode string) string {
 	devMode := appMode == "development" || appMode == "debug"
 	for _, domain := range domains {
@@ -405,18 +432,20 @@ func StartupFQDN(domains []string, appMode string) string {
 }
 
 // RequestFQDNMode resolves a request hostname against the explicit DOMAIN
-// allowlist. The legacy configured argument is treated as DOMAIN input; the
-// reference-only server.fqdn must never be passed here.
+// allowlist; the configured argument contains DOMAIN input.
 func RequestFQDNMode(r *http.Request, configured, appMode string) string {
 	return requestFQDNMode(r, configured, appMode, "")
 }
 
 func requestFQDNMode(r *http.Request, configured, appMode, publicOrigin string) string {
+	if resolvedHost := resolvedRequestHost(r); resolvedHost != "" {
+		return resolvedHost
+	}
 	devMode := appMode == "development" || appMode == "debug"
 	domains := splitDomainsMode(configured, devMode)
 	publicDomains := domains[:0]
 	for _, domain := range domains {
-		if !isLocalhost(domain) {
+		if !isLocalhost(domain) && !isLoopbackHost(domain) {
 			publicDomains = append(publicDomains, domain)
 		}
 	}
@@ -450,7 +479,7 @@ func requestFQDNMode(r *http.Request, configured, appMode, publicOrigin string) 
 		}
 	}
 	host := validRequestHost(r.Host)
-	if host != "" && !isLocalhost(requestHostName(host)) && IsValidHost(requestHostName(host), devMode, "caslink") && isOwnRequestHost(requestHostName(host), domains, publicOrigin, devMode) {
+	if host != "" && !isLocalhost(requestHostName(host)) && !isLoopbackHost(requestHostName(host)) && IsValidHost(requestHostName(host), devMode, "caslink") && isOwnRequestHost(requestHostName(host), domains, publicOrigin, devMode) {
 		return host
 	}
 	if len(domains) > 0 {
@@ -497,31 +526,103 @@ func isNodeSelfHost(host string) bool {
 	if address.IsLoopback() {
 		return true
 	}
-	interfaces, err := net.InterfaceAddrs()
+	snapshot, err := cachedNetworkAddressSnapshot.get()
 	if err != nil {
 		return false
 	}
-	for _, iface := range interfaces {
-		var ip net.IP
-		switch value := iface.(type) {
-		case *net.IPNet:
-			ip = value.IP
-		case *net.IPAddr:
-			ip = value.IP
-		}
-		if ip == nil {
-			continue
-		}
-		ownAddress, ok := netip.AddrFromSlice(ip)
-		if ok && ownAddress.WithZone("").Unmap() == address {
+	for _, ownAddress := range snapshot.addresses {
+		if ownAddress == address {
 			return true
 		}
 	}
 	return false
 }
 
+const networkAddressCacheTTL = 15 * time.Second
+
+type networkAddressSnapshot struct {
+	addresses  []netip.Addr
+	publicIPv4 string
+	publicIPv6 string
+}
+
+type networkAddressCache struct {
+	mu     sync.Mutex
+	value  atomic.Pointer[networkAddressCacheEntry]
+	lookup func() (networkAddressSnapshot, error)
+}
+
+type networkAddressCacheEntry struct {
+	expires  time.Time
+	snapshot networkAddressSnapshot
+	err      error
+}
+
+func (cache *networkAddressCache) get() (networkAddressSnapshot, error) {
+	now := time.Now()
+	if entry := cache.value.Load(); entry != nil && now.Before(entry.expires) {
+		return entry.snapshot, entry.err
+	}
+
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	now = time.Now()
+	if entry := cache.value.Load(); entry != nil && now.Before(entry.expires) {
+		return entry.snapshot, entry.err
+	}
+
+	snapshot, err := cache.lookup()
+	ttl := networkAddressCacheTTL
+	if err != nil {
+		ttl = time.Second
+	}
+	cache.value.Store(&networkAddressCacheEntry{expires: now.Add(ttl), snapshot: snapshot, err: err})
+	return snapshot, err
+}
+
+var cachedNetworkAddressSnapshot = networkAddressCache{lookup: lookupNetworkAddressSnapshot}
+
+func lookupNetworkAddressSnapshot() (networkAddressSnapshot, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return networkAddressSnapshot{}, err
+	}
+
+	snapshot := networkAddressSnapshot{}
+	for _, iface := range interfaces {
+		addresses, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			prefix, err := netip.ParsePrefix(address.String())
+			if err != nil {
+				continue
+			}
+			ip := prefix.Addr().WithZone("").Unmap()
+			snapshot.addresses = append(snapshot.addresses, ip)
+			if iface.Flags&net.FlagUp == 0 || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			if ip.Is6() {
+				if snapshot.publicIPv6 == "" {
+					snapshot.publicIPv6 = ip.String()
+				}
+			} else if snapshot.publicIPv4 == "" {
+				snapshot.publicIPv4 = ip.String()
+			}
+		}
+	}
+	return snapshot, nil
+}
+
 func isLocalhost(host string) bool {
 	return strings.EqualFold(strings.TrimSuffix(strings.TrimSpace(host), "."), "localhost")
+}
+
+func isLoopbackHost(host string) bool {
+	address, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(host), "[]"))
+	return err == nil && address.IsLoopback()
 }
 
 // DomainAllowed enforces explicit DOMAIN entries and the learned single-domain wildcard.
@@ -743,37 +844,14 @@ var publicIPLookup = lookupPublicIP
 func publicIP() string { return publicIPLookup() }
 
 func lookupPublicIP() string {
-	interfaces, err := net.Interfaces()
+	snapshot, err := cachedNetworkAddressSnapshot.get()
 	if err != nil {
 		return ""
 	}
-	var ipv4 string
-	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		addresses, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, address := range addresses {
-			prefix, err := netip.ParsePrefix(address.String())
-			if err != nil {
-				continue
-			}
-			ip := prefix.Addr()
-			if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-				continue
-			}
-			if ip.Is6() {
-				return ip.String()
-			}
-			if ipv4 == "" {
-				ipv4 = ip.String()
-			}
-		}
+	if snapshot.publicIPv6 != "" {
+		return snapshot.publicIPv6
 	}
-	return ipv4
+	return snapshot.publicIPv4
 }
 
 var systemHostnameLookup = func() string { value, _ := os.Hostname(); return value }
@@ -921,10 +999,13 @@ func RequestAuthority(r *http.Request, configured string, listenPort int) string
 }
 
 // RequestFQDNConfigured resolves a request host using public DOMAIN settings
-// and runtime detection. The reference-only server.fqdn field is never read.
+// and runtime detection.
 func RequestFQDNConfigured(r *http.Request, cfg *ServerConfig) string {
 	if cfg == nil {
 		return ""
+	}
+	if resolvedHost := resolvedRequestHost(r); resolvedHost != "" {
+		return resolvedHost
 	}
 	if overlayHost := requestOverlayHost(r); overlayHost != "" {
 		return overlayHost
@@ -938,10 +1019,52 @@ func RequestAuthorityConfigured(r *http.Request, cfg *ServerConfig, listenPort i
 	if cfg == nil {
 		return ""
 	}
+	if resolvedHost := resolvedRequestHost(r); resolvedHost != "" {
+		return authorityForResolvedHost(r, resolvedHost, listenPort)
+	}
 	if overlayHost := requestOverlayHost(r); overlayHost != "" {
 		return overlayHost
 	}
 	return requestAuthorityMode(r, strings.Join(cfg.Server.Domains, ","), cfg.Server.Mode, listenPort, cfg.Server.PublicOrigin)
+}
+
+func resolvedRequestHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	value, _ := r.Context().Value(proxyTrustContextKey{}).(proxyTrustContext)
+	return value.resolvedHost
+}
+
+func authorityForResolvedHost(r *http.Request, host string, listenPort int) string {
+	hostname, port := host, ""
+	if parsedHost, parsedPort, err := net.SplitHostPort(host); err == nil {
+		hostname, port = parsedHost, parsedPort
+	}
+	if strings.HasSuffix(strings.ToLower(hostname), ".onion") || strings.HasSuffix(strings.ToLower(hostname), ".i2p") {
+		return hostname
+	}
+	if IsTrustedRequest(r) {
+		if forwardedPort := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Port"), ",")[0]); validPort(forwardedPort) {
+			port = forwardedPort
+		}
+	}
+	if port == "" && listenPort > 0 && listenPort <= 65535 {
+		port = strconv.Itoa(listenPort)
+	}
+	if port == "" {
+		port = "80"
+		if RequestProto(r) == "https" {
+			port = "443"
+		}
+	}
+	if port == "80" && RequestProto(r) == "http" || port == "443" && RequestProto(r) == "https" {
+		return hostname
+	}
+	if strings.Contains(hostname, ":") {
+		return net.JoinHostPort(strings.Trim(hostname, "[]"), port)
+	}
+	return hostname + ":" + port
 }
 
 // IsOwnOrigin reports whether an Origin belongs to the configured server

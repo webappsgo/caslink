@@ -164,6 +164,79 @@ func TestNotifyAdminsUpdateEventHonorsAvailablePreferenceAndDeduplicatesVersion(
 	}
 }
 
+func TestNotifyAdminsDatabaseFallbackLifecycleEvents(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	for _, admin := range []struct {
+		id       int
+		username string
+	}{{1, "primary"}, {2, "secondary"}} {
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO admins (id,username,email,password_hash) VALUES (?,?,?,?)`, admin.id, admin.username, admin.username+"@caslink.test", "hash"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notifications := NewNotificationService(st)
+	for _, event := range []struct {
+		name  string
+		kind  string
+		title string
+	}{
+		{name: "database_error", kind: "error", title: "Database connection problem"},
+		{name: "database_recovered", kind: "success", title: "Database recovered"},
+	} {
+		if err := notifications.NotifyAdminsEvent(ctx, event.name, event.kind, event.title, "Database mirror lifecycle event"); err != nil {
+			t.Fatalf("notify admins for %s: %v", event.name, err)
+		}
+		for _, adminID := range []int64{1, 2} {
+			items, err := notifications.ListAdminNotifications(ctx, adminID, 10)
+			if err != nil {
+				t.Fatalf("list notifications for admin %d: %v", adminID, err)
+			}
+			found := false
+			for _, item := range items {
+				found = found || item.Title == event.title
+			}
+			if !found {
+				t.Errorf("admin %d did not receive %s", adminID, event.name)
+			}
+		}
+	}
+}
+
+func TestNotifyAdminsDiskLowEventHonorsWebUIPreferences(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	notifications := NewNotificationService(st)
+	for _, admin := range []struct {
+		id       int
+		username string
+	}{{1, "enabled"}, {2, "muted"}} {
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO admins (id,username,email,password_hash) VALUES (?,?,?,?)`, admin.id, admin.username, admin.username+"@caslink.test", "hash"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefs := NewAdminPreferenceService(st)
+	muted, err := prefs.Get(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	muted.Notifications.WebUI["disk_low"] = false
+	if err := prefs.Save(ctx, 2, muted); err != nil {
+		t.Fatal(err)
+	}
+	if err := notifications.NotifyAdminsEvent(ctx, "disk_low", "warning", "Disk space low volume-a", "data is 90% used"); err != nil {
+		t.Fatal(err)
+	}
+	items, err := notifications.ListAdminNotifications(ctx, 1, 10)
+	if err != nil || len(items) != 1 || items[0].Title != "Disk space low volume-a" {
+		t.Fatalf("enabled admin disk notifications = %+v, err = %v", items, err)
+	}
+	items, err = notifications.ListAdminNotifications(ctx, 2, 10)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("muted admin disk notifications = %+v, err = %v", items, err)
+	}
+}
+
 func TestUserNotificationPreferencesDefaultsAndPersistence(t *testing.T) {
 	ctx := context.Background()
 	service := NewNotificationService(newFullSchemaStore(t))
@@ -240,15 +313,14 @@ func TestClearNotificationsIsOwnerScoped(t *testing.T) {
 	}
 }
 
-func TestNotificationRetentionSettingControlsCleanup(t *testing.T) {
+func TestNotificationRetentionIsFixedAtThirtyDays(t *testing.T) {
 	ctx := context.Background()
 	service := NewNotificationService(newFullSchemaStore(t))
-	service.SetRetentionDays(1)
 	item, err := service.CreateUserNotification(ctx, 61, "info", "Expired", "Older than retention", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().UTC().Add(-48 * time.Hour).Unix()
+	old := time.Now().UTC().Add(-31 * 24 * time.Hour).Unix()
 	if _, err := service.store.UsersDB.ExecContext(ctx, `UPDATE user_notifications SET created_at=? WHERE id=?`, old, item.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -256,8 +328,79 @@ func TestNotificationRetentionSettingControlsCleanup(t *testing.T) {
 	if err != nil || len(items) != 0 {
 		t.Fatalf("retention cleanup returned %+v, err=%v", items, err)
 	}
-	service.SetRetentionDays(0)
 	if got := service.retentionPeriod(); got != NotificationRetention {
-		t.Fatalf("invalid retention period = %s, want default %s", got, NotificationRetention)
+		t.Fatalf("retention period = %s, want fixed %s", got, NotificationRetention)
+	}
+}
+
+func TestNotifySchedulerErrorHonorsWebUIPreferences(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	for _, admin := range []struct {
+		id       int
+		username string
+	}{{71, "scheduler-enabled"}, {72, "scheduler-muted"}} {
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO admins (id,username,email,password_hash) VALUES (?,?,?,?)`, admin.id, admin.username, admin.username+"@caslink.test", "hash"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefs := NewAdminPreferenceService(st)
+	muted, err := prefs.Get(ctx, 72)
+	if err != nil {
+		t.Fatal(err)
+	}
+	muted.Notifications.WebUI["scheduler_error"] = false
+	if err := prefs.Save(ctx, 72, muted); err != nil {
+		t.Fatal(err)
+	}
+	notifications := NewNotificationService(st)
+	if err := notifications.NotifyAdminsEvent(ctx, "scheduler_error", "error", "Scheduled task failed: Session Cleanup", "Check the server log."); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		adminID int
+		want    int
+	}{{71, 1}, {72, 0}} {
+		var count int
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_notifications WHERE admin_id=? AND title=?`, check.adminID, "Scheduled task failed: Session Cleanup").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != check.want {
+			t.Errorf("admin %d scheduler notifications = %d, want %d", check.adminID, count, check.want)
+		}
+	}
+}
+
+func TestNotifyBackupFailureHonorsWebUIPreferences(t *testing.T) {
+	ctx := context.Background()
+	st := newFullSchemaStore(t)
+	for _, admin := range []struct {
+		id       int
+		username string
+	}{{81, "backup-enabled"}, {82, "backup-muted"}} {
+		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO admins (id,username,email,password_hash) VALUES (?,?,?,?)`, admin.id, admin.username, admin.username+"@caslink.test", "hash"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefs := NewAdminPreferenceService(st)
+	muted, err := prefs.Get(ctx, 82)
+	if err != nil {
+		t.Fatal(err)
+	}
+	muted.Notifications.WebUI["backup_failed"] = false
+	if err := prefs.Save(ctx, 82, muted); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewNotificationService(st).NotifyAdminsEvent(ctx, "backup_failed", "error", "Scheduled task failed: Backup Daily", "Check the server log."); err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct{ id, want int }{{81, 1}, {82, 0}} {
+		var count int
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_notifications WHERE admin_id=? AND title=?`, check.id, "Scheduled task failed: Backup Daily").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != check.want {
+			t.Errorf("admin %d backup failure notifications = %d, want %d", check.id, count, check.want)
+		}
 	}
 }

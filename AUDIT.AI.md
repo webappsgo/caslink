@@ -3,6 +3,14 @@
 Status: in progress. AI.md remains authoritative; detailed implementation
 requirements and remaining verification are recorded in TODO.AI.md.
 
+## Current worktree status — 2026-12-31
+
+The working tree has active changes across AI.md, source, documentation,
+build and CI files. The dated verification below is historical evidence and
+does not verify this current worktree. Current full verification remains
+pending; keep the open findings below until their implementation and required
+checks are complete and committed.
+
 ## Verification completed through 2026-12-25
 - Current-source wrapped `make test DOCKER_TIMEOUT=3600` passed all packages, vet/static/security analysis, Docker binary/HTTP smoke checks, and 62.4% coverage.
 - Current-source `make build DOCKER_TIMEOUT=3600` passed for server and CLI on linux, darwin, windows and freebsd, amd64 and arm64.
@@ -264,15 +272,16 @@ Each finding remains open until its implementation and the remaining checks in
 the referenced TODO.AI.md entries are complete.
 
 1. **Interactive browser and provider CI verification** — the expanded matrix
-   exercised all registered pages and error pages across 14
-   viewports and both themes; it found four GraphiQL mobile overlap cases that are
-   now fixed and covered by a focused browser regression. The service-worker
-   offline/fallback flow and focused TOTP, service-worker, and GraphiQL E2E tests
-   pass. Broader action/form and accessibility coverage remains open. Actionlint
-   and YAML syntax checks pass; the latest full E2E run passed and cleaned its
-   project-scoped artifacts while using the canonical Go caches.
-   Provider workflow jobs remain unverified. See the TODO.AI.md entries for
-   PART 29 browser E2E coverage and temporary-artifact/cache/CI validation.
+   exercised all registered pages and error pages across 14 viewports and both
+   themes, and four GraphiQL mobile overlap cases are fixed with a focused
+   browser regression. The full E2E run on 2027-01-02 found stale Clear-Site-Data
+   settings assertions, RTL header overflow, a no-JavaScript logout test that
+   clicked a form inside a closed details menu, and a database test using a
+   nonexistent username field selector. The settings assertions were removed
+   because AI.md defines these values as constants; focused browser reruns now
+   pass for the other three cases. A fresh full E2E run and provider CI
+   verification remain open. See the TODO.AI.md entries for PART 29 browser E2E
+   coverage and temporary-artifact/cache/CI validation.
 2. **Updater lifecycle** — Windows elevated/manual installation, readiness and
    rollback are incomplete; supported-platform restart behavior needs runtime
   verification. See the TODO.AI.md entries for PART 23 update lifecycle and
@@ -333,8 +342,10 @@ the referenced TODO.AI.md entries are complete.
   PART 5 configuration and localization, privacy signals, tracking, CSRF,
   formatting, and submit behavior.
 8. **Startup, storage, services, and platform support** — startup degradation,
-   SQL portability, service-manager behavior, SSL contracts, and supported
-   database-mode migration checks remain open. Manual CLI update-result
+   SQL portability, service-manager behavior, and SSL contracts remain open.
+   Migration checks are closed: SPEC.md enables the AI.md-required startup reset,
+   legacy migration files and compatibility paths are removed, and only the
+   required empty migration runner and fixture test remain. Manual CLI update-result
   persistence and cached `--status` reporting now pass focused tests. See the
   TODO.AI.md entries for startup degradation, configuration/storage, SQL
   portability, setup/SSL/update persistence, service-manager support, and
@@ -447,3 +458,23 @@ TODO.AI.md.
   regression holds failure email delivery open and verifies the lock is already
   clear. The focused regression and scheduler lint pass; rerun the full project
   gate after the current scheduler changes.
+
+## Verification update — 2027-01-02
+
+- The wrapped all-platform server and CLI build passed after the mobile header
+  wrap fix.
+- Focused wrapped E2E passed for Arabic layout stress at 320px, 768px and
+  1280px in dark and light themes; admin login/logout without JavaScript; and
+  database connection testing with JavaScript disabled and enabled.
+- The logout test now opens the native profile menu before submitting its
+  form. Database browser tests now target the actual `#database-user` field.
+  The stale settings-page assertions were removed because AI.md defines
+  Clear-Site-Data behavior as project constants, not settings.
+- The full unfiltered browser E2E suite passed in 4,284.598 seconds, including
+  the registered-page matrix and both previously failing no-JavaScript TOTP
+  flows. The wrapped full `make test DOCKER_MEM=8g DOCKER_TIMEOUT=3600` gate
+  passed at 63.3% coverage, including vulnerability scanning, all Go package
+  tests, and Docker binary/runtime checks. The wrapped eight-platform `make
+  build`, `make lint`, and full-project `golangci-lint run ./...` (0 issues)
+  passed. Strict MkDocs build passed in the Python 3.14 container.
+- Provider CI remains open until the commit is pushed and its run is checked.

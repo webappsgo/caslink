@@ -224,7 +224,7 @@ func recoverPrimaryAdminMFA(ctx context.Context, st *store.Store, encodedKey, lo
 		return fmt.Errorf("load encryption key for primary administrator MFA recovery: %w", err)
 	}
 	if err := st.SetMFAEncryptionKey(encryptionKey); err != nil {
-		return fmt.Errorf("migrate stored MFA secrets before primary administrator recovery: %w", err)
+		return fmt.Errorf("set MFA encryption key before primary administrator recovery: %w", err)
 	}
 	auth := service.NewAuthService(st)
 	adminID, err := auth.PrimaryAdminID(ctx)

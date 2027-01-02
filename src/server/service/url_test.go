@@ -56,6 +56,22 @@ func newTestURLStore(t *testing.T) *store.Store {
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
+		`CREATE TABLE IF NOT EXISTS clicks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, url_id INTEGER NOT NULL, ip_hash TEXT,
+			country TEXT, city TEXT, user_agent TEXT, referrer TEXT, browser TEXT, os TEXT,
+			device TEXT, is_bot BOOLEAN DEFAULT 0, clicked_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+			FOREIGN KEY(url_id) REFERENCES urls(id) ON DELETE NO ACTION
+		)`,
+		`CREATE TABLE IF NOT EXISTS click_daily_stats (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, url_id INTEGER NOT NULL, date DATE NOT NULL,
+			clicks INTEGER DEFAULT 0, unique_ips INTEGER DEFAULT 0, UNIQUE(url_id,date),
+			FOREIGN KEY(url_id) REFERENCES urls(id) ON DELETE NO ACTION
+		)`,
+		`CREATE TABLE IF NOT EXISTS qr_codes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, url_id INTEGER NOT NULL, format TEXT NOT NULL,
+			size INTEGER NOT NULL, data BLOB NOT NULL,
+			FOREIGN KEY(url_id) REFERENCES urls(id) ON DELETE NO ACTION
+		)`,
 	}
 
 	for _, q := range schema {
@@ -102,6 +118,27 @@ func TestShortCodeGeneration(t *testing.T) {
 		if !alphanumericRE.MatchString(code) {
 			t.Errorf("code %q contains non-alphanumeric characters", code)
 		}
+	}
+}
+
+func TestRecordClickPersistsGeneratedRow(t *testing.T) {
+	st := newTestURLStore(t)
+	svc := NewURLService(st)
+	ctx := context.Background()
+	created, err := svc.CreateURL(ctx, &model.CreateURLRequest{LongURL: "https://caslink.test/click"})
+	if err != nil {
+		t.Fatalf("create URL: %v", err)
+	}
+	if err := svc.RecordClick(ctx, created.ID, "203.0.113.8", "test-agent", "https://referrer.test/"); err != nil {
+		t.Fatalf("record click: %v", err)
+	}
+	var count int
+	var ipHash, userAgent, referrer string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*),MAX(ip_hash),MAX(user_agent),MAX(referrer) FROM clicks WHERE url_id=?`, created.ID).Scan(&count, &ipHash, &userAgent, &referrer); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || ipHash == "" || ipHash == "203.0.113.8" || userAgent != "test-agent" || referrer != "https://referrer.test/" {
+		t.Fatalf("click row count=%d ip_hash=%q user_agent=%q referrer=%q", count, ipHash, userAgent, referrer)
 	}
 }
 
@@ -244,9 +281,27 @@ func TestDeleteURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateURL failed: %v", err)
 	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO clicks(url_id,ip_hash) VALUES(?,?)`, created.ID, "test-hash"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO click_daily_stats(url_id,date,clicks) VALUES(?, '2026-01-01', 1)`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO qr_codes(url_id,format,size,data) VALUES(?, 'png', 200, ?)`, created.ID, []byte("qr")); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := svc.DeleteURL(ctx, created.ShortCode); err != nil {
 		t.Fatalf("DeleteURL failed: %v", err)
+	}
+	for _, table := range []string{"clicks", "click_daily_stats", "qr_codes"} {
+		var count int
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` WHERE url_id=?`, created.ID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Errorf("%s rows after URL deletion = %d, want 0", table, count)
+		}
 	}
 
 	if _, err := svc.GetURLByCode(ctx, created.ShortCode); err != model.ErrURLNotFound {

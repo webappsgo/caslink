@@ -24,7 +24,7 @@ func TestOrganizationBillingAccountRequiresActualOwner(t *testing.T) {
 	h, auth, _, _, st := newUserTestHandler(t)
 	owner := seedUser(t, auth, "billingowner", "billingowner@example.test")
 	member := seedUser(t, auth, "billingmember", "billingmember@example.test")
-	admin := seedUser(t, auth, "billingorgadmin", "billingorgadmin@example.test")
+	admin := seedUser(t, auth, "billingorg-nina", "billingorg-nina@example.test")
 	orgs := service.NewOrgService(st)
 	org, err := orgs.CreateOrganization(context.Background(), owner.ID, "Billing Org", "billing-org")
 	if err != nil {

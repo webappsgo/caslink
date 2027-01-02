@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
@@ -21,23 +22,9 @@ import (
 )
 
 type torAdminSettings struct {
-	Expose                    bool   `json:"expose"`
-	Binary                    string `json:"binary"`
-	ContactEmail              string `json:"contact_email"`
-	StartupTimeout            int    `json:"startup_timeout"`
-	UseNetwork                bool   `json:"use_network"`
-	AllowUserPreference       bool   `json:"allow_user_preference"`
-	MaxCircuits               int    `json:"max_circuits"`
-	CircuitTimeout            int    `json:"circuit_timeout"`
-	BootstrapTimeout          int    `json:"bootstrap_timeout"`
-	SafeLogging               bool   `json:"safe_logging"`
-	MaxStreamsPerCircuit      int    `json:"max_streams_per_circuit"`
-	CloseCircuitOnStreamLimit bool   `json:"close_circuit_on_stream_limit"`
-	BandwidthRate             string `json:"bandwidth_rate"`
-	BandwidthBurst            string `json:"bandwidth_burst"`
-	MaxMonthlyBandwidth       string `json:"max_monthly_bandwidth"`
-	NumIntroPoints            int    `json:"num_intro_points"`
-	VirtualPort               int    `json:"virtual_port"`
+	Enabled             bool `json:"enabled"`
+	UseNetwork          bool `json:"use_network"`
+	AllowUserPreference bool `json:"allow_user_preference"`
 }
 
 type torAdminPage struct {
@@ -56,20 +43,14 @@ var torBandwidthValue = regexp.MustCompile(`^\s*[0-9]+\s*(KB|MB)\s*$`)
 var torMonthlyBandwidthValue = regexp.MustCompile(`^(\d+\s*(GB|TB)|unlimited)$`)
 
 func torSettingsFromConfig(cfg config.TorConfig) torAdminSettings {
-	return torAdminSettings{Expose: cfg.Expose, Binary: cfg.Binary, ContactEmail: cfg.ContactEmail, StartupTimeout: cfg.StartupTimeout, UseNetwork: cfg.UseNetwork,
-		AllowUserPreference: cfg.AllowUserPreference, MaxCircuits: cfg.MaxCircuits, CircuitTimeout: cfg.CircuitTimeout,
-		BootstrapTimeout: cfg.BootstrapTimeout, SafeLogging: cfg.SafeLogging, MaxStreamsPerCircuit: cfg.MaxStreamsPerCircuit,
-		CloseCircuitOnStreamLimit: cfg.CloseCircuitOnStreamLimit, BandwidthRate: cfg.BandwidthRate, BandwidthBurst: cfg.BandwidthBurst,
-		MaxMonthlyBandwidth: cfg.MaxMonthlyBandwidth, NumIntroPoints: cfg.NumIntroPoints, VirtualPort: cfg.VirtualPort}
+	return torAdminSettings{Enabled: cfg.Enabled, UseNetwork: cfg.UseNetwork, AllowUserPreference: cfg.AllowUserPreference}
 }
 
-func (s torAdminSettings) config() config.TorConfig {
-	return config.TorConfig{Expose: s.Expose, Binary: strings.TrimSpace(s.Binary), ContactEmail: strings.TrimSpace(s.ContactEmail), StartupTimeout: s.StartupTimeout, UseNetwork: s.UseNetwork,
-		AllowUserPreference: s.AllowUserPreference, MaxCircuits: s.MaxCircuits, CircuitTimeout: s.CircuitTimeout,
-		BootstrapTimeout: s.BootstrapTimeout, SafeLogging: s.SafeLogging, MaxStreamsPerCircuit: s.MaxStreamsPerCircuit,
-		CloseCircuitOnStreamLimit: s.CloseCircuitOnStreamLimit, BandwidthRate: strings.TrimSpace(s.BandwidthRate),
-		BandwidthBurst: strings.TrimSpace(s.BandwidthBurst), MaxMonthlyBandwidth: strings.TrimSpace(s.MaxMonthlyBandwidth),
-		NumIntroPoints: s.NumIntroPoints, VirtualPort: s.VirtualPort}
+func (s torAdminSettings) config(current config.TorConfig) config.TorConfig {
+	current.Enabled = s.Enabled
+	current.UseNetwork = s.UseNetwork
+	current.AllowUserPreference = s.AllowUserPreference
+	return current
 }
 
 func ValidateTorConfig(candidate config.TorConfig) map[string]string {
@@ -163,7 +144,9 @@ func (h *AdminHandler) notifyTorBandwidthWarnings(r *http.Request, status apktor
 	if len(thresholds) == 0 {
 		return
 	}
-	rows, err := h.store.UsersDB.QueryContext(r.Context(), `SELECT id FROM admins`)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	rows, err := h.store.UsersDB.QueryContext(ctx, `SELECT id FROM admins`)
 	if err != nil {
 		log.Printf("[tor] failed to list admins for bandwidth warning: %v", err)
 		return
@@ -209,6 +192,8 @@ func torLocalizedIssues(r *http.Request, issues map[string]string) map[string]st
 	for field, message := range issues {
 		key := "admin.tor.validation.range"
 		switch field {
+		case "enabled", "use_network", "allow_user_preference":
+			key = "admin.tor.message.invalid_boolean"
 		case "bandwidth_rate", "bandwidth_burst":
 			key = "admin.tor.validation.bandwidth_format"
 		case "max_monthly_bandwidth":
@@ -285,7 +270,11 @@ func (h *AdminHandler) ConfigTorPage(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandler) saveTorConfig(candidate config.TorConfig) error {
 	next := *h.cfg
 	next.Server.Tor = candidate
-	if err := config.SetConfigValues(h.configDir, map[string]any{"server.tor": candidate}); err != nil {
+	if err := config.SetConfigValues(h.configDir, map[string]any{
+		"tor.enabled":               candidate.Enabled,
+		"tor.use_network":           candidate.UseNetwork,
+		"tor.allow_user_preference": candidate.AllowUserPreference,
+	}); err != nil {
 		return err
 	}
 	*h.cfg = next
@@ -307,30 +296,23 @@ func (h *AdminHandler) TorSettingsSave(w http.ResponseWriter, r *http.Request) {
 		*target, err = config.ParseBool(r.FormValue(name), false)
 		return err == nil
 	}
-	if !parseBool("expose", &candidate.Expose) || !parseBool("use_network", &candidate.UseNetwork) || !parseBool("allow_user_preference", &candidate.AllowUserPreference) || !parseBool("safe_logging", &candidate.SafeLogging) || !parseBool("close_circuit_on_stream_limit", &candidate.CloseCircuitOnStreamLimit) {
-		h.torPage(w, r, torMessage(r, "invalid_boolean"), nil)
-		return
-	}
-	candidate.Binary = r.FormValue("binary")
-	candidate.ContactEmail = r.FormValue("contact_email")
-	for name, target := range map[string]*int{"startup_timeout": &candidate.StartupTimeout, "max_circuits": &candidate.MaxCircuits, "circuit_timeout": &candidate.CircuitTimeout, "bootstrap_timeout": &candidate.BootstrapTimeout, "max_streams_per_circuit": &candidate.MaxStreamsPerCircuit, "num_intro_points": &candidate.NumIntroPoints, "virtual_port": &candidate.VirtualPort} {
-		*target, err = strconv.Atoi(r.FormValue(name))
-		if err != nil {
-			h.torPage(w, r, torMessage(r, "invalid_number"), map[string]string{name: torMessage(r, "invalid_number_field")})
-			return
+	if !parseBool("enabled", &candidate.Enabled) || !parseBool("use_network", &candidate.UseNetwork) || !parseBool("allow_user_preference", &candidate.AllowUserPreference) {
+		field := "enabled"
+		if _, err := config.ParseBool(r.FormValue("enabled"), false); err == nil {
+			if _, err := config.ParseBool(r.FormValue("use_network"), false); err == nil {
+				field = "allow_user_preference"
+			} else {
+				field = "use_network"
+			}
 		}
-	}
-	candidate.BandwidthRate, candidate.BandwidthBurst, candidate.MaxMonthlyBandwidth = r.FormValue("bandwidth_rate"), r.FormValue("bandwidth_burst"), r.FormValue("max_monthly_bandwidth")
-	configCandidate := candidate.config()
-	if issues := ValidateTorConfig(configCandidate); len(issues) > 0 {
-		h.torPage(w, r, torMessage(r, "invalid_config"), torLocalizedIssues(r, issues))
+		h.torPage(w, r, torMessage(r, "invalid_boolean"), map[string]string{field: torMessage(r, "invalid_boolean")})
 		return
 	}
-	if err := h.saveTorConfig(configCandidate); err != nil {
+	if err := h.saveTorConfig(candidate.config(h.cfg.Server.Tor)); err != nil {
 		h.torPage(w, r, torMessage(r, "save_failed"), nil)
 		return
 	}
-	h.recordAudit(r, nil, "tor_config_updated", "server.tor", "")
+	h.recordAudit(r, nil, "tor_config_updated", "tor", "")
 	h.torPage(w, r, torMessage(r, "saved_restarting"), nil)
 }
 
@@ -341,30 +323,13 @@ func (h *AdminHandler) TorSettingsValidatePageAction(w http.ResponseWriter, r *h
 		return
 	}
 	candidate := torSettingsFromConfig(h.cfg.Server.Tor)
-	for name, target := range map[string]*bool{"expose": &candidate.Expose, "use_network": &candidate.UseNetwork, "allow_user_preference": &candidate.AllowUserPreference, "safe_logging": &candidate.SafeLogging, "close_circuit_on_stream_limit": &candidate.CloseCircuitOnStreamLimit} {
+	for name, target := range map[string]*bool{"enabled": &candidate.Enabled, "use_network": &candidate.UseNetwork, "allow_user_preference": &candidate.AllowUserPreference} {
 		value, err := config.ParseBool(r.FormValue(name), false)
 		if err != nil {
-			h.torPage(w, r, torMessage(r, "invalid_boolean"), nil)
+			h.torPage(w, r, torMessage(r, "invalid_boolean"), map[string]string{name: torMessage(r, "invalid_boolean")})
 			return
 		}
 		*target = value
-	}
-	candidate.Binary = r.FormValue("binary")
-	candidate.ContactEmail = r.FormValue("contact_email")
-	for name, target := range map[string]*int{"startup_timeout": &candidate.StartupTimeout, "max_circuits": &candidate.MaxCircuits, "circuit_timeout": &candidate.CircuitTimeout, "bootstrap_timeout": &candidate.BootstrapTimeout, "max_streams_per_circuit": &candidate.MaxStreamsPerCircuit, "num_intro_points": &candidate.NumIntroPoints, "virtual_port": &candidate.VirtualPort} {
-		value, err := strconv.Atoi(r.FormValue(name))
-		if err != nil {
-			h.torPage(w, r, torMessage(r, "invalid_number"), map[string]string{name: torMessage(r, "invalid_number_field")})
-			return
-		}
-		*target = value
-	}
-	candidate.BandwidthRate = r.FormValue("bandwidth_rate")
-	candidate.BandwidthBurst = r.FormValue("bandwidth_burst")
-	candidate.MaxMonthlyBandwidth = r.FormValue("max_monthly_bandwidth")
-	if issues := ValidateTorConfig(candidate.config()); len(issues) > 0 {
-		h.torPage(w, r, torMessage(r, "invalid_config"), torLocalizedIssues(r, issues))
-		return
 	}
 	h.torPage(w, r, torMessage(r, "validation_passed"), nil)
 }
@@ -384,7 +349,7 @@ func (h *AdminHandler) TorRegeneratePageAction(w http.ResponseWriter, r *http.Re
 		h.torPage(w, r, torMessage(r, "regenerate_failed"), nil)
 		return
 	}
-	h.recordAudit(r, nil, "tor_address_regenerated", "server.tor", address)
+	h.recordAudit(r, nil, "tor_address_regenerated", "tor", address)
 	h.torPage(w, r, torMessage(r, "regenerated")+" "+address, nil)
 }
 
@@ -398,7 +363,7 @@ func (h *AdminHandler) TorRestartPageAction(w http.ResponseWriter, r *http.Reque
 		h.torPage(w, r, torMessage(r, "restart_failed"), nil)
 		return
 	}
-	h.recordAudit(r, nil, "tor_restarted", "server.tor", "")
+	h.recordAudit(r, nil, "tor_restarted", "tor", "")
 	h.torPage(w, r, torMessage(r, "saved_restarting"), nil)
 }
 
@@ -439,7 +404,7 @@ func (h *AdminHandler) TorVanityApplyPageAction(w http.ResponseWriter, r *http.R
 		h.torPage(w, r, torMessage(r, "apply_failed"), nil)
 		return
 	}
-	h.recordAudit(r, nil, "tor_vanity_applied", "server.tor", address)
+	h.recordAudit(r, nil, "tor_vanity_applied", "tor", address)
 	h.torPage(w, r, torMessage(r, "vanity_applied")+" "+address, nil)
 }
 
@@ -465,7 +430,7 @@ func (h *AdminHandler) TorImportPageAction(w http.ResponseWriter, r *http.Reques
 		h.torPage(w, r, torMessage(r, "invalid_keys"), nil)
 		return
 	}
-	h.recordAudit(r, nil, "tor_keys_imported", "server.tor", address)
+	h.recordAudit(r, nil, "tor_keys_imported", "tor", address)
 	h.torPage(w, r, torMessage(r, "import_ready")+" "+address, nil)
 }
 
@@ -483,12 +448,33 @@ func (h *AdminHandler) APIConfigNetworkTorFull(w http.ResponseWriter, r *http.Re
 		"bandwidth_percent": status.BandwidthPercent}, "config": torSettingsFromConfig(h.cfg.Server.Tor)})
 }
 
-func decodeTorSettings(r *http.Request, current config.TorConfig) (config.TorConfig, error) {
-	candidate := torSettingsFromConfig(current)
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&candidate); err != nil {
-		return config.TorConfig{}, err
+func decodeTorSettings(r *http.Request, current config.TorConfig) (config.TorConfig, string, error) {
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&raw); err != nil {
+		return config.TorConfig{}, "", err
 	}
-	return candidate.config(), nil
+	candidate := torSettingsFromConfig(current)
+	for name, target := range map[string]*bool{"enabled": &candidate.Enabled, "use_network": &candidate.UseNetwork, "allow_user_preference": &candidate.AllowUserPreference} {
+		value, ok := raw[name]
+		if !ok {
+			continue
+		}
+		var boolean bool
+		if err := json.Unmarshal(value, &boolean); err == nil {
+			*target = boolean
+			continue
+		}
+		var text string
+		if err := json.Unmarshal(value, &text); err != nil {
+			return config.TorConfig{}, name, fmt.Errorf("invalid boolean")
+		}
+		boolean, err := config.ParseBool(text, false)
+		if err != nil {
+			return config.TorConfig{}, name, err
+		}
+		*target = boolean
+	}
+	return candidate.config(current), "", nil
 }
 
 type torValidationError struct {
@@ -510,31 +496,35 @@ func torValidationErrors(issues map[string]string) []torValidationError {
 }
 
 func (h *AdminHandler) APIConfigNetworkTorValidate(w http.ResponseWriter, r *http.Request) {
-	candidate, err := decodeTorSettings(r, h.cfg.Server.Tor)
+	_, field, err := decodeTorSettings(r, h.cfg.Server.Tor)
 	if err != nil {
+		if field != "" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			jsonAdminOK(w, map[string]any{"valid": false, "errors": torValidationErrors(torLocalizedIssues(r, map[string]string{field: "invalid_boolean"}))})
+			return
+		}
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", torMessage(r, "invalid_json"))
 		return
 	}
-	issues := ValidateTorConfig(candidate)
-	jsonAdminOK(w, map[string]any{"valid": len(issues) == 0, "errors": torValidationErrors(torLocalizedIssues(r, issues))})
+	jsonAdminOK(w, map[string]any{"valid": true, "errors": []torValidationError{}})
 }
 
 func (h *AdminHandler) APIConfigNetworkTorSave(w http.ResponseWriter, r *http.Request) {
-	candidate, err := decodeTorSettings(r, h.cfg.Server.Tor)
+	candidate, field, err := decodeTorSettings(r, h.cfg.Server.Tor)
 	if err != nil {
+		if field != "" {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			jsonAdminOK(w, map[string]any{"valid": false, "errors": torValidationErrors(torLocalizedIssues(r, map[string]string{field: "invalid_boolean"}))})
+			return
+		}
 		jsonAdminErr(w, http.StatusBadRequest, "INVALID_JSON", torMessage(r, "invalid_json"))
-		return
-	}
-	if issues := ValidateTorConfig(candidate); len(issues) > 0 {
-		w.WriteHeader(http.StatusUnprocessableEntity)
-		jsonAdminOK(w, map[string]any{"valid": false, "errors": torValidationErrors(torLocalizedIssues(r, issues))})
 		return
 	}
 	if err := h.saveTorConfig(candidate); err != nil {
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", torMessage(r, "save_failed"))
 		return
 	}
-	h.recordAudit(r, nil, "tor_config_updated", "server.tor", "")
+	h.recordAudit(r, nil, "tor_config_updated", "tor", "")
 	jsonAdminOK(w, map[string]any{"success": true, "message": torMessage(r, "saved_restarting"), "status": map[string]any{"state": "restarting"}})
 }
 
@@ -556,7 +546,7 @@ func (h *AdminHandler) APIConfigNetworkTorRegenerate(w http.ResponseWriter, r *h
 		jsonAdminErr(w, http.StatusServiceUnavailable, "REGENERATE_FAILED", torMessage(r, "regenerate_failed"))
 		return
 	}
-	h.recordAudit(r, nil, "tor_address_regenerated", "server.tor", "")
+	h.recordAudit(r, nil, "tor_address_regenerated", "tor", "")
 	jsonAdminOK(w, map[string]any{"success": true, "onion_address": address})
 }
 
@@ -570,7 +560,7 @@ func (h *AdminHandler) APIConfigNetworkTorRestart(w http.ResponseWriter, r *http
 		jsonAdminErr(w, http.StatusInternalServerError, "RESTART_FAILED", torMessage(r, "restart_failed"))
 		return
 	}
-	h.recordAudit(r, nil, "tor_restarted", "server.tor", "")
+	h.recordAudit(r, nil, "tor_restarted", "tor", "")
 	jsonAdminOK(w, map[string]any{"success": true, "status": manager.AdminStatus()})
 }
 
@@ -640,7 +630,7 @@ func (h *AdminHandler) APIConfigNetworkTorApplyVanity(w http.ResponseWriter, r *
 		jsonAdminErr(w, http.StatusUnprocessableEntity, "VANITY_APPLY_FAILED", torMessage(r, "apply_failed"))
 		return
 	}
-	h.recordAudit(r, nil, "tor_vanity_applied", "server.tor", address)
+	h.recordAudit(r, nil, "tor_vanity_applied", "tor", address)
 	jsonAdminOK(w, map[string]any{"success": true, "onion_address": address})
 }
 
@@ -666,6 +656,6 @@ func (h *AdminHandler) APIConfigNetworkTorImport(w http.ResponseWriter, r *http.
 		jsonAdminErr(w, http.StatusUnprocessableEntity, "INVALID_KEYS", torMessage(r, "invalid_keys"))
 		return
 	}
-	h.recordAudit(r, nil, "tor_keys_imported", "server.tor", address)
+	h.recordAudit(r, nil, "tor_keys_imported", "tor", address)
 	jsonAdminOK(w, map[string]any{"success": true, "candidate": address, "message": torMessage(r, "import_ready")})
 }

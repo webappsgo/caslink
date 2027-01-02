@@ -15,6 +15,7 @@ on:
       - '.claude/**'
   schedule:
     - cron: '0 6 * * 1'
+    - cron: '0 6 1 1,4,7,10 *'
   workflow_dispatch:
 
 permissions:
@@ -26,7 +27,7 @@ env:
   INTERNAL_NAME: caslink
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.schedule || github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -49,6 +50,10 @@ jobs:
           staticcheck ./...
           shellcheck tests/*.sh
           shfmt -d -i 2 -ci tests/*.sh
+
+      - name: Restore workspace ownership
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
 
   test:
     if: github.event_name != 'schedule'
@@ -85,6 +90,10 @@ jobs:
         if: always()
         run: if [ -d "$COVDIR" ]; then rm -r -- "$COVDIR"; fi
 
+      - name: Restore workspace ownership
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
+
   build:
     needs: [lint, test]
     if: github.event_name != 'schedule'
@@ -101,6 +110,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: mkdir -p "$GOMODCACHE" "$GOCACHE" && go build -buildvcs=false ./...
 
+      - name: Restore workspace ownership
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
+
+  database-compatibility:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 6 1 1,4,7,10 *'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run quarterly database timestamp compatibility suite
+        run: ./tests/database_compatibility.sh
+
   vuln-scan:
     runs-on: ubuntu-26.04
     container:
@@ -113,6 +135,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: mkdir -p "$GOMODCACHE" "$GOCACHE" && govulncheck ./...
+
+      - name: Restore workspace ownership
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
 
   secret-scan:
     runs-on: ubuntu-26.04
@@ -163,7 +189,7 @@ jobs:
               ./*) continue ;;
               */*@*)
                 sha=${ref#*@}
-                if ! printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
+                if ! printf '%s' "$sha" | grep -qE -- '^[0-9a-f]{40}$'; then
                   echo "::error::UNPINNED: $line"
                   fail=1
                 fi
@@ -173,7 +199,7 @@ jobs:
                 fail=1
                 ;;
             esac
-          done < <(grep -rhnE '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null)
+          done < <(grep -rhnE -- '^[[:space:]]*-?[[:space:]]*uses:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null)
           if [ "$fail" -ne 0 ]; then
             echo "::error::All third-party actions must be pinned to a 40-character commit SHA"
             exit 1
@@ -181,10 +207,14 @@ jobs:
           echo "OK: all third-party actions pinned to full SHA"
       - name: Block pull_request_target trigger
         run: |
-          if grep -rlE '^[[:space:]]*pull_request_target[[:space:]]*:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null; then
+          if grep -rlE -- '^[[:space:]]*pull_request_target[[:space:]]*:' .github/workflows/ .gitea/workflows/ .forgejo/workflows/ 2>/dev/null; then
             echo "::error::pull_request_target is forbidden for untrusted code workflows"
             exit 1
           fi
+
+      - name: Restore workspace ownership
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
 
   image-scan:
     runs-on: ubuntu-26.04
@@ -195,6 +225,6 @@ jobs:
       - name: Scan image with Trivy
         run: |
           docker run --rm --no-healthcheck \
-            --name "caslink-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
+            --name "caslink-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)" \
             -v /var/run/docker.sock:/var/run/docker.sock \
             aquasec/trivy:0.70.0 image --exit-code 1 --severity CRITICAL,HIGH caslink:ci-scan

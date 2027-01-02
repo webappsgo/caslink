@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,8 +78,39 @@ func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testin
 	if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO user_consents(user_id,category,value,policy_version,source,created_at) VALUES(?,'analytics',0,'1','account_update',CURRENT_TIMESTAMP)`, userID); err != nil {
 		t.Fatal(err)
 	}
+	assetDir := t.TempDir()
+	assetReferences := make([]string, 0, 5)
+	for _, variant := range []string{"original", "256", "128", "64", "32"} {
+		name := fmt.Sprintf("user_%d_%s.png", userID, variant)
+		assetReferences = append(assetReferences, name)
+		if err := os.WriteFile(filepath.Join(assetDir, name), []byte("avatar"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assetJSON, err := json.Marshal(assetReferences)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET avatar_type='upload',avatar_paths=? WHERE id=?`, string(assetJSON), userID); err != nil {
+		t.Fatal(err)
+	}
 	data := NewUserDataService(st)
 	data.SetAuditService(NewAuditService(st))
+	data.ConfigureProfileAssetDirectory(assetDir)
+	exportDir := filepath.Join(t.TempDir(), "exports")
+	data.ConfigureExportStorage(exportDir, make([]byte, appcrypto.KeySize))
+	exportRequest, _, err := data.CreateRequest(ctx, userID, "export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedExportID, err := data.ClaimNextExport(ctx)
+	if err != nil || claimedExportID != exportRequest.ID {
+		t.Fatalf("ClaimNextExport() = %q, %v; want %q", claimedExportID, err, exportRequest.ID)
+	}
+	if err := data.CompleteExport(ctx, exportRequest.ID, []byte(`{"format":1,"profile":{"username":"delete-subject"}}`)); err != nil {
+		t.Fatalf("CompleteExport(): %v", err)
+	}
+	exportFile := filepath.Join(exportDir, exportRequest.ID+".json.gcm")
 	request, _, err := data.CreateRequest(ctx, userID, "deletion")
 	if err != nil {
 		t.Fatal(err)
@@ -86,6 +120,21 @@ func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testin
 	}
 	if err := data.ProcessNextDeletion(ctx); err != nil {
 		t.Fatalf("ProcessNextDeletion: %v", err)
+	}
+	for _, reference := range assetReferences {
+		if _, err := os.Stat(filepath.Join(assetDir, reference)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("registered profile asset %s remains after deletion, stat error: %v", reference, err)
+		}
+	}
+	if _, err := os.Stat(exportFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("registered privacy export %s remains after account deletion, stat error: %v", exportFile, err)
+	}
+	var expiredExports int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM privacy_requests WHERE id=? AND status='expired' AND user_id IS NULL AND file_path IS NULL`, exportRequest.ID).Scan(&expiredExports); err != nil {
+		t.Fatal(err)
+	}
+	if expiredExports != 1 {
+		t.Errorf("account export cleanup rows = %d, want one expired anonymous request", expiredExports)
 	}
 	for query, args := range map[string][]any{
 		`SELECT COUNT(*) FROM users WHERE id=?`:                              {userID},
@@ -133,64 +182,6 @@ func TestProcessNextDeletionRemovesOwnedRecordsAndRetainsOpaqueRequest(t *testin
 	events, _, err := data.audit.ListComplianceEvents(ctx, 1, 20)
 	if err != nil || len(events) < 2 {
 		t.Fatalf("deletion audit events = %d, err %v", len(events), err)
-	}
-}
-
-func TestProcessNextDeletionRemovesRowsFromLegacyMFATables(t *testing.T) {
-	ctx := context.Background()
-	st := newFullSchemaStore(t)
-	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES('legacy-mfa-delete','legacy-mfa-delete@example.test','hash')`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	userID, err := result.LastInsertId()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, statement := range []string{
-		`CREATE TABLE passkey_credentials (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,credential_id TEXT NOT NULL,public_key BLOB NOT NULL)`,
-		`CREATE TABLE webauthn_sessions (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,session_data BLOB NOT NULL,expires_at INTEGER NOT NULL)`,
-		`CREATE TABLE passkey_pending_acknowledgements (id_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,credential_id TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
-		`CREATE TABLE totp_pending_acknowledgements (id_hash TEXT PRIMARY KEY,user_type TEXT NOT NULL,user_id TEXT NOT NULL,expires_at INTEGER NOT NULL)`,
-		`CREATE TABLE legacy_mfa_recovery_keys (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,key_hash TEXT NOT NULL)`,
-	} {
-		if _, err := st.UsersDB.ExecContext(ctx, statement); err != nil {
-			t.Fatalf("create legacy MFA table: %v", err)
-		}
-	}
-	for _, item := range []struct {
-		query string
-		args  []any
-	}{
-		{`INSERT INTO passkey_credentials(id,user_id,credential_id,public_key) VALUES('credential',?,'credential-id',X'01')`, []any{userID}},
-		{`INSERT INTO webauthn_sessions(id,user_id,session_data,expires_at) VALUES('session',?,X'01',1)`, []any{userID}},
-		{`INSERT INTO passkey_pending_acknowledgements(id_hash,user_id,credential_id,expires_at) VALUES('passkey-ack',?,'credential-id',1)`, []any{userID}},
-		{`INSERT INTO totp_pending_acknowledgements(id_hash,user_type,user_id,expires_at) VALUES('totp-ack','user',?,1)`, []any{userID}},
-		{`INSERT INTO legacy_mfa_recovery_keys(id,user_id,key_hash) VALUES('recovery',?,?)`, []any{userID, strings.Repeat("a", 64)}},
-	} {
-		if _, err := st.UsersDB.ExecContext(ctx, item.query, item.args...); err != nil {
-			t.Fatalf("insert legacy MFA material: %v", err)
-		}
-	}
-	data := NewUserDataService(st)
-	request, _, err := data.CreateRequest(ctx, userID, "deletion")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=0 WHERE id=?`, request.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := data.ProcessNextDeletion(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, table := range []string{"passkey_credentials", "webauthn_sessions", "passkey_pending_acknowledgements", "totp_pending_acknowledgements", "legacy_mfa_recovery_keys"} {
-		var count int
-		if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil {
-			t.Fatalf("count rows in %s: %v", table, err)
-		}
-		if count != 0 {
-			t.Errorf("legacy MFA table %s retains %d rows after account deletion", table, count)
-		}
 	}
 }
 
@@ -341,6 +332,56 @@ func TestModeratorDeletionIsPurgedByDailyCleanupAfterRetention(t *testing.T) {
 	}
 	if users != 0 || queued != 1 {
 		t.Fatalf("purged users=%d completed anonymous requests=%d, want 0/1", users, queued)
+	}
+}
+
+func TestModeratorDeletionCleanupDrainsSeparateServerDatabaseOutbox(t *testing.T) {
+	st := newSplitSchemaStore(t)
+	ctx := context.Background()
+	created, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES(?,?,?)`, "moderator-server-cleanup", "moderator-server-cleanup@example.test", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	userID, err := created.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO compliance_breaches(id,status,severity,type,summary,description,occurred_at,discovered_at,detected_by,detection_method,affected_data,affected_count,created_at,updated_at) VALUES('breach-moderator-cleanup','open','high','privacy','summary','description','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','admin','manual','profile',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO breach_notifications(breach_id,user_id,status,queued_at) VALUES('breach-moderator-cleanup',?,'queued','2026-01-01T00:00:00Z')`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewUserAdminService(st).DeleteUser(ctx, userID, "moderator-server-cleanup", "moderation reason for server cleanup"); err != nil {
+		t.Fatalf("schedule moderator deletion: %v", err)
+	}
+	var requestID string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT id FROM privacy_requests WHERE user_id=? AND kind='delete'`, userID).Scan(&requestID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE privacy_requests SET run_after=946684800 WHERE user_id=? AND kind='delete'`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE users SET purge_after=946684800 WHERE id=?`, userID); err != nil {
+		t.Fatal(err)
+	}
+	data := NewUserDataService(st)
+	data.ConfigureExportStorage(filepath.Join(t.TempDir(), "exports"), make([]byte, appcrypto.KeySize))
+	if err := data.DailyCleanup(ctx); err != nil {
+		t.Fatalf("daily moderator cleanup: %v", err)
+	}
+	var userCount, notificationCount, completedCount int
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=?`, userID).Scan(&userCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM breach_notifications WHERE user_id=?`, userID).Scan(&notificationCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM privacy_requests WHERE id=? AND kind='delete' AND status='completed' AND user_id IS NULL`, requestID).Scan(&completedCount); err != nil {
+		t.Fatal(err)
+	}
+	if userCount != 0 || notificationCount != 0 || completedCount != 1 {
+		t.Fatalf("moderator cleanup state: users=%d server_notifications=%d completed_requests=%d", userCount, notificationCount, completedCount)
 	}
 }
 

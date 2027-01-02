@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/oschwald/maxminddb-golang"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -65,6 +66,7 @@ type Service struct {
 	cityIPv4DB *maxminddb.Reader
 	cityIPv6DB *maxminddb.Reader
 	asnDB      *maxminddb.Reader
+	onUpdate   func()
 }
 
 // CityResult holds the subset of fields the application records for a click.
@@ -211,6 +213,16 @@ func cloneStringSlices(source map[string][]string) map[string][]string {
 // Enabled reports whether the service is configured to run.
 func (s *Service) Enabled() bool { return s != nil }
 
+// SetUpdateCallback replaces the callback run after one or more databases update.
+func (s *Service) SetUpdateCallback(callback func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onUpdate = callback
+	s.mu.Unlock()
+}
+
 // selected returns the subset of database names enabled in config.
 func (s *Service) selected() []string {
 	if s == nil {
@@ -227,6 +239,7 @@ func (s *Service) Update(ctx context.Context) error {
 		return nil
 	}
 	var lastErr error
+	updated := false
 	for _, id := range s.selected() {
 		source := sourceByID(id)
 		if source == nil {
@@ -237,10 +250,19 @@ func (s *Service) Update(ctx context.Context) error {
 			lastErr = err
 		} else {
 			log.Printf("[geoip] update %s: OK", id)
+			updated = true
 		}
 	}
 	// Re-open MMDB readers so subsequent lookups use the freshly downloaded files.
 	s.loadReaders()
+	if updated {
+		s.mu.RLock()
+		callback := s.onUpdate
+		s.mu.RUnlock()
+		if callback != nil {
+			callback()
+		}
+	}
 	return lastErr
 }
 
@@ -258,42 +280,52 @@ func (s *Service) downloadOne(ctx context.Context, source databaseSource) error 
 	ctx, cancel := context.WithTimeout(ctx, downloadTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source.url, nil)
+	dst := filepath.Join(s.dir, source.file)
+	var tmpName string
+	err := httpretry.DoWithResponse(ctx, http.DefaultClient, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, source.url, nil)
+	}, func(response *http.Response) error {
+		if response.StatusCode != http.StatusOK {
+			return httpretry.StatusError(response)
+		}
+		if tmpName != "" {
+			if err := os.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove incomplete download: %w", err)
+			}
+			tmpName = ""
+		}
+		tmp, err := os.CreateTemp(s.dir, "."+source.id+"-*.mmdb")
+		if err != nil {
+			return fmt.Errorf("create temp: %w", err)
+		}
+		tmpName = tmp.Name()
+		// Cap copy at 200 MB so a malicious CDN response cannot exhaust disk.
+		const maxBytes = 200 * 1024 * 1024
+		written, copyErr := io.Copy(tmp, io.LimitReader(response.Body, maxBytes+1))
+		closeErr := tmp.Close()
+		if copyErr != nil || closeErr != nil {
+			removeErr := os.Remove(tmpName)
+			if removeErr == nil || errors.Is(removeErr, os.ErrNotExist) {
+				tmpName = ""
+			}
+			return errors.Join(copyErr, closeErr, removeErr)
+		}
+		if written > maxBytes {
+			return fmt.Errorf("download exceeds %d bytes", maxBytes)
+		}
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("new request: %w", err)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
+		if tmpName != "" {
+			if removeErr := os.Remove(tmpName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("remove incomplete download: %w", removeErr))
+			}
+		}
 		return fmt.Errorf("fetch: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("fetch: HTTP %d", resp.StatusCode)
-	}
-
-	dst := filepath.Join(s.dir, source.file)
-	tmp, err := os.CreateTemp(s.dir, "."+source.id+"-*.mmdb")
-	if err != nil {
-		return fmt.Errorf("create temp: %w", err)
-	}
-	tmpName := tmp.Name()
 	defer func() {
-		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 	}()
-
-	// Cap copy at 200 MB so a malicious CDN response cannot exhaust disk.
-	const maxBytes = 200 * 1024 * 1024
-	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return fmt.Errorf("write temp: %w", err)
-	}
-	if written > maxBytes {
-		return fmt.Errorf("download exceeds %d bytes", maxBytes)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("temp close: %w", err)
-	}
 	if err := os.Chmod(tmpName, 0o640); err != nil {
 		return fmt.Errorf("chmod: %w", err)
 	}
@@ -391,6 +423,23 @@ func (s *Service) NeedsUpdate(now time.Time) bool {
 	}
 	for _, source := range sources {
 		if s.DatabaseStale(source.id, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// NeedsInitialDownload reports whether any selected database file is absent.
+func (s *Service) NeedsInitialDownload() bool {
+	if s == nil {
+		return false
+	}
+	for _, id := range s.selected() {
+		source := sourceByID(id)
+		if source == nil {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(s.dir, source.file)); err != nil {
 			return true
 		}
 	}

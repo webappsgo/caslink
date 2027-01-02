@@ -1,6 +1,6 @@
 {{define "content"}}
 <header class="page-header">
-  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav>
+  {{template "partial/admin/breadcrumb" .}}
   <h1 class="page-title">{{t .Lang "admin.database_settings.title"}}</h1>
   <p class="page-lead">{{t .Lang "admin.database_settings.description"}}</p>
 </header>
@@ -55,20 +55,21 @@
       <input id="database-port" name="port" type="number" min="1" max="65535" value="{{.Port}}" inputmode="numeric" class="input">
       <label for="database-name">{{t .Lang "common.name"}}</label>
       <input id="database-name" name="name" type="text" value="{{.Name}}" autocomplete="off" class="input">
-      <label for="database-username">{{t .Lang "common.username"}}</label>
-      <input id="database-username" name="username" type="text" value="{{.DBUsername}}" autocomplete="username" class="input">
+      <label for="database-user">{{t .Lang "common.username"}}</label>
+      <input id="database-user" name="user" type="text" value="{{.DBUser}}" autocomplete="username" class="input">
       <label for="database-password">{{t .Lang "common.password"}}</label>
       <input id="database-password" name="password" type="password" value="" autocomplete="new-password" class="input" aria-describedby="database-password-help">
       <p id="database-password-help" class="form-group-help text-muted">{{t .Lang "admin.database_settings.password_help"}}{{if .PasswordConfigured}} {{t .Lang "admin.database_settings.password_saved"}}{{end}}</p>
       {{end}}
       {{if .ShowSSL}}
       <label for="database-ssl-mode">{{t .Lang "admin.database_settings.ssl_mode"}}</label>
-      <select id="database-ssl-mode" name="ssl_mode" class="input">
-        <option value="disable"{{if eq .SSLMode "disable"}} selected{{end}}>disable</option>
-        <option value="require"{{if eq .SSLMode "require"}} selected{{end}}>require</option>
-        <option value="verify-full"{{if eq .SSLMode "verify-full"}} selected{{end}}>verify-full</option>
-        {{if eq .SSLMode "prefer"}}<option value="prefer" selected>prefer</option>{{end}}
-        {{if eq .SSLMode "verify-ca"}}<option value="verify-ca" selected>verify-ca</option>{{end}}
+      <select id="database-ssl-mode" name="tls_mode" class="input">
+        <option value=""{{if eq .TLSMode ""}} selected{{end}}>{{t .Lang "common.automatic"}}</option>
+        <option value="disable"{{if eq .TLSMode "disable"}} selected{{end}}>disable</option>
+        <option value="prefer"{{if eq .TLSMode "prefer"}} selected{{end}}>prefer</option>
+        <option value="require"{{if eq .TLSMode "require"}} selected{{end}}>require</option>
+        <option value="verify-ca"{{if eq .TLSMode "verify-ca"}} selected{{end}}>verify-ca</option>
+        <option value="verify-full"{{if eq .TLSMode "verify-full"}} selected{{end}}>verify-full</option>
       </select>
       {{end}}
     </fieldset>

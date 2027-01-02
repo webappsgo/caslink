@@ -3,6 +3,9 @@ package config
 import (
 	"crypto/tls"
 	"net/http/httptest"
+	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -208,6 +211,10 @@ func TestFQDNNeverReturnsLocalhost(t *testing.T) {
 	r := httptest.NewRequest("GET", "http://localhost/", nil)
 	if got := RequestFQDNMode(r, "", "development"); got == "localhost" {
 		t.Fatal("RequestFQDNMode() returned localhost")
+	}
+	r = httptest.NewRequest("GET", "http://127.0.0.1/", nil)
+	if got := RequestFQDNMode(r, "", "development"); got == "127.0.0.1" {
+		t.Fatal("RequestFQDNMode() returned a loopback address")
 	}
 }
 
@@ -640,5 +647,70 @@ func TestStartupOriginIncludesResolvedNonDefaultListenerPort(t *testing.T) {
 				t.Fatalf("StartupOrigin() = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestNetworkAddressCacheCoalescesConcurrentLookups(t *testing.T) {
+	var calls atomic.Int32
+	cache := networkAddressCache{lookup: func() (networkAddressSnapshot, error) {
+		calls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		return networkAddressSnapshot{
+			addresses:  []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+			publicIPv4: "203.0.113.10",
+		}, nil
+	}}
+
+	var workers sync.WaitGroup
+	for range 64 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			snapshot, err := cache.get()
+			if err != nil {
+				t.Errorf("network address lookup failed: %v", err)
+				return
+			}
+			if len(snapshot.addresses) != 1 || snapshot.addresses[0].String() != "192.0.2.10" || snapshot.publicIPv4 != "203.0.113.10" {
+				t.Errorf("network address snapshot = %#v", snapshot)
+			}
+		}()
+	}
+	workers.Wait()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("network address lookup count = %d, want 1 for concurrent requests", got)
+	}
+}
+
+func TestNetworkAddressCacheHotPathDoesNotWaitForRefreshLock(t *testing.T) {
+	want := networkAddressSnapshot{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}
+	var lookups atomic.Int32
+	cache := networkAddressCache{lookup: func() (networkAddressSnapshot, error) {
+		lookups.Add(1)
+		return want, nil
+	}}
+	cache.value.Store(&networkAddressCacheEntry{expires: time.Now().Add(time.Minute), snapshot: want})
+	cache.mu.Lock()
+	done := make(chan networkAddressSnapshot, 1)
+	go func() {
+		snapshot, err := cache.get()
+		if err != nil {
+			t.Errorf("cached network address lookup failed: %v", err)
+		}
+		done <- snapshot
+	}()
+
+	select {
+	case got := <-done:
+		cache.mu.Unlock()
+		if len(got.addresses) != 1 || got.addresses[0] != want.addresses[0] {
+			t.Fatalf("cached network address snapshot = %#v, want %#v", got, want)
+		}
+		if got := lookups.Load(); got != 0 {
+			t.Fatalf("cached lookup refreshed %d times while the snapshot was valid", got)
+		}
+	case <-time.After(time.Second):
+		cache.mu.Unlock()
+		t.Fatal("cached lookup waited for the refresh mutex")
 	}
 }

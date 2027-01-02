@@ -15,7 +15,7 @@ import (
 )
 
 func TestDecodeDatabaseSettingsDistinguishesSecretClearFromEmpty(t *testing.T) {
-	body := `{"driver":"postgres","url":"","host":"db.example.test","port":5432,"name":"caslink","username":"caslink","ssl_mode":"require","password":"","token":null}`
+	body := `{"driver":"postgres","url":"","host":"db.example.test","port":5432,"name":"caslink","user":"caslink","tls_mode":"require","password":"","token":null}`
 	input, err := decodeDatabaseSettings(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
 	if err != nil {
 		t.Fatal(err)
@@ -26,15 +26,18 @@ func TestDecodeDatabaseSettingsDistinguishesSecretClearFromEmpty(t *testing.T) {
 	if input.Token == nil || *input.Token != "" || !input.TokenClear {
 		t.Fatalf("null token should mean clear: %+v", input)
 	}
+	if input.User != "caslink" || input.TLSMode != "require" {
+		t.Fatalf("canonical user or TLS mode was not decoded: %+v", input)
+	}
 }
 
 func TestDecodeDatabaseSettingsRejectsUnknownAndUntypedValues(t *testing.T) {
 	for _, body := range []string{
-		`{"driver":"sqlite","url":"","host":"","port":"","name":"","username":"","ssl_mode":"","unexpected":true}`,
-		`{"driver":"sqlite","url":"","host":"","port":null,"name":"","username":"","ssl_mode":""}`,
-		`{"driver":"sqlite","url":"","host":"","port":0,"name":"","username":"","ssl_mode":""}`,
-		`{"driver":"sqlite","url":"","host":"","port":"0","name":"","username":"","ssl_mode":""}`,
-		`{"driver":"sqlite","url":null,"host":"","port":"","name":"","username":"","ssl_mode":""}`,
+		`{"driver":"sqlite","url":"","host":"","port":"","name":"","user":"","tls_mode":"","username":""}`,
+		`{"driver":"sqlite","url":"","host":"","port":"","name":"","user":"","tls_mode":"","sslmode":""}`,
+		`{"driver":"sqlite","url":"","host":"","port":null,"name":"","user":"","tls_mode":""}`,
+		`{"driver":"sqlite","url":"","host":"","port":0,"name":"","user":"","tls_mode":""}`,
+		`{"driver":"sqlite","url":"","host":"","port":"0","name":"","user":"","tls_mode":""}`,
 	} {
 		_, err := decodeDatabaseSettings(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/", strings.NewReader(body)))
 		if err == nil {
@@ -43,13 +46,41 @@ func TestDecodeDatabaseSettingsRejectsUnknownAndUntypedValues(t *testing.T) {
 	}
 }
 
+func TestDecodeDatabaseSettingsAllowsNullURLToClearAndOmissionToPreserve(t *testing.T) {
+	base := `"driver":"postgres","host":"db.example.test","port":5432,"name":"caslink","user":"caslink","tls_mode":""`
+	for _, test := range []struct {
+		name    string
+		url     string
+		wantSet bool
+		wantURL string
+	}{
+		{name: "null clears", url: `,"url":null`, wantSet: true},
+		{name: "omitted preserves", wantSet: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input, err := decodeDatabaseSettings(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/", strings.NewReader("{"+base+test.url+"}")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if input.URLSet != test.wantSet || input.URL != test.wantURL {
+				t.Fatalf("URL state = (%t, %q), want (%t, %q)", input.URLSet, input.URL, test.wantSet, test.wantURL)
+			}
+		})
+	}
+}
+
 func TestAPIDatabaseSettingsPersistsRedactedSecretsForRestart(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	if err := config.SetSecretConfigValues(h.configDir, map[string]any{
+		"security.encryption_key": h.cfg.Server.Security.EncryptionKey,
+	}); err != nil {
+		t.Fatalf("seed persisted encryption key: %v", err)
+	}
 	before := h.cfg.Server.Database
 	restartKeys := []string(nil)
 	h.markRestartRequired = func(keys []string) { restartKeys = append(restartKeys, keys...) }
-	body := `{"driver":"postgres","url":"","host":"db.example.test","port":5432,"name":"caslink","username":"caslink","ssl_mode":"require","password":"database-password","token":""}`
+	body := `{"driver":"postgres","url":"","host":"db.example.test","port":5432,"name":"caslink","user":"caslink","tls_mode":"require","password":"database-password","token":""}`
 	request := httptest.NewRequest(http.MethodPut, "/api/v1/server/admin/settings/database", strings.NewReader(body))
 	response := httptest.NewRecorder()
 	h.APIDatabaseSettings(response, request)
@@ -61,6 +92,17 @@ func TestAPIDatabaseSettingsPersistsRedactedSecretsForRestart(t *testing.T) {
 	}
 	if !reflect.DeepEqual(h.cfg.Server.Database, before) {
 		t.Fatal("saved database settings changed the active in-memory configuration")
+	}
+	savedConfig, err := config.LoadServerConfigForReload(h.configDir)
+	if err != nil {
+		t.Fatalf("reload saved database settings: %v", err)
+	}
+	if savedConfig.Database.Username != "caslink" || savedConfig.Database.TLS == nil || savedConfig.Database.TLS.Mode != "require" {
+		t.Fatalf("canonical database keys were not saved: %+v", savedConfig.Database)
+	}
+	serverYAML, err := os.ReadFile(filepath.Join(h.configDir, "server.yml"))
+	if err != nil || strings.Contains(string(serverYAML), "username:") || strings.Contains(string(serverYAML), "sslmode:") {
+		t.Fatalf("database settings wrote legacy keys: err=%v", err)
 	}
 	stored, found, err := config.GetSecretValue(h.configDir, "db.password")
 	if err != nil || !found || !strings.HasPrefix(stored, "enc:v1:") || strings.Contains(stored, "database-password") {
@@ -85,7 +127,7 @@ func TestAPIDatabaseSettingsPersistsRedactedSecretsForRestart(t *testing.T) {
 func TestAPIDatabaseSettingsRejectsInvalidFieldWithoutSaving(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Server.Database.Host = "before.example.test"
-	body := `{"driver":"unknown","url":"","host":"after.example.test","port":5432,"name":"caslink","username":"caslink","ssl_mode":"prefer"}`
+	body := `{"driver":"unknown","url":"","host":"after.example.test","port":5432,"name":"caslink","user":"caslink","tls_mode":"prefer"}`
 	request := httptest.NewRequest(http.MethodPut, "/api/v1/server/admin/settings/database", strings.NewReader(body))
 	response := httptest.NewRecorder()
 	h.APIDatabaseSettings(response, request)
@@ -115,7 +157,7 @@ func TestAPIDatabaseSettingsTestDoesNotSaveOrExposeCredential(t *testing.T) {
 	serverBefore, serverExists := readOptional(serverConfigPath)
 	secretsBefore, secretsExist := readOptional(secretsPath)
 	secret := "database-probe-secret"
-	body := `{"driver":"postgres","url":"","host":"127.0.0.1","port":1,"name":"caslink","username":"caslink","ssl_mode":"require","password":"` + secret + `"}`
+	body := `{"driver":"postgres","url":"","host":"127.0.0.1","port":1,"name":"caslink","user":"caslink","tls_mode":"require","password":"` + secret + `"}`
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/settings/database/test", strings.NewReader(body))
 	response := httptest.NewRecorder()
 	h.APIDatabaseSettingsTest(response, request)
@@ -153,7 +195,7 @@ func TestAdminDatabaseFormRejectsZeroPortForSaveAndTest(t *testing.T) {
 			}
 			beforeExists := readErr == nil
 
-			body := "driver=postgres&url=&host=db.example.test&port=0&name=caslink&username=caslink&ssl_mode=require"
+			body := "driver=postgres&url=&host=db.example.test&port=0&name=caslink&user=caslink&tls_mode=require"
 			request := httptest.NewRequest(http.MethodPost, "/server/admin/database", strings.NewReader(body))
 			request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			request.AddCookie(cookie)
@@ -176,6 +218,9 @@ func TestAdminDatabaseFormRejectsZeroPortForSaveAndTest(t *testing.T) {
 
 func TestAdminDatabasePageRendersForAuthenticatedAdmin(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
+	if err := config.SetConfigValues(h.configDir, map[string]any{"db.driver": "postgres"}); err != nil {
+		t.Fatalf("persist PostgreSQL database fixture: %v", err)
+	}
 	cookie := seedAdminSession(t, h, authService)
 	request := httptest.NewRequest(http.MethodGet, "/server/admin/database", nil)
 	request.AddCookie(cookie)
@@ -186,5 +231,8 @@ func TestAdminDatabasePageRendersForAuthenticatedAdmin(t *testing.T) {
 	}
 	if !strings.Contains(response.Body.String(), `id="database-connection-title"`) {
 		t.Fatalf("database page content missing: %s", response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `name="user"`) || !strings.Contains(response.Body.String(), `name="tls_mode"`) || strings.Contains(response.Body.String(), `name="username"`) || strings.Contains(response.Body.String(), `name="ssl_mode"`) {
+		t.Fatalf("database form uses noncanonical field names: %s", response.Body.String())
 	}
 }

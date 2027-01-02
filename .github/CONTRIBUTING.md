@@ -22,9 +22,10 @@ make test
 ./tests/incus.sh
 
 # Preview Read the Docs in an isolated Python container
-docker run --rm --name "caslink-docs-$(tr -dc 'a-z0-9' </dev/urandom | head -c8)" \
-  -p 8000:8000 -v "$PWD:/workspace" -w /workspace python:3.12 \
-  sh -c 'pip install --disable-pip-version-check -r docs/requirements.txt && mkdocs serve --dev-addr=0.0.0.0:8000'
+docker run --rm --name "caslink-docs-$(head -c6 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-8)" \
+  -p 8000:8000 -v "$PWD:/workspace:ro" --tmpfs /site:rw,exec,size=1g \
+  -w /workspace python:3.14-slim \
+  sh -c 'pip install --disable-pip-version-check -r docs/requirements.txt && mkdocs serve --dev-addr=0.0.0.0:8000 --site-dir=/site'
 ```
 
 ## Branch and PR Workflow

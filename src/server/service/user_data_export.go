@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -88,6 +89,8 @@ type userDataExportCustomDomain struct {
 	Domain             string  `json:"domain"`
 	IsApex             bool    `json:"is_apex"`
 	IsWildcard         bool    `json:"is_wildcard"`
+	WebEnabled         bool    `json:"web_enabled"`
+	CoverSubdomains    bool    `json:"cover_subdomains"`
 	VerificationStatus string  `json:"verification_status"`
 	VerifiedAt         *string `json:"verified_at,omitempty"`
 	LastCheckAt        *string `json:"last_check_at,omitempty"`
@@ -168,15 +171,19 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 	if s == nil || s.store == nil || userID <= 0 {
 		return nil, errors.New("invalid user data export owner")
 	}
+	ctx, cancelExport := context.WithTimeout(ctx, time.Minute)
+	defer cancelExport()
 	exportGroups := privacyOwnershipExportGroups()
 	var profile userDataExportProfile
 	var displayName, bio, avatarURL, lastLogin sql.NullString
 	var createdAt string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT username,email,email_verified,display_name,bio,avatar_type,avatar_url,visibility,org_visibility,show_email,show_activity,show_orgs,searchable,created_at,last_login FROM users WHERE id=?`, userID).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT username,email,email_verified,display_name,bio,avatar_type,avatar_url,visibility,org_visibility,show_email,show_activity,show_orgs,searchable,created_at,last_login FROM users WHERE id=?`, userID).Scan(
 		&profile.Username, &profile.Email, &profile.EmailVerified, &displayName, &bio, &profile.AvatarType, &avatarURL,
 		&profile.Visibility, &profile.OrgVisibility, &profile.ShowEmail, &profile.ShowActivity, &profile.ShowOrgs,
 		&profile.Searchable, &createdAt, &lastLogin,
 	)
+	cancelQuery()
 	if err != nil {
 		return nil, fmt.Errorf("load user data export profile: %w", err)
 	}
@@ -196,7 +203,9 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 	preferences := json.RawMessage(`{}`)
 	var storedPreferences string
 	if exportGroups["preferences"] {
-		err = s.store.UsersDB.QueryRowContext(ctx, `SELECT preferences FROM user_preferences WHERE user_id=?`, userID).Scan(&storedPreferences)
+		queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+		err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT preferences FROM user_preferences WHERE user_id=?`, userID).Scan(&storedPreferences)
+		cancelQuery()
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("load user data export preferences: %w", err)
@@ -278,8 +287,8 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 		}
 	}
 	assets := []userDataExportAsset{}
-	if exportGroups["profile_assets"] {
-		assets, err = s.readProfileAssets(userID, profile.AvatarType)
+	if profile.AvatarType == "upload" {
+		assets, err = s.readProfileAssets(ctx, userID, profile.AvatarType)
 		if err != nil {
 			return nil, err
 		}
@@ -295,7 +304,9 @@ func (s *UserDataService) BuildExportPayload(ctx context.Context, userID int64) 
 }
 
 func (s *UserDataService) loadExportPasskeys(ctx context.Context, userID int64) ([]userDataExportPasskey, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT name,created_at,last_used FROM passkeys WHERE user_type='user' AND user_id=? AND state='active' ORDER BY created_at,id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT name,created_at,last_used FROM passkeys WHERE user_type='user' AND user_id=? AND state='active' ORDER BY created_at,id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +330,9 @@ func (s *UserDataService) loadExportPasskeys(ctx context.Context, userID int64) 
 }
 
 func (s *UserDataService) loadExportDailyStats(ctx context.Context, userID int64) ([]userDataExportDailyStat, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT u.short_code,d.date,d.clicks,d.unique_ips FROM click_daily_stats d JOIN urls u ON u.id=d.url_id WHERE u.user_id=? ORDER BY u.id,d.date`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT u.short_code,d.date,d.clicks,d.unique_ips FROM click_daily_stats d JOIN urls u ON u.id=d.url_id WHERE u.user_id=? ORDER BY u.id,d.date`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +349,9 @@ func (s *UserDataService) loadExportDailyStats(ctx context.Context, userID int64
 }
 
 func (s *UserDataService) loadExportQRCodes(ctx context.Context, userID int64) ([]userDataExportQRCode, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT u.short_code,q.format,q.size,q.style,q.data,q.created_at FROM qr_codes q JOIN urls u ON u.id=q.url_id WHERE u.user_id=? ORDER BY u.id,q.id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT u.short_code,q.format,q.size,q.style,q.data,q.created_at FROM qr_codes q JOIN urls u ON u.id=q.url_id WHERE u.user_id=? ORDER BY u.id,q.id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -357,7 +372,9 @@ func (s *UserDataService) loadExportQRCodes(ctx context.Context, userID int64) (
 }
 
 func (s *UserDataService) loadExportMemberships(ctx context.Context, userID int64) ([]userDataExportMembership, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT o.name,o.slug,m.role,m.joined_at FROM org_members m JOIN organizations o ON o.id=m.org_id WHERE m.user_id=? ORDER BY o.id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT o.name,o.slug,m.role,m.joined_at FROM org_members m JOIN organizations o ON o.id=m.org_id WHERE m.user_id=? ORDER BY o.id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +391,9 @@ func (s *UserDataService) loadExportMemberships(ctx context.Context, userID int6
 }
 
 func (s *UserDataService) loadExportCustomDomains(ctx context.Context, userID int64) ([]userDataExportCustomDomain, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT domain,is_apex,is_wildcard,verification_status,verified_at,last_check_at,check_count,ssl_enabled,ssl_status,ssl_provider,ssl_issued_at,ssl_expires_at,created_at,updated_at FROM custom_domains WHERE owner_type='user' AND owner_id=? ORDER BY id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT domain,is_apex,is_wildcard,web_enabled,cover_subdomains,verification_status,verified_at,last_check_at,check_count,ssl_enabled,ssl_status,ssl_provider,ssl_issued_at,ssl_expires_at,created_at,updated_at FROM custom_domains WHERE owner_type='user' AND owner_id=? ORDER BY id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -383,7 +402,7 @@ func (s *UserDataService) loadExportCustomDomains(ctx context.Context, userID in
 	for rows.Next() {
 		var item userDataExportCustomDomain
 		var verifiedAt, lastCheckAt, sslProvider, sslIssuedAt, sslExpiresAt sql.NullString
-		if err := rows.Scan(&item.Domain, &item.IsApex, &item.IsWildcard, &item.VerificationStatus, &verifiedAt, &lastCheckAt, &item.CheckCount, &item.SSLEnabled, &item.SSLStatus, &sslProvider, &sslIssuedAt, &sslExpiresAt, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.Domain, &item.IsApex, &item.IsWildcard, &item.WebEnabled, &item.CoverSubdomains, &item.VerificationStatus, &verifiedAt, &lastCheckAt, &item.CheckCount, &item.SSLEnabled, &item.SSLStatus, &sslProvider, &sslIssuedAt, &sslExpiresAt, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		item.VerifiedAt = nullableStringPointer(verifiedAt)
@@ -397,7 +416,9 @@ func (s *UserDataService) loadExportCustomDomains(ctx context.Context, userID in
 }
 
 func (s *UserDataService) loadExportNotifications(ctx context.Context, userID int64) ([]userDataExportNotification, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT type,title,message,link,is_read,created_at FROM user_notifications WHERE user_id=? ORDER BY created_at,id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT type,title,message,link,is_read,created_at FROM user_notifications WHERE user_id=? ORDER BY created_at,id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -414,7 +435,9 @@ func (s *UserDataService) loadExportNotifications(ctx context.Context, userID in
 }
 
 func (s *UserDataService) loadExportRequests(ctx context.Context, userID int64) ([]userDataExportRequest, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,CASE kind WHEN 'delete' THEN 'deletion' ELSE kind END,status,created_at,updated_at,CASE WHEN kind='delete' AND status='queued' THEN run_after END,finished_at,CASE WHEN kind='export' AND status='ready' THEN run_after END,COALESCE(file_size,0),COALESCE(error_code,'') FROM privacy_requests WHERE user_id=? ORDER BY created_at,id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id,CASE kind WHEN 'delete' THEN 'deletion' ELSE kind END,status,created_at,updated_at,CASE WHEN kind='delete' AND status='queued' THEN run_after END,finished_at,CASE WHEN kind='export' AND status='ready' THEN run_after END,COALESCE(file_size,0),COALESCE(error_code,'') FROM privacy_requests WHERE user_id=? ORDER BY created_at,id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +470,9 @@ func (s *UserDataService) loadExportRequests(ctx context.Context, userID int64) 
 }
 
 func (s *UserDataService) loadExportSessions(ctx context.Context, userID int64) ([]userDataExportSession, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT ip_address,user_agent,created_at,expires_at,last_active FROM user_sessions WHERE user_id=? ORDER BY created_at,id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT ip_address,user_agent,created_at,expires_at,last_active FROM user_sessions WHERE user_id=? ORDER BY created_at,id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +491,9 @@ func (s *UserDataService) loadExportSessions(ctx context.Context, userID int64) 
 }
 
 func (s *UserDataService) loadExportLinks(ctx context.Context, userID int64) ([]userDataExportLink, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT short_code,long_url,title,description,custom_code,(password_hash <> ''),expires_at,visibility,tags,utm_source,utm_medium,utm_campaign,utm_term,utm_content,geo_mode,geo_countries,mobile_url,desktop_url,tablet_url,created_at,updated_at FROM urls WHERE user_id=? ORDER BY id`, userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT short_code,long_url,title,description,custom_code,(password_hash <> ''),expires_at,visibility,tags,utm_source,utm_medium,utm_campaign,utm_term,utm_content,geo_mode,geo_countries,mobile_url,desktop_url,tablet_url,created_at,updated_at FROM urls WHERE user_id=? ORDER BY id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -506,7 +533,10 @@ func (s *UserDataService) ProcessNextExport(ctx context.Context) error {
 		return err
 	}
 	var userID int64
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT user_id FROM privacy_requests WHERE id=? AND kind='export' AND status='processing'`, requestID).Scan(&userID); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT user_id FROM privacy_requests WHERE id=? AND kind='export' AND status='processing'`, requestID).Scan(&userID)
+	cancelQuery()
+	if err != nil {
 		return s.finishRequestFailure(ctx, requestID, "export", "EXPORT_GENERATION_FAILED", fmt.Errorf("load export request owner: %w", err))
 	}
 	payload, err := s.BuildExportPayload(ctx, userID)
@@ -519,17 +549,40 @@ func (s *UserDataService) ProcessNextExport(ctx context.Context) error {
 	return nil
 }
 
-func (s *UserDataService) readProfileAssets(userID int64, avatarType string) ([]userDataExportAsset, error) {
+func (s *UserDataService) readProfileAssets(ctx context.Context, userID int64, avatarType string) ([]userDataExportAsset, error) {
 	if avatarType != "upload" {
 		return []userDataExportAsset{}, nil
+	}
+	var encoded string
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT avatar_paths FROM users WHERE id=?`, userID).Scan(&encoded)
+	cancelQuery()
+	if err != nil {
+		return nil, fmt.Errorf("load uploaded profile asset references: %w", err)
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(encoded), &paths); err != nil {
+		return nil, errors.New("uploaded profile asset references are invalid")
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("uploaded profile asset references are missing")
 	}
 	if s.profileAssetDir == "" {
 		return nil, errors.New("profile asset storage is unavailable")
 	}
-	names := []string{"original", "256", "128", "64", "32"}
-	assets := make([]userDataExportAsset, 0, len(names))
-	for _, name := range names {
-		path := filepath.Join(s.profileAssetDir, "user_"+fmt.Sprint(userID)+"_"+name+".png")
+	allowed := map[string]bool{}
+	for _, variant := range []string{"original", "256", "128", "64", "32"} {
+		allowed["user_"+fmt.Sprint(userID)+"_"+variant+".png"] = true
+	}
+	assets := make([]userDataExportAsset, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, reference := range paths {
+		if !allowed[reference] || seen[reference] || filepath.Base(reference) != reference {
+			return nil, errors.New("uploaded profile asset reference is outside the account asset set")
+		}
+		seen[reference] = true
+		name := strings.TrimSuffix(strings.TrimPrefix(reference, "user_"+fmt.Sprint(userID)+"_"), ".png")
+		path := filepath.Join(s.profileAssetDir, reference)
 		info, err := os.Lstat(path)
 		if err != nil {
 			return nil, fmt.Errorf("load uploaded profile asset: %w", err)
@@ -568,7 +621,10 @@ func (s *UserDataService) CompleteExport(ctx context.Context, requestID string, 
 		return errors.New("invalid export request ID")
 	}
 	var status string
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT status FROM privacy_requests WHERE id=? AND kind='export'`, requestID).Scan(&status); err != nil || status != "processing" {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT status FROM privacy_requests WHERE id=? AND kind='export'`, requestID).Scan(&status)
+	cancelQuery()
+	if err != nil || status != "processing" {
 		return ErrUserDataExportUnavailable
 	}
 	if err := os.MkdirAll(exportDir, 0700); err != nil {
@@ -648,7 +704,9 @@ func (s *UserDataService) DownloadExport(ctx context.Context, userID int64, requ
 	}
 	var filePath, status string
 	var expires sql.NullInt64
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT file_path,status,run_after FROM privacy_requests WHERE id=? AND user_id=? AND kind='export'`, requestID, userID).Scan(&filePath, &status, &expires)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT file_path,status,run_after FROM privacy_requests WHERE id=? AND user_id=? AND kind='export'`, requestID, userID).Scan(&filePath, &status, &expires)
+	cancelQuery()
 	if err != nil || status != "ready" || !expires.Valid {
 		return nil, ErrUserDataExportUnavailable
 	}
@@ -672,9 +730,61 @@ func (s *UserDataService) DownloadExport(ctx context.Context, userID int64, requ
 	}
 	payload, err := appcrypto.DecryptGCM(encryptionKey, string(sealed))
 	if err != nil {
-		return nil, ErrUserDataExportUnavailable
+		previous, previousErr := previousEncryptionKeyForGrace(ctx, s.store, encryptionKey)
+		if previousErr != nil {
+			slog.Warn("security.decrypt_failed", "table", "privacy_requests", "row_id", requestID)
+			return nil, ErrUserDataExportUnavailable
+		}
+		payload, err = appcrypto.DecryptGCM(previous, string(sealed))
+		if err != nil {
+			slog.Warn("security.decrypt_failed", "table", "privacy_requests", "row_id", requestID)
+			return nil, ErrUserDataExportUnavailable
+		}
+		resealed, sealErr := appcrypto.EncryptGCM(encryptionKey, payload)
+		if sealErr != nil {
+			return nil, ErrUserDataExportUnavailable
+		}
+		if err := replaceEncryptedExport(filePath, exportDir, []byte(resealed)); err != nil {
+			return nil, ErrUserDataExportUnavailable
+		}
 	}
 	return payload, nil
+}
+
+func replaceEncryptedExport(path, directory string, sealed []byte) error {
+	temp, err := os.CreateTemp(directory, ".rotation-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	if err = temp.Chmod(0600); err == nil {
+		_, err = temp.Write(sealed)
+	}
+	if err == nil {
+		err = temp.Sync()
+	}
+	closeErr := temp.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	dir, err := os.Open(directory)
+	if err != nil {
+		return err
+	}
+	err = dir.Sync()
+	closeErr = dir.Close()
+	if err == nil {
+		err = closeErr
+	}
+	return err
 }
 
 func (s *UserDataService) expireExport(ctx context.Context, userID int64, requestID string) (string, error) {
@@ -715,7 +825,9 @@ func (s *UserDataService) CleanupRetention(ctx context.Context) error {
 		return errors.New("user data service unavailable")
 	}
 	now := time.Now().UTC()
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,user_id FROM privacy_requests WHERE kind='export' AND status='ready' AND run_after<=?`, now.Unix())
+	queryCtx, cancelQuery := context.WithTimeout(ctx, time.Minute)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id,user_id FROM privacy_requests WHERE kind='export' AND status='ready' AND run_after<=?`, now.Unix())
 	if err != nil {
 		return fmt.Errorf("find expired user data exports: %w", err)
 	}

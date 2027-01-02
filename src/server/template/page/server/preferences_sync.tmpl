@@ -1,7 +1,7 @@
 {{define "content"}}
 <div class="container container-sm">
   <header class="page-header">
-    <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/server/preferences"}}">← {{t .Lang "preferences.title"}}</a></nav>
+    <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path "/server/preferences"}}">{{t .Lang "nav.back_to_preferences"}}</a></nav>
     <h1 class="page-title">{{t .Lang "preferences.sync_title"}}</h1>
     <p class="page-lead">{{t .Lang "preferences.sync_description"}}</p>
   </header>
@@ -10,14 +10,14 @@
     <h2 id="sync-export-url-heading">{{t .Lang "preferences.export_url"}}</h2>
     <div class="code-block">
       <code id="sync-export-url" class="monospace-data copy-value" tabindex="0">{{.ExportURL}}</code>
-      <button type="button" class="btn copy-btn" data-js-copy aria-controls="sync-export-url" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+      <button type="button" class="btn copy-btn" data-js-copy aria-controls="sync-export-url" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
     </div>
   </section>
   <section class="section-card" aria-labelledby="sync-export-code-heading">
     <h2 id="sync-export-code-heading">{{t .Lang "preferences.export_code"}}</h2>
     <div class="code-block">
       <code id="sync-export-code-value" class="monospace-data copy-value" tabindex="0">{{.ExportCode}}</code>
-      <button type="button" class="btn copy-btn" data-js-copy aria-controls="sync-export-code-value" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+      <button type="button" class="btn copy-btn" data-js-copy aria-controls="sync-export-code-value" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
     </div>
   </section>
   <section class="section-card" aria-labelledby="sync-import-heading">

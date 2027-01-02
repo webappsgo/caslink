@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"regexp"
 	"strings"
@@ -30,6 +31,8 @@ var (
 	billingIdentifier        = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,63}$`)
 )
 
+const billingPreviousEncryptionKeyQueryTimeout = 15 * time.Second
+
 // BillingProvider describes the operations a configured external processor
 // can support. Methods are intentionally capability-based: providers that do
 // not support a method must report that capability as false in Capabilities.
@@ -39,7 +42,7 @@ type BillingProvider interface {
 	ValidateCredentials(context.Context, map[string]string, bool) error
 	CreateCheckout(context.Context, BillingCheckoutRequest, map[string]string, bool) (BillingCheckout, error)
 	Refund(context.Context, BillingRefundRequest, map[string]string, bool) error
-	ValidateWebhook([]byte, httpHeader) (BillingWebhook, error)
+	ValidateWebhook(context.Context, []byte, httpHeader) (BillingWebhook, error)
 }
 
 // BillingCapabilities records provider support without implying that every
@@ -158,12 +161,29 @@ type BillingProviderInfo struct {
 // BillingService provides database-backed plans, subscriptions, invoices,
 // usage, providers, webhooks, and immutable audit events.
 type BillingService struct {
-	db        store.DatabaseAccess
-	store     *store.Store
-	keyMu     sync.RWMutex
-	key       []byte
-	providers map[string]BillingProvider
-	notifier  func(context.Context, string, string, string, string) error
+	db            store.DatabaseAccess
+	store         *store.Store
+	keyMu         sync.RWMutex
+	key           []byte
+	previousKey   []byte
+	previousUntil time.Time
+	providers     map[string]BillingProvider
+	notifier      func(context.Context, string, string, string, string) error
+}
+
+func (s *BillingService) writeExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return s.writeExecContextWithTimeout(ctx, 10*time.Second, query, args...)
+}
+
+func (s *BillingService) writeExecContextWithTimeout(ctx context.Context, timeout time.Duration, query string, args ...any) (sql.Result, error) {
+	if writer, ok := s.db.(interface {
+		ExecContextWithTimeout(context.Context, time.Duration, string, ...any) (sql.Result, error)
+	}); ok {
+		return writer.ExecContextWithTimeout(ctx, timeout, query, args...)
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, timeout)
+	defer cancelWrite()
+	return s.db.ExecContext(writeCtx, query, args...)
 }
 
 // SetEncryptionKey replaces the runtime key after root-key rotation.
@@ -174,6 +194,7 @@ func (s *BillingService) SetEncryptionKey(key []byte) error {
 	s.keyMu.Lock()
 	s.key = append([]byte(nil), key...)
 	s.keyMu.Unlock()
+	s.refreshPreviousEncryptionKey()
 	return nil
 }
 
@@ -181,6 +202,90 @@ func (s *BillingService) encryptionKeySnapshot() []byte {
 	s.keyMu.RLock()
 	defer s.keyMu.RUnlock()
 	return append([]byte(nil), s.key...)
+}
+
+func (s *BillingService) previousEncryptionKeySnapshot() []byte {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	if !time.Now().UTC().Before(s.previousUntil) {
+		return nil
+	}
+	return append([]byte(nil), s.previousKey...)
+}
+
+func (s *BillingService) refreshPreviousEncryptionKey() {
+	if s == nil || s.store == nil || s.store.ServerDB == nil {
+		return
+	}
+	current := s.encryptionKeySnapshot()
+	var wrapped, expires string
+	ctx, cancel := context.WithTimeout(context.Background(), billingPreviousEncryptionKeyQueryTimeout)
+	defer cancel()
+	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='encryption_key_previous_until' WHERE p.name='encryption_key_previous'`).Scan(&wrapped, &expires)
+	if err != nil || !strings.HasPrefix(wrapped, "enc:v1:") {
+		s.keyMu.Lock()
+		s.previousKey = nil
+		s.previousUntil = time.Time{}
+		s.keyMu.Unlock()
+		return
+	}
+	until, err := time.Parse(time.RFC3339, expires)
+	if err != nil || !time.Now().UTC().Before(until) {
+		s.keyMu.Lock()
+		s.previousKey = nil
+		s.previousUntil = time.Time{}
+		s.keyMu.Unlock()
+		return
+	}
+	previous, err := appcrypto.DecryptGCM(current, strings.TrimPrefix(wrapped, "enc:v1:"))
+	if err != nil || len(previous) != appcrypto.KeySize {
+		s.keyMu.Lock()
+		s.previousKey = nil
+		s.previousUntil = time.Time{}
+		s.keyMu.Unlock()
+		return
+	}
+	s.keyMu.Lock()
+	s.previousKey = append([]byte(nil), previous...)
+	s.previousUntil = until
+	s.keyMu.Unlock()
+}
+
+func (s *BillingService) decryptStoredBillingValue(ctx context.Context, table, column, rowID, encrypted string) ([]byte, error) {
+	keyColumns := map[string]map[string]string{
+		"billing_providers":                {"credentials_ciphertext": "id"},
+		"billing_tax_provider_credentials": {"credentials_ciphertext": "provider_id"},
+		"billing_payment_methods":          {"provider_reference": "id"},
+		"billing_webhook_events":           {"payload_ciphertext": "id"},
+	}
+	keyColumn, ok := keyColumns[table][column]
+	if !ok {
+		return nil, errors.New("unsupported encrypted billing field")
+	}
+	current := s.encryptionKeySnapshot()
+	plain, currentErr := appcrypto.DecryptGCM(current, encrypted)
+	if currentErr == nil {
+		return plain, nil
+	}
+	previous := s.previousEncryptionKeySnapshot()
+	if len(previous) != appcrypto.KeySize {
+		slog.Warn("security.decrypt_failed", "table", table, "row_id", rowID)
+		return nil, currentErr
+	}
+	plain, err := appcrypto.DecryptGCM(previous, encrypted)
+	if err != nil {
+		slog.Warn("security.decrypt_failed", "table", table, "row_id", rowID)
+		return nil, err
+	}
+	resealed, err := appcrypto.EncryptGCM(current, plain)
+	if err != nil {
+		return nil, err
+	}
+	query := `UPDATE ` + table + ` SET ` + column + `=? WHERE ` + keyColumn + `=? AND ` + column + `=?`
+	if _, err := s.writeExecContext(ctx, query, resealed, rowID, encrypted); err != nil {
+		return nil, fmt.Errorf("re-encrypt billing value in %s: %w", table, err)
+	}
+	return plain, nil
 }
 
 // SetBillingNotifier wires the host's localized transactional notification sender.
@@ -198,6 +303,7 @@ func NewBillingService(st *store.Store, encryptionKey []byte) (*BillingService, 
 		return nil, errors.New("billing requires security.encryption_key")
 	}
 	s := &BillingService{db: st.UsersDB, store: st, key: append([]byte(nil), encryptionKey...), providers: map[string]BillingProvider{}}
+	s.refreshPreviousEncryptionKey()
 	if err := s.initSchema(context.Background()); err != nil {
 		return nil, fmt.Errorf("initialize billing schema: %w", err)
 	}
@@ -211,7 +317,9 @@ func NewBillingService(st *store.Store, encryptionKey []byte) (*BillingService, 
 		func(ctx context.Context) (map[string]string, error) { return s.ProviderCredentials(ctx, "paypal") },
 		func(ctx context.Context) (bool, error) {
 			var testMode bool
-			err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id='paypal'`).Scan(&testMode)
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelQuery()
+			err := s.db.QueryRowContext(queryCtx, `SELECT test_mode FROM billing_providers WHERE id='paypal'`).Scan(&testMode)
 			return testMode, err
 		},
 	)); err != nil {
@@ -221,7 +329,9 @@ func NewBillingService(st *store.Store, encryptionKey []byte) (*BillingService, 
 		func(ctx context.Context) (map[string]string, error) { return s.ProviderCredentials(ctx, "paddle") },
 		func(ctx context.Context) (bool, error) {
 			var testMode bool
-			err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id='paddle'`).Scan(&testMode)
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			defer cancelQuery()
+			err := s.db.QueryRowContext(queryCtx, `SELECT test_mode FROM billing_providers WHERE id='paddle'`).Scan(&testMode)
 			return testMode, err
 		},
 	)); err != nil {
@@ -231,10 +341,12 @@ func NewBillingService(st *store.Store, encryptionKey []byte) (*BillingService, 
 }
 
 func (s *BillingService) initSchema(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 	queries := []string{
 		`CREATE TABLE IF NOT EXISTS billing_accounts (id TEXT PRIMARY KEY, owner_type TEXT NOT NULL, owner_id INTEGER NOT NULL, legal_name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', address_json TEXT NOT NULL DEFAULT '{}', currency TEXT NOT NULL DEFAULT 'USD', locale TEXT NOT NULL DEFAULT 'en', tax_id TEXT NOT NULL DEFAULT '', tax_id_verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(owner_type, owner_id))`,
 		`CREATE TABLE IF NOT EXISTS billing_plans (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', currency TEXT NOT NULL, monthly_minor INTEGER NOT NULL DEFAULT 0, yearly_minor INTEGER NOT NULL DEFAULT 0, trial_days INTEGER NOT NULL DEFAULT 0, grace_days INTEGER NOT NULL DEFAULT 7, visibility TEXT NOT NULL DEFAULT 'public', limits_json TEXT NOT NULL DEFAULT '{}', active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS billing_subscriptions (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan_id TEXT NOT NULL, state TEXT NOT NULL, cycle TEXT NOT NULL, currency TEXT NOT NULL, period_start INTEGER NOT NULL, period_end INTEGER NOT NULL, trial_end INTEGER NOT NULL DEFAULT 0, cancel_at_period_end INTEGER NOT NULL DEFAULT 0, cancelled_at INTEGER NOT NULL DEFAULT 0, provider_id TEXT NOT NULL DEFAULT '', provider_reference TEXT NOT NULL DEFAULT '', idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS billing_subscriptions (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, plan_id TEXT NOT NULL, state TEXT NOT NULL, cycle TEXT NOT NULL, currency TEXT NOT NULL, period_start INTEGER NOT NULL, period_end INTEGER NOT NULL, trial_end INTEGER NOT NULL DEFAULT 0, cancel_at_period_end INTEGER NOT NULL DEFAULT 0, cancelled_at INTEGER NOT NULL DEFAULT 0, provider_id TEXT NOT NULL DEFAULT '', provider_reference TEXT NOT NULL DEFAULT '', pending_plan_id TEXT NOT NULL DEFAULT '', pending_change_at INTEGER NOT NULL DEFAULT 0, idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_events (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL DEFAULT '', account_id TEXT NOT NULL DEFAULT '', event_type TEXT NOT NULL, old_state TEXT NOT NULL DEFAULT '', new_state TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL DEFAULT '{}', idempotency_key TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_providers (id TEXT PRIMARY KEY, category TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'UNCONFIGURED', enabled BOOLEAN NOT NULL DEFAULT FALSE, test_mode BOOLEAN NOT NULL DEFAULT TRUE, priority INTEGER NOT NULL DEFAULT 100, credentials_ciphertext TEXT NOT NULL DEFAULT '', settings_json TEXT NOT NULL DEFAULT '{}', last_health_at INTEGER NOT NULL DEFAULT 0, last_error_code TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS billing_payment_methods (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, provider_id TEXT NOT NULL, provider_reference TEXT NOT NULL, method_type TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '', is_default INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE(provider_id, provider_reference))`,
@@ -257,44 +369,11 @@ func (s *BillingService) initSchema(ctx context.Context) error {
 		`CREATE TABLE IF NOT EXISTS billing_audit_log (id TEXT PRIMARY KEY, actor_type TEXT NOT NULL, actor_id TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, target_type TEXT NOT NULL, target_id TEXT NOT NULL, provider_id TEXT NOT NULL DEFAULT '', result TEXT NOT NULL, result_code TEXT NOT NULL DEFAULT '', ip_address TEXT NOT NULL DEFAULT '', correlation_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)`,
 	}
 	for _, query := range queries {
-		if _, err := s.db.ExecContext(ctx, query); err != nil {
+		if _, err := s.writeExecContextWithTimeout(ctx, 5*time.Minute, query); err != nil {
 			return err
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO billing_settings(setting_key,integer_value,updated_at) VALUES('default_tax_rate_bps',0,?) ON CONFLICT(setting_key) DO NOTHING`, nowUnix()); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_accounts", "tax_id_verified", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_invoices", "needs_tax_review", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_invoices", "credited_minor", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_invoice_items", "service_type", "TEXT NOT NULL DEFAULT 'digital_service'"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_credit_notes", "idempotency_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_accounts", "locale", "TEXT NOT NULL DEFAULT 'en'"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_subscriptions", "pending_plan_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_subscriptions", "pending_change_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_payment_method_setups", "customer_reference", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := s.store.EnsureColumn(ctx, s.db, "billing_payment_method_setups", "checkout_url", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE billing_credit_notes SET idempotency_key=id WHERE idempotency_key=''`); err != nil {
+	if _, err := s.writeExecContextWithTimeout(ctx, 5*time.Minute, `INSERT INTO billing_settings(setting_key,integer_value,updated_at) VALUES('default_tax_rate_bps',0,?) ON CONFLICT(setting_key) DO NOTHING`, nowUnix()); err != nil {
 		return err
 	}
 	if _, err := s.store.ExecSchemaStatement(ctx, s.db, `CREATE UNIQUE INDEX IF NOT EXISTS billing_credit_notes_idempotency_idx ON billing_credit_notes(idempotency_key)`); err != nil {
@@ -318,7 +397,7 @@ func BuiltInProviders() []BillingProviderInfo {
 func (s *BillingService) ensureProviderRegistry(ctx context.Context) error {
 	now := time.Now().UTC().Unix()
 	for _, p := range BuiltInProviders() {
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO billing_providers(id,category,state,enabled,test_mode,priority,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, p.ID, p.Category, p.State, p.Enabled, p.TestMode, p.Priority, now, now); err != nil {
+		if _, err := s.writeExecContext(ctx, `INSERT INTO billing_providers(id,category,state,enabled,test_mode,priority,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`, p.ID, p.Category, p.State, p.Enabled, p.TestMode, p.Priority, now, now); err != nil {
 			return err
 		}
 	}
@@ -381,7 +460,7 @@ func (s *BillingService) CreatePlan(ctx context.Context, p BillingPlan) (Billing
 		return p, ErrBillingInvalid
 	}
 	now := nowUnix()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO billing_plans(id,name,description,currency,monthly_minor,yearly_minor,trial_days,grace_days,visibility,limits_json,active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Name, p.Description, p.Currency, p.Monthly, p.Yearly, p.TrialDays, p.GraceDays, p.Visibility, string(p.Limits), p.Active, now, now)
+	_, err := s.writeExecContext(ctx, `INSERT INTO billing_plans(id,name,description,currency,monthly_minor,yearly_minor,trial_days,grace_days,visibility,limits_json,active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, p.ID, p.Name, p.Description, p.Currency, p.Monthly, p.Yearly, p.TrialDays, p.GraceDays, p.Visibility, string(p.Limits), p.Active, now, now)
 	if err != nil {
 		return p, err
 	}
@@ -390,12 +469,14 @@ func (s *BillingService) CreatePlan(ctx context.Context, p BillingPlan) (Billing
 
 // ListPlans returns active plans for customers or all plans for administrators.
 func (s *BillingService) ListPlans(ctx context.Context, includeInactive bool) ([]BillingPlan, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	query := `SELECT id,name,description,currency,monthly_minor,yearly_minor,trial_days,grace_days,visibility,limits_json,active FROM billing_plans`
 	if !includeInactive {
 		query += ` WHERE active=1 AND visibility IN ('public','authenticated')`
 	}
 	query += ` ORDER BY name,id`
-	rows, err := s.db.QueryContext(ctx, query)
+	rows, err := s.db.QueryContext(queryCtx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -446,7 +527,9 @@ func (s *BillingService) EnsureAccount(ctx context.Context, ownerType string, ow
 	if (ownerType != "user" && ownerType != "org") || ownerID < 1 || !validBillingCurrency(currency) {
 		return BillingAccount{}, ErrBillingInvalid
 	}
-	account, err := scanBillingAccount(s.db.QueryRowContext(ctx, `SELECT id,owner_type,owner_id,legal_name,email,address_json,currency,locale,tax_id,tax_id_verified,created_at,updated_at FROM billing_accounts WHERE owner_type=? AND owner_id=?`, ownerType, ownerID))
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	account, err := scanBillingAccount(s.db.QueryRowContext(queryCtx, `SELECT id,owner_type,owner_id,legal_name,email,address_json,currency,locale,tax_id,tax_id_verified,created_at,updated_at FROM billing_accounts WHERE owner_type=? AND owner_id=?`, ownerType, ownerID))
+	cancelQuery()
 	if err == nil {
 		return account, nil
 	}
@@ -458,7 +541,7 @@ func (s *BillingService) EnsureAccount(ctx context.Context, ownerType string, ow
 		return BillingAccount{}, err
 	}
 	now := nowUnix()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_accounts(id,owner_type,owner_id,legal_name,email,currency,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, id, ownerType, ownerID, name, email, currency, now, now)
+	_, err = s.writeExecContext(ctx, `INSERT INTO billing_accounts(id,owner_type,owner_id,legal_name,email,currency,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`, id, ownerType, ownerID, name, email, currency, now, now)
 	if err != nil {
 		if account, rereadErr := s.readBillingAccount(ctx, ownerType, ownerID); rereadErr == nil {
 			return account, nil
@@ -469,7 +552,9 @@ func (s *BillingService) EnsureAccount(ctx context.Context, ownerType string, ow
 }
 
 func (s *BillingService) readBillingAccount(ctx context.Context, ownerType string, ownerID int64) (BillingAccount, error) {
-	a, err := scanBillingAccount(s.db.QueryRowContext(ctx, `SELECT id,owner_type,owner_id,legal_name,email,address_json,currency,locale,tax_id,tax_id_verified,created_at,updated_at FROM billing_accounts WHERE owner_type=? AND owner_id=?`, ownerType, ownerID))
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	a, err := scanBillingAccount(s.db.QueryRowContext(queryCtx, `SELECT id,owner_type,owner_id,legal_name,email,address_json,currency,locale,tax_id,tax_id_verified,created_at,updated_at FROM billing_accounts WHERE owner_type=? AND owner_id=?`, ownerType, ownerID))
 	if err == sql.ErrNoRows {
 		return a, ErrBillingNotFound
 	}
@@ -831,7 +916,9 @@ func (s *BillingService) RecordManualPayment(ctx context.Context, invoiceID stri
 
 // ListProviders returns metadata only; encrypted credentials are never exposed.
 func (s *BillingService) ListProviders(ctx context.Context) ([]BillingProviderInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,category,state,enabled,test_mode,priority FROM billing_providers ORDER BY priority,id`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT id,category,state,enabled,test_mode,priority FROM billing_providers ORDER BY priority,id`)
 	if err != nil {
 		return nil, err
 	}
@@ -870,7 +957,9 @@ func (s *BillingService) SaveProviderCredentials(ctx context.Context, id string,
 		allowed["client_id"], allowed["client_secret"], allowed["webhook_id"] = true, true, true
 	case "paddle":
 		allowed["api_key"], allowed["webhook_secret"], allowed["checkout_domain"] = true, true, true
-		rows, err := s.db.QueryContext(ctx, `SELECT id FROM billing_plans`)
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+		defer cancelQuery()
+		rows, err := s.db.QueryContext(queryCtx, `SELECT id FROM billing_plans`)
 		if err != nil {
 			return err
 		}
@@ -912,7 +1001,7 @@ func (s *BillingService) SaveProviderCredentials(ctx context.Context, id string,
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET credentials_ciphertext=?,state='TESTING',enabled=?,updated_at=? WHERE id=?`, ciphertext, false, nowUnix(), id)
+	result, err := s.writeExecContext(ctx, `UPDATE billing_providers SET credentials_ciphertext=?,state='TESTING',enabled=?,updated_at=? WHERE id=?`, ciphertext, false, nowUnix(), id)
 	if err != nil {
 		return err
 	}
@@ -938,7 +1027,9 @@ func validProviderDomain(raw string) bool {
 // ProviderCredentials returns decrypted credentials only to a provider adapter.
 func (s *BillingService) ProviderCredentials(ctx context.Context, id string) (map[string]string, error) {
 	var encrypted string
-	if err := s.db.QueryRowContext(ctx, `SELECT credentials_ciphertext FROM billing_providers WHERE id=?`, id).Scan(&encrypted); err == sql.ErrNoRows {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	if err := s.db.QueryRowContext(queryCtx, `SELECT credentials_ciphertext FROM billing_providers WHERE id=?`, id).Scan(&encrypted); err == sql.ErrNoRows {
 		return nil, ErrBillingNotFound
 	} else if err != nil {
 		return nil, err
@@ -946,7 +1037,7 @@ func (s *BillingService) ProviderCredentials(ctx context.Context, id string) (ma
 	if encrypted == "" {
 		return nil, ErrBillingInvalid
 	}
-	plain, err := appcrypto.DecryptGCM(s.encryptionKeySnapshot(), encrypted)
+	plain, err := s.decryptStoredBillingValue(ctx, "billing_providers", "credentials_ciphertext", id, encrypted)
 	if err != nil {
 		return nil, err
 	}
@@ -984,7 +1075,7 @@ func (s *BillingService) ConfigureProvider(ctx context.Context, id string, enabl
 	if testMode && enabled {
 		state = "TESTING"
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET enabled=?,test_mode=?,priority=?,state=?,updated_at=? WHERE id=?`, enabled, testMode, priority, state, nowUnix(), id)
+	result, err := s.writeExecContext(ctx, `UPDATE billing_providers SET enabled=?,test_mode=?,priority=?,state=?,updated_at=? WHERE id=?`, enabled, testMode, priority, state, nowUnix(), id)
 	if err != nil {
 		return err
 	}
@@ -1020,15 +1111,18 @@ func (s *BillingService) TestProvider(ctx context.Context, id, actorType, actorI
 		return err
 	}
 	var testMode bool
-	if err := s.db.QueryRowContext(ctx, `SELECT test_mode FROM billing_providers WHERE id=?`, id).Scan(&testMode); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	if err := s.db.QueryRowContext(queryCtx, `SELECT test_mode FROM billing_providers WHERE id=?`, id).Scan(&testMode); err != nil {
+		cancelQuery()
 		return err
 	}
+	cancelQuery()
 	if err := adapter.ValidateCredentials(ctx, credentials, testMode); err != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE billing_providers SET state='FAILED',last_health_at=?,last_error_code='CREDENTIAL_VALIDATION_FAILED',updated_at=? WHERE id=?`, nowUnix(), nowUnix(), id)
+		_, _ = s.writeExecContext(ctx, `UPDATE billing_providers SET state='FAILED',last_health_at=?,last_error_code='CREDENTIAL_VALIDATION_FAILED',updated_at=? WHERE id=?`, nowUnix(), nowUnix(), id)
 		_ = s.audit(ctx, actorType, actorID, "provider.test", "provider", id, id, "failed", "CREDENTIAL_VALIDATION_FAILED", ip, "")
 		return ErrBillingProvider
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE billing_providers SET state='DISABLED',last_health_at=?,last_error_code='',updated_at=? WHERE id=? AND enabled=?`, nowUnix(), nowUnix(), id, false); err != nil {
+	if _, err := s.writeExecContext(ctx, `UPDATE billing_providers SET state='DISABLED',last_health_at=?,last_error_code='',updated_at=? WHERE id=? AND enabled=?`, nowUnix(), nowUnix(), id, false); err != nil {
 		return err
 	}
 	return s.audit(ctx, actorType, actorID, "provider.test", "provider", id, id, "success", "", ip, "")
@@ -1040,11 +1134,15 @@ func (s *BillingService) AddUsage(ctx context.Context, accountID, meterID string
 		return ErrBillingInvalid
 	}
 	var active int
-	if err := s.db.QueryRowContext(ctx, `SELECT active FROM billing_usage_meters WHERE id=?`, meterID).Scan(&active); err == sql.ErrNoRows {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	if err := s.db.QueryRowContext(queryCtx, `SELECT active FROM billing_usage_meters WHERE id=?`, meterID).Scan(&active); err == sql.ErrNoRows {
+		cancelQuery()
 		return ErrBillingNotFound
 	} else if err != nil {
+		cancelQuery()
 		return err
 	}
+	cancelQuery()
 	if active != 1 {
 		return ErrBillingConflict
 	}
@@ -1056,7 +1154,7 @@ func (s *BillingService) AddUsage(ctx context.Context, accountID, meterID string
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_usage_records(id,account_id,meter_id,value_micros,period_start,period_end,dimensions_json,idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, accountID, meterID, valueMicros, periodStart, periodEnd, string(body), idem, nowUnix())
+	_, err = s.writeExecContext(ctx, `INSERT INTO billing_usage_records(id,account_id,meter_id,value_micros,period_start,period_end,dimensions_json,idempotency_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, accountID, meterID, valueMicros, periodStart, periodEnd, string(body), idem, nowUnix())
 	return err
 }
 
@@ -1070,7 +1168,9 @@ func (s *BillingService) CreateSubscription(ctx context.Context, accountID, plan
 	var currency, planName string
 	var trialDays, graceDays int
 	var monthlyMinor, yearlyMinor int64
-	err := s.db.QueryRowContext(ctx, `SELECT p.currency,p.name,p.trial_days,p.grace_days,p.monthly_minor,p.yearly_minor FROM billing_plans p JOIN billing_accounts a ON a.id=? AND a.currency=p.currency WHERE p.id=? AND p.active=1 AND p.visibility IN ('public','authenticated')`, accountID, planID).Scan(&currency, &planName, &trialDays, &graceDays, &monthlyMinor, &yearlyMinor)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.db.QueryRowContext(queryCtx, `SELECT p.currency,p.name,p.trial_days,p.grace_days,p.monthly_minor,p.yearly_minor FROM billing_plans p JOIN billing_accounts a ON a.id=? AND a.currency=p.currency WHERE p.id=? AND p.active=1 AND p.visibility IN ('public','authenticated')`, accountID, planID).Scan(&currency, &planName, &trialDays, &graceDays, &monthlyMinor, &yearlyMinor)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return BillingSubscription{}, ErrBillingNotFound
 	}
@@ -1208,7 +1308,9 @@ func (s *BillingService) UsageTotal(ctx context.Context, accountID, meterID stri
 		return 0, ErrBillingInvalid
 	}
 	var total int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(value_micros),0) FROM billing_usage_records WHERE account_id=? AND meter_id=? AND period_start>=? AND period_end<=?`, accountID, meterID, start, end).Scan(&total)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	err := s.db.QueryRowContext(queryCtx, `SELECT COALESCE(SUM(value_micros),0) FROM billing_usage_records WHERE account_id=? AND meter_id=? AND period_start>=? AND period_end<=?`, accountID, meterID, start, end).Scan(&total)
 	return total, err
 }
 
@@ -1227,7 +1329,7 @@ func (s *BillingService) SetTaxRateBy(ctx context.Context, country, region, serv
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO billing_tax_rates(id,country,region,service_type,rate_bps,reverse_charge,valid_from,valid_until,active) VALUES(?,?,?,?,?,?,?,?,1)`, id, country, region, serviceType, rateBPS, reverseCharge, validFrom, validUntil)
+	_, err = s.writeExecContext(ctx, `INSERT INTO billing_tax_rates(id,country,region,service_type,rate_bps,reverse_charge,valid_from,valid_until,active) VALUES(?,?,?,?,?,?,?,?,1)`, id, country, region, serviceType, rateBPS, reverseCharge, validFrom, validUntil)
 	if err != nil {
 		return err
 	}
@@ -1247,7 +1349,9 @@ type BillingTaxRate struct {
 }
 
 func (s *BillingService) ListTaxRates(ctx context.Context) ([]BillingTaxRate, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,country,region,service_type,rate_bps,reverse_charge,valid_from,valid_until,active FROM billing_tax_rates ORDER BY country,region,service_type,valid_from DESC`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT id,country,region,service_type,rate_bps,reverse_charge,valid_from,valid_until,active FROM billing_tax_rates ORDER BY country,region,service_type,valid_from DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1283,21 +1387,28 @@ func lookupBillingTaxRule(ctx context.Context, q billingTaxQueryRower, country, 
 	var id string
 	var rate int64
 	var reverse bool
-	err := q.QueryRowContext(ctx, `SELECT id,rate_bps,reverse_charge FROM billing_tax_rates WHERE country=? AND region IN (?, '') AND service_type=? AND active=1 AND valid_from<=? AND (valid_until=0 OR valid_until>?) ORDER BY CASE WHEN region=? THEN 0 ELSE 1 END LIMIT 1`, country, region, serviceType, at, at, region).Scan(&id, &rate, &reverse)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := q.QueryRowContext(queryCtx, `SELECT id,rate_bps,reverse_charge FROM billing_tax_rates WHERE country=? AND region IN (?, '') AND service_type=? AND active=1 AND valid_from<=? AND (valid_until=0 OR valid_until>?) ORDER BY CASE WHEN region=? THEN 0 ELSE 1 END LIMIT 1`, country, region, serviceType, at, at, region).Scan(&id, &rate, &reverse)
+	cancelQuery()
 	if err == nil {
 		return rate, reverse, id, false, nil
 	}
 	if err != sql.ErrNoRows {
 		return 0, false, "", true, err
 	}
-	err = q.QueryRowContext(ctx, `SELECT id,rate_bps,reverse_charge FROM billing_tax_rates WHERE country=? AND region IN (?, '') AND service_type=? AND active=1 AND valid_from<=? ORDER BY CASE WHEN region=? THEN 0 ELSE 1 END,valid_from DESC LIMIT 1`, country, region, serviceType, at, region).Scan(&id, &rate, &reverse)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = q.QueryRowContext(queryCtx, `SELECT id,rate_bps,reverse_charge FROM billing_tax_rates WHERE country=? AND region IN (?, '') AND service_type=? AND active=1 AND valid_from<=? ORDER BY CASE WHEN region=? THEN 0 ELSE 1 END,valid_from DESC LIMIT 1`, country, region, serviceType, at, region).Scan(&id, &rate, &reverse)
+	cancelQuery()
 	if err == nil {
 		return rate, reverse, id, true, nil
 	}
 	if err != sql.ErrNoRows {
 		return 0, false, "", true, err
 	}
-	if err = q.QueryRowContext(ctx, `SELECT integer_value FROM billing_settings WHERE setting_key='default_tax_rate_bps'`).Scan(&rate); err == nil {
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = q.QueryRowContext(queryCtx, `SELECT integer_value FROM billing_settings WHERE setting_key='default_tax_rate_bps'`).Scan(&rate)
+	cancelQuery()
+	if err == nil {
 		return rate, false, "configured-default", true, nil
 	}
 	if err == sql.ErrNoRows {
@@ -1308,7 +1419,9 @@ func lookupBillingTaxRule(ctx context.Context, q billingTaxQueryRower, country, 
 
 func (s *BillingService) DefaultTaxRate(ctx context.Context) (int64, error) {
 	var rate int64
-	err := s.db.QueryRowContext(ctx, `SELECT integer_value FROM billing_settings WHERE setting_key='default_tax_rate_bps'`).Scan(&rate)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	err := s.db.QueryRowContext(queryCtx, `SELECT integer_value FROM billing_settings WHERE setting_key='default_tax_rate_bps'`).Scan(&rate)
 	return rate, err
 }
 
@@ -1316,7 +1429,7 @@ func (s *BillingService) SetDefaultTaxRateBy(ctx context.Context, rateBPS int64,
 	if rateBPS < 0 || rateBPS > 10000 {
 		return ErrBillingInvalid
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO billing_settings(setting_key,integer_value,updated_at) VALUES('default_tax_rate_bps',?,?) ON CONFLICT(setting_key) DO UPDATE SET integer_value=excluded.integer_value,updated_at=excluded.updated_at`, rateBPS, nowUnix())
+	_, err := s.writeExecContext(ctx, `INSERT INTO billing_settings(setting_key,integer_value,updated_at) VALUES('default_tax_rate_bps',?,?) ON CONFLICT(setting_key) DO UPDATE SET integer_value=excluded.integer_value,updated_at=excluded.updated_at`, rateBPS, nowUnix())
 	if err != nil {
 		return err
 	}
@@ -1343,7 +1456,9 @@ func (s *BillingService) CalculateTax(ctx context.Context, country, region, serv
 
 // ProvidersInPriorityOrder returns enabled external adapters in failover order.
 func (s *BillingService) ProvidersInPriorityOrder(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM billing_providers WHERE id<>'manual' AND enabled=? AND state='ACTIVE' ORDER BY priority,id`, true)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.db.QueryContext(queryCtx, `SELECT id FROM billing_providers WHERE id<>'manual' AND enabled=? AND state='ACTIVE' ORDER BY priority,id`, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1379,6 +1494,6 @@ func (s *BillingService) auditTx(ctx context.Context, tx *sql.Tx, actorType, act
 		_, err = tx.ExecContext(ctx, query, args...)
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, query, args...)
+	_, err = s.writeExecContext(ctx, query, args...)
 	return err
 }

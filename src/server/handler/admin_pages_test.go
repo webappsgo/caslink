@@ -240,7 +240,7 @@ func TestAdminOperatorPagesAndEditorRenderNoJavaScriptForms(t *testing.T) {
 	request.AddCookie(cookie)
 	response := httptest.NewRecorder()
 	h.AdminOperatorPages(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "/server/admin/pages/about") || !strings.Contains(response.Body.String(), "/server/admin/pages/contact") {
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "/server/admin/pages/about") || !strings.Contains(response.Body.String(), "/server/admin/pages/contact") || !strings.Contains(response.Body.String(), "/server/admin/footer") || strings.Contains(response.Body.String(), "/server/admin/pages/header") || strings.Contains(response.Body.String(), "/server/admin/pages/footer") {
 		t.Fatalf("pages index status=%d body=%s", response.Code, response.Body.String())
 	}
 

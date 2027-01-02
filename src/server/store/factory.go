@@ -53,13 +53,51 @@ func OpenStoreWithRuntimeConfig(dbCfg config.DatabaseConfig, cacheCfg config.Cac
 	}
 	var st *Store
 	if strings.EqualFold(driver, "libsql") || strings.EqualFold(driver, "turso") {
-		st, err = openLibSQLStore(connectionURL, dbCfg.Token, backupDir)
+		st, err = openLibSQLStoreMode(connectionURL, dbCfg.Token, false, backupDir)
 	} else {
 		databaseDir := paths.GetDatabaseDir(dataDir)
-		st, err = openStoreWithDBDir(driver, host, port, name, username, password, sslMode, dataDir, databaseDir, backupDir)
+		remote := strings.EqualFold(driver, "postgres") || strings.EqualFold(driver, "postgresql") || strings.EqualFold(driver, "mysql") || strings.EqualFold(driver, "mariadb") || strings.EqualFold(driver, "sqlserver") || strings.EqualFold(driver, "mssql")
+		if remote {
+			st, err = openStoreWithDBDirMode(driver, host, port, name, username, password, sslMode, dataDir, databaseDir, false, backupDir)
+		} else {
+			st, err = openStoreWithDBDir(driver, host, port, name, username, password, sslMode, dataDir, databaseDir, backupDir)
+		}
 	}
 	if err != nil {
 		return nil, err
+	}
+	if st.DBLocality() == "remote" {
+		mirror, openErr := openSQLiteMirror(config.DatabaseMirrorPath(dataDir), st.usesRemoteClusterDatabase(), st.metricsFor(ServerRole), st.metricsFor(UsersRole))
+		if openErr != nil {
+			return nil, errors.Join(fmt.Errorf("open required local SQLite mirror: %w", openErr), st.Close())
+		}
+		st.mirror, st.mirrorMaxAge = mirror, config.DatabaseMirrorMaxAge
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		initErr := st.InitSchema()
+		if initErr != nil && (!isRemoteConnectionError(initErr) || !mirror.HasUsableSnapshot(ctx)) {
+			cancel()
+			return nil, errors.Join(fmt.Errorf("initialize remote database schema: %w", initErr), mirror.Close(), st.Close())
+		}
+		if initErr != nil {
+			st.mirrorActive.Store(true)
+			st.enterDegraded(initErr)
+		}
+		var syncErr error
+		if initErr == nil {
+			syncErr = mirror.SyncFrom(ctx, st)
+			if syncErr != nil && isRemoteConnectionError(syncErr) && mirror.HasUsableSnapshot(ctx) {
+				st.mirrorActive.Store(true)
+				st.enterDegraded(syncErr)
+				syncErr = nil
+			}
+			if syncErr == nil && !st.Degraded() {
+				st.mirrorActive.Store(true)
+			}
+		}
+		cancel()
+		if syncErr != nil {
+			return nil, errors.Join(fmt.Errorf("initial local SQLite mirror sync failed: %w", syncErr), mirror.Close(), st.Close())
+		}
 	}
 	if cacheCfg.Type == "valkey" || cacheCfg.Type == "redis" {
 		client, err := openCache(cacheCfg, configDir)
@@ -136,8 +174,10 @@ func PrimaryAdminExistsReadOnly(ctx context.Context, dbCfg config.DatabaseConfig
 		return false, err
 	}
 	defer func() { _ = usersDB.Close() }()
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	var id int64
-	err = usersDB.QueryRowContext(ctx, `SELECT id FROM admins WHERE is_primary = 1`).Scan(&id)
+	err = usersDB.QueryRowContext(queryCtx, `SELECT id FROM admins WHERE is_primary = 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -147,7 +187,7 @@ func PrimaryAdminExistsReadOnly(ctx context.Context, dbCfg config.DatabaseConfig
 	return true, nil
 }
 
-func openLibSQLStore(connectionURL, token string, backupDirs ...string) (*Store, error) {
+func openLibSQLStoreMode(connectionURL, token string, initialize bool, backupDirs ...string) (*Store, error) {
 	serverObserver := &dbMetricsObserver{role: "server"}
 	usersObserver := &dbMetricsObserver{role: "users"}
 	serverDB, err := openLibSQLRole(connectionURL, token, "server", serverObserver)
@@ -160,13 +200,12 @@ func openLibSQLStore(connectionURL, token string, backupDirs ...string) (*Store,
 		return nil, fmt.Errorf("failed to open users db: %w", err)
 	}
 	store := &Store{serverWriteDB: serverDB, usersWriteDB: usersDB, driver: "libsql", cacheFallback: new(int32), metrics: []*dbMetricsObserver{serverObserver, usersObserver}}
-	if len(backupDirs) > 0 {
-		store.premigrationBackupDir = backupDirs[0]
-	}
 	store.ServerDB = &DBAccess{store: store, role: ServerRole}
 	store.UsersDB = &DBAccess{store: store, role: UsersRole}
-	if err := store.InitSchema(); err != nil {
-		return nil, errors.Join(fmt.Errorf("failed to initialize schema: %w", err), store.Close())
+	if initialize {
+		if err := store.InitSchema(); err != nil {
+			return nil, errors.Join(fmt.Errorf("failed to initialize schema: %w", err), store.Close())
+		}
 	}
 	return store, nil
 }
@@ -282,11 +321,36 @@ func parseDatabaseURL(raw string) (databaseURL, error) {
 		result.username = u.User.Username()
 		result.password, _ = u.User.Password()
 	}
-	result.sslMode = u.Query().Get("sslmode")
-	if result.sslMode == "" && strings.EqualFold(u.Query().Get("tls"), "true") {
+	result.sslMode = queryValueFold(u.Query(), "sslmode")
+	if result.driver == "mssql" {
+		encrypt := queryValueFold(u.Query(), "encrypt")
+		if encrypt != "" {
+			switch strings.ToLower(encrypt) {
+			case "disable":
+				result.sslMode = "disable"
+			case "true":
+				result.sslMode = "require"
+			default:
+				return databaseURL{}, fmt.Errorf("db.url has an unsupported SQL Server encrypt option")
+			}
+			if strings.EqualFold(queryValueFold(u.Query(), "trustservercertificate"), "false") && strings.EqualFold(encrypt, "true") {
+				result.sslMode = "verify-full"
+			}
+		}
+	}
+	if result.sslMode == "" && strings.EqualFold(queryValueFold(u.Query(), "tls"), "true") {
 		result.sslMode = "require"
 	}
 	return result, nil
+}
+
+func queryValueFold(values url.Values, key string) string {
+	for candidate, entries := range values {
+		if strings.EqualFold(candidate, key) && len(entries) > 0 {
+			return entries[len(entries)-1]
+		}
+	}
+	return ""
 }
 
 func validateLibSQLURL(raw string) error {
@@ -474,11 +538,11 @@ func openCache(cfg config.CacheConfig, configDir string) (redis.UniversalClient,
 	if cfg.Cluster {
 		addresses := append([]string(nil), cfg.ClusterNodes...)
 		if len(addresses) == 0 {
-			return nil, fmt.Errorf("server.cache.cluster_nodes is required when cache.cluster is enabled")
+			return nil, fmt.Errorf("db.cache.cluster_nodes is required when cluster mode is enabled")
 		}
 		options := &redis.ClusterOptions{Addrs: addresses, Username: cfg.Username, Password: cfg.Password, PoolSize: cfg.PoolSize, MinIdleConns: cfg.MinIdle}
 		if cfg.URL != "" {
-			return nil, fmt.Errorf("server.cache.url cannot be combined with cache.cluster_nodes")
+			return nil, fmt.Errorf("db.cache.url cannot be combined with db.cache.cluster_nodes")
 		}
 		if cfg.TLS || cfg.TLSCA != "" || cfg.TLSCert != "" {
 			tlsConfig, err := cacheTLS(cfg, configDir)
@@ -499,7 +563,7 @@ func openCache(cfg config.CacheConfig, configDir string) (redis.UniversalClient,
 			options, err = redis.ParseURL(urlValue)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("server.cache.url is invalid; use an accepted URL form")
+			return nil, fmt.Errorf("db.cache.url is invalid; use an accepted URL form")
 		}
 		options.PoolSize, options.MinIdleConns = cfg.PoolSize, cfg.MinIdle
 		if cfg.TLS || cfg.TLSCA != "" || cfg.TLSCert != "" {
@@ -525,14 +589,14 @@ func openCache(cfg config.CacheConfig, configDir string) (redis.UniversalClient,
 
 func cacheHostOptions(cfg config.CacheConfig, configDir string) (*redis.Options, error) {
 	if cfg.Host == "" {
-		return nil, fmt.Errorf("server.cache.host is required")
+		return nil, fmt.Errorf("db.cache.host is required")
 	}
 	network := "tcp"
 	address := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	if strings.HasPrefix(strings.ToLower(cfg.Host), "unix://") {
 		address = cfg.Host[len("unix://"):]
 		if !filepath.IsAbs(address) || address == "/" {
-			return nil, fmt.Errorf("server.cache.host must contain an absolute Unix socket path")
+			return nil, fmt.Errorf("db.cache.host must contain an absolute Unix socket path")
 		}
 		network = "unix"
 	}
@@ -550,7 +614,7 @@ func cacheHostOptions(cfg config.CacheConfig, configDir string) (*redis.Options,
 func parseUnixCacheURL(raw string) (*redis.Options, error) {
 	u, err := url.Parse(raw)
 	if err != nil || !strings.EqualFold(u.Scheme, "unix") || u.Path == "" || !filepath.IsAbs(u.Path) {
-		return nil, fmt.Errorf("server.cache.url is invalid; use an accepted Unix socket URL")
+		return nil, fmt.Errorf("db.cache.url is invalid; use an accepted Unix socket URL")
 	}
 	options := &redis.Options{Network: "unix", Addr: filepath.Clean(u.Path)}
 	if u.User != nil {
@@ -560,7 +624,7 @@ func parseUnixCacheURL(raw string) (*redis.Options, error) {
 	if rawDB := u.Query().Get("db"); rawDB != "" {
 		value, convErr := strconv.Atoi(rawDB)
 		if convErr != nil || value < 0 {
-			return nil, fmt.Errorf("server.cache.url has an invalid database index")
+			return nil, fmt.Errorf("db.cache.url has an invalid database index")
 		}
 		options.DB = value
 	}
@@ -568,8 +632,31 @@ func parseUnixCacheURL(raw string) (*redis.Options, error) {
 }
 
 func cacheTLS(cfg config.CacheConfig, configDir string) (*tls.Config, error) {
-	insecureSkipVerify := cfg.TLSSkipVerify && cfg.TLSCA == ""
-	settings := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecureSkipVerify}
+	mode := strings.ToLower(strings.TrimSpace(cfg.TLSMode))
+	if mode == "" {
+		if cfg.TLSCA != "" {
+			mode = "verify-full"
+		} else if cfg.TLSCert != "" || cfg.TLSKey != "" || cfg.TLS {
+			mode = "require"
+		}
+	}
+	if mode == "off" {
+		if cfg.TLSCA != "" || cfg.TLSCert != "" || cfg.TLSKey != "" {
+			return nil, fmt.Errorf("db.cache.tls.mode=off cannot be combined with db.cache.tls.ca, db.cache.tls.cert, or db.cache.tls.key")
+		}
+		return nil, nil
+	}
+	if mode != "require" && mode != "verify-ca" && mode != "verify-full" {
+		return nil, fmt.Errorf("db.cache.tls.mode must be off, require, verify-ca, or verify-full")
+	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return nil, fmt.Errorf("db.cache.tls.cert and db.cache.tls.key must be set together")
+	}
+	if cfg.TLSCert != "" && mode == "off" {
+		return nil, fmt.Errorf("db.cache.tls.mode=off cannot be combined with db.cache.tls.cert or db.cache.tls.key")
+	}
+	settings := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: mode == "require" || mode == "verify-ca"}
+	var roots *x509.CertPool
 	if cfg.TLSCA != "" {
 		path, err := safeTLSPath(configDir, cfg.TLSCA)
 		if err != nil {
@@ -579,11 +666,27 @@ func cacheTLS(cfg config.CacheConfig, configDir string) (*tls.Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read cache TLS CA: %w", err)
 		}
-		roots := x509.NewCertPool()
+		roots = x509.NewCertPool()
 		if !roots.AppendCertsFromPEM(pem) {
 			return nil, fmt.Errorf("cache TLS CA contains no certificates")
 		}
 		settings.RootCAs = roots
+	}
+	if mode == "verify-ca" {
+		settings.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 {
+				return fmt.Errorf("cache TLS peer sent no certificate")
+			}
+			intermediates := x509.NewCertPool()
+			for _, certificate := range state.PeerCertificates[1:] {
+				intermediates.AddCert(certificate)
+			}
+			_, err := state.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}})
+			if err != nil {
+				return fmt.Errorf("verify cache TLS certificate chain: %w", err)
+			}
+			return nil
+		}
 	}
 	if cfg.TLSCert != "" || cfg.TLSKey != "" {
 		if cfg.TLSCert == "" || cfg.TLSKey == "" {
@@ -675,7 +778,7 @@ func openDBRole(driver, host string, port int, name, username, password, sslMode
 		return db, nil
 
 	case "sqlserver", "mssql":
-		dsn := buildSQLServerDSN(host, port, name, username, password)
+		dsn := buildSQLServerDSN(host, port, name, username, password, sslMode)
 		driverName := "sqlserver-srv-rebind"
 		if role == "users" {
 			driverName = "sqlserver-usr-rebind"
@@ -711,6 +814,14 @@ func openStoreWithDBDir(
 	driver, host string, port int,
 	baseName, username, password, sslMode string,
 	dataDir, databaseDir string, backupDirs ...string,
+) (*Store, error) {
+	return openStoreWithDBDirMode(driver, host, port, baseName, username, password, sslMode, dataDir, databaseDir, true, backupDirs...)
+}
+
+func openStoreWithDBDirMode(
+	driver, host string, port int,
+	baseName, username, password, sslMode string,
+	dataDir, databaseDir string, initialize bool, backupDirs ...string,
 ) (*Store, error) {
 	var serverDB, usersDB, serverReadDB, usersReadDB, serverLockDB *sql.DB
 	serverObserver := &dbMetricsObserver{role: "server"}
@@ -783,11 +894,6 @@ func openStoreWithDBDir(
 	}
 
 	st := &Store{serverWriteDB: serverDB, usersWriteDB: usersDB, serverReadDB: serverReadDB, usersReadDB: usersReadDB, serverLockDB: serverLockDB, driver: drv, cacheFallback: new(int32), metrics: []*dbMetricsObserver{serverObserver, usersObserver}}
-	if len(backupDirs) > 0 {
-		st.premigrationBackupDir = backupDirs[0]
-	} else {
-		st.premigrationBackupDir = paths.GetDefaultBackupDir(dataDir)
-	}
 	if drv == "sqlite" || drv == "sqlite2" || drv == "sqlite3" || drv == "" {
 		serverPath := filepath.Join(databaseDir, "server.db")
 		usersPath := filepath.Join(databaseDir, "users.db")
@@ -799,9 +905,11 @@ func openStoreWithDBDir(
 	}
 	st.ServerDB = &DBAccess{store: st, role: ServerRole}
 	st.UsersDB = &DBAccess{store: st, role: UsersRole}
-	if err := st.InitSchema(); err != nil {
-		closeErr := st.Close()
-		return nil, errors.Join(fmt.Errorf("failed to initialize schema: %w", err), closeErr)
+	if initialize {
+		if err := st.InitSchema(); err != nil {
+			closeErr := st.Close()
+			return nil, errors.Join(fmt.Errorf("failed to initialize schema: %w", err), closeErr)
+		}
 	}
 	return st, nil
 }
@@ -866,7 +974,7 @@ func buildMySQLDSN(host string, port int, dbName, user, password string) string 
 // credentials containing special characters (spaces, "@", ":", "/") are
 // percent-encoded instead of interpolated raw into the URL, which would
 // otherwise produce a malformed DSN or connect to the wrong target.
-func buildSQLServerDSN(host string, port int, dbName, user, password string) string {
+func buildSQLServerDSN(host string, port int, dbName, user, password, sslMode string) string {
 	if port == 0 {
 		port = 1433
 	}
@@ -877,6 +985,16 @@ func buildSQLServerDSN(host string, port int, dbName, user, password string) str
 	}
 	q := url.Values{}
 	q.Set("database", dbName)
+	switch strings.ToLower(sslMode) {
+	case "disable":
+		q.Set("encrypt", "disable")
+	case "require":
+		q.Set("encrypt", "true")
+		q.Set("TrustServerCertificate", "true")
+	case "verify-full":
+		q.Set("encrypt", "true")
+		q.Set("TrustServerCertificate", "false")
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }

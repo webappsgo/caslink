@@ -49,8 +49,8 @@ func TestAdminStatusAndStatsAreAggregateAndBounded(t *testing.T) {
 	if statsBody["requests_total"] != float64(12) || statsBody["active_requests"] != float64(2) {
 		t.Fatalf("unexpected request counters: %#v", statsBody)
 	}
-	if statsBody["users"] != nil || statsBody["orgs"] != nil {
-		t.Fatalf("disabled capabilities should be null: %#v", statsBody)
+	if statsBody["users"] != float64(0) || statsBody["orgs"] != nil {
+		t.Fatalf("supported user count or disabled organization count is incorrect: %#v", statsBody)
 	}
 }
 
@@ -58,10 +58,16 @@ func TestAdminStatusReportsDatabaseFailureWithoutDetails(t *testing.T) {
 	s := &Server{Version: "1.2.3", startedAt: time.Now().UTC(), store: nil}
 	w := httptest.NewRecorder()
 	s.APIAdminStatus(w, httptest.NewRequest("GET", "/status", nil))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"health":"degraded"`) || !strings.Contains(w.Body.String(), `"code":"database_unavailable"`) {
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode database failure status: %v; body=%s", err, w.Body)
+	}
+	checks, ok := body["checks"].(map[string]any)
+	database, databaseOK := checks["database"].(map[string]any)
+	if w.Code != 200 || body["health"] != "degraded" || !ok || !databaseOK || database["code"] != "database_unavailable" {
 		t.Fatalf("database failure status = %d, body=%s", w.Code, w.Body)
 	}
-	if strings.Contains(w.Body.String(), "error") && strings.Contains(w.Body.String(), "message") {
+	if _, hasError := database["error"]; hasError {
 		t.Fatalf("status exposed a raw error: %s", w.Body)
 	}
 }

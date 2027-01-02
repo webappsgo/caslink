@@ -29,11 +29,31 @@ type clusterNodeResponse struct {
 }
 
 type clusterNodeDetailResponse struct {
-	clusterNodeResponse
-	System   json.RawMessage `json:"system"`
-	Database json.RawMessage `json:"database"`
-	Tor      json.RawMessage `json:"tor"`
+	ID            string                      `json:"id"`
+	DisplayName   string                      `json:"display_name"`
+	PublicURL     string                      `json:"public_url"`
+	Hostname      string                      `json:"hostname"`
+	Version       string                      `json:"version"`
+	CommitHash    string                      `json:"commit_hash"`
+	Status        string                      `json:"status"`
+	JoinedAt      string                      `json:"joined_at"`
+	LastHeartbeat string                      `json:"last_heartbeat"`
+	UptimeSeconds int64                       `json:"uptime_seconds"`
+	System        clusterNodeSystemResponse   `json:"system"`
+	Database      clusterNodeDatabaseResponse `json:"database"`
+	Tor           clusterNodeTorResponse      `json:"tor"`
 }
+
+// ClusterNodesResponse is the data object returned by the cluster node list API.
+type ClusterNodesResponse struct {
+	Nodes []clusterNodeResponse `json:"nodes"`
+}
+
+// ClusterNodeResponse is one node entry returned by the cluster API.
+type ClusterNodeResponse = clusterNodeResponse
+
+// ClusterNodeDetailResponse is the detail object returned by the cluster API.
+type ClusterNodeDetailResponse = clusterNodeDetailResponse
 
 type clusterNodeHeartbeatTelemetry struct {
 	CPUPercent       *float64 `json:"cpu_usage_percent"`
@@ -85,7 +105,7 @@ func (h *AdminHandler) APIClusterNodes(w http.ResponseWriter, r *http.Request) {
 	for _, node := range nodes {
 		result = append(result, clusterNodeResponseFrom(node))
 	}
-	jsonAdminOK(w, map[string]any{"nodes": result})
+	jsonAdminOK(w, ClusterNodesResponse{Nodes: result})
 }
 
 // APIClusterNode returns a node's identity, status, uptime, and latest
@@ -169,26 +189,12 @@ func (h *AdminHandler) APIClusterNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tor := clusterNodeTorResponse{Status: torStatus, OnionAddress: onionAddress}
-	systemInfo, err := json.Marshal(system)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "admin_config.cluster_node_telemetry_invalid"))
-		return
-	}
-	databaseInfo, err := json.Marshal(database)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "admin_config.cluster_node_telemetry_invalid"))
-		return
-	}
-	torInfo, err := json.Marshal(tor)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, i18n.Tr(r, "admin_config.cluster_node_telemetry_invalid"))
-		return
-	}
+	base := clusterNodeResponseFrom(node)
 	respondJSON(w, http.StatusOK, clusterNodeDetailResponse{
-		clusterNodeResponse: clusterNodeResponseFrom(node),
-		System:              systemInfo,
-		Database:            databaseInfo,
-		Tor:                 torInfo,
+		ID: base.ID, DisplayName: base.DisplayName, PublicURL: base.PublicURL,
+		Hostname: base.Hostname, Version: base.Version, CommitHash: base.CommitHash,
+		Status: base.Status, JoinedAt: base.JoinedAt, LastHeartbeat: base.LastHeartbeat,
+		UptimeSeconds: base.UptimeSeconds, System: system, Database: database, Tor: tor,
 	})
 }
 
@@ -198,6 +204,9 @@ type clusterJoinTokenCreated struct {
 	Label     string    `json:"label"`
 	ExpiresAt time.Time `json:"expires_at"`
 }
+
+// ClusterJoinTokenCreatedResponse is the one-time token data returned by the API.
+type ClusterJoinTokenCreatedResponse = clusterJoinTokenCreated
 
 // APIClusterJoinToken creates a single-use token and returns its plaintext
 // once to the authenticated administrator.

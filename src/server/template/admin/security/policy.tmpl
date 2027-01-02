@@ -1,6 +1,6 @@
 {{define "content"}}
 <header class="page-header">
-  <nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/security"}}">← {{t .Lang "admin.nav.security"}}</a></nav>
+  {{template "partial/admin/breadcrumb" .}}
   <h1 class="page-title">{{t .Lang "security.policy_title"}}</h1>
   <p class="page-lead">{{t .Lang "admin.operator_pages.description"}}</p>
 </header>

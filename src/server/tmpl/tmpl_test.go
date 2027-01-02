@@ -171,6 +171,13 @@ func TestNewParsesAllTemplates(t *testing.T) {
 	if _, ok := r.pages["template/page/dashboard.tmpl"]; !ok {
 		t.Error("expected template/page/dashboard.tmpl to be parsed")
 	}
+	other, err := New()
+	if err != nil {
+		t.Fatalf("second New() returned error: %v", err)
+	}
+	if r.pages["template/page/dashboard.tmpl"] != other.pages["template/page/dashboard.tmpl"] {
+		t.Error("New() did not reuse the process-wide parsed page templates")
+	}
 }
 
 func TestSharedFormattingTemplateFunctions(t *testing.T) {
@@ -178,7 +185,11 @@ func TestSharedFormattingTemplateFunctions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	formatTemplate, err := renderer.pages["template/page/error.tmpl"].New("format-check").Parse(`{{count .Lang .Count}}|{{countInt64 .Lang .LongCount}}|{{count64 .Lang .LargeCount}}|{{duration .Lang .Seconds}}|{{timestamp .Lang .Timezone .DateFormat .TimeFormat .Time}}`)
+	formatSource, err := renderer.pages["template/page/error.tmpl"].Clone()
+	if err != nil {
+		t.Fatalf("clone formatting template source: %v", err)
+	}
+	formatTemplate, err := formatSource.New("format-check").Parse(`{{count .Lang .Count}}|{{countInt64 .Lang .LongCount}}|{{count64 .Lang .LargeCount}}|{{duration .Lang .Seconds}}|{{timestamp .Lang .Timezone .DateFormat .TimeFormat .Time}}`)
 	if err != nil {
 		t.Fatalf("parse formatting template: %v", err)
 	}
@@ -237,6 +248,66 @@ func TestRenderKnownPage(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "Not Found") {
 		t.Errorf("body does not contain rendered Title: %q", w.Body.String())
+	}
+}
+
+func TestAdminLayoutShowsDatabaseMirrorFallbackBanner(t *testing.T) {
+	r, err := New()
+	if err != nil {
+		t.Fatalf("New() returned error: %v", err)
+	}
+	message := "Database degraded: the remote database is unreachable (connection failure); running from the local SQLite mirror. Fix the remote database now: writes are kept locally and synced when it returns."
+	r.SetDatabaseDegradedCheck(func() bool { return true }, message)
+	w := httptest.NewRecorder()
+	r.Render(w, "template/admin/generic.tmpl", map[string]any{
+		"Lang": "en", "Direction": "ltr", "Theme": "dark", "AppName": "Caslink",
+		"BasePath": "/", "MaintenanceShell": false, "Username": "admin", "CSRFToken": "token",
+		"ToastDuration": 3, "ToastWarningDuration": 5,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin page status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `role="alert"`) || !strings.Contains(w.Body.String(), message) {
+		t.Fatalf("degraded admin page omitted the database mirror alert: %s", w.Body.String())
+	}
+}
+
+func TestRenderKeepsDatabaseDegradedStatePerRenderer(t *testing.T) {
+	first, err := New()
+	if err != nil {
+		t.Fatalf("first New() returned error: %v", err)
+	}
+	second, err := New()
+	if err != nil {
+		t.Fatalf("second New() returned error: %v", err)
+	}
+	firstMessage := "First renderer database status."
+	secondMessage := "Second renderer database status."
+	first.SetDatabaseDegradedCheck(func() bool { return true }, firstMessage)
+	second.SetDatabaseDegradedCheck(func() bool { return true }, secondMessage)
+	data := map[string]any{
+		"Lang": "en", "Direction": "ltr", "Theme": "dark", "AppName": "Caslink",
+		"BasePath": "/", "MaintenanceShell": false, "Username": "admin", "CSRFToken": "token",
+		"ToastDuration": 3, "ToastWarningDuration": 5,
+	}
+	for _, test := range []struct {
+		name     string
+		renderer *Renderer
+		message  string
+	}{
+		{name: "first", renderer: first, message: firstMessage},
+		{name: "second", renderer: second, message: secondMessage},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			test.renderer.Render(w, "template/admin/generic.tmpl", data)
+			if w.Code != http.StatusOK {
+				t.Fatalf("admin page status = %d, want 200: %s", w.Code, w.Body.String())
+			}
+			if !strings.Contains(w.Body.String(), test.message) {
+				t.Fatalf("admin page omitted its renderer-specific database alert: %s", w.Body.String())
+			}
+		})
 	}
 }
 

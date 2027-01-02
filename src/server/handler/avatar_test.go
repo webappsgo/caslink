@@ -71,6 +71,20 @@ func TestUserAvatarUploadSettingsAndReset(t *testing.T) {
 		t.Fatalf("insecure avatar URL status = %d: %s", response.Code, response.Body.String())
 	}
 
+	selectUpload := withUser(httptest.NewRequest(http.MethodPatch, "/api/v1/users/avatar", strings.NewReader(`{"type":"upload"}`)), user)
+	selectUpload.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	h.APIUpdateUserAvatar(response, selectUpload)
+	if response.Code != http.StatusOK {
+		t.Fatalf("existing upload selection status = %d: %s", response.Code, response.Body.String())
+	}
+	for _, name := range []string{"original", "256", "128", "64", "32"} {
+		path := filepath.Join(root, "uploads", "avatars", "user_"+strconv.FormatInt(user.ID, 10)+"_"+name+".png")
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("existing avatar variant %s disappeared after selecting upload: %v", name, err)
+		}
+	}
+
 	reset := withUser(httptest.NewRequest(http.MethodDelete, "/api/v1/users/avatar", nil), user)
 	response = httptest.NewRecorder()
 	h.APIResetUserAvatar(response, reset)

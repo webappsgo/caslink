@@ -13,23 +13,20 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 const (
-	pageSize            = 2000
 	maxAge              = 72 * time.Hour
 	trivyLayerMediaType = "application/vnd.aquasec.trivy.db.layer.v1.tar+gzip"
 )
 
 type NVDConfig struct {
-	Source      string
-	APIKey      string
-	FilterByCPE bool
+	Source string
 }
 type TrivyConfig struct {
 	Enabled bool
@@ -42,11 +39,12 @@ type Config struct {
 	Warnf   func(string, ...any)
 }
 type Manager struct {
-	cfg         Config
-	client      *http.Client
-	now         func() time.Time
-	mu          sync.Mutex
-	lastRequest time.Time
+	cfg             Config
+	client          *http.Client
+	now             func() time.Time
+	mu              sync.RWMutex
+	nvdRunFailure   string
+	trivyRunFailure string
 }
 
 type retryableError struct{ err error }
@@ -61,25 +59,12 @@ func retryable(err error) error {
 	return retryableError{err: err}
 }
 
-type nvdEnvelope struct {
-	ResultsPerPage  int `json:"resultsPerPage"`
-	StartIndex      int `json:"startIndex"`
-	TotalResults    int `json:"totalResults"`
-	Vulnerabilities []struct {
-		CVE json.RawMessage `json:"cve"`
-	} `json:"vulnerabilities"`
-}
 type cveRecord struct {
 	ID           string `json:"id"`
 	Published    string `json:"published"`
 	LastModified string `json:"lastModified"`
 }
 
-type nvdWindowResult struct {
-	records      map[string]json.RawMessage
-	skipped      int
-	firstSkipped string
-}
 type trivyManifest struct {
 	SchemaVersion int    `json:"schemaVersion"`
 	MediaType     string `json:"mediaType"`
@@ -110,216 +95,28 @@ func (m *Manager) NeedsInitialNVDDownload() bool {
 
 func (m *Manager) Update(ctx context.Context) error {
 	if err := m.updateNVD(ctx); err != nil {
+		m.recordNVDRun(err)
 		return err
 	}
+	m.recordNVDRun(nil)
 	if m.cfg.Trivy.Enabled {
 		if err := m.updateTrivy(ctx); err != nil {
+			m.recordTrivyRun(err)
 			return err
 		}
+		m.recordTrivyRun(nil)
 	}
 	return nil
 }
 
 func (m *Manager) updateNVD(ctx context.Context) error {
-	if strings.TrimSpace(m.cfg.NVD.Source) == "" {
-		return errors.New("NVD source is empty")
-	}
-	dir := filepath.Join(m.cfg.DataDir, "security", "cve")
-	if err := os.MkdirAll(dir, 0750); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, "nvd.json")
-	oldFile, oldFileErr := os.ReadFile(path)
-	if oldFileErr != nil && !errors.Is(oldFileErr, os.ErrNotExist) {
-		return fmt.Errorf("read last-good NVD file: %w", oldFileErr)
-	}
-	oldIDs := make(map[string]json.RawMessage)
-	oldDatasetValid := false
-	if oldFileErr == nil {
-		_, records, parseErr := readCVEFile(path)
-		if parseErr == nil {
-			oldIDs = records
-			oldDatasetValid = true
-		}
-	}
-	marker, markerErr := os.ReadFile(filepath.Join(dir, ".last_updated"))
-	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
-		return fmt.Errorf("read NVD freshness marker: %w", markerErr)
-	}
-	start := m.now().UTC()
-	windows := make([][2]time.Time, 0)
-	if !oldDatasetValid || len(marker) == 0 {
-		windows = append(windows, [2]time.Time{{}, start})
-	} else if parsed, e := time.Parse(time.RFC3339, string(marker)); e == nil {
-		from := parsed.UTC()
-		for from.Before(start) {
-			to := from.Add(120 * 24 * time.Hour)
-			if to.After(start) {
-				to = start
-			}
-			windows = append(windows, [2]time.Time{from, to})
-			from = to
-		}
-	} else {
-		windows = append(windows, [2]time.Time{{}, start})
-	}
-	merged := make(map[string]json.RawMessage, len(oldIDs))
-	skippedRecords := 0
-	firstSkippedID := ""
-	for id, rec := range oldIDs {
-		merged[id] = rec
-	}
-	for _, window := range windows {
-		result, e := m.fetchWindow(ctx, window[0], window[1])
-		skippedRecords += result.skipped
-		if firstSkippedID == "" {
-			firstSkippedID = result.firstSkipped
-		}
-		if e != nil {
-			m.warnNVDSkipped(skippedRecords, firstSkippedID)
-			return e
-		}
-		for id, record := range result.records {
-			merged[id] = record
-		}
-	}
-	m.warnNVDSkipped(skippedRecords, firstSkippedID)
-	ids := make([]string, 0, len(merged))
-	for id := range merged {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	encoded, err := json.Marshal(mergedRecords(merged, ids))
-	if err != nil {
-		return err
-	}
-	if err := atomicWrite(path, encoded, 0600); err != nil {
-		return err
-	}
-	if err := atomicWrite(filepath.Join(dir, ".last_updated"), []byte(m.now().UTC().Format(time.RFC3339)), 0600); err != nil {
-		markerErr := fmt.Errorf("write NVD freshness marker: %w", err)
-		if len(oldFile) > 0 {
-			if restoreErr := atomicWrite(path, oldFile, 0600); restoreErr != nil {
-				return errors.Join(markerErr, fmt.Errorf("restore last-good NVD data: %w", restoreErr))
-			}
-		} else {
-			if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return errors.Join(markerErr, fmt.Errorf("remove incomplete first NVD dataset: %w", removeErr))
-			}
-		}
-		return markerErr
-	}
-	return nil
+	return m.updateNVDFeeds(ctx)
 }
 
 func (m *Manager) warnNVDSkipped(count int, firstID string) {
 	if count > 0 && m.cfg.Warnf != nil {
 		m.cfg.Warnf("WARN cve_update: skipped %d NVD records with invalid timestamps; first CVE id %s", count, firstID)
 	}
-}
-
-func (m *Manager) fetchWindow(ctx context.Context, from, to time.Time) (nvdWindowResult, error) {
-	out := nvdWindowResult{records: map[string]json.RawMessage{}}
-	start := 0
-	total := -1
-	for total < 0 || start < total {
-		if err := m.waitRate(ctx); err != nil {
-			return nvdWindowResult{}, err
-		}
-		u, err := url.Parse(m.cfg.NVD.Source)
-		if err != nil {
-			return nvdWindowResult{}, errors.New("invalid NVD source URL")
-		}
-		q := u.Query()
-		q.Set("resultsPerPage", strconv.Itoa(pageSize))
-		q.Set("startIndex", strconv.Itoa(start))
-		if !from.IsZero() {
-			q.Set("lastModStartDate", from.Format("2006-01-02T15:04:05.000Z"))
-			q.Set("lastModEndDate", to.Format("2006-01-02T15:04:05.000Z"))
-		}
-		u.RawQuery = q.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			return nvdWindowResult{}, err
-		}
-		if m.cfg.NVD.APIKey != "" {
-			req.Header.Set("apiKey", m.cfg.NVD.APIKey)
-		}
-		resp, err := m.client.Do(req)
-		if err != nil {
-			var networkErr net.Error
-			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
-				return nvdWindowResult{}, retryable(fmt.Errorf("NVD request timed out: %w", err))
-			}
-			return nvdWindowResult{}, fmt.Errorf("NVD request failed: %w", err)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (64<<20)+1))
-		closeErr := resp.Body.Close()
-		if readErr != nil {
-			return nvdWindowResult{}, retryable(fmt.Errorf("NVD response body read failed: %w", readErr))
-		}
-		if closeErr != nil {
-			return nvdWindowResult{}, retryable(fmt.Errorf("NVD response body close failed: %w", closeErr))
-		}
-		if len(body) > 64<<20 {
-			return nvdWindowResult{}, retryable(errors.New("oversized NVD response body"))
-		}
-		if resp.ContentLength > int64(len(body)) {
-			return nvdWindowResult{}, retryable(errors.New("short NVD response body"))
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			statusErr := fmt.Errorf("NVD returned HTTP %d", resp.StatusCode)
-			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-				return nvdWindowResult{}, retryable(statusErr)
-			}
-			return nvdWindowResult{}, statusErr
-		}
-		var page nvdEnvelope
-		if err := json.Unmarshal(body, &page); err != nil {
-			return nvdWindowResult{}, fmt.Errorf("invalid NVD response: %w", err)
-		}
-		if page.StartIndex != start || page.TotalResults < 0 || start+len(page.Vulnerabilities) > page.TotalResults || (len(page.Vulnerabilities) == 0 && start < page.TotalResults) {
-			return nvdWindowResult{}, errors.New("incomplete NVD pagination response")
-		}
-		if total < 0 {
-			total = page.TotalResults
-		}
-		if total != page.TotalResults {
-			return nvdWindowResult{}, errors.New("NVD total changed during pagination")
-		}
-		validOnPage := 0
-		for _, entry := range page.Vulnerabilities {
-			var record cveRecord
-			if err := json.Unmarshal(entry.CVE, &record); err != nil {
-				out.skipped++
-				if out.firstSkipped == "" {
-					out.firstSkipped = "unknown"
-				}
-				continue
-			}
-			id := strings.TrimSpace(record.ID)
-			if id == "" || !validNVDTimestamp(record.Published) || !validNVDTimestamp(record.LastModified) {
-				out.skipped++
-				if out.firstSkipped == "" {
-					out.firstSkipped = id
-					if out.firstSkipped == "" {
-						out.firstSkipped = "unknown"
-					}
-				}
-				continue
-			}
-			out.records[id] = append(json.RawMessage(nil), entry.CVE...)
-			validOnPage++
-		}
-		if len(page.Vulnerabilities) > 0 && validOnPage == 0 {
-			return out, errors.New("NVD page contained no records with valid timestamps")
-		}
-		start += len(page.Vulnerabilities)
-		if len(page.Vulnerabilities) == 0 && total == 0 {
-			break
-		}
-	}
-	return out, nil
 }
 
 func validNVDTimestamp(value string) bool {
@@ -330,35 +127,6 @@ func validNVDTimestamp(value string) bool {
 		}
 	}
 	return false
-}
-
-func (m *Manager) waitRate(ctx context.Context) error {
-	m.mu.Lock()
-	interval := 6 * time.Second
-	if m.cfg.NVD.APIKey != "" {
-		interval = 600 * time.Millisecond
-	}
-	wait := time.Until(m.lastRequest.Add(interval))
-	if m.lastRequest.IsZero() {
-		wait = 0
-	}
-	if wait < 0 {
-		wait = 0
-	}
-	m.mu.Unlock()
-	if wait > 0 {
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	m.mu.Lock()
-	m.lastRequest = m.now()
-	m.mu.Unlock()
-	return nil
 }
 
 func (m *Manager) updateTrivy(ctx context.Context) error {
@@ -387,14 +155,19 @@ func (m *Manager) updateTrivy(ctx context.Context) error {
 		}
 	}
 	manifestURL := base + "/v2/" + name + "/manifests/" + tag
-	resp, err := m.registryRequest(ctx, manifestURL, []string{"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
 	var manifest trivyManifest
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&manifest); err != nil {
-		return fmt.Errorf("decode Trivy OCI manifest: %w", err)
+	err := m.registryDo(ctx, manifestURL, []string{"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}, func(resp *http.Response) error {
+		body, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+		if err != nil {
+			return err
+		}
+		if len(body) > 4<<20 {
+			return errors.New("trivy OCI manifest exceeds size limit")
+		}
+		return json.Unmarshal(body, &manifest)
+	})
+	if err != nil {
+		return fmt.Errorf("decode trivy OCI manifest: %w", err)
 	}
 	var digest string
 	for _, layer := range manifest.Layers {
@@ -407,38 +180,49 @@ func (m *Manager) updateTrivy(ctx context.Context) error {
 		return errors.New("trivy OCI manifest has no database layer")
 	}
 	blobURL := base + "/v2/" + name + "/blobs/" + digest
-	blob, err := m.registryRequest(ctx, blobURL, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = blob.Body.Close() }()
-	gz, err := gzip.NewReader(io.LimitReader(blob.Body, 512<<20))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = gz.Close() }()
-	tr := tar.NewReader(gz)
 	files := map[string][]byte{}
-	for {
-		h, e := tr.Next()
-		if e == io.EOF {
-			break
+	err = m.registryDo(ctx, blobURL, nil, func(blob *http.Response) error {
+		files = map[string][]byte{}
+		counted := &countingReader{reader: blob.Body}
+		gz, err := gzip.NewReader(&io.LimitedReader{R: counted, N: (512 << 20) + 1})
+		if err != nil {
+			return err
 		}
-		if e != nil {
-			return e
+		defer func() { _ = gz.Close() }()
+		tr := tar.NewReader(gz)
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				if counted.count > 512<<20 {
+					return errors.New("trivy database archive exceeds size limit")
+				}
+				if blob.ContentLength >= 0 && counted.count < blob.ContentLength {
+					return io.ErrUnexpectedEOF
+				}
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			clean := filepath.Clean(h.Name)
+			if clean != "trivy.db" && clean != "metadata.json" {
+				continue
+			}
+			if h.Typeflag != tar.TypeReg || h.Size < 1 || h.Size > 512<<20 {
+				return errors.New("invalid Trivy database archive entry")
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, h.Size+1))
+			if err != nil {
+				return err
+			}
+			if int64(len(data)) != h.Size {
+				return io.ErrUnexpectedEOF
+			}
+			files[clean] = data
 		}
-		clean := filepath.Clean(h.Name)
-		if clean != "trivy.db" && clean != "metadata.json" {
-			continue
-		}
-		if h.Typeflag != tar.TypeReg || h.Size < 1 || h.Size > 512<<20 {
-			return errors.New("invalid Trivy database archive entry")
-		}
-		b, e := io.ReadAll(io.LimitReader(tr, h.Size+1))
-		if e != nil || int64(len(b)) != h.Size {
-			return errors.New("short Trivy database archive entry")
-		}
-		files[clean] = b
+	})
+	if err != nil {
+		return err
 	}
 	if len(files["trivy.db"]) == 0 || len(files["metadata.json"]) == 0 {
 		return errors.New("trivy database archive is missing required files")
@@ -499,31 +283,47 @@ func (m *Manager) updateTrivy(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) registryRequest(ctx context.Context, target string, accept []string) (*http.Response, error) {
-	request := func(token string) (*http.Response, error) {
-		req, e := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-		if e != nil {
-			return nil, e
+type countingReader struct {
+	reader io.Reader
+	count  int64
+}
+
+func (r *countingReader) Read(buffer []byte) (int, error) {
+	n, err := r.reader.Read(buffer)
+	r.count += int64(n)
+	return n, err
+}
+
+func (m *Manager) registryDo(ctx context.Context, target string, accept []string, consume func(*http.Response) error) error {
+	var challenge string
+	var unauthenticatedSuccess bool
+	err := httpretry.DoWithResponse(ctx, m.client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
 		}
 		if len(accept) > 0 {
 			req.Header.Set("Accept", strings.Join(accept, ", "))
 		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		return req, nil
+	}, func(resp *http.Response) error {
+		unauthenticatedSuccess = false
+		challenge = ""
+		if resp.StatusCode == http.StatusUnauthorized {
+			challenge = resp.Header.Get("Www-Authenticate")
+			return nil
 		}
-		return m.client.Do(req)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return httpretry.StatusError(resp)
+		}
+		unauthenticatedSuccess = true
+		return consume(resp)
+	})
+	if err != nil || unauthenticatedSuccess {
+		return err
 	}
-	resp, err := request("")
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusUnauthorized {
-		return requireSuccess(resp)
-	}
-	challenge := resp.Header.Get("Www-Authenticate")
-	_ = resp.Body.Close()
 	if !strings.HasPrefix(strings.ToLower(challenge), "bearer ") {
-		return nil, errors.New("OCI registry did not provide a Bearer challenge")
+		return errors.New("OCI registry did not provide a Bearer challenge")
 	}
 	params := map[string]string{}
 	for _, field := range strings.Split(strings.TrimSpace(challenge[7:]), ",") {
@@ -534,54 +334,81 @@ func (m *Manager) registryRequest(ctx context.Context, target string, accept []s
 	}
 	realm := params["realm"]
 	if realm == "" {
-		return nil, errors.New("OCI registry Bearer challenge has no realm")
+		return errors.New("OCI registry Bearer challenge has no realm")
 	}
 	tokenURL, err := url.Parse(realm)
-	if err != nil {
-		return nil, errors.New("invalid OCI registry token realm")
+	if err != nil || tokenURL.Host == "" || tokenURL.User != nil || tokenURL.Fragment != "" || !registryTokenRealmAllowed(tokenURL) {
+		return errors.New("invalid OCI registry token realm")
 	}
 	query := tokenURL.Query()
 	query.Set("service", params["service"])
 	query.Set("scope", params["scope"])
 	tokenURL.RawQuery = query.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tokenURL.String(), nil)
+	var tokenBody []byte
+	err = httpretry.DoWithResponse(ctx, m.client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, tokenURL.String(), nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return httpretry.StatusError(resp)
+		}
+		var readErr error
+		tokenBody, readErr = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if readErr == nil && len(tokenBody) > 1<<20 {
+			return errors.New("OCI token response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
-		return nil, err
-	}
-	tokenResp, err := m.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tokenResp.Body.Close() }()
-	if tokenResp.StatusCode < 200 || tokenResp.StatusCode >= 300 {
-		return nil, fmt.Errorf("OCI token service returned HTTP %d", tokenResp.StatusCode)
+		return err
 	}
 	var token struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.NewDecoder(io.LimitReader(tokenResp.Body, 1<<20)).Decode(&token); err != nil {
-		return nil, err
+	if err := json.Unmarshal(tokenBody, &token); err != nil {
+		return err
 	}
 	value := token.Token
 	if value == "" {
 		value = token.AccessToken
 	}
 	if value == "" {
-		return nil, errors.New("OCI token response has no token")
+		return errors.New("OCI token response has no token")
 	}
-	resp, err = request(value)
-	if err != nil {
-		return nil, err
-	}
-	return requireSuccess(resp)
+	return httpretry.DoWithResponse(ctx, m.client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(accept) > 0 {
+			req.Header.Set("Accept", strings.Join(accept, ", "))
+		}
+		req.Header.Set("Authorization", "Bearer "+value)
+		return req, nil
+	}, func(resp *http.Response) error {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return httpretry.StatusError(resp)
+		}
+		return consume(resp)
+	})
 }
-func requireSuccess(resp *http.Response) (*http.Response, error) {
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		_ = resp.Body.Close()
-		return nil, fmt.Errorf("OCI registry returned HTTP %d", resp.StatusCode)
+
+func registryTokenRealmAllowed(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
 	}
-	return resp, nil
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (m *Manager) HealthChecks() map[string]string {
@@ -590,6 +417,11 @@ func (m *Manager) HealthChecks() map[string]string {
 	cveStatus := "error"
 	if cveErr == nil {
 		cveStatus = freshness(cvePath, filepath.Join(filepath.Dir(cvePath), ".last_updated"), m.now())
+		m.mu.RLock()
+		if m.nvdRunFailure != "" {
+			cveStatus = m.nvdRunFailure
+		}
+		m.mu.RUnlock()
 	}
 	checks := map[string]string{"cve_nvd": cveStatus}
 	if m.cfg.Trivy.Enabled {
@@ -601,9 +433,48 @@ func (m *Manager) HealthChecks() map[string]string {
 			checks["trivy_db"] = "error"
 		} else {
 			checks["trivy_db"] = freshness(filepath.Join(dir, "trivy.db"), filepath.Join(dir, ".last_updated"), m.now())
+			m.mu.RLock()
+			if m.trivyRunFailure != "" {
+				checks["trivy_db"] = m.trivyRunFailure
+			}
+			m.mu.RUnlock()
 		}
 	}
 	return checks
+}
+
+func (m *Manager) recordNVDRun(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nvdRunFailure = sourceFailureHealth(err, m.cfg.NVD.Source)
+}
+
+func (m *Manager) recordTrivyRun(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.trivyRunFailure = sourceFailureHealth(err, m.cfg.Trivy.Source)
+}
+
+func sourceFailureHealth(err error, source string) string {
+	if err == nil {
+		return ""
+	}
+	if strings.TrimSpace(source) == "" {
+		return "error"
+	}
+	var status *httpretry.HTTPStatusError
+	if errors.As(err, &status) {
+		switch status.Status {
+		case http.StatusNotFound, http.StatusGone, http.StatusUnauthorized, http.StatusForbidden, http.StatusMethodNotAllowed:
+			return "error"
+		default:
+			return "degraded"
+		}
+	}
+	if Retryable(err) {
+		return "degraded"
+	}
+	return "degraded"
 }
 
 func (m *Manager) HealthCheckOrder() []string {

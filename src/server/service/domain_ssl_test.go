@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -192,6 +193,81 @@ func TestCertificateForInactiveDomainReturnsNil(t *testing.T) {
 	}
 	if cert != nil {
 		t.Errorf("expected nil cert for non-active domain, got %v", cert)
+	}
+}
+
+func TestCertificateForRequiresCurrentVerificationWebAndParentEligibility(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		verification string
+		status       string
+		web          bool
+	}{
+		{name: "unverified", verification: "pending", status: "active", web: true},
+		{name: "web disabled", verification: "verified", status: "active", web: false},
+		{name: "suspended", verification: "verified", status: "suspended", web: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
+			certPEM, keyPEM := genSelfSignedPEM(t, "eligible.caslink.test")
+			encCert, err := appcrypto.EncryptGCM(testSSLKey(), certPEM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encKey, err := appcrypto.EncryptGCM(testSSLKey(), keyPEM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,verification_status,status,web_enabled,ssl_status,ssl_enabled,ssl_cert_pem,ssl_key_pem) VALUES('user',1,'eligible.caslink.test',?,?,?,'active',1,?,?)`, test.verification, test.status, test.web, encCert, encKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert, err := s.CertificateFor(context.Background(), "eligible.caslink.test")
+			if err != nil || cert != nil {
+				t.Fatalf("ineligible CertificateFor = (%v, %v), want nil", cert, err)
+			}
+		})
+	}
+
+	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
+	certPEM, keyPEM := genSelfSignedPEM(t, "child.caslink.test")
+	encCert, err := appcrypto.EncryptGCM(testSSLKey(), certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encKey, err := appcrypto.EncryptGCM(testSSLKey(), keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,verification_status,status,cover_subdomains) VALUES('user',1,'caslink.test','verified','suspended',1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentID, _ := parent.LastInsertId()
+	_, err = st.UsersDB.Exec(`INSERT INTO custom_domains(owner_type,owner_id,domain,parent_id,verification_status,status,web_enabled,ssl_status,ssl_enabled,ssl_cert_pem,ssl_key_pem) VALUES('user',1,'child.caslink.test',?,'verified','active',1,'active',1,?,?)`, parentID, encCert, encKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := s.CertificateFor(context.Background(), "child.caslink.test")
+	if err != nil || cert != nil {
+		t.Fatalf("covered child certificate with inactive parent = (%v, %v), want nil", cert, err)
+	}
+}
+
+func TestIssueDNS01CertRejectsWebDisabledDomainBeforeIssuer(t *testing.T) {
+	prov := "web-off-provider"
+	registerTestProvider(prov)
+	issuer := &acmedns.MockIssuer{}
+	s, st := newSSLDomainService(t, issuer, nil)
+	insertVerifiedDomain(t, st, "user", 1, "private.caslink.test", false)
+	if _, err := st.UsersDB.Exec(`UPDATE custom_domains SET web_enabled=0,ssl_provider=?,ssl_challenge='dns-01',ssl_credentials='configured' WHERE domain='private.caslink.test'`, prov); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueDNS01Cert(context.Background(), "user", 1, "private.caslink.test"); !errors.Is(err, model.ErrDomainNotVerified) {
+		t.Fatalf("IssueDNS01Cert error = %v, want ineligible domain", err)
+	}
+	if calls := issuer.Domains(); len(calls) != 0 {
+		t.Fatalf("issuer calls = %v, want none", calls)
 	}
 }
 
@@ -481,6 +557,56 @@ func TestIssueDNS01CertWildcardSAN(t *testing.T) {
 	d := mock.Domains()
 	if len(d) != 2 || d[0] != "caslink.test" || d[1] != "*.caslink.test" {
 		t.Errorf("wildcard SAN = %v, want [caslink.test *.caslink.test]", d)
+	}
+}
+
+func TestDomainSSLGraceReadsReencryptFields(t *testing.T) {
+	s, st := newSSLDomainService(t, &acmedns.MockIssuer{}, nil)
+	ctx := context.Background()
+	if _, err := st.ServerDB.ExecContext(ctx, `CREATE TABLE app_secrets (name TEXT PRIMARY KEY,value TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,updated_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	insertVerifiedDomain(t, st, "user", 1, "grace.caslink.test", false)
+	previous := bytes.Repeat([]byte{0x42}, appcrypto.KeySize)
+	current := testSSLKey()
+	w, err := appcrypto.EncryptGCM(current, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ServerDB.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,?),('encryption_key_previous_until',?,1,?)`, "enc:v1:"+w, time.Now().UTC().Format(time.RFC3339Nano), time.Now().UTC().Add(time.Hour).Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetEncryptionKey(current, 2); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{"ssl_credentials": `{"api_token":"old"}`, "ssl_cert_pem": "old certificate", "ssl_key_pem": "old private key"}
+	for column, value := range values {
+		ciphertext, err := appcrypto.EncryptGCM(previous, []byte(value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.UsersDB.ExecContext(ctx, `UPDATE custom_domains SET `+column+`=? WHERE domain='grace.caslink.test'`, ciphertext); err != nil {
+			t.Fatal(err)
+		}
+		var id int64
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT id FROM custom_domains WHERE domain='grace.caslink.test'`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		plain, err := s.decryptDomainSSLValue(ctx, id, column, ciphertext)
+		if err != nil || string(plain) != value {
+			t.Fatalf("grace read for %s = %q, %v", column, plain, err)
+		}
+		var migrated string
+		if err := st.UsersDB.QueryRowContext(ctx, `SELECT `+column+` FROM custom_domains WHERE id=?`, id).Scan(&migrated); err != nil {
+			t.Fatal(err)
+		}
+		if migrated == ciphertext {
+			t.Errorf("%s was not re-encrypted after grace read", column)
+		}
+		decrypted, err := appcrypto.DecryptGCM(current, migrated)
+		if err != nil || string(decrypted) != value {
+			t.Errorf("%s is not encrypted under the current key: %q, %v", column, decrypted, err)
+		}
 	}
 }
 

@@ -393,11 +393,6 @@ func (h *UserHandler) Tokens(w http.ResponseWriter, r *http.Request) {
 	backPath := "/users/dashboard"
 	backLabel := i18n.T(i18n.LangFromContext(r.Context()), "pages.back_dashboard")
 	scope := "global"
-	if strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/server/preferences/tokens") {
-		tokenPath = "/server/preferences/tokens"
-		backPath = "/server/preferences"
-		backLabel = i18n.T(i18n.LangFromContext(r.Context()), "preferences.title")
-	}
 	renderPage := func(newToken string, flash *tmpl.Flash) {
 		tokens, _ := h.tokenService.ListTokens(ctx, "user", user.ID)
 		base := h.userPageData(r, "API Tokens", user)

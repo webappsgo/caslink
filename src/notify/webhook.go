@@ -12,8 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +26,7 @@ import (
 )
 
 var webhookRetryDelays = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, time.Hour, 6 * time.Hour, 24 * time.Hour}
+var overlayWebhookSkipWarning sync.Once
 
 type WebhookEvent struct {
 	Event      string    `json:"event"`
@@ -42,7 +46,6 @@ type webhookPayload struct {
 	Timestamp      string `json:"timestamp"`
 	ProjectName    string `json:"project_name"`
 	ProjectVersion string `json:"project_version"`
-	AppURL         string `json:"app_url"`
 	TrackingID     string `json:"tracking_id,omitempty"`
 }
 
@@ -51,7 +54,6 @@ type WebhookDispatcher struct {
 	config    *config.ServerConfig
 	configDir string
 	version   string
-	appURL    string
 	client    *http.Client
 	logMu     sync.Mutex
 	lastLog   map[string]time.Time
@@ -63,29 +65,41 @@ type webhookDatabase interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func NewWebhookDispatcher(db webhookDatabase, cfg *config.ServerConfig, configDir, version, appURL string) (*WebhookDispatcher, error) {
-	return NewWebhookDispatcherWithSecretState(db, cfg, configDir, version, appURL, true)
+func NewWebhookDispatcher(db webhookDatabase, cfg *config.ServerConfig, configDir, version string) (*WebhookDispatcher, error) {
+	return NewWebhookDispatcherWithSecretState(db, cfg, configDir, version, true)
 }
 
 // NewWebhookDispatcherWithSecretState avoids writing signing secrets when the
 // secrets file is unreadable; delivery remains unavailable until it is repaired.
-func NewWebhookDispatcherWithSecretState(db webhookDatabase, cfg *config.ServerConfig, configDir, version, appURL string, secretsReadable bool) (*WebhookDispatcher, error) {
+func NewWebhookDispatcherWithSecretState(db webhookDatabase, cfg *config.ServerConfig, configDir, version string, secretsReadable bool) (*WebhookDispatcher, error) {
 	if db == nil || cfg == nil {
 		return nil, errors.New("webhook dispatcher requires a database and configuration")
 	}
 	d := &WebhookDispatcher{
-		db: db, config: cfg, configDir: configDir, version: version, appURL: appURL,
-		client:  &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }},
+		db: db, config: cfg, configDir: configDir, version: version,
+		client:  newWebhookHTTPClient(),
 		lastLog: make(map[string]time.Time),
 	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS webhook_deliveries (
+	schemaCtx, schemaCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	const schemaQuery = `CREATE TABLE IF NOT EXISTS webhook_deliveries (
 		id TEXT PRIMARY KEY, role TEXT NOT NULL, transport TEXT NOT NULL, event TEXT NOT NULL,
 		payload BLOB NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_attempt TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'pending', last_error TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL
-	)`); err != nil {
-		return nil, fmt.Errorf("create webhook delivery queue: %w", err)
+	)`
+	var schemaErr error
+	if schemaDB, ok := db.(interface {
+		ExecSchemaContext(context.Context, string, ...any) (sql.Result, error)
+	}); ok {
+		_, schemaErr = schemaDB.ExecSchemaContext(schemaCtx, schemaQuery)
+	} else {
+		_, schemaErr = db.ExecContext(schemaCtx, schemaQuery)
 	}
+	if schemaErr != nil {
+		schemaCancel()
+		return nil, fmt.Errorf("create webhook delivery queue: %w", schemaErr)
+	}
+	schemaCancel()
 	if secretsReadable {
 		if err := d.ensureSecrets(); err != nil {
 			return nil, err
@@ -96,7 +110,7 @@ func NewWebhookDispatcherWithSecretState(db webhookDatabase, cfg *config.ServerC
 
 func (d *WebhookDispatcher) ensureSecrets() error {
 	for role, recipient := range d.roles() {
-		for transport, endpoint := range recipient.Webhooks {
+		for transport, endpoint := range recipient.WebhookURLs() {
 			if strings.TrimSpace(endpoint) == "" {
 				continue
 			}
@@ -118,17 +132,43 @@ func (d *WebhookDispatcher) ensureSecrets() error {
 	return nil
 }
 
+// EnsureConfiguredSecrets creates signing keys for webhook URLs added at runtime.
+func (d *WebhookDispatcher) EnsureConfiguredSecrets() error {
+	return d.ensureSecrets()
+}
+
 func webhookSecretKey(role, transport string) string {
-	return "contact." + role + ".webhooks_" + transport + "_secret"
+	return "contact." + role + ".webhooks." + transport + "_secret"
 }
 
 func (d *WebhookDispatcher) roles() map[string]config.ContactRecipient {
+	contact := d.config.Server.Contact
 	return map[string]config.ContactRecipient{
-		"admin":    d.config.Server.Contact.Admin,
-		"security": d.config.Server.Contact.Security,
-		"abuse":    d.config.Server.Contact.Abuse,
-		"general":  d.config.Server.Contact.General,
+		"admin":    contact.Admin,
+		"security": webhookRecipientFallback(contact.Security, contact.Admin),
+		"abuse":    webhookRecipientFallback(contact.Abuse, contact.General, contact.Admin),
+		"general":  webhookRecipientFallback(contact.General, contact.Admin),
 	}
+}
+
+func webhookRecipientFallback(primary config.ContactRecipient, fallbacks ...config.ContactRecipient) config.ContactRecipient {
+	values := primary.WebhookURLs()
+	for transport, endpoint := range values {
+		if endpoint != "" {
+			continue
+		}
+		for _, fallback := range fallbacks {
+			if endpoint = fallback.WebhookURLs()[transport]; endpoint != "" {
+				break
+			}
+		}
+		values[transport] = endpoint
+	}
+	primary.WebhooksTelegram = values["telegram"]
+	primary.WebhooksDiscord = values["discord"]
+	primary.WebhooksSlack = values["slack"]
+	primary.WebhooksGeneric = values["generic"]
+	return primary
 }
 
 func (d *WebhookDispatcher) Dispatch(ctx context.Context, role string, event WebhookEvent) error {
@@ -146,13 +186,13 @@ func (d *WebhookDispatcher) Dispatch(ctx context.Context, role string, event Web
 	}
 	payload := webhookPayload{Role: role, Event: event.Event, Subject: event.Subject, Body: event.Body,
 		Severity: event.Severity, Timestamp: event.Timestamp.Format(time.RFC3339), ProjectName: "caslink",
-		ProjectVersion: d.version, AppURL: d.appURL, TrackingID: event.TrackingID}
+		ProjectVersion: d.version, TrackingID: event.TrackingID}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	for transport, endpoint := range recipient.Webhooks {
+	for transport, endpoint := range recipient.WebhookURLs() {
 		if strings.TrimSpace(endpoint) == "" {
 			continue
 		}
@@ -167,12 +207,25 @@ func (d *WebhookDispatcher) Dispatch(ctx context.Context, role string, event Web
 	return nil
 }
 
+// DispatchForRequest skips optional webhook copies for requests served over an overlay.
+func (d *WebhookDispatcher) DispatchForRequest(ctx context.Context, role string, event WebhookEvent, overlayRequest bool) error {
+	if overlayRequest {
+		overlayWebhookSkipWarning.Do(func() {
+			log.Printf("WARN notify.webhook_skipped reason=overlay")
+		})
+		return nil
+	}
+	return d.Dispatch(ctx, role, event)
+}
+
 func (d *WebhookDispatcher) ProcessPending(ctx context.Context, limit int) error {
 	if limit < 1 || limit > 100 {
 		limit = 25
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	rows, err := d.db.QueryContext(ctx, `SELECT id, role, transport, event, payload, attempts FROM webhook_deliveries WHERE status = 'pending' AND next_attempt <= ? ORDER BY next_attempt LIMIT ?`, now, limit)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := d.db.QueryContext(queryCtx, `SELECT id, role, transport, event, payload, attempts FROM webhook_deliveries WHERE status = 'pending' AND next_attempt <= ? ORDER BY next_attempt LIMIT ?`, now, limit)
 	if err != nil {
 		return err
 	}
@@ -203,16 +256,28 @@ func (d *WebhookDispatcher) ProcessPending(ctx context.Context, limit int) error
 			continue
 		}
 		safeError := "webhook delivery failed"
+		retryable := false
+		retryAfter := ""
 		var statusError httpStatusError
 		if errors.As(err, &statusError) {
 			safeError = statusError.Error()
+			retryable = statusError.retryable()
+			retryAfter = statusError.retryAfter
+		} else {
+			var transportError webhookTransportError
+			if errors.As(err, &transportError) {
+				retryable = true
+			}
 		}
-		d.logFailure(item.role, item.transport, safeError)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		attempts := item.attempts + 1
-		if attempts > len(webhookRetryDelays) {
+		if !retryable || attempts > len(webhookRetryDelays) {
+			d.logFailure(item.role, item.transport, safeError)
 			_, err = d.db.ExecContext(ctx, `UPDATE webhook_deliveries SET attempts = ?, status = 'failed', last_error = ? WHERE id = ?`, attempts, safeError, item.id)
 		} else {
-			next := time.Now().UTC().Add(webhookRetryDelays[attempts-1]).Format(time.RFC3339Nano)
+			next := webhookRetryTime(time.Now().UTC(), webhookRetryDelays[attempts-1], retryAfter).Format(time.RFC3339Nano)
 			_, err = d.db.ExecContext(ctx, `UPDATE webhook_deliveries SET attempts = ?, next_attempt = ?, last_error = ? WHERE id = ?`, attempts, next, safeError, item.id)
 		}
 		if err != nil {
@@ -247,7 +312,7 @@ func (d *WebhookDispatcher) deliver(ctx context.Context, item struct {
 	if !ok {
 		return errors.New("webhook role is no longer configured")
 	}
-	endpoint := recipient.Webhooks[item.transport]
+	endpoint := recipient.WebhookURLs()[item.transport]
 	if strings.TrimSpace(endpoint) == "" {
 		return errors.New("webhook endpoint is no longer configured")
 	}
@@ -266,8 +331,8 @@ func (d *WebhookDispatcher) deliver(ctx context.Context, item struct {
 	if err != nil {
 		return errors.New("webhook payload could not be adapted")
 	}
-	u, err := url.Parse(requestURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
+	u, err := url.ParseRequestURI(requestURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 		return errors.New("webhook target must be an absolute HTTPS URL")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
@@ -281,15 +346,14 @@ func (d *WebhookDispatcher) deliver(ctx context.Context, item struct {
 	mac := hmac.New(sha256.New, secretBytes)
 	_, _ = mac.Write(body)
 	req.Header.Set("X-Webhook-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
-	appURL := d.appURL
-	req.Header.Set("User-Agent", fmt.Sprintf("caslink/%s (+%s)", d.version, appURL))
+	req.Header.Set("User-Agent", fmt.Sprintf("caslink/%s", d.version))
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return errors.New("webhook request failed")
+		return webhookTransportError{}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return httpStatusError{status: resp.StatusCode}
+		return httpStatusError{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
 	}
 	return nil
 }
@@ -303,7 +367,7 @@ func adapt(transport, endpoint string, payloadBytes []byte) (string, []byte, str
 	case "discord":
 		body, err := json.Marshal(map[string]string{"content": payload.Subject + "\n" + payload.Body, "username": "caslink"})
 		return endpoint, body, "application/json", err
-	case "slack", "mattermost":
+	case "slack":
 		body, err := json.Marshal(map[string]string{"text": payload.Subject + "\n" + payload.Body})
 		return endpoint, body, "application/json", err
 	case "telegram":
@@ -315,53 +379,104 @@ func adapt(transport, endpoint string, payloadBytes []byte) (string, []byte, str
 		q.Set("text", payload.Subject+"\n"+payload.Body)
 		u.RawQuery = q.Encode()
 		return u.String(), nil, "application/json", nil
-	case "pushover":
-		u, err := url.Parse(endpoint)
-		if err != nil {
-			return "", nil, "", err
-		}
-		q := u.Query()
-		form := url.Values{"user": {q.Get("user")}, "token": {q.Get("token")}, "title": {payload.Subject}, "message": {payload.Body}, "priority": {pushoverPriority(payload.Severity)}}
-		q.Del("user")
-		q.Del("token")
-		u.RawQuery = q.Encode()
-		return u.String(), []byte(form.Encode()), "application/x-www-form-urlencoded", nil
-	case "gotify":
-		u, err := url.Parse(endpoint)
-		if err != nil {
-			return "", nil, "", err
-		}
-		q := u.Query()
-		q.Set("token", q.Get("token"))
-		u.RawQuery = q.Encode()
-		u.Path = strings.TrimRight(u.Path, "/") + "/message"
-		body, err := json.Marshal(map[string]interface{}{"title": payload.Subject, "message": payload.Body, "priority": gotifyPriority(payload.Severity)})
-		return u.String(), body, "application/json", err
 	default:
 		return endpoint, payloadBytes, "application/json", nil
 	}
 }
 
-func pushoverPriority(severity string) string {
-	if severity == "critical" {
-		return "1"
-	}
-	return "0"
+type httpStatusError struct {
+	status     int
+	retryAfter string
 }
-func gotifyPriority(severity string) int {
-	switch severity {
-	case "critical":
-		return 8
-	case "warning":
-		return 5
-	default:
-		return 2
-	}
-}
-
-type httpStatusError struct{ status int }
 
 func (e httpStatusError) Error() string { return fmt.Sprintf("webhook returned HTTP %d", e.status) }
+
+func (e httpStatusError) retryable() bool {
+	return e.status == http.StatusRequestTimeout || e.status == http.StatusTooManyRequests || e.status >= 500 && e.status <= 599
+}
+
+type webhookTransportError struct{}
+
+func (webhookTransportError) Error() string { return "webhook request failed" }
+
+func webhookRetryTime(now time.Time, delay time.Duration, retryAfter string) time.Time {
+	next := now.Add(delay)
+	retryAfter = strings.TrimSpace(retryAfter)
+	if seconds, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && seconds > 0 && seconds <= int64((time.Duration(1<<63-1))/time.Second) {
+		candidate := now.Add(time.Duration(seconds) * time.Second)
+		if candidate.After(next) {
+			return candidate
+		}
+		return next
+	}
+	if candidate, err := http.ParseTime(retryAfter); err == nil && candidate.After(next) {
+		return candidate.UTC()
+	}
+	return next
+}
+
+func newWebhookHTTPClient() *http.Client {
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           webhookDialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+	}
+	return &http.Client{
+		Transport:     transport,
+		Timeout:       15 * time.Second,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+var webhookIPLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+var webhookCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+var webhookMetadataIP = netip.MustParseAddr("168.63.129.16")
+
+func webhookDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, errors.New("webhook target address is invalid")
+	}
+	var addresses []net.IPAddr
+	if ip := net.ParseIP(host); ip != nil {
+		addresses = []net.IPAddr{{IP: ip}}
+	} else {
+		addresses, err = webhookIPLookup(ctx, host)
+		if err != nil || len(addresses) == 0 {
+			return nil, errors.New("webhook target could not be resolved")
+		}
+	}
+	for _, candidate := range addresses {
+		if !webhookPublicIP(candidate.IP) {
+			return nil, errors.New("webhook target resolves to a non-public address")
+		}
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	var lastErr error
+	for _, candidate := range addresses {
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+func webhookPublicIP(ip net.IP) bool {
+	address, err := netip.ParseAddr(ip.String())
+	if err != nil {
+		return false
+	}
+	address = address.Unmap()
+	return address.IsGlobalUnicast() && !address.IsPrivate() && !address.IsLoopback() &&
+		!address.IsLinkLocalUnicast() && !address.IsLinkLocalMulticast() && !address.IsUnspecified() &&
+		!address.IsMulticast() && !webhookCGNAT.Contains(address) && address != webhookMetadataIP
+}
 
 func (d *WebhookDispatcher) logFailure(role, transport, safeError string) {
 	key := role + "." + transport

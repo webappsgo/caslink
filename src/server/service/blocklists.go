@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -73,17 +74,28 @@ type blocklistEntry struct {
 }
 
 type BlocklistManager struct {
-	mu      sync.RWMutex
-	dir     string
-	policy  config.BlocklistsConfig
-	entries map[string]blocklistEntry
-	retired map[string]blocklistEntry
-	data    map[string]blocklistSnapshot
-	updated map[string]time.Time
-	lastErr map[string]string
-	skipped map[string]int
-	blocked []blocklistCounterBucket
-	client  *http.Client
+	mu       sync.RWMutex
+	dir      string
+	policy   config.BlocklistsConfig
+	entries  map[string]blocklistEntry
+	retired  map[string]blocklistEntry
+	data     map[string]blocklistSnapshot
+	updated  map[string]time.Time
+	lastErr  map[string]string
+	skipped  map[string]int
+	blocked  []blocklistCounterBucket
+	client   *http.Client
+	onUpdate func()
+}
+
+// SetUpdateCallback replaces the callback run after a blocklist update commits.
+func (m *BlocklistManager) SetUpdateCallback(callback func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onUpdate = callback
+	m.mu.Unlock()
 }
 
 func NewBlocklistManager(dataDir string, policy config.BlocklistsConfig) (*BlocklistManager, error) {
@@ -247,32 +259,37 @@ func (m *BlocklistManager) Update(ctx context.Context, id string, force bool) (r
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
-	if err != nil {
-		return m.setError(src, "request_failed")
-	}
-	req.Header.Set("Accept-Encoding", "gzip")
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return m.setError(src, "fetch_failed")
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			result = m.setError(src, "read_failed")
+	var raw []byte
+	var payloadErr error
+	err = httpretry.DoWithResponse(ctx, m.client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		req, requestErr := http.NewRequestWithContext(requestCtx, http.MethodGet, src.URL, nil)
+		if requestErr != nil {
+			return nil, requestErr
 		}
-	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return m.setError(src, "http_error")
-	}
-	raw, err := readBlocklistPayload(u.Path, resp.Header.Get("Content-Encoding"), resp.Body, blocklistMaxBytes, blocklistMaxDecodedBytes)
-	if errors.Is(err, errBlocklistTooLarge) {
-		return m.setError(src, "too_large")
-	}
-	if errors.Is(err, errBlocklistInvalidCompression) {
-		return m.setError(src, "invalid_compression")
-	}
+		req.Header.Set("Accept-Encoding", "gzip")
+		return req, nil
+	}, func(response *http.Response) error {
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return httpretry.StatusError(response)
+		}
+		raw, payloadErr = readBlocklistPayload(u.Path, response.Header.Get("Content-Encoding"), response.Body, blocklistMaxBytes, blocklistMaxDecodedBytes)
+		return payloadErr
+	})
 	if err != nil {
-		return m.setError(src, "read_failed")
+		if errors.Is(err, errBlocklistTooLarge) {
+			return m.setError(src, "too_large")
+		}
+		if errors.Is(err, errBlocklistInvalidCompression) {
+			return m.setError(src, "invalid_compression")
+		}
+		var status *httpretry.HTTPStatusError
+		if errors.As(err, &status) {
+			return m.setError(src, "http_error")
+		}
+		if payloadErr != nil {
+			return m.setError(src, "read_failed")
+		}
+		return m.setError(src, "fetch_failed")
 	}
 	snap, skipped, err := parseBlocklistFormat(raw, src.Type, src.Format)
 	if err != nil {
@@ -304,7 +321,11 @@ func (m *BlocklistManager) Update(ctx context.Context, id string, force bool) (r
 	m.updated[id] = now
 	m.skipped[id] = skipped
 	delete(m.lastErr, id)
+	callback := m.onUpdate
 	m.mu.Unlock()
+	if callback != nil {
+		callback()
+	}
 	return m.sourceStats(src, "ok")
 }
 
@@ -569,6 +590,10 @@ func (m *BlocklistManager) CheckDomain(raw string) (bool, []string) {
 func (m *BlocklistManager) Stats() []BlocklistSourceStats {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.statsLocked()
+}
+
+func (m *BlocklistManager) statsLocked() []BlocklistSourceStats {
 	out := make([]BlocklistSourceStats, 0, len(m.entries))
 	if builtin, ok := m.entries[blocklistBuiltinID]; ok {
 		out = append(out, m.sourceStatsLocked(builtin, ""))
@@ -582,15 +607,25 @@ func (m *BlocklistManager) Stats() []BlocklistSourceStats {
 }
 
 func (m *BlocklistManager) HealthChecks() map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	checks := make(map[string]string)
-	for _, source := range m.Stats() {
+	if !m.policy.Enabled {
+		return checks
+	}
+	for _, source := range m.statsLocked() {
 		checks["blocklist_"+source.ID] = source.Status
 	}
 	return checks
 }
 
 func (m *BlocklistManager) HealthCheckOrder() []string {
-	sources := m.Stats()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.policy.Enabled {
+		return nil
+	}
+	sources := m.statsLocked()
 	order := make([]string, 0, len(sources))
 	for _, source := range sources {
 		order = append(order, "blocklist_"+source.ID)
@@ -766,4 +801,19 @@ func (m *BlocklistManager) LoadMissing(ctx context.Context) []BlocklistSourceSta
 		out = append(out, m.Update(ctx, id, false))
 	}
 	return out
+}
+
+// NeedsInitialDownload reports whether an enabled source has no usable data.
+func (m *BlocklistManager) NeedsInitialDownload() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id, src := range m.entries {
+		if (src.Builtin || src.IsEnabled()) && len(m.data[id].IPs)+len(m.data[id].Domains) == 0 {
+			return true
+		}
+	}
+	return false
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -80,23 +81,39 @@ func (l *Logger) ConfigureLogFormatsAt(settings config.LogsConfig, sslDir string
 		}
 	}
 	accessFilename := configuredLogFilename(settings.Access.File, "access.log")
+	serverFilename := configuredLogFilename(settings.Server.File, "server.log")
 	errorFilename := configuredLogFilename(settings.Error.File, "error.log")
-	if !config.ValidAuditLogFilename(accessFilename) || !config.ValidAuditLogFilename(errorFilename) {
-		return fmt.Errorf("access and error log filenames must be simple filenames")
+	securityFilename := configuredLogFilename(settings.Security.File, "security.log")
+	debugFilename := configuredLogFilename(settings.Debug.File, "debug.log")
+	for _, name := range []string{accessFilename, serverFilename, errorFilename, securityFilename, debugFilename} {
+		if !config.ValidLogFileName(name) {
+			return fmt.Errorf("log filenames must be simple filenames")
+		}
 	}
-	if accessFilename == errorFilename || accessFilename == l.auditFilename || errorFilename == l.auditFilename || accessFilename == "server.log" || errorFilename == "server.log" || accessFilename == "security.log" || errorFilename == "security.log" || accessFilename == "debug.log" || errorFilename == "debug.log" {
-		return fmt.Errorf("log filenames must be unique")
+	seenFiles := map[string]bool{l.auditFilename: true}
+	for _, name := range []string{accessFilename, serverFilename, errorFilename, securityFilename, debugFilename} {
+		if seenFiles[name] {
+			return fmt.Errorf("log filenames must be unique")
+		}
+		seenFiles[name] = true
 	}
 	nextSyslog, err := newRemoteSyslogSink(settings.Syslog, sslDir)
 	if err != nil {
 		return err
 	}
-	opened := make([]*os.File, 0, 2)
+	opened := make([]*os.File, 0, 5)
 	openConfigured := func(name string, current *os.File, currentName string) (*os.File, error) {
 		if name == currentName {
 			return current, nil
 		}
-		file, openErr := os.OpenFile(filepath.Join(l.logDir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+		path, pathErr := config.ResolveLogPath(l.logDir, name)
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		if mkdirErr := os.MkdirAll(filepath.Dir(path), 0755); mkdirErr != nil {
+			return nil, mkdirErr
+		}
+		file, openErr := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 		if openErr == nil {
 			opened = append(opened, file)
 		}
@@ -122,18 +139,57 @@ func (l *Logger) ConfigureLogFormatsAt(settings config.LogsConfig, sslDir string
 		}
 		return fmt.Errorf("open error log: %w", err)
 	}
-	oldAccess, oldError := l.accessFile, l.errorFile
-	l.accessFile, l.errorFile = newAccess, newError
-	l.accessFilename, l.errorFilename = accessFilename, errorFilename
+	newServer, err := openConfigured(serverFilename, l.serverFile, l.serverFilename)
+	if err != nil {
+		l.mu.Unlock()
+		for _, file := range opened {
+			_ = file.Close()
+		}
+		if nextSyslog != nil {
+			nextSyslog.close()
+		}
+		return fmt.Errorf("open server log: %w", err)
+	}
+	newSecurity, err := openConfigured(securityFilename, l.securityFile, l.securityFilename)
+	if err != nil {
+		l.mu.Unlock()
+		for _, file := range opened {
+			_ = file.Close()
+		}
+		if nextSyslog != nil {
+			nextSyslog.close()
+		}
+		return fmt.Errorf("open security log: %w", err)
+	}
+	newDebug, err := openConfigured(debugFilename, l.debugFile, l.debugFilename)
+	if err != nil {
+		l.mu.Unlock()
+		for _, file := range opened {
+			_ = file.Close()
+		}
+		if nextSyslog != nil {
+			nextSyslog.close()
+		}
+		return fmt.Errorf("open debug log: %w", err)
+	}
+	oldAccess, oldServer, oldError, oldSecurity, oldDebug := l.accessFile, l.serverFile, l.errorFile, l.securityFile, l.debugFile
+	l.accessFile, l.serverFile, l.errorFile, l.securityFile, l.debugFile = newAccess, newServer, newError, newSecurity, newDebug
+	l.accessFilename, l.serverFilename, l.errorFilename, l.securityFilename, l.debugFilename = accessFilename, serverFilename, errorFilename, securityFilename, debugFilename
+	log.SetOutput(io.MultiWriter(os.Stderr, newServer))
+	if l.serverWriter != nil {
+		l.serverWriter.setOutput(io.MultiWriter(os.Stderr, newServer))
+	}
+	if l.schedulerWriter != nil {
+		l.schedulerWriter.setOutput(newServer)
+	}
 	if l.errorWriter != nil {
 		l.errorWriter.setOutput(io.MultiWriter(os.Stderr, newError))
 	}
 	l.mu.Unlock()
-	if oldAccess != nil && oldAccess != newAccess {
-		_ = oldAccess.Close()
-	}
-	if oldError != nil && oldError != newError {
-		_ = oldError.Close()
+	for _, pair := range [][2]*os.File{{oldAccess, newAccess}, {oldServer, newServer}, {oldError, newError}, {oldSecurity, newSecurity}, {oldDebug, newDebug}} {
+		if pair[0] != nil && pair[0] != pair[1] {
+			_ = pair[0].Close()
+		}
 	}
 	l.mu.Lock()
 	if nextSyslog != nil {
@@ -232,6 +288,8 @@ func formatAccessLine(format, custom string, request AccessRequest, now time.Tim
 	requestLine := accessField(request.Method) + " " + path + " " + accessField(request.Protocol)
 	switch format {
 	case "nginx":
+		return fmt.Sprintf("%s - - [%s] %s %d %d %s %s %s\n", accessField(request.RemoteIP), timeText, quoteAccess(requestLine), request.Status, request.Bytes, quoteAccess(request.Referer), quoteAccess(request.UserAgent), quoteAccess(request.RequestID))
+	case "apache_common":
 		return fmt.Sprintf("%s - - [%s] %s %d %d %s\n", accessField(request.RemoteIP), timeText, quoteAccess(requestLine), request.Status, request.Bytes, quoteAccess(request.RequestID))
 	case "json":
 		encoded, _ := json.Marshal(map[string]any{
@@ -314,7 +372,7 @@ func RenderSampleLog(kind, format, custom string) (string, error) {
 	case "error":
 		return renderErrorSample(format), nil
 	case "audit":
-		return renderAuditSample(), nil
+		return renderAuditSample(format), nil
 	default:
 		return "", fmt.Errorf("unknown log kind")
 	}
@@ -332,6 +390,8 @@ func renderAccessSample(format, custom string, stamp time.Time) string {
 	case "apache":
 		return fmt.Sprintf(`%s - - [%s] "%s %s %s" 200 1234 "-" "Caslink sample" "%s"`, ip, stamp.Format("02/Jan/2006:15:04:05 -0700"), method, path, proto, request)
 	case "nginx":
+		return fmt.Sprintf(`%s - - [%s] "%s %s %s" 200 1234 "-" "Caslink sample" "%s"`, ip, stamp.Format("02/Jan/2006:15:04:05 -0700"), method, path, proto, request)
+	case "apache_common":
 		return fmt.Sprintf(`%s - - [%s] "%s %s %s" 200 1234 "%s"`, ip, stamp.Format("02/Jan/2006:15:04:05 -0700"), method, path, proto, request)
 	case "json":
 		data := map[string]any{"ip": ip, "time": stamp.Format(time.RFC3339), "method": method, "path": path, "status": 200, "size": 1234, "ua": "Caslink sample", "request_id": request}
@@ -396,18 +456,12 @@ func renderErrorSample(format string) string {
 	return stamp.Format(time.RFC3339) + " [ERROR] Database connection failed: timeout"
 }
 
-func renderAuditSample() string {
-	encoded, _ := json.Marshal(map[string]any{
-		"id":       "01JHZQ8M3K5N7P9R2T4V6W8X0Y",
-		"time":     "2025-01-15T10:30:00.123Z",
-		"event":    "admin.login",
-		"category": "authentication",
-		"severity": "info",
-		"actor": map[string]string{
-			"type": "admin", "id": "steward", "ip": "192.0.2.1",
-		},
-		"result": "success",
-		"prev":   strings.Repeat("0", 64),
-	})
-	return string(encoded)
+func renderAuditSample(format string) string {
+	line, _ := marshalAuditEvent(AuditEvent{
+		ID: "01JHZQ8M3K5N7P9R2T4V6W8X0Y", Time: "2025-01-15T10:30:00.123Z",
+		Event: "admin.login", Category: "authentication", Severity: "info",
+		Actor:   AuditActor{Type: "admin", ID: "steward", UserAgent: "Caslink sample"},
+		Details: map[string]any{"mfa_used": true}, Result: "success", Source: "web", NodeID: "node-1", Prev: strings.Repeat("0", 64),
+	}, format, "1.0.0", false)
+	return string(line)
 }

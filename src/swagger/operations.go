@@ -16,23 +16,135 @@ import (
 // Operation is the shared machine-readable description used by OpenAPI and
 // MCP. IDs are derived deterministically from the HTTP method and route shape.
 type Operation struct {
-	ID          string
-	Method      string
-	Path        string
-	Servers     []map[string]interface{}
-	Auth        string
-	Summary     string
-	Description string
-	AdminOnly   bool
-	InputSchema map[string]interface{}
-	Listed      bool
-	Internal    bool
-	MountedWhen string
-	Request     any
-	Response    any
-	Primary     string
-	Message     string
-	Binary      string
+	ID             string
+	Method         string
+	Path           string
+	Servers        []map[string]interface{}
+	Auth           string
+	Summary        string
+	Description    string
+	AdminOnly      bool
+	InputSchema    map[string]interface{}
+	Listed         bool
+	Internal       bool
+	MountedWhen    string
+	Request        any
+	Response       any
+	ResponseStatus int
+	Primary        string
+	Message        string
+	Binary         string
+}
+
+type domainTargetSchema struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+type domainSchema struct {
+	ID                 int64               `json:"id"`
+	Domain             string              `json:"domain"`
+	Target             *domainTargetSchema `json:"target"`
+	WebEnabled         bool                `json:"web_enabled"`
+	CoverSubdomains    bool                `json:"cover_subdomains"`
+	Status             string              `json:"status"`
+	VerificationStatus string              `json:"verification_status"`
+	VerificationToken  string              `json:"verification_token"`
+	SSLStatus          string              `json:"ssl_status"`
+	SSLChallenge       string              `json:"ssl_challenge,omitempty"`
+	SSLExpiresAt       string              `json:"ssl_expires_at,omitempty"`
+}
+
+type domainDNSRecordSchema struct {
+	Type  string `json:"type"`
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type domainDNSRoutingSchema struct {
+	Target       string   `json:"target,omitempty"`
+	TargetIPs    []string `json:"target_ips,omitempty"`
+	Instructions string   `json:"instructions"`
+}
+
+type domainDNSInstructionsSchema struct {
+	Verification domainDNSRecordSchema  `json:"verification"`
+	Routing      domainDNSRoutingSchema `json:"routing"`
+}
+
+type domainSSLStatusSchema struct {
+	Enabled       bool   `json:"enabled"`
+	Status        string `json:"status"`
+	ExpiresAt     string `json:"expires_at,omitempty"`
+	ChallengeType string `json:"challenge_type"`
+	AutoManaged   bool   `json:"auto_managed"`
+	Eligible      bool   `json:"eligible"`
+}
+
+type domainListDataSchema struct {
+	Domains []domainSchema `json:"domains"`
+}
+
+type domainItemDataSchema struct {
+	Domain domainSchema `json:"domain"`
+}
+
+type domainCreateDataSchema struct {
+	ID                 int64                       `json:"id"`
+	Domain             string                      `json:"domain"`
+	Target             *domainTargetSchema         `json:"target"`
+	WebEnabled         bool                        `json:"web_enabled"`
+	CoverSubdomains    bool                        `json:"cover_subdomains"`
+	Status             string                      `json:"status"`
+	VerificationStatus string                      `json:"verification_status"`
+	VerificationToken  string                      `json:"verification_token"`
+	DNSInstructions    domainDNSInstructionsSchema `json:"dns_instructions"`
+}
+
+type domainDNSDataSchema struct {
+	DNSInstructions domainDNSInstructionsSchema `json:"dns_instructions"`
+}
+
+type domainSSLDataSchema struct {
+	Domain       string `json:"domain"`
+	SSLStatus    string `json:"ssl_status"`
+	SSLChallenge string `json:"ssl_challenge"`
+	SSLIssuedAt  string `json:"ssl_issued_at,omitempty"`
+	SSLExpiresAt string `json:"ssl_expires_at,omitempty"`
+}
+
+type domainListEnvelopeSchema struct {
+	OK   bool                 `json:"ok"`
+	Data domainListDataSchema `json:"data"`
+}
+
+type domainItemEnvelopeSchema struct {
+	OK   bool                 `json:"ok"`
+	Data domainItemDataSchema `json:"data"`
+}
+
+type domainCreateEnvelopeSchema struct {
+	OK   bool                   `json:"ok"`
+	Data domainCreateDataSchema `json:"data"`
+}
+
+type domainDNSEnvelopeSchema struct {
+	OK   bool                `json:"ok"`
+	Data domainDNSDataSchema `json:"data"`
+}
+
+type domainSSLEnvelopeSchema struct {
+	OK   bool                `json:"ok"`
+	Data domainSSLDataSchema `json:"data"`
+}
+
+type domainSSLStatusDataSchema struct {
+	SSL domainSSLStatusSchema `json:"ssl"`
+}
+
+type domainSSLStatusEnvelopeSchema struct {
+	OK   bool                      `json:"ok"`
+	Data domainSSLStatusDataSchema `json:"data"`
 }
 
 // Operations returns API routes eligible for MCP tool discovery.
@@ -177,28 +289,33 @@ func registryOperations(routes []routecontract.Route, apiBasePath, adminPath str
 			description = describeOperation(route.Method, path)
 		}
 		inputSchema := operationInputSchema(route.Method, path)
-		if route.Request != nil {
+		if route.Request != nil && !isCustomDomainAPIPath(path) {
 			inputSchema = schemaForModel(route.Request)
 		}
 		operations = append(operations, Operation{
-			ID:          route.OperationID,
-			Method:      route.Method,
-			Path:        path,
-			Servers:     servers,
-			Auth:        route.Auth,
-			Summary:     summary,
-			Description: description,
-			AdminOnly:   adminOnly,
-			InputSchema: inputSchema,
-			Listed:      route.Listed,
-			Internal:    route.Internal,
-			MountedWhen: mountedWhenForRoute(route),
-			Request:     route.Request,
-			Response:    route.Response,
-			Primary:     route.Primary,
-			Message:     route.Message,
-			Binary:      route.Binary,
+			ID:             route.OperationID,
+			Method:         route.Method,
+			Path:           path,
+			Servers:        servers,
+			Auth:           route.Auth,
+			Summary:        summary,
+			Description:    description,
+			AdminOnly:      adminOnly,
+			InputSchema:    inputSchema,
+			Listed:         route.Listed,
+			Internal:       route.Internal,
+			MountedWhen:    mountedWhenForRoute(route),
+			Request:        route.Request,
+			Response:       route.Response,
+			ResponseStatus: route.ResponseStatus,
+			Primary:        route.Primary,
+			Message:        route.Message,
+			Binary:         route.Binary,
 		})
+		if response := domainOperationResponse(route.Method, path); response != nil {
+			operations[len(operations)-1].Response = response
+			operations[len(operations)-1].Description = appendDomainTokenDescription(operations[len(operations)-1].Description)
+		}
 	}
 	return operations
 }
@@ -206,6 +323,9 @@ func registryOperations(routes []routecontract.Route, apiBasePath, adminPath str
 func mountedWhenForRoute(route routecontract.Route) string {
 	if strings.HasPrefix(route.Path, "/server/auth/oidc/") && strings.HasSuffix(route.Path, "/backchannel-logout") {
 		return "OIDC provider {provider} has backchannel_logout: true"
+	}
+	if route.MountedWhen == "" {
+		return routecontract.ConditionForPath(route.Path)
 	}
 	return route.MountedWhen
 }
@@ -370,6 +490,11 @@ func collectOperations(routes chi.Routes, apiBasePath, adminPath, prefix string,
 				Listed:      !adminOnly,
 				InputSchema: operationInputSchema(method, path),
 			})
+			if response := domainOperationResponse(method, path); response != nil {
+				last := len(*out) - 1
+				(*out)[last].Response = response
+				(*out)[last].Description = appendDomainTokenDescription((*out)[last].Description)
+			}
 		}
 	}
 }
@@ -517,7 +642,102 @@ func operationSummary(method, path string) string {
 	return strings.ToUpper(method) + " " + path
 }
 
+func isCustomDomainAPIPath(path string) bool {
+	return strings.HasPrefix(path, "/users/domains") || strings.HasPrefix(path, "/orgs/{slug}/domains")
+}
+
+func isDomainCollectionPath(path string) bool {
+	return path == "/users/domains" || path == "/orgs/{slug}/domains"
+}
+
+func booleanDomainRequestSchema(field string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":       "object",
+		"properties": map[string]interface{}{field: map[string]interface{}{"type": "boolean"}},
+		"required":   []string{field}, "additionalProperties": false,
+	}
+}
+
+func domainOperationResponse(method, path string) any {
+	if !isCustomDomainAPIPath(path) {
+		return nil
+	}
+	switch {
+	case method == http.MethodGet && isDomainCollectionPath(path):
+		return domainListEnvelopeSchema{}
+	case method == http.MethodPost && isDomainCollectionPath(path):
+		return domainCreateEnvelopeSchema{}
+	case method == http.MethodGet && strings.HasSuffix(path, "/dns"):
+		return domainDNSEnvelopeSchema{}
+	case method == http.MethodGet && strings.HasSuffix(path, "/ssl"):
+		return domainSSLStatusEnvelopeSchema{}
+	case method == http.MethodPost && strings.HasSuffix(path, "/ssl"):
+		return domainSSLEnvelopeSchema{}
+	case method == http.MethodPost && strings.HasSuffix(path, "/ssl/renew"):
+		return domainSSLEnvelopeSchema{}
+	case method == http.MethodPost && (strings.HasSuffix(path, "/target") || strings.HasSuffix(path, "/subdomains") || strings.HasSuffix(path, "/web")):
+		return domainItemEnvelopeSchema{}
+	case method == http.MethodGet && strings.Count(strings.TrimPrefix(path, "/users/domains/"), "/") == 0 && strings.HasPrefix(path, "/users/domains/"):
+		return domainCreateEnvelopeSchema{}
+	case method == http.MethodGet && strings.HasPrefix(path, "/orgs/{slug}/domains/") && strings.Count(strings.TrimPrefix(path, "/orgs/{slug}/domains/"), "/") == 0:
+		return domainCreateEnvelopeSchema{}
+	default:
+		return nil
+	}
+}
+
+func appendDomainTokenDescription(description string) string {
+	const note = " The verification_token is the public TXT ownership challenge at _verify.{domain}; it is not a credential and is returned to the owner."
+	if strings.Contains(description, "verification_token is the public TXT ownership challenge") {
+		return description
+	}
+	return strings.TrimSpace(description + note)
+}
+
 func operationInputSchema(method, path string) map[string]interface{} {
+	if strings.EqualFold(method, http.MethodPost) && isCustomDomainAPIPath(path) {
+		switch {
+		case isDomainCollectionPath(path):
+			return map[string]interface{}{
+				"type":       "object",
+				"properties": map[string]interface{}{"domain": map[string]interface{}{"type": "string", "minLength": 1}},
+				"required":   []string{"domain"}, "additionalProperties": false,
+			}
+		case strings.HasSuffix(path, "/target"):
+			return map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"target": map[string]interface{}{
+						"type": "object", "nullable": true,
+						"description": "IDEA.md declares no domain-targetable resource type, so this project selects the owner's main namespace. IDs are JSON strings.",
+						"properties": map[string]interface{}{
+							"type": map[string]interface{}{"type": "string", "minLength": 1},
+							"id":   map[string]interface{}{"type": "string", "minLength": 1},
+						},
+						"required": []string{"type", "id"}, "additionalProperties": false,
+					},
+				},
+				"required": []string{"target"}, "additionalProperties": false,
+			}
+		case strings.HasSuffix(path, "/subdomains"):
+			return booleanDomainRequestSchema("cover_subdomains")
+		case strings.HasSuffix(path, "/web"):
+			return booleanDomainRequestSchema("web_enabled")
+		case strings.HasSuffix(path, "/ssl"):
+			return map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"challenge": map[string]interface{}{"type": "string", "enum": []string{"auto", "http-01", "tls-alpn-01", "dns-01"}},
+					"provider":  map[string]interface{}{"type": "string"},
+					"credentials": map[string]interface{}{
+						"type": "object", "additionalProperties": map[string]interface{}{"type": "string"},
+						"writeOnly": true, "description": "DNS-01 provider credentials; accepted only in this request and never returned.",
+					},
+				},
+				"additionalProperties": false,
+			}
+		}
+	}
 	if strings.EqualFold(method, http.MethodPatch) && path == "/server/admin/metrics" {
 		properties := map[string]interface{}{}
 		for _, name := range []string{"enabled", "root_enabled", "include_system", "include_runtime", "allow_unauthenticated", "loki_enabled", "loki_debug"} {

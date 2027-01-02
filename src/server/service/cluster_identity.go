@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -83,8 +84,8 @@ func (s *ClusterService) PersistLocalIdentity(identity NodeIdentity) error {
 		return errors.New("node configuration directory is unavailable")
 	}
 	if err := config.SetServerValues(s.configDir, map[string]any{
-		"server.cluster.node_id": identity.ID, "server.cluster.display_name": identity.DisplayName,
-		"server.cluster.public_url": identity.PublicURL,
+		"cluster.node_id": identity.ID, "cluster.display_name": identity.DisplayName,
+		"cluster.public_url": identity.PublicURL,
 	}); err != nil {
 		return err
 	}
@@ -158,28 +159,41 @@ func ValidateNodePublicURL(ctx context.Context, raw string) error {
 	}
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer transport.CloseIdleConnections()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, checkURL, nil)
-	if err != nil {
-		return fmt.Errorf("%w: invalid public URL", ErrInvalidNodeIdentity)
-	}
-	request.Host = host
-	request.Header.Set("Accept", "application/json")
-	response, err := client.Do(request)
-	if err != nil {
-		return fmt.Errorf("%w: health check failed", ErrInvalidNodeIdentity)
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: health check returned HTTP %d", ErrInvalidNodeIdentity, response.StatusCode)
-	}
 	var payload struct {
 		Status string `json:"status"`
 		Data   struct {
 			Status string `json:"status"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
-		return fmt.Errorf("%w: health check response is invalid", ErrInvalidNodeIdentity)
+	err = httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, checkURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid public URL", ErrInvalidNodeIdentity)
+		}
+		request.Host = host
+		request.Header.Set("Accept", "application/json")
+		return request, nil
+	}, func(response *http.Response) error {
+		if response.StatusCode != http.StatusOK {
+			return httpretry.StatusError(response)
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+		if err != nil {
+			return err
+		}
+		if len(body) > 1<<20 {
+			return errors.New("health response exceeds size limit")
+		}
+		payload = struct {
+			Status string `json:"status"`
+			Data   struct {
+				Status string `json:"status"`
+			} `json:"data"`
+		}{}
+		return json.Unmarshal(body, &payload)
+	})
+	if err != nil {
+		return fmt.Errorf("%w: health check failed", ErrInvalidNodeIdentity)
 	}
 	status := payload.Status
 	if status == "" {

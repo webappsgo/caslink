@@ -78,24 +78,14 @@ func TestAPIClusterNodeReturnsDetailTelemetry(t *testing.T) {
 	if !body.OK || body.Data.ID != "node-detail" || body.Data.Hostname != "detail-host" || body.Data.UptimeSeconds != 3600 {
 		t.Fatalf("node detail = %#v, want node metadata and uptime", body.Data)
 	}
-	var system, database, tor map[string]any
-	if err := json.Unmarshal(body.Data.System, &system); err != nil {
-		t.Fatalf("decode system telemetry: %v", err)
+	if body.Data.System.Status != "healthy" || body.Data.System.CPUPercent == nil || *body.Data.System.CPUPercent != 12.5 {
+		t.Errorf("system = %+v, want healthy status and 12.5 cpu_percent", body.Data.System)
 	}
-	if err := json.Unmarshal(body.Data.Database, &database); err != nil {
-		t.Fatalf("decode database telemetry: %v", err)
+	if body.Data.Database.Status != "healthy" || body.Data.Database.LatencyMS == nil || *body.Data.Database.LatencyMS != 2 {
+		t.Errorf("database = %+v, want healthy status and 2ms latency", body.Data.Database)
 	}
-	if err := json.Unmarshal(body.Data.Tor, &tor); err != nil {
-		t.Fatalf("decode Tor telemetry: %v", err)
-	}
-	if system["status"] != "healthy" || system["cpu_percent"] != 12.5 {
-		t.Errorf("system = %v, want healthy status and 12.5 cpu_percent", system)
-	}
-	if database["status"] != "healthy" || database["latency_ms"] != float64(2) {
-		t.Errorf("database = %v, want healthy status and 2ms latency", database)
-	}
-	if tor["status"] != "enabled" || tor["onion_address"] != "example.onion" {
-		t.Errorf("tor = %v, want enabled status and public onion address", tor)
+	if body.Data.Tor.Status != "enabled" || body.Data.Tor.OnionAddress == nil || *body.Data.Tor.OnionAddress != "example.onion" {
+		t.Errorf("tor = %+v, want enabled status and public onion address", body.Data.Tor)
 	}
 }
 

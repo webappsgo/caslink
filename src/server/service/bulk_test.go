@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -419,5 +421,48 @@ func TestImportJSONSkipsBlankURLRows(t *testing.T) {
 	}
 	if len(errRows) != 0 {
 		t.Errorf("errorRows = %v, want empty", errRows)
+	}
+}
+
+func TestImportJSONReturnsCanceledBulkOperation(t *testing.T) {
+	bulkSvc, _, _ := newBulkServices(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	success, errRows, err := bulkSvc.ImportJSON(ctx, 1, []byte(`[{"url":"https://caslink.test/canceled"}]`))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ImportJSON error = %v, want context.Canceled", err)
+	}
+	if success != 0 || len(errRows) != 0 {
+		t.Fatalf("ImportJSON returned success=%d errRows=%v, want no processed rows", success, errRows)
+	}
+}
+
+type deadlineRecordingBulkURLService struct {
+	remaining   time.Duration
+	hasDeadline bool
+}
+
+func (s *deadlineRecordingBulkURLService) CreateURLForUser(ctx context.Context, _ int64, _ *model.CreateURLRequest) (*model.URL, error) {
+	deadline, ok := ctx.Deadline()
+	s.hasDeadline = ok
+	if ok {
+		s.remaining = time.Until(deadline)
+	}
+	return &model.URL{}, nil
+}
+
+func TestBulkImportRowsUseTenSecondWriteDeadline(t *testing.T) {
+	urlService := &deadlineRecordingBulkURLService{}
+	bulkSvc := &BulkService{urlService: urlService}
+	success, errRows, err := bulkSvc.importRows(context.Background(), 1, []BulkRow{{URL: "https://caslink.test/deadline"}})
+	if err != nil {
+		t.Fatalf("importRows: %v", err)
+	}
+	if success != 1 || len(errRows) != 0 {
+		t.Fatalf("importRows = (%d, %v), want one success and no errors", success, errRows)
+	}
+	if !urlService.hasDeadline || urlService.remaining < 9*time.Second || urlService.remaining > 10*time.Second {
+		t.Fatalf("row write deadline present=%v remaining=%s, want within 1s of 10s", urlService.hasDeadline, urlService.remaining)
 	}
 }

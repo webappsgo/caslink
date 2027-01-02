@@ -2,9 +2,7 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,8 +19,9 @@ import (
 )
 
 const (
-	replicationLeaseTTL = 30 * time.Second
-	replicationReadSize = 128
+	replicationLeaseRenewInterval = 5 * time.Second
+	replicationLeaseStaleAfter    = 15 * time.Second
+	replicationReadSize           = 128
 )
 
 var replicaNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$`)
@@ -32,6 +31,11 @@ var replicaNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*$`
 type ReplicaTarget struct {
 	Name  string
 	Store *Store
+}
+
+type replicationOutboxEvent struct {
+	seq, idx int64
+	payload  string
 }
 
 // ReplicationService publishes committed outbox rows once per primary and
@@ -87,6 +91,16 @@ func (s *Store) StartReplication(ctx context.Context, clusterID, nodeID, schemaV
 		streamKey: fmt.Sprintf("caslink:replication:%s:events", clusterID),
 		leaseKey:  fmt.Sprintf("caslink:replication:%s:publisher", clusterID),
 	}
+	registrationCtx, registrationCancel := context.WithTimeout(ctx, queryTimeout)
+	if err := service.registerReplicaInventory(registrationCtx); err != nil {
+		registrationCancel()
+		cancel()
+		for _, target := range targets {
+			_ = target.Store.Close()
+		}
+		return fmt.Errorf("register Mixed Mode replicas: %w", err)
+	}
+	registrationCancel()
 	s.replication = service
 	service.wg.Add(1)
 	go service.publisherLoop()
@@ -99,7 +113,102 @@ func (s *Store) StartReplication(ctx context.Context, clusterID, nodeID, schemaV
 	return nil
 }
 
-// OpenReplicationTargets opens and migrates the local node's enabled replica
+func (r *ReplicationService) registerReplicaInventory(ctx context.Context) error {
+	active := make(map[string]struct{}, len(r.targets))
+	for _, target := range r.targets {
+		active[target.Name] = struct{}{}
+	}
+	return r.primary.Write(ctx, ServerRole, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE replication_sequence SET seq=seq WHERE id=1`); err != nil {
+			return fmt.Errorf("lock replication inventory: %w", err)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT replica FROM replica_acks WHERE node_id=?`, r.nodeID)
+		if err != nil {
+			return fmt.Errorf("list registered replicas: %w", err)
+		}
+		var registered []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan registered replica: %w", err)
+			}
+			registered = append(registered, name)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate registered replicas: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close registered replicas: %w", err)
+		}
+		updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+		for _, target := range r.targets {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO replica_acks(node_id,replica,acked_seq,updated_at) VALUES(?,?,NULL,?)`, r.nodeID, target.Name, updatedAt); err != nil {
+				return fmt.Errorf("register replica %q: %w", target.Name, err)
+			}
+		}
+		for _, name := range registered {
+			if _, exists := active[name]; exists {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM replica_acks WHERE node_id=? AND replica=?`, r.nodeID, name); err != nil {
+				return fmt.Errorf("remove disabled replica %q: %w", name, err)
+			}
+		}
+		return nil
+	})
+}
+
+// CleanupOutbox removes only events acknowledged by every registered replica.
+// The inventory lock serializes this boundary with replica registration, so a
+// newly registered replica cannot appear after its required history is pruned.
+func (r *ReplicationService) CleanupOutbox(ctx context.Context) error {
+	if r == nil || r.primary == nil || r.primary.Cache == nil {
+		return errors.New("mixed mode replication is unavailable")
+	}
+	retentionSeq, hasInventory, err := r.cleanupOutboxRows(ctx)
+	if err != nil {
+		return err
+	}
+	if !hasInventory || retentionSeq <= 0 {
+		return nil
+	}
+	if err := r.primary.Cache.XTrimMinID(ctx, r.streamKey, fmt.Sprintf("%d-0", retentionSeq)).Err(); err != nil {
+		return fmt.Errorf("trim acknowledged replication stream entries: %w", err)
+	}
+	return nil
+}
+
+func (r *ReplicationService) cleanupOutboxRows(ctx context.Context) (int64, bool, error) {
+	var retentionSeq int64
+	var hasInventory bool
+	if err := r.primary.Write(ctx, ServerRole, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE replication_sequence SET seq=seq WHERE id=1`); err != nil {
+			return fmt.Errorf("lock replication inventory: %w", err)
+		}
+		var replicaCount, unacknowledged int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN acked_seq IS NULL THEN 1 ELSE 0 END),0) FROM replica_acks`).Scan(&replicaCount, &unacknowledged); err != nil {
+			return fmt.Errorf("read replica inventory: %w", err)
+		}
+		if replicaCount == 0 || unacknowledged != 0 {
+			return nil
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT MIN(acked_seq) FROM replica_acks`).Scan(&retentionSeq); err != nil {
+			return fmt.Errorf("read replica retention boundary: %w", err)
+		}
+		hasInventory = true
+		if _, err := tx.ExecContext(ctx, `DELETE FROM outbox WHERE seq<?`, retentionSeq); err != nil {
+			return fmt.Errorf("prune acknowledged replication events: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return 0, false, err
+	}
+	return retentionSeq, hasInventory, nil
+}
+
+// OpenReplicationTargets opens and initializes the local node's enabled replica
 // databases. A per-replica false sync value excludes that target entirely.
 func OpenReplicationTargets(primaryDriver string, syncEnabled bool, replicas []config.DatabaseReplicaConfig, dataDir, backupDir string) ([]ReplicaTarget, error) {
 	if len(replicas) == 0 || !syncEnabled {
@@ -142,7 +251,7 @@ func OpenReplicationTargets(primaryDriver string, syncEnabled bool, replicas []c
 		replicaStore, err := openStoreWithDBDir(driver, host, port, dbName, username, password, sslMode, dataDir, filepath.Join(dataDir, "db"), backupDir)
 		if err != nil {
 			closeTargets()
-			return nil, fmt.Errorf("open and migrate Mixed Mode replica %q: %w", name, err)
+			return nil, fmt.Errorf("open and initialize Mixed Mode replica %q: %w", name, err)
 		}
 		targets = append(targets, ReplicaTarget{Name: name, Store: replicaStore})
 	}
@@ -207,6 +316,15 @@ func (s *Store) ReplicationStatus() map[string]string {
 	return status
 }
 
+// CleanupReplicationOutbox applies the acknowledged retention boundary for
+// the active Mixed Mode replication service. Standalone nodes have no outbox.
+func (s *Store) CleanupReplicationOutbox(ctx context.Context) error {
+	if s == nil || s.replication == nil {
+		return nil
+	}
+	return s.replication.CleanupOutbox(ctx)
+}
+
 // ReplicationHealthChecks exposes only stable public-safe component keys and
 // the finite health values required by PART 13.
 func (s *Store) ReplicationHealthChecks() map[string]string {
@@ -268,23 +386,87 @@ func (r *ReplicationService) publisherLoop() {
 }
 
 func (r *ReplicationService) publishOnce(ctx context.Context) error {
-	tokenBytes := make([]byte, 32)
-	if _, err := rand.Read(tokenBytes); err != nil {
-		return fmt.Errorf("create publisher lease token: %w", err)
-	}
-	token := hex.EncodeToString(tokenBytes)
-	acquired, err := r.primary.Cache.SetNX(ctx, r.leaseKey, token, replicationLeaseTTL).Result()
-	if err != nil || !acquired {
+	epoch, err := r.acquireLease(ctx)
+	if err != nil || epoch == 0 {
 		return err
 	}
-	defer r.primary.Cache.Eval(context.Background(), `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end`, []string{r.leaseKey}, token)
-	if err := r.publishOutbox(ctx, token); err != nil {
-		return err
+	publishCtx, cancel := context.WithCancel(ctx)
+	renewalDone := make(chan error, 1)
+	go r.renewLeaseLoop(publishCtx, epoch, cancel, renewalDone)
+	publishErr := r.publishOutbox(publishCtx, epoch)
+	cancel()
+	renewalErr := <-renewalDone
+	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), replicationLeaseRenewInterval)
+	r.releaseLease(releaseCtx, epoch)
+	releaseCancel()
+	if renewalErr != nil {
+		return renewalErr
 	}
-	return nil
+	return publishErr
 }
 
-func (r *ReplicationService) publishOutbox(ctx context.Context, token string) error {
+func (r *ReplicationService) renewLeaseLoop(ctx context.Context, epoch int64, cancel context.CancelFunc, done chan<- error) {
+	ticker := time.NewTicker(replicationLeaseRenewInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			done <- nil
+			return
+		case <-ticker.C:
+			if err := r.renewLease(ctx, epoch); err != nil {
+				cancel()
+				done <- err
+				return
+			}
+		}
+	}
+}
+
+func (r *ReplicationService) acquireLease(ctx context.Context) (int64, error) {
+	const script = `
+local raw = redis.call('get', KEYS[1])
+local clock = redis.call('time')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local epoch = 1
+if raw then
+  local ok, current = pcall(cjson.decode, raw)
+  if not ok or type(current) ~= 'table' then return -1 end
+  local renewed_at = tonumber(current.renewed_at)
+  local current_epoch = tonumber(current.epoch)
+  if not renewed_at or not current_epoch or current_epoch < 1 or current_epoch % 1 ~= 0 then return -1 end
+  if type(current.owner) ~= 'string' or current.owner == '' then return -1 end
+  if now - renewed_at <= tonumber(ARGV[2]) then return 0 end
+  epoch = current_epoch + 1
+end
+redis.call('set', KEYS[1], cjson.encode({owner = ARGV[1], epoch = epoch, renewed_at = now}))
+return epoch
+`
+	epoch, err := r.primary.Cache.Eval(ctx, script, []string{r.leaseKey}, r.nodeID, replicationLeaseStaleAfter.Milliseconds()).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("acquire mixed-mode publisher lease: %w", err)
+	}
+	if epoch < 0 {
+		return 0, errors.New("publisher lease has an invalid value")
+	}
+	return epoch, nil
+}
+
+func (r *ReplicationService) releaseLease(ctx context.Context, epoch int64) {
+	const script = `
+local raw = redis.call('get', KEYS[1])
+if not raw then return 0 end
+local ok, current = pcall(cjson.decode, raw)
+if not ok or type(current) ~= 'table' then return 0 end
+if current.owner == ARGV[1] and tonumber(current.epoch) == tonumber(ARGV[2]) then
+  return redis.call('del', KEYS[1])
+end
+return 0
+`
+	_, _ = r.primary.Cache.Eval(ctx, script, []string{r.leaseKey}, r.nodeID, epoch).Result()
+}
+
+func (r *ReplicationService) publishOutbox(ctx context.Context, epoch int64) error {
 	lastID := "0-0"
 	entries, err := r.primary.Cache.XRevRangeN(ctx, r.streamKey, "+", "-", 1).Result()
 	if err != nil && !errors.Is(err, redis.Nil) {
@@ -297,32 +479,12 @@ func (r *ReplicationService) publishOutbox(ctx context.Context, token string) er
 	if err != nil {
 		return err
 	}
-	rows, err := r.primary.ServerDB.QueryContext(ctx, `SELECT seq,idx,event_json FROM replication_outbox WHERE seq>=? ORDER BY seq,idx`, lastSeq)
+	pending, err := r.readPrimaryOutbox(ctx, lastSeq)
 	if err != nil {
-		return fmt.Errorf("read primary replication outbox: %w", err)
-	}
-	type outboxEvent struct {
-		seq, idx int64
-		payload  string
-	}
-	var pending []outboxEvent
-	for rows.Next() {
-		var item outboxEvent
-		if err := rows.Scan(&item.seq, &item.idx, &item.payload); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		pending = append(pending, item)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
 		return err
 	}
 	for offset := 0; offset < len(pending); {
-		if err := r.renewLease(ctx, token); err != nil {
+		if err := r.renewLease(ctx, epoch); err != nil {
 			return err
 		}
 		seq := pending[offset].seq
@@ -331,7 +493,7 @@ func (r *ReplicationService) publishOutbox(ctx context.Context, token string) er
 			return err
 		}
 		for idx := range batch {
-			if err := r.renewLease(ctx, token); err != nil {
+			if err := r.renewLease(ctx, epoch); err != nil {
 				return err
 			}
 			item := pending[offset+idx]
@@ -355,8 +517,44 @@ func (r *ReplicationService) publishOutbox(ctx context.Context, token string) er
 	return nil
 }
 
-func (r *ReplicationService) renewLease(ctx context.Context, token string) error {
-	renewed, err := r.primary.Cache.Eval(ctx, `if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('pexpire', KEYS[1], ARGV[2]) else return 0 end`, []string{r.leaseKey}, token, replicationLeaseTTL.Milliseconds()).Int()
+func (r *ReplicationService) readPrimaryOutbox(ctx context.Context, lastSeq int64) ([]replicationOutboxEvent, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	rows, err := r.primary.ServerDB.QueryContext(queryCtx, `SELECT seq,idx,event FROM outbox WHERE seq>=? ORDER BY seq,idx`, lastSeq)
+	if err != nil {
+		return nil, fmt.Errorf("read primary replication outbox: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	pending := make([]replicationOutboxEvent, 0)
+	for rows.Next() {
+		var item replicationOutboxEvent
+		if err := rows.Scan(&item.seq, &item.idx, &item.payload); err != nil {
+			return nil, err
+		}
+		pending = append(pending, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return pending, nil
+}
+
+func (r *ReplicationService) renewLease(ctx context.Context, epoch int64) error {
+	const script = `
+local raw = redis.call('get', KEYS[1])
+if not raw then return 0 end
+local ok, current = pcall(cjson.decode, raw)
+if not ok or type(current) ~= 'table' then return 0 end
+if current.owner ~= ARGV[1] or tonumber(current.epoch) ~= tonumber(ARGV[2]) then return 0 end
+local clock = redis.call('time')
+current.renewed_at = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+redis.call('set', KEYS[1], cjson.encode(current))
+return 1
+`
+	renewed, err := r.primary.Cache.Eval(ctx, script, []string{r.leaseKey}, r.nodeID, epoch).Int()
 	if err != nil || renewed != 1 {
 		return errors.Join(errors.New("publisher lease was lost"), err)
 	}
@@ -365,7 +563,6 @@ func (r *ReplicationService) renewLease(ctx context.Context, token string) error
 
 func (r *ReplicationService) replicaLoop(target ReplicaTarget) {
 	defer r.wg.Done()
-	consumerID := r.nodeID + ":" + target.Name
 	r.setStatus(target.Name, "healthy")
 	lastSeq, err := target.Store.LastAppliedSequence(context.Background(), ServerRole)
 	if err != nil {
@@ -438,7 +635,7 @@ func (r *ReplicationService) replicaLoop(target ReplicaTarget) {
 			backoff = nextReplicationBackoff(backoff)
 			continue
 		}
-		if err := r.acknowledge(ctxOrBackground(r.ctx), consumerID, batch); err != nil {
+		if err := r.acknowledge(ctxOrBackground(r.ctx), r.nodeID, target.Name, batch); err != nil {
 			r.setStatus(target.Name, "degraded")
 			if !r.waitRetry(backoff) {
 				return
@@ -579,20 +776,48 @@ func nextStreamBatch(messages []redis.XMessage) ([]RowEvent, int, error) {
 	return batch, count, nil
 }
 
-func (r *ReplicationService) acknowledge(ctx context.Context, consumerID string, events []RowEvent) error {
+func (r *ReplicationService) acknowledge(ctx context.Context, nodeID, replica string, events []RowEvent) error {
+	if len(events) == 0 {
+		return errors.New("replication acknowledgement requires an applied batch")
+	}
+	seq := events[0].Seq
+	for _, event := range events {
+		if event.Seq != seq {
+			return errors.New("replication acknowledgement batch has multiple sequences")
+		}
+	}
 	return r.primary.Write(ctx, ServerRole, func(tx *sql.Tx) error {
-		for _, event := range events {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO replication_ack(replica_name,seq,idx,acked_at) VALUES(?,?,?,?) ON CONFLICT(replica_name,seq,idx) DO NOTHING`, consumerID, event.Seq, event.Idx, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-				return err
-			}
+		if _, err := tx.ExecContext(ctx, `UPDATE replica_acks SET acked_seq=?,updated_at=? WHERE node_id=? AND replica=? AND (acked_seq IS NULL OR acked_seq<?)`, seq, time.Now().UTC().Format(time.RFC3339Nano), nodeID, replica, seq); err != nil {
+			return err
+		}
+		var acknowledged sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT acked_seq FROM replica_acks WHERE node_id=? AND replica=?`, nodeID, replica).Scan(&acknowledged); err != nil {
+			return fmt.Errorf("read replica inventory acknowledgement: %w", err)
+		}
+		if !acknowledged.Valid || acknowledged.Int64 < seq {
+			return fmt.Errorf("replica inventory acknowledgement did not reach sequence %d", seq)
 		}
 		return nil
 	})
 }
 
 func (s *Store) LastAppliedSequence(ctx context.Context, role DBRole) (int64, error) {
+	var db DatabaseAccess
+	switch role {
+	case ServerRole:
+		db = s.ServerDB
+	case UsersRole:
+		db = s.UsersDB
+	default:
+		return 0, fmt.Errorf("unsupported replication database role %q", role)
+	}
+	if db == nil {
+		return 0, fmt.Errorf("replication database role %q is unavailable", role)
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var seq int64
-	err := s.reader(role).QueryRowContext(ctx, `SELECT seq FROM replication_applied WHERE id=1`).Scan(&seq)
+	err := db.QueryRowContext(queryCtx, `SELECT seq FROM replication_applied WHERE id=1`).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}

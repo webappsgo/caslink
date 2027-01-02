@@ -53,6 +53,89 @@ func (h *DomainHandler) OrgDomainDetailPage(w http.ResponseWriter, r *http.Reque
 	h.renderOwnedDomainPage(w, r, "org", "detail")
 }
 
+func (h *DomainHandler) UserDomainTargetAction(w http.ResponseWriter, r *http.Request) {
+	h.domainTargetAction(w, r, "user", "")
+}
+
+func (h *DomainHandler) OrgDomainTargetAction(w http.ResponseWriter, r *http.Request) {
+	h.domainTargetAction(w, r, "org", chi.URLParam(r, "slug"))
+}
+
+func (h *DomainHandler) domainTargetAction(w http.ResponseWriter, r *http.Request, ownerType, slug string) {
+	_, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil {
+		h.renderDomainNotFound(w, r)
+		return
+	}
+	if !backupFormHasOnly(r.PostForm, "csrf_token", "target") || (r.FormValue("target") != "" && r.FormValue("target") != "null") {
+		h.renderDomainNotFound(w, r)
+		return
+	}
+	domainName := chi.URLParam(r, "domain")
+	if _, ok := h.findOwnedDomain(r, ownerType, ownerID, domainName); !ok {
+		h.renderDomainNotFound(w, r)
+		return
+	}
+	if _, err := h.domainService.SetDomainTarget(r.Context(), ownerType, ownerID, domainName, nil); err != nil {
+		h.renderDomainNotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, domainWebBase(ownerType, slug)+"/"+url.PathEscape(domainName)+"?updated=1", http.StatusSeeOther)
+}
+
+func (h *DomainHandler) UserDomainSubdomainsAction(w http.ResponseWriter, r *http.Request) {
+	h.domainUseAction(w, r, "user", "", "cover_subdomains")
+}
+
+func (h *DomainHandler) UserDomainWebAction(w http.ResponseWriter, r *http.Request) {
+	h.domainUseAction(w, r, "user", "", "web_enabled")
+}
+
+func (h *DomainHandler) OrgDomainSubdomainsAction(w http.ResponseWriter, r *http.Request) {
+	h.domainUseAction(w, r, "org", chi.URLParam(r, "slug"), "cover_subdomains")
+}
+
+func (h *DomainHandler) OrgDomainWebAction(w http.ResponseWriter, r *http.Request) {
+	h.domainUseAction(w, r, "org", chi.URLParam(r, "slug"), "web_enabled")
+}
+
+func (h *DomainHandler) domainUseAction(w http.ResponseWriter, r *http.Request, ownerType, slug, field string) {
+	_, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil || !backupFormHasOnly(r.PostForm, "csrf_token", field) {
+		h.renderDomainNotFound(w, r)
+		return
+	}
+	value := r.PostFormValue(field)
+	if value != "true" && value != "false" {
+		h.renderDomainNotFound(w, r)
+		return
+	}
+	enabled := value == "true"
+	domainName := chi.URLParam(r, "domain")
+	if field == "cover_subdomains" {
+		_, err := h.domainService.SetDomainCoverSubdomains(r.Context(), ownerType, ownerID, domainName, enabled)
+		if err != nil {
+			h.renderDomainNotFound(w, r)
+			return
+		}
+	} else {
+		_, err := h.domainService.SetDomainWebEnabled(r.Context(), ownerType, ownerID, domainName, enabled)
+		if err != nil {
+			h.renderDomainNotFound(w, r)
+			return
+		}
+	}
+	http.Redirect(w, r, domainWebBase(ownerType, slug)+"/"+url.PathEscape(domainName)+"?updated=1", http.StatusSeeOther)
+}
+
 func (h *DomainHandler) UserDomainDNSPage(w http.ResponseWriter, r *http.Request) {
 	h.renderOwnedDomainPage(w, r, "user", "dns")
 }
@@ -74,7 +157,7 @@ func (h *DomainHandler) domainSSLPage(w http.ResponseWriter, r *http.Request, ow
 	if ownerType == "org" {
 		slug = chi.URLParam(r, "slug")
 	}
-	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, r.Method == http.MethodPost)
+	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
 	if !ok {
 		return
 	}
@@ -160,7 +243,7 @@ func (h *DomainHandler) OrgDomainVerifyPage(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *DomainHandler) renderDomainList(w http.ResponseWriter, r *http.Request, ownerType, slug, title string) {
-	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, false)
+	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
 	if !ok {
 		return
 	}
@@ -179,7 +262,7 @@ func (h *DomainHandler) renderDomainList(w http.ResponseWriter, r *http.Request,
 }
 
 func (h *DomainHandler) addDomainPage(w http.ResponseWriter, r *http.Request, ownerType, slug string) {
-	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, r.Method == http.MethodPost)
+	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
 	if !ok {
 		return
 	}
@@ -204,7 +287,7 @@ func (h *DomainHandler) renderOwnedDomainPage(w http.ResponseWriter, r *http.Req
 	if ownerType == "org" {
 		slug = chi.URLParam(r, "slug")
 	}
-	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, false)
+	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
 	if !ok {
 		return
 	}
@@ -240,11 +323,6 @@ func (h *DomainHandler) verifyDomainPage(w http.ResponseWriter, r *http.Request,
 		h.renderDomainNotFound(w, r)
 		return
 	}
-	if r.Method != http.MethodPost {
-		page := domainWebPage{Kind: "verify", DomainBasePath: domainWebBase(ownerType, slug), OrgSlug: slug, Domain: domain, DNS: h.domainService.BuildDNSInstructions(r.Context(), domain)}
-		h.renderDomainPage(w, r, user, page, domainPageText(r, "users.domains.ownership_verification"))
-		return
-	}
 	if err := h.domainService.VerifyDomain(r.Context(), domain.ID); err != nil {
 		page := domainWebPage{Kind: "detail", DomainBasePath: domainWebBase(ownerType, slug), OrgSlug: slug, Domain: domain, DNS: h.domainService.BuildDNSInstructions(r.Context(), domain), Error: domainPageText(r, "users.domains.operation_failed")}
 		h.renderDomainPage(w, r, user, page, domainPageText(r, "users.domains.detail_title"))
@@ -258,7 +336,7 @@ func (h *DomainHandler) deleteDomainPage(w http.ResponseWriter, r *http.Request,
 	if ownerType == "org" {
 		slug = chi.URLParam(r, "slug")
 	}
-	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, r.Method == http.MethodPost)
+	user, ownerID, ok := h.domainPageOwner(w, r, ownerType, slug, true)
 	if !ok {
 		return
 	}
@@ -268,6 +346,12 @@ func (h *DomainHandler) deleteDomainPage(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if err := r.ParseForm(); err != nil || !backupFormHasOnly(r.PostForm, "csrf_token", "confirm") || r.PostFormValue("confirm") != domain.Domain {
+			w.WriteHeader(http.StatusBadRequest)
+			h.renderDomainPage(w, r, user, domainWebPage{Kind: "delete", DomainBasePath: domainWebBase(ownerType, slug), OrgSlug: slug, Domain: domain, Error: domainPageText(r, "users.domains.operation_failed")}, domainPageText(r, "users.domains.delete_page_title"))
+			return
+		}
 		if err := h.domainService.DeleteOwnedDomain(r.Context(), ownerType, ownerID, domain.ID); err != nil {
 			h.renderDomainPage(w, r, user, domainWebPage{Kind: "delete", DomainBasePath: domainWebBase(ownerType, slug), OrgSlug: slug, Domain: domain, Error: domainPageText(r, "users.domains.operation_failed")}, domainPageText(r, "users.domains.delete_page_title"))
 			return

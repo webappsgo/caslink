@@ -32,7 +32,7 @@
     <li class="result-item" role="status" aria-live="polite">
       <span class="result-title">{{t .Lang "pages.short_url"}}</span>
       <a class="long-string copy-value" href="{{path "/" .CreatedShortCode}}">{{path "/" .CreatedShortCode}}</a>
-      <button type="button" class="copy-btn" data-js-copy data-copy="{{path "/" .CreatedShortCode}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+      <button type="button" class="copy-btn" data-js-copy data-copy="{{path "/" .CreatedShortCode}}" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
     </li>
   </ol>
   {{end}}

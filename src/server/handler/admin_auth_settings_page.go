@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -111,7 +112,7 @@ func (h *AdminHandler) readAdminAuthPageValues(w http.ResponseWriter, r *http.Re
 func (h *AdminHandler) saveAdminAuthPage(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	if r.ParseForm() != nil {
-		http.Error(w, i18n.Tr(r, "admin_config.invalid_form"), 400)
+		http.Error(w, i18n.Tr(r, "admin_config.invalid_form"), http.StatusBadRequest)
 		return
 	}
 	updates := make(map[string]any, len(authPageFields)+1)
@@ -127,26 +128,26 @@ func (h *AdminHandler) saveAdminAuthPage(w http.ResponseWriter, r *http.Request)
 				updates[field.key] = true
 				continue
 			}
-			h.renderAdminAuthPage(w, r, authPostedValues(r), "", i18n.Tr(r, "admin_config.boolean_settings_invalid"))
+			h.renderAdminAuthPageWithStatus(w, r, http.StatusUnprocessableEntity, authPostedValues(r), "", i18n.Tr(r, "admin_config.boolean_settings_invalid"))
 			return
 		}
 		n, err := strconv.ParseInt(value, 10, 32)
 		min, _ := strconv.ParseInt(field.min, 10, 32)
 		max, _ := strconv.ParseInt(field.max, 10, 32)
 		if err != nil || n < min || n > max {
-			h.renderAdminAuthPage(w, r, authPostedValues(r), "", i18n.Tr(r, "admin_config.invalid_settings"))
+			h.renderAdminAuthPageWithStatus(w, r, http.StatusUnprocessableEntity, authPostedValues(r), "", i18n.Tr(r, "admin_config.invalid_settings"))
 			return
 		}
 		updates[field.key] = n
 	}
 	methods := r.Form["security.mfa.methods"]
 	if len(methods) == 0 {
-		h.renderAdminAuthPage(w, r, authPostedValues(r), "", i18n.Tr(r, "admin_config.invalid_settings"))
+		h.renderAdminAuthPageWithStatus(w, r, http.StatusUnprocessableEntity, authPostedValues(r), "", i18n.Tr(r, "admin_config.invalid_settings"))
 		return
 	}
 	for _, method := range methods {
 		if method != "totp" && method != "passkey" {
-			h.renderAdminAuthPage(w, r, authPostedValues(r), "", i18n.Tr(r, "admin_config.invalid_settings"))
+			h.renderAdminAuthPageWithStatus(w, r, http.StatusUnprocessableEntity, authPostedValues(r), "", i18n.Tr(r, "admin_config.invalid_settings"))
 			return
 		}
 	}
@@ -162,7 +163,18 @@ func (h *AdminHandler) saveAdminAuthPage(w http.ResponseWriter, r *http.Request)
 	req.Body = io.NopCloser(bytes.NewReader(body))
 	h.AdminAuthSettingsAPI(rec, req)
 	if rec.Code != http.StatusOK {
-		h.renderAdminAuthPage(w, r, authPostedValues(r), "", i18n.Tr(r, "admin_config.security_save_failed"))
+		var apiError struct {
+			Error string `json:"error"`
+		}
+		if rec.Code == http.StatusConflict && json.Unmarshal(rec.Body.Bytes(), &apiError) == nil && apiError.Error == "OWN_2FA_REQUIRED" {
+			admin := h.getAdminFromSession(r)
+			if admin != nil {
+				securityPath := h.basePath() + "/" + url.PathEscape(admin.Username) + "/profile/security"
+				h.renderAdminAuthPageWithFailureLinkStatus(w, r, http.StatusConflict, authPostedValues(r), "", i18n.Tr(r, "admin.security.mfa_enrollment_instructions"), securityPath)
+				return
+			}
+		}
+		h.renderAdminAuthPageWithStatus(w, r, rec.Code, authPostedValues(r), "", i18n.Tr(r, "admin_config.security_save_failed"))
 		return
 	}
 	http.Redirect(w, r, h.basePath()+"/security/auth?saved=1", http.StatusSeeOther)
@@ -178,11 +190,27 @@ func authPostedValues(r *http.Request) map[string]string {
 }
 
 func (h *AdminHandler) renderAdminAuthPage(w http.ResponseWriter, r *http.Request, values map[string]string, flash, failure string) {
+	h.renderAdminAuthPageWithFailureLink(w, r, values, flash, failure, "")
+}
+
+func (h *AdminHandler) renderAdminAuthPageWithFailureLink(w http.ResponseWriter, r *http.Request, values map[string]string, flash, failure, failureLink string) {
+	h.renderAdminAuthPageWithFailureLinkStatus(w, r, http.StatusOK, values, flash, failure, failureLink)
+}
+
+func (h *AdminHandler) renderAdminAuthPageWithStatus(w http.ResponseWriter, r *http.Request, status int, values map[string]string, flash, failure string) {
+	h.renderAdminAuthPageWithFailureLinkStatus(w, r, status, values, flash, failure, "")
+}
+
+func (h *AdminHandler) renderAdminAuthPageWithFailureLinkStatus(w http.ResponseWriter, r *http.Request, status int, values map[string]string, flash, failure, failureLink string) {
 	lang := i18n.LangFromContext(r.Context())
 	var b strings.Builder
 	b.WriteString(`<h1 class="page-title">` + template.HTMLEscapeString(i18n.T(lang, "admin.nav.authentication")) + `</h1>`)
 	if failure != "" {
-		b.WriteString(`<p role="alert">` + template.HTMLEscapeString(failure) + `</p>`)
+		b.WriteString(`<p role="alert">` + template.HTMLEscapeString(failure))
+		if failureLink != "" {
+			b.WriteString(` <a href="` + template.HTMLEscapeString(failureLink) + `">` + template.HTMLEscapeString(i18n.Tr(r, "admin.security.title")) + `</a>`)
+		}
+		b.WriteString(`</p>`)
 	}
 	b.WriteString(`<form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/auth") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `">`)
 	section := func(id, title string) {
@@ -228,7 +256,28 @@ func (h *AdminHandler) renderAdminAuthPage(w http.ResponseWriter, r *http.Reques
 		b.WriteString(`</ul>`)
 	}
 	b.WriteString(`</fieldset><button class="btn btn-primary" type="submit">` + template.HTMLEscapeString(i18n.Tr(r, "common.save")) + `</button></form>`)
-	h.adminLayout(w, r, i18n.Tr(r, "admin.nav.authentication"), "/security", template.HTML(b.String()), flash, "")
+	h.adminLayout(&adminAuthStatusResponseWriter{ResponseWriter: w, status: status}, r, i18n.Tr(r, "admin.nav.authentication"), "/security", template.HTML(b.String()), flash, "")
+}
+
+type adminAuthStatusResponseWriter struct {
+	http.ResponseWriter
+	status int
+	wrote  bool
+}
+
+func (w *adminAuthStatusResponseWriter) WriteHeader(int) {
+	if w.wrote {
+		return
+	}
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(w.status)
+}
+
+func (w *adminAuthStatusResponseWriter) Write(body []byte) (int, error) {
+	if !w.wrote {
+		w.WriteHeader(w.status)
+	}
+	return w.ResponseWriter.Write(body)
 }
 
 func writeAuthPageField(b *strings.Builder, lang string, f authPageField, values map[string]string) {

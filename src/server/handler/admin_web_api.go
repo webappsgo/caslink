@@ -33,7 +33,9 @@ func (h *AdminHandler) SetWellKnownPreviewFunc(preview WellKnownPreviewFunc) {
 }
 
 type adminWebSettings struct {
-	UI       config.UIConfig          `json:"ui"`
+	Healthz struct {
+		RootAlias bool `json:"root_alias"`
+	} `json:"healthz"`
 	CORS     string                   `json:"cors"`
 	Security adminWebSecuritySettings `json:"security"`
 	Headers  config.WebHeadersConfig  `json:"headers"`
@@ -41,11 +43,6 @@ type adminWebSettings struct {
 	Reports  config.WebReportsConfig  `json:"reports"`
 	LLMS     config.LLMSConfig        `json:"llms"`
 	Server   struct {
-		Healthz struct {
-			Root struct {
-				Enabled bool `json:"enabled"`
-			} `json:"root"`
-		} `json:"healthz"`
 		WellKnown map[string]bool `json:"well_known"`
 	} `json:"server"`
 }
@@ -216,15 +213,15 @@ func (h *AdminHandler) previewWellKnown(w http.ResponseWriter, r *http.Request, 
 func (h *AdminHandler) currentAdminWebSettings() adminWebSettings {
 	var out adminWebSettings
 	web := h.cfg.Web
-	out.UI, out.CORS = web.UI, web.CORS
+	out.CORS = web.CORS
 	out.Security = adminWebSecuritySettings{Keyservers: web.Security.Keyservers}
 	out.Headers, out.CSP, out.Reports, out.LLMS = web.Headers, web.CSP, web.Reports, web.LLMS
-	out.Server.Healthz.Root.Enabled = h.cfg.Server.Healthz.Root.Enabled
+	out.Healthz.RootAlias = h.cfg.Healthz.RootAlias
 	out.Server.WellKnown = map[string]bool{
 		"security.txt":    true,
 		"llms.txt":        true,
 		"pgp-key.asc":     h.pgpPublicKeyAvailable(),
-		"change-password": h.cfg.Server.Users.Enabled,
+		"change-password": true,
 		"acme-challenge":  h.cfg.Server.SSL.LetsEncrypt.Enabled,
 	}
 	return out
@@ -236,35 +233,29 @@ func (h *AdminHandler) saveAdminWebSettings(v adminWebSettings) error {
 		key []string
 		val any
 	}{
-		{append(append([]string{}, base...), "ui", "theme"), v.UI.Theme},
-		{append(append([]string{}, base...), "ui", "accent"), v.UI.Accent},
 		{append(append([]string{}, base...), "cors"), v.CORS},
 		{append(append([]string{}, base...), "security", "keyservers"), v.Security.Keyservers},
-		{append(append([]string{}, base...), "headers", "honor_sec_gpc"), v.Headers.HonorSecGPC},
+		{append(append([]string{}, base...), "headers", "honor_gpc"), v.Headers.HonorGPC},
 		{append(append([]string{}, base...), "headers", "honor_dnt"), v.Headers.HonorDNT},
-		{append(append([]string{}, base...), "headers", "clear_site_data_on_logout"), v.Headers.ClearSiteDataOnLogout},
-		{append(append([]string{}, base...), "headers", "clear_site_data_on_account_delete"), v.Headers.ClearSiteDataOnAccountDelete},
-		{append(append([]string{}, base...), "headers", "clear_site_data_on_consent_withdrawal"), v.Headers.ClearSiteDataOnConsentWithdrawal},
-		{append(append([]string{}, base...), "headers", "clear_site_data_execution_contexts"), v.Headers.ClearSiteDataExecutionContexts},
 		{append(append([]string{}, base...), "csp", "reports_sample_rate"), v.CSP.ReportsSampleRate},
 		{append(append([]string{}, base...), "reports", "rate_limit_per_minute"), v.Reports.RateLimitPerMinute},
 		{append(append([]string{}, base...), "reports", "rate_limit_per_ip_burst"), v.Reports.RateLimitPerIPBurst},
 		{append(append([]string{}, base...), "llms"), v.LLMS},
-		{[]string{"server", "healthz", "root", "enabled"}, v.Server.Healthz.Root.Enabled},
+		{[]string{"healthz", "root_alias"}, v.Healthz.RootAlias},
 	}
 	for _, item := range values {
 		if err := config.SetDropInValue(h.configDir, "web.yml", item.key, item.val); err != nil {
 			return err
 		}
 	}
-	h.cfg.Web.UI, h.cfg.Web.CORS = v.UI, v.CORS
+	h.cfg.Web.CORS = v.CORS
 	h.cfg.Web.Security.Keyservers = v.Security.Keyservers
 	h.cfg.Web.Headers, h.cfg.Web.CSP = v.Headers, v.CSP
 	h.webHeaders = v.Headers
 	h.cfg.Web.Reports, h.cfg.Web.LLMS = v.Reports, v.LLMS
-	h.cfg.Server.Healthz.Root.Enabled = v.Server.Healthz.Root.Enabled
+	h.cfg.Healthz.RootAlias = v.Healthz.RootAlias
 	if h.updateRootHealthAlias != nil {
-		h.updateRootHealthAlias(v.Server.Healthz.Root.Enabled)
+		h.updateRootHealthAlias(v.Healthz.RootAlias)
 	}
 	return nil
 }

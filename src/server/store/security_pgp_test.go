@@ -2,10 +2,64 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
 )
+
+type securityPGPDeadlineDB struct {
+	DatabaseAccess
+	queryRowDeadlines []time.Duration
+	queryDeadlines    []time.Duration
+}
+
+func (db *securityPGPDeadlineDB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		db.queryRowDeadlines = append(db.queryRowDeadlines, time.Until(deadline))
+	}
+	return db.DatabaseAccess.QueryRowContext(ctx, query, args...)
+}
+
+func (db *securityPGPDeadlineDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	deadline, ok := ctx.Deadline()
+	if ok {
+		db.queryDeadlines = append(db.queryDeadlines, time.Until(deadline))
+	}
+	return db.DatabaseAccess.QueryContext(ctx, query, args...)
+}
+
+func TestSecurityPGPReadsHaveOperationDeadlines(t *testing.T) {
+	st := newSchemaTestStore(t)
+	usersDB := &securityPGPDeadlineDB{DatabaseAccess: st.UsersDB}
+	serverDB := &securityPGPDeadlineDB{DatabaseAccess: st.ServerDB}
+	st.UsersDB = usersDB
+	st.ServerDB = serverDB
+
+	if _, err := st.GetAdminSecurityPublicKey(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ListAdminSecurityRecipients(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.GetSecurityPGPMetadata(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	assertDeadline := func(name string, got time.Duration, want time.Duration) {
+		t.Helper()
+		if got < want-time.Second || got > want {
+			t.Errorf("%s deadline has %s remaining, want within one second of %s", name, got, want)
+		}
+	}
+	if len(usersDB.queryRowDeadlines) != 1 || len(usersDB.queryDeadlines) != 1 || len(serverDB.queryRowDeadlines) != 1 {
+		t.Fatalf("recorded deadlines: user rows=%d user row=%d server row=%d, want 1 each", len(usersDB.queryDeadlines), len(usersDB.queryRowDeadlines), len(serverDB.queryRowDeadlines))
+	}
+	assertDeadline("admin public key", usersDB.queryRowDeadlines[0], 5*time.Second)
+	assertDeadline("admin security recipients", usersDB.queryDeadlines[0], 15*time.Second)
+	assertDeadline("security PGP metadata", serverDB.queryRowDeadlines[0], 5*time.Second)
+}
 
 func TestSecurityPGPMetadataAndExportReservation(t *testing.T) {
 	store := newSchemaTestStore(t)

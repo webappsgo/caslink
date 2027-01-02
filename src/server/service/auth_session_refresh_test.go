@@ -22,8 +22,12 @@ func TestRefreshAdminSessionRotatesIDAndPreservesAbsoluteExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldSessionID, err := auth.SessionIDFromCookie(ctx, "admin", oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var absoluteExpiry int64
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT expires_at FROM admin_sessions WHERE id=?`, oldID).Scan(&absoluteExpiry); err != nil {
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT expires_at FROM admin_sessions WHERE id=?`, oldSessionID).Scan(&absoluteExpiry); err != nil {
 		t.Fatal(err)
 	}
 
@@ -60,8 +64,12 @@ func TestRefreshUserSessionRejectsIdleExpiryAndSuspendedUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	idleSessionID, err := auth.SessionIDFromCookie(ctx, "user", idleID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	stale := time.Now().Add(-25 * time.Hour).Unix()
-	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_sessions SET last_active=? WHERE id=?`, stale, idleID); err != nil {
+	if _, err := st.UsersDB.ExecContext(ctx, `UPDATE user_sessions SET last_active=? WHERE id=?`, stale, idleSessionID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := auth.RefreshWebSession(ctx, "user", idleID); !errors.Is(err, ErrInvalidWebSession) {

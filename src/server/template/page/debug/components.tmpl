@@ -4,7 +4,6 @@
     <h1 class="page-title">{{t .Lang "debug.gallery.title"}}</h1>
     <p>{{t .Lang "debug.gallery.description"}}</p>
   </header>
-  <script src="{{asset "js/debug-gallery.js"}}" defer></script>
   <span class="visually-hidden" id="debug-gallery-invalid-help">{{t .Lang "debug.gallery.invalid_help"}}</span>
   <span class="visually-hidden" id="debug-gallery-help">{{t .Lang "debug.gallery.help"}}</span>
   {{range $theme := .GalleryThemes}}

@@ -74,7 +74,7 @@ func TestModerationOrganizationPagesLocalizeEmptyStatesAndInviteCopy(t *testing.
 func TestConfigModerationOrgPagesExposeOnlyOrganizationDetails(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)
-	owner, err := auth.RegisterUser(t.Context(), "orgmoderationowner", "private-owner@example.test", "correct-horse-battery")
+	owner, err := auth.RegisterUser(t.Context(), "sasha-cove", "private-owner@example.test", "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +108,9 @@ func TestConfigModerationOrgPagesExposeOnlyOrganizationDetails(t *testing.T) {
 
 func TestModerationOrganizationWebActionsAndOneTimeCodeDisclosure(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
+	h.cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	cookie := seedAdminSession(t, h, auth)
-	owner, err := auth.RegisterUser(t.Context(), "moderationwebowner", "moderation-web-owner@example.test", "correct-horse-battery")
+	owner, err := auth.RegisterUser(t.Context(), "nina-cove", "moderation-web-owner@example.test", "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,12 +156,22 @@ func TestModerationOrganizationWebActionsAndOneTimeCodeDisclosure(t *testing.T) 
 	if issueResponse.Code != http.StatusSeeOther {
 		t.Fatalf("issue invite status=%d body=%s", issueResponse.Code, issueResponse.Body.String())
 	}
+	var deliveryCookie *http.Cookie
+	for _, setCookie := range issueResponse.Result().Cookies() {
+		if setCookie.Name == deliveryViewCookieName {
+			deliveryCookie = setCookie
+		}
+	}
+	if deliveryCookie == nil || deliveryCookie.Path != "/server/admin/moderation/orgs/invites" || !deliveryCookie.HttpOnly || deliveryCookie.MaxAge != 60 {
+		t.Fatalf("creation code delivery cookie is invalid: %#v", deliveryCookie)
+	}
 	page := httptest.NewRequest(http.MethodGet, "/server/admin/moderation/orgs/invites?lang=fr", nil)
 	page.AddCookie(cookie)
+	page.AddCookie(deliveryCookie)
 	pageResponse := httptest.NewRecorder()
 	i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigModerationOrgInvites)).ServeHTTP(pageResponse, page)
 	code := regexp.MustCompile(`ocr_[A-Za-z0-9]{32}`).FindString(pageResponse.Body.String())
-	if pageResponse.Code != http.StatusOK || code == "" || !strings.Contains(pageResponse.Body.String(), i18n.T("fr", "admin.org_creation_codes.issued")) || !strings.Contains(pageResponse.Body.String(), i18n.T("fr", "admin.org_creation_codes.one_time_notice")) || strings.Contains(pageResponse.Body.String(), "Creation code issued") {
+	if pageResponse.Code != http.StatusOK || pageResponse.Header().Get("Cache-Control") != "no-store" || code == "" || !strings.Contains(pageResponse.Body.String(), i18n.T("fr", "admin.org_creation_codes.issued")) || !strings.Contains(pageResponse.Body.String(), i18n.T("fr", "admin.org_creation_codes.one_time_notice")) || strings.Contains(pageResponse.Body.String(), "Creation code issued") {
 		t.Fatalf("creation code was not disclosed once: status=%d body=%s", pageResponse.Code, pageResponse.Body.String())
 	}
 	for _, want := range []string{`class="table-wrapper"`, `class="data-table"`, `<caption class="visually-hidden">`, `scope="col"`, "Review team"} {
@@ -170,6 +181,7 @@ func TestModerationOrganizationWebActionsAndOneTimeCodeDisclosure(t *testing.T) 
 	}
 	secondPage := httptest.NewRequest(http.MethodGet, "/server/admin/moderation/orgs/invites", nil)
 	secondPage.AddCookie(cookie)
+	secondPage.AddCookie(deliveryCookie)
 	secondPageResponse := httptest.NewRecorder()
 	h.ConfigModerationOrgInvites(secondPageResponse, secondPage)
 	if strings.Contains(secondPageResponse.Body.String(), code) {
@@ -204,6 +216,9 @@ func TestAPIModerationOrgCreationAndCreationCodes(t *testing.T) {
 	if issue.Code != http.StatusCreated || !strings.HasPrefix(response.Data.Code, "ocr_") || response.Data.Label != "Review team" {
 		t.Fatalf("issue code status=%d data=%+v body=%s", issue.Code, response.Data, issue.Body.String())
 	}
+	if issue.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("one-time creation code cache policy = %q", issue.Header().Get("Cache-Control"))
+	}
 	list := httptest.NewRecorder()
 	h.APIModerationOrgInvites(list, httptest.NewRequest(http.MethodGet, "/api/v1/server/administration/moderation/orgs/invites", nil))
 	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), response.Data.Code) || !strings.Contains(list.Body.String(), `"label": "Review team"`) {
@@ -219,7 +234,7 @@ func TestAPIModerationOrgCreationAndCreationCodes(t *testing.T) {
 
 func TestOrganizationModerationAPIPrivacyPaginationAndActions(t *testing.T) {
 	h, auth, _ := newAdminTestHandler(t)
-	owner, err := auth.RegisterUser(t.Context(), "orgmoderationapiowner", "api-private-owner@example.test", "correct-horse-battery")
+	owner, err := auth.RegisterUser(t.Context(), "ella-cove", "api-private-owner@example.test", "correct-horse-battery")
 	if err != nil {
 		t.Fatal(err)
 	}

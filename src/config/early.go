@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/webappsgo/caslink/src/paths"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,7 +26,7 @@ func PeekStartupConfig(configDir string) StartupConfigPeek {
 	files := []string{filepath.Join(configDir, "server.yml")}
 	files = append(files, startupDropInFiles(configDir)...)
 	for _, path := range files {
-		data, err := os.ReadFile(path)
+		data, err := readRegularConfigFile(path)
 		if err != nil {
 			continue
 		}
@@ -66,7 +67,7 @@ func PeekAuditLogSettings(configDir string) (string, string) {
 	var resolved string
 	filename := "audit.log"
 	for _, path := range files {
-		data, err := os.ReadFile(path)
+		data, err := readRegularConfigFile(path)
 		if err != nil {
 			continue
 		}
@@ -117,10 +118,6 @@ func startupDropInFiles(configDir string) []string {
 	if err != nil || (!info.IsDir() && info.Mode()&os.ModeSymlink == 0) {
 		return nil
 	}
-	root, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return nil
-	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -132,20 +129,20 @@ func startupDropInFiles(configDir string) []string {
 			continue
 		}
 		path := filepath.Join(dir, name)
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := paths.ResolveRegularFile(path)
 		if err != nil {
 			continue
 		}
-		relative, err := filepath.Rel(root, resolved)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
-			continue
-		}
 		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil || !info.Mode().IsRegular() || entry.Type()&os.ModeSymlink != 0 && info.Mode().Perm()&0022 != 0 {
 			continue
 		}
 		files = append(files, path)
 	}
 	sort.Strings(files)
 	return files
+}
+
+func resolveDropInDirectory(configDir string) string {
+	return filepath.Join(configDir, "server.d")
 }

@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -73,17 +75,17 @@ func TestAdminNavigationLinksOnlyToAvailableOrganizationInvitePage(t *testing.T)
 	h := &AdminHandler{cfg: cfg, adminPath: "administration"}
 	items := h.adminNav("", "en")
 	inviteURL := "/server/administration/moderation/orgs/invites"
-	helpURLFound := false
+	documentationURLFound := false
 	for _, item := range items {
 		if item.URL == inviteURL {
 			t.Fatal("organization invite navigation is visible outside invite mode")
 		}
-		if item.URL == "/server/help" {
-			helpURLFound = true
+		if item.URL == "/server/administration/pages/help" {
+			documentationURLFound = true
 		}
 	}
-	if !helpURLFound {
-		t.Fatal("admin help navigation does not point to the public help page")
+	if !documentationURLFound {
+		t.Fatal("admin documentation navigation is missing")
 	}
 
 	cfg.Server.Orgs.Creation.Mode = "invite"
@@ -189,6 +191,30 @@ func TestAdminWebPagesRenderNoJavaScriptFormsAndPreviews(t *testing.T) {
 	}
 }
 
+func TestConfigWebActionPersistsHealthRootAliasWithoutJavaScript(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	form := url.Values{"csrf_token": {"test-token"}, "root_healthz": {"true"}}
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/web", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.ConfigWebAction(response, request)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/admin/web?saved=1" {
+		t.Fatalf("save response status=%d location=%q body=%s", response.Code, response.Header().Get("Location"), response.Body.String())
+	}
+	if !h.cfg.Healthz.RootAlias {
+		t.Fatal("no-JavaScript admin action did not apply the health root alias")
+	}
+	loaded, err := config.LoadServerConfigFromDir(h.configDir)
+	if err != nil {
+		t.Fatalf("load persisted health settings: %v", err)
+	}
+	if !loaded.Healthz.RootAlias {
+		t.Fatal("no-JavaScript admin action did not persist healthz.root_alias")
+	}
+}
+
 func TestAdminWebSavedMessagesRenderInLabelledCards(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
@@ -275,15 +301,18 @@ func TestConfigSettingsSavePersistsAndRedirects(t *testing.T) {
 	h.configDir = t.TempDir()
 	cookie := seedAdminSession(t, h, authService)
 
-	form := url.Values{"address": {"0.0.0.0"}, "port": {"8443"}, "admin_path": {"administration"}, "admin_email": {"ops@caslink.test"}, "honor_sec_gpc": {"1"}, "honor_dnt": {"1"}, "clear_site_data_on_logout": {"1"}, "clear_site_data_on_account_delete": {"1"}, "clear_site_data_on_consent_withdrawal": {"1"}, "clear_site_data_execution_contexts": {"1"}, "allow_anonymous_creation": {"false"}}
+	form := url.Values{
+		"server.address": {"0.0.0.0"}, "server.port": {"8443"}, "server.mode": {"development"},
+		"server.daemonize": {"true"}, "server.pid_file": {"false"},
+	}
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/settings", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigSettingsSave(w, r)
 
-	if w.Code != http.StatusFound {
-		t.Fatalf("expected 302, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d: %s", w.Code, w.Body.String())
 	}
 	if loc := w.Header().Get("Location"); !strings.Contains(loc, "saved=1") {
 		t.Fatalf("expected redirect with saved=1, got %q", loc)
@@ -298,63 +327,39 @@ func TestConfigSettingsSavePersistsAndRedirects(t *testing.T) {
 	if !ok || val != "8443" {
 		t.Fatalf("expected server.port=8443 persisted, got %q (ok=%v)", val, ok)
 	}
-	val, ok, err = st.GetConfigValue("server.contact.admin.email")
-	if err != nil || !ok || val != "ops@caslink.test" {
-		t.Fatalf("expected canonical admin email key, got %q (ok=%v, err=%v)", val, ok, err)
-	}
-	val, ok, err = st.GetConfigValue("web.headers.honor_dnt")
-	if err != nil || !ok || val != "true" {
-		t.Fatalf("expected configured DNT setting, got %q (ok=%v, err=%v)", val, ok, err)
-	}
-	for _, key := range []string{"web.headers.clear_site_data_on_logout", "web.headers.clear_site_data_on_account_delete", "web.headers.clear_site_data_on_consent_withdrawal", "web.headers.clear_site_data_execution_contexts"} {
-		if value, found, err := st.GetConfigValue(key); err != nil || !found || value != "true" {
-			t.Errorf("expected %s=true, got %q (found=%v, err=%v)", key, value, found, err)
+	for key, want := range map[string]string{
+		"server.address": "0.0.0.0", "server.mode": "development",
+		"server.daemonize": "true", "server.pid_file": "false",
+	} {
+		value, found, err := st.GetConfigValue(key)
+		if err != nil || !found || value != want {
+			t.Errorf("persisted %s = %q (found=%v, err=%v), want %q", key, value, found, err, want)
 		}
 	}
 	reloaded, err := config.LoadServerConfigFromDir(h.configDir)
 	if err != nil {
 		t.Fatalf("reload persisted settings: %v", err)
 	}
-	if reloaded.Server.Port != 8443 || reloaded.Server.Address != "0.0.0.0" {
-		t.Fatalf("settings drop-in was not applied: port=%d address=%q", reloaded.Server.Port, reloaded.Server.Address)
-	}
-	if !reloaded.Web.Headers.HonorSecGPC || !reloaded.Web.Headers.HonorDNT {
-		t.Fatalf("privacy signal settings were not applied: %+v", reloaded.Web.Headers)
-	}
-	if !reloaded.Web.Headers.ClearSiteDataOnLogout || !reloaded.Web.Headers.ClearSiteDataOnAccountDelete || !reloaded.Web.Headers.ClearSiteDataOnConsentWithdrawal || !reloaded.Web.Headers.ClearSiteDataExecutionContexts {
-		t.Fatalf("Clear-Site-Data settings were not applied: %+v", reloaded.Web.Headers)
-	}
-	if reloaded.Caslink.URL.AllowAnonymousCreation {
-		t.Fatal("disabled anonymous URL creation was not persisted")
+	if reloaded.Server.Port != 8443 || reloaded.Server.Address != "0.0.0.0" || reloaded.Server.Mode != "development" || !reloaded.Server.Daemonize || reloaded.Server.PIDFile {
+		t.Fatalf("settings drop-in was not applied: server=%+v", reloaded.Server)
 	}
 }
 
-func TestConfigSettingsSaveAppliesClearSiteDataWithoutRestart(t *testing.T) {
+func TestConfigSettingsSaveRejectsFieldsOwnedByOtherPages(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
-	h.configDir = t.TempDir()
 	cookie := seedAdminSession(t, h, authService)
-	form := url.Values{
-		"address": {h.cfg.Server.Address}, "port": {adminPortValue(h.cfg.Server.Port, h.cfg.Server.HTTPSPort)},
-		"mode": {h.cfg.Server.Mode}, "fqdn": {h.cfg.Server.FQDN}, "admin_path": {h.cfg.Server.AdminPath},
-		"admin_email": {h.cfg.Server.Contact.Admin.Email}, "honor_sec_gpc": {"1"}, "honor_dnt": {"0"},
-		"allow_anonymous_creation":  {strconv.FormatBool(h.cfg.Caslink.URL.AllowAnonymousCreation)},
-		"clear_site_data_on_logout": {"0"}, "clear_site_data_on_account_delete": {"1"},
-		"clear_site_data_on_consent_withdrawal": {"1"}, "clear_site_data_execution_contexts": {"0"},
-	}
+	form := url.Values{"server.address": {"0.0.0.0"}, "server.port": {"8443"}, "server.mode": {"production"}, "server.daemonize": {"false"}, "server.pid_file": {"true"}, "admin_path": {"new-admin"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/settings", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigSettingsSave(w, r)
-	if w.Code != http.StatusFound || strings.Contains(w.Header().Get("Location"), "restart_required=1") {
-		t.Fatalf("Clear-Site-Data setting save status=%d location=%q", w.Code, w.Header().Get("Location"))
-	}
-	if h.cfg.Web.Headers.ClearSiteDataOnLogout || !h.cfg.Web.Headers.ClearSiteDataOnAccountDelete || !h.cfg.Web.Headers.ClearSiteDataOnConsentWithdrawal || h.cfg.Web.Headers.ClearSiteDataExecutionContexts {
-		t.Fatalf("runtime Clear-Site-Data settings = %+v", h.cfg.Web.Headers)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Invalid form") {
+		t.Fatalf("settings accepted an admin-path field owned by security settings: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 
-func TestConfigSettingsRendersAnonymousCreationControl(t *testing.T) {
+func TestConfigSettingsRendersOnlyAssignedFields(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	h.cfg.Server.Mode = "debug"
 	cookie := seedAdminSession(t, h, authService)
@@ -365,7 +370,7 @@ func TestConfigSettingsRendersAnonymousCreationControl(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("settings status = %d: %s", w.Code, w.Body.String())
 	}
-	for _, want := range []string{`name="csrf_token"`, `name="allow_anonymous_creation"`, `name="clear_site_data_on_logout"`, `name="clear_site_data_on_account_delete"`, `name="clear_site_data_on_consent_withdrawal"`, `name="clear_site_data_execution_contexts"`, `checked`, `value="debug"`, `>Debug</option>`, i18n.T("en", "admin.settings.anonymous_url_creation"), i18n.T("en", "admin.settings.anonymous_url_creation_help")} {
+	for _, want := range []string{`name="csrf_token"`, `name="server.port"`, `name="server.address"`, `name="server.mode"`, `name="server.daemonize"`, `name="server.pid_file"`, `value="debug"`, `>Debug</option>`} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("settings page is missing %q", want)
 		}
@@ -378,15 +383,13 @@ func TestConfigSettingsRendersAnonymousCreationControl(t *testing.T) {
 	for _, want := range []string{
 		`<h1 class="page-title">Paramètres du serveur</h1>`,
 		`Général`,
-		`<label for="settings-port">Port</label>`,
-		`<input id="settings-port" type="text"`,
-		`<label for="settings-address">Adresse</label>`,
-		`<label for="settings-mode">Mode</label>`,
+		`<label for="settings-server-port">Port</label>`,
+		`<input id="settings-server-port" type="text"`,
+		`<label for="settings-server-address">Adresse</label>`,
+		`<label for="settings-server-mode">Mode</label>`,
 		`>Développement</option>`,
-		`<label for="settings-fqdn">FQDN de référence</label>`,
-		`<label for="settings-admin-path">Chemin d’administration</label>`,
-		`<label for="settings-admin-email">`,
-		`Panneau d’administration`,
+		`name="server.daemonize"`,
+		`name="server.pid_file"`,
 		`>Enregistrer</button>`,
 		`>Annuler</a>`,
 	} {
@@ -394,80 +397,87 @@ func TestConfigSettingsRendersAnonymousCreationControl(t *testing.T) {
 			t.Errorf("localized settings page is missing %q", want)
 		}
 	}
-	for _, unexpected := range []string{"Server Settings", "Admin Panel", "Save Settings", "Development", "URL segment for the admin panel"} {
+	for _, unexpected := range []string{"name=\"fqdn\"", "name=\"admin_path\"", "name=\"admin_email\"", "name=\"honor_dnt\"", "name=\"clear_site_data_on_logout\"", "name=\"allow_anonymous_creation\"", "Server Settings", "Save Settings", "Development"} {
 		if strings.Contains(frenchBody, unexpected) {
 			t.Errorf("localized settings page contains untranslated text %q", unexpected)
 		}
 	}
 }
 
-func TestConfigSettingsSaveRejectsInvalidAdminPathBeforeSaving(t *testing.T) {
+func TestConfigSettingsSaveRejectsInvalidPortBeforeSaving(t *testing.T) {
 	h, authService, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
-	form := url.Values{"address": {"0.0.0.0"}, "port": {"8443"}, "admin_path": {"preferences"}}
+	form := url.Values{"server.address": {"0.0.0.0"}, "server.port": {"0"}, "server.mode": {"production"}, "server.daemonize": {"false"}, "server.pid_file": {"true"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/settings", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigSettingsSave(w, r)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "reserved route path") {
-		t.Fatalf("expected inline admin-path validation error, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Invalid form") {
+		t.Fatalf("expected inline port validation error, got %d: %s", w.Code, w.Body.String())
 	}
 	if _, found, err := st.GetConfigValue("server.port"); err != nil || found {
 		t.Fatalf("settings were partially persisted before validation: found=%v err=%v", found, err)
 	}
 }
 
-func TestConfigSettingsSavePersistsAdminPathAndRestarts(t *testing.T) {
+func TestConfigSettingsSaveRestartRequiredForProcessSettings(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
+	h.cfg.Server.Port = 18080
 	configDir := t.TempDir()
 	h.configDir = configDir
 	restarted := make(chan struct{}, 1)
 	h.SetRestartCallback(func() { restarted <- struct{}{} })
 	cookie := seedAdminSession(t, h, authService)
-	form := url.Values{"address": {"0.0.0.0"}, "port": {"8080"}, "admin_path": {"new-admin"}, "admin_email": {"ops@caslink.test"}}
+	form := url.Values{"server.address": {h.cfg.Server.Address}, "server.port": {adminPortValue(h.cfg.Server.Port, h.cfg.Server.HTTPSPort)}, "server.mode": {h.cfg.Server.Mode}, "server.daemonize": {"true"}, "server.pid_file": {strconv.FormatBool(h.cfg.Server.PIDFile)}}
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/settings", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigSettingsSave(w, r)
-	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "/server/new-admin/settings?saved=1") || !strings.Contains(w.Header().Get("Location"), "port_changed=1") || !strings.Contains(w.Header().Get("Location"), "restart_required=1") {
-		t.Fatalf("expected redirect to new admin path with restart notice, got %d %q", w.Code, w.Header().Get("Location"))
-	}
-	reloaded, err := config.LoadServerConfigFromDir(configDir)
-	if err != nil {
-		t.Fatalf("reload persisted configuration: %v", err)
-	}
-	if reloaded.Server.AdminPath != "new-admin" {
-		t.Fatalf("reloaded admin path = %q, want new-admin", reloaded.Server.AdminPath)
+	if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/server/admin/settings?saved=1") || !strings.Contains(w.Header().Get("Location"), "restart_required=1") {
+		t.Fatalf("expected redirect with restart notice, got %d %q", w.Code, w.Header().Get("Location"))
 	}
 	select {
 	case <-restarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("admin-path update did not request a graceful restart")
+		t.Fatal("process settings update did not request a graceful restart")
 	}
 }
 
 func TestConfigBrandingSavePersists(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
-
-	form := url.Values{"title": {"MySite"}, "theme": {"dark"}, "accent": {"#bd93f9"}}
-	r := httptest.NewRequest(http.MethodPost, "/server/admin/branding", strings.NewReader(form.Encode()))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, value := range map[string]string{
+		"branding.title": "MySite", "branding.description": "A useful site", "branding.theme": "dark", "branding.accent": "#bd93f9",
+		"seo.author": "Caslink team", "seo.keywords": "links, short URLs", "seo.title_separator": " | ",
+		"seo.opengraph.enabled": "true", "seo.twitter.enabled": "true", "seo.twitter.card": "summary_large_image",
+		"seo.verification.google": "verify-me",
+	} {
+		if err := form.WriteField(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/branding", &body)
+	r.Header.Set("Content-Type", form.FormDataContentType())
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	h.ConfigBrandingSave(w, r)
 
-	if w.Code != http.StatusFound {
-		t.Fatalf("expected 302, got %d", w.Code)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d: %s", w.Code, w.Body.String())
 	}
 	loaded, err := config.LoadServerConfigFromDir(h.configDir)
 	if err != nil {
 		t.Fatalf("reload branding drop-in: %v", err)
 	}
-	if loaded.Server.Branding.Title != "MySite" || loaded.Web.UI.Theme != "dark" || loaded.Web.UI.Accent != "#bd93f9" {
-		t.Fatalf("branding config after save = %#v / %#v", loaded.Server.Branding, loaded.Web.UI)
+	if loaded.Server.Branding.Title != "MySite" || loaded.Server.Branding.Description != "A useful site" || loaded.Server.Branding.DefaultTheme != "dark" || loaded.Server.Branding.PrimaryColor != "#bd93f9" || loaded.Server.SEO.Author != "Caslink team" || loaded.Server.SEO.Verification.Google != "verify-me" || len(loaded.Server.SEO.Keywords) != 2 {
+		t.Fatalf("branding config after save = %#v", loaded.Server.Branding)
 	}
 }
 
@@ -573,7 +583,7 @@ func TestConfigNetworkGeoIPSavePersists(t *testing.T) {
 
 	form := url.Values{
 		"deny_countries": {"CN\nRU"}, "allow_countries": {"US,CA"},
-		"unknown_behavior": {"block"}, "tor_behavior": {"allow"},
+		"unknown": {"block"}, "tor": {"allow"},
 		"content_restrictions": {"UNKNOWN: url:welcome"}, "presets": {"custom: CN,RU"},
 		"preset_name": {"reviewed"}, "preset_source": {"deny"},
 	}
@@ -586,9 +596,18 @@ func TestConfigNetworkGeoIPSavePersists(t *testing.T) {
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("expected 303, got %d: %s", w.Code, w.Body.String())
 	}
-	val, ok, err := st.GetConfigValue("server.geoip.policy")
-	if err != nil || !ok || !strings.Contains(val, `"unknown_behavior":"block"`) || !strings.Contains(val, `"reviewed":["CN","RU"]`) {
-		t.Fatalf("unexpected persisted GeoIP policy %q (ok=%v, err=%v)", val, ok, err)
+	for _, obsolete := range []string{"geoip.policy", "server.geoip.policy", "geoip.deny_countries", "geoip.allow_countries", "geoip.unknown", "geoip.tor", "geoip.content_restrictions", "geoip.presets"} {
+		if _, ok, err := st.GetConfigValue(obsolete); err != nil || ok {
+			t.Errorf("standalone config store key %s found=%v err=%v", obsolete, ok, err)
+		}
+	}
+	loaded, err := config.LoadServerConfigFromDir(h.configDir)
+	if err != nil {
+		t.Fatalf("reload canonical GeoIP configuration: %v", err)
+	}
+	policy := loaded.Server.GeoIP
+	if policy.UnknownBehavior != "block" || policy.TorBehavior != "allow" || strings.Join(policy.DenyCountries, ",") != "CN,RU" || strings.Join(policy.AllowCountries, ",") != "US,CA" || strings.Join(policy.ContentRestrictions["UNKNOWN"], ",") != "url:welcome" || strings.Join(policy.Presets["reviewed"], ",") != "CN,RU" || strings.Join(policy.Presets["custom"], ",") != "CN,RU" {
+		t.Fatalf("reloaded GeoIP config = %+v", policy)
 	}
 }
 
@@ -699,7 +718,7 @@ func TestConfigSecurityFirewallAndAllowlistSaveRedirect(t *testing.T) {
 	if w2.Code != http.StatusSeeOther {
 		t.Fatalf("allowlist save: expected 303, got %d", w2.Code)
 	}
-	entries, err := h.loadAllowlistEntries()
+	entries, err := h.loadAllowlistEntries(context.Background())
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("allowlist entries = %+v, err=%v", entries, err)
 	}
@@ -712,7 +731,7 @@ func TestConfigSecurityFirewallAndAllowlistSaveRedirect(t *testing.T) {
 	if deleteResponse.Code != http.StatusSeeOther {
 		t.Fatalf("allowlist delete: expected 303, got %d: %s", deleteResponse.Code, deleteResponse.Body.String())
 	}
-	entries, err = h.loadAllowlistEntries()
+	entries, err = h.loadAllowlistEntries(context.Background())
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("allowlist entries after delete = %+v, err=%v", entries, err)
 	}
@@ -756,23 +775,23 @@ func TestConfigMaintenanceSaveAndUpdatesActionRedirect(t *testing.T) {
 		t.Fatalf("maintenance save: expected 302, got %d", w.Code)
 	}
 
-	form2 := url.Values{"action": {"channel"}, "update.branch": {"beta"}, "update.defer_days": {"30"}, "update.auto_install": {"on"}, "update.cli_min_version": {"1.2.0"}, "update.agent_min_version": {"2.0.0"}}
+	form2 := url.Values{"action": {"channel"}, "update.branch": {"beta"}, "update.defer": {"30d"}, "update.auto_install": {"0", "on"}, "update.min_version.cli": {"20261202123456-beta"}, "update.min_version.agent": {"20261202123456-beta"}}
 	r2 := httptest.NewRequest(http.MethodPost, "/server/admin/updates", strings.NewReader(form2.Encode()))
 	r2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r2.AddCookie(cookie)
 	w2 := httptest.NewRecorder()
 	h.ConfigUpdatesAction(w2, r2)
-	if w2.Code != http.StatusFound {
-		t.Fatalf("updates action: expected 302, got %d", w2.Code)
+	if w2.Code != http.StatusSeeOther {
+		t.Fatalf("updates action: expected 303, got %d", w2.Code)
 	}
-	if h.cfg.Server.Update.Branch != "beta" || !h.cfg.Server.Update.AutoInstall || h.cfg.Server.Update.DeferDays != 30 {
+	if h.cfg.Server.Update.Branch != "beta" || !h.cfg.Server.Update.AutoInstall || h.cfg.Server.Update.DeferDays != 30 || h.cfg.Server.Update.CLIMinVersion != "20261202123456-beta" || h.cfg.Server.Update.AgentMinVersion != "20261202123456-beta" {
 		t.Fatalf("update settings not applied in memory: %+v", h.cfg.Server.Update)
 	}
 	area, err := os.ReadFile(filepath.Join(h.configDir, "server.yml"))
 	if err != nil {
 		t.Fatalf("read persisted update settings: %v", err)
 	}
-	for _, want := range []string{"branch: beta", "auto_install: true", "defer_days: 30", "cli_min_version: 1.2.0", "agent_min_version: 2.0.0"} {
+	for _, want := range []string{"branch: beta", "auto_install: true", "defer: 30", "min_version:", "cli: 20261202123456-beta", "agent: 20261202123456-beta"} {
 		if !strings.Contains(string(area), want) {
 			t.Errorf("persisted update settings %q missing %q", area, want)
 		}
@@ -781,7 +800,7 @@ func TestConfigMaintenanceSaveAndUpdatesActionRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload persisted update settings: %v", err)
 	}
-	if got := loaded.Server.Update; got.Branch != "beta" || !got.AutoInstall || got.DeferDays != 30 || got.CLIMinVersion != "1.2.0" || got.AgentMinVersion != "2.0.0" {
+	if got := loaded.Server.Update; got.Branch != "beta" || !got.AutoInstall || got.DeferDays != 30 || got.CLIMinVersion != "20261202123456-beta" || got.AgentMinVersion != "20261202123456-beta" {
 		t.Fatalf("reloaded update settings = %+v", got)
 	}
 }
@@ -798,13 +817,18 @@ func TestConfigUpdatesPageUsesLocaleAndEscapesCheckResult(t *testing.T) {
 		t.Fatalf("localized updates page: expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	for _, want := range []string{"Mises à jour", "Rechercher des mises à jour", "Mise à jour disponible : &lt;script&gt;", "Saisissez UPDATE pour appliquer", "Appliquer la mise à jour", "Ignorer cette version", `name="csrf_token"`, `<form method="post"`} {
+	for _, want := range []string{"Mises à jour", "Rechercher des mises à jour", "Mise à jour disponible : &lt;script&gt;", "Saisissez UPDATE pour appliquer", "Appliquer la mise à jour", "Ignorer cette version", `name="csrf_token"`, `<form method="post"`, `name="update.branch"`, `name="update.auto_install"`, `name="update.defer"`, `name="update.min_version.cli"`, `name="update.min_version.agent"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("localized updates page missing %q", want)
 		}
 	}
 	if strings.Contains(body, "<script>") {
 		t.Fatal("untrusted update result rendered as HTML")
+	}
+	for _, legacy := range []string{`name="update.defer_days"`, `name="update.cli_min_version"`, `name="update.agent_min_version"`} {
+		if strings.Contains(body, legacy) {
+			t.Errorf("legacy update field %s remains rendered", legacy)
+		}
 	}
 }
 
@@ -846,7 +870,7 @@ func TestConfigUpdatesPageLocalizesActionMessages(t *testing.T) {
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	localized.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Saisissez UPDATE pour confirmer l’application de la version préparée.") {
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "Saisissez UPDATE pour confirmer l’application de la version préparée.") {
 		t.Fatalf("localized apply confirmation response = %d %q", w.Code, w.Body.String())
 	}
 }
@@ -918,6 +942,10 @@ func TestConfigBackupActionAuditsVerifiedMetadata(t *testing.T) {
 	h, authService, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, authService)
 	dataDir, backupDir := t.TempDir(), t.TempDir()
+	h.cfg.Paths.Cache = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(h.cfg.Paths.Cache, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	h.cfg.Paths.Data = dataDir
 	h.cfg.Paths.Backup = backupDir
 	h.cfg.Server.Maintenance.Cleanup.DiskThreshold = 100
@@ -938,7 +966,8 @@ func TestConfigBackupActionAuditsVerifiedMetadata(t *testing.T) {
 		_ = st.ServerDB.QueryRow(`SELECT details FROM audit_log WHERE action IN ('backup.failed','backup.skipped_disk_full') ORDER BY id DESC LIMIT 1`).Scan(&failure)
 		t.Fatalf("backup action status=%d body=%s failure=%s", w.Code, w.Body.String(), failure)
 	}
-	archives, err := os.ReadDir(backupDir)
+	entries, err := os.ReadDir(backupDir)
+	archives := backupArchiveEntries(entries)
 	if err != nil || len(archives) != 1 {
 		t.Fatalf("backup archives=%d err=%v", len(archives), err)
 	}
@@ -1175,7 +1204,7 @@ func TestConfigEmailSaveAndTestNoAdminEmail(t *testing.T) {
 	if w.Code != http.StatusFound {
 		t.Fatalf("email save: expected 302, got %d", w.Code)
 	}
-	val, ok, _ := st.GetConfigValue("server.notifications.email.smtp.host")
+	val, ok, _ := st.GetConfigValue("notify.email.smtp.host")
 	if !ok || val != "smtp.caslink.test" {
 		t.Fatalf("expected SMTP host persisted, got %q (ok=%v)", val, ok)
 	}
@@ -1183,11 +1212,11 @@ func TestConfigEmailSaveAndTestNoAdminEmail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(area), "host: smtp.caslink.test") || !strings.Contains(string(area), "tls: auto") || !strings.Contains(string(area), "email: mailer@caslink.test") || strings.Contains(string(area), "test-only-password") {
+	if !strings.Contains(string(area), "host: smtp.caslink.test") || !strings.Contains(string(area), "mode: auto") || !strings.Contains(string(area), "address: mailer@caslink.test") || strings.Contains(string(area), "test-only-password") {
 		t.Fatalf("notification area file does not contain saved SMTP settings:\n%s", area)
 	}
 	secret, err := os.ReadFile(filepath.Join(h.configDir, "secrets.yml"))
-	if err != nil || !strings.Contains(string(secret), "test-only-password") {
+	if err != nil || !strings.Contains(string(secret), "password: test-only-password") {
 		t.Fatal("SMTP password was not stored in the protected secrets file")
 	}
 	reloaded, err := config.LoadServerConfigFromDir(h.configDir)
@@ -1273,8 +1302,7 @@ func TestAPIConfigReadEndpointsReturnOK(t *testing.T) {
 func TestAPIConfigSettingsSaveValidAndInvalidJSON(t *testing.T) {
 	h, _, st := newAdminTestHandler(t)
 
-	// Valid JSON body saves and returns ok:true.
-	r := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/settings", strings.NewReader(`{"address":"1.2.3.4","honor_dnt":"yes","clear_site_data_on_logout":"false","clear_site_data_on_account_delete":"false","clear_site_data_on_consent_withdrawal":"false","clear_site_data_execution_contexts":"true","allow_anonymous_creation":"false"}`))
+	r := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/settings", strings.NewReader(`{"server":{"address":"1.2.3.4","daemonize":true,"pid_file":false}}`))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.APIConfigSettingsSave(w, r)
@@ -1297,18 +1325,10 @@ func TestAPIConfigSettingsSaveValidAndInvalidJSON(t *testing.T) {
 	if !found || val != "1.2.3.4" {
 		t.Fatalf("expected server.address=1.2.3.4 persisted, got %q (found=%v)", val, found)
 	}
-	val, found, _ = st.GetConfigValue("web.headers.honor_dnt")
-	if !found || val != "true" {
-		t.Fatalf("expected web.headers.honor_dnt=true persisted, got %q (found=%v)", val, found)
-	}
-	for key, want := range map[string]string{"web.headers.clear_site_data_on_logout": "false", "web.headers.clear_site_data_on_account_delete": "false", "web.headers.clear_site_data_on_consent_withdrawal": "false", "web.headers.clear_site_data_execution_contexts": "true"} {
+	for key, want := range map[string]string{"server.address": "1.2.3.4", "server.daemonize": "true", "server.pid_file": "false"} {
 		if value, exists, err := st.GetConfigValue(key); err != nil || !exists || value != want {
 			t.Errorf("persisted %s = %q (found=%v, err=%v), want %q", key, value, exists, err, want)
 		}
-	}
-	val, found, _ = st.GetConfigValue("caslink.url.allow_anonymous_creation")
-	if !found || val != "false" {
-		t.Fatalf("expected caslink.url.allow_anonymous_creation=false persisted, got %q (found=%v)", val, found)
 	}
 
 	// Invalid JSON body returns 400 INVALID_JSON.
@@ -1331,7 +1351,7 @@ func TestAPIConfigSettingsSaveValidAndInvalidJSON(t *testing.T) {
 	}
 }
 
-func TestAPIConfigSettingsIncludesAnonymousCreationSetting(t *testing.T) {
+func TestAPIConfigSettingsReturnsOnlyAssignedKeys(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	w := httptest.NewRecorder()
 	h.APIConfigSettings(w, httptest.NewRequest(http.MethodGet, "/api/v1/server/admin/settings", nil))
@@ -1341,53 +1361,43 @@ func TestAPIConfigSettingsIncludesAnonymousCreationSetting(t *testing.T) {
 	var response struct {
 		OK   bool `json:"ok"`
 		Data struct {
-			AllowAnonymousCreation           bool `json:"allow_anonymous_creation"`
-			ClearSiteDataOnLogout            bool `json:"clear_site_data_on_logout"`
-			ClearSiteDataOnAccountDelete     bool `json:"clear_site_data_on_account_delete"`
-			ClearSiteDataOnConsentWithdrawal bool `json:"clear_site_data_on_consent_withdrawal"`
-			ClearSiteDataExecutionContexts   bool `json:"clear_site_data_execution_contexts"`
+			Settings struct {
+				Server struct {
+					Port      string `json:"port"`
+					Address   string `json:"address"`
+					Mode      string `json:"mode"`
+					Daemonize bool   `json:"daemonize"`
+					PIDFile   bool   `json:"pid_file"`
+				} `json:"server"`
+			} `json:"settings"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode settings API response: %v", err)
 	}
-	if !response.OK || !response.Data.AllowAnonymousCreation || !response.Data.ClearSiteDataOnLogout || !response.Data.ClearSiteDataOnAccountDelete || !response.Data.ClearSiteDataOnConsentWithdrawal || response.Data.ClearSiteDataExecutionContexts {
-		t.Fatalf("admin setting defaults are missing or incorrect: %s", w.Body.String())
+	if !response.OK || response.Data.Settings.Server.Port == "" || response.Data.Settings.Server.Address == "" || response.Data.Settings.Server.Mode == "" {
+		t.Fatalf("server settings are missing or incorrect: %s", w.Body.String())
 	}
 }
 
-func TestAPIConfigSettingsSaveValidatesAdminPath(t *testing.T) {
+func TestAPIConfigSettingsRejectsFieldsOwnedByOtherPages(t *testing.T) {
 	h, _, st := newAdminTestHandler(t)
-	r := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/settings", strings.NewReader(`{"admin_path":"preferences"}`))
+	r := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/settings", strings.NewReader(`{"server":{"admin_path":"preferences"}}`))
 	w := httptest.NewRecorder()
 	h.APIConfigSettingsSave(w, r)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_ADMIN_PATH") {
-		t.Fatalf("expected invalid admin path error, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "INVALID_SETTING") {
+		t.Fatalf("expected unknown setting error, got %d: %s", w.Code, w.Body.String())
 	}
 	if _, found, err := st.GetConfigValue("server.admin_path"); err != nil || found {
 		t.Fatalf("invalid admin path was persisted: found=%v err=%v", found, err)
 	}
 
-	r2 := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/settings", strings.NewReader(`{"admin_path":"new-admin"}`))
-	w2 := httptest.NewRecorder()
-	h.APIConfigSettingsSave(w2, r2)
-	compact := compactJSONForTest(t, w2.Body.String())
-	if w2.Code != http.StatusOK || !strings.Contains(compact, `"restart_required":true`) || !strings.Contains(compact, `"new_admin_path":"new-admin"`) {
-		t.Fatalf("expected successful reload response, got %d: %s", w2.Code, w2.Body.String())
-	}
-	if value, found, err := st.GetConfigValue("server.admin_path"); err != nil || !found || value != "new-admin" {
-		t.Fatalf("admin path wasn't persisted: value=%q found=%v err=%v", value, found, err)
-	}
-	reloaded, err := config.LoadServerConfigFromDir(h.configDir)
-	if err != nil || reloaded.Server.AdminPath != "new-admin" {
-		t.Fatalf("admin path drop-in did not reload: config=%+v err=%v", reloaded.Server.AdminPath, err)
-	}
 }
 
 func TestAPIConfigBrandingSaveValidAndInvalidJSON(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 
-	r := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/branding", strings.NewReader(`{"title":"NewName","theme":"light"}`))
+	r := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/branding", strings.NewReader(`{"branding":{"title":"NewName","theme":"light"},"seo":{"author":"Caslink","opengraph":{"enabled":false}}}`))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	h.APIConfigBrandingSave(w, r)
@@ -1398,8 +1408,8 @@ func TestAPIConfigBrandingSaveValidAndInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload branding drop-in: %v", err)
 	}
-	if loaded.Server.Branding.Title != "NewName" || loaded.Web.UI.Theme != "light" {
-		t.Fatalf("branding config after API save = %#v / %#v", loaded.Server.Branding, loaded.Web.UI)
+	if loaded.Server.Branding.Title != "NewName" || loaded.Server.Branding.DefaultTheme != "light" || loaded.Server.SEO.Author != "Caslink" || loaded.Server.SEO.OpenGraph.Enabled {
+		t.Fatalf("branding config after API save = %#v", loaded.Server.Branding)
 	}
 
 	r2 := httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/branding", strings.NewReader(`[[[`))
@@ -1408,6 +1418,120 @@ func TestAPIConfigBrandingSaveValidAndInvalidJSON(t *testing.T) {
 	h.APIConfigBrandingSave(w2, r2)
 	if w2.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", w2.Code)
+	}
+}
+
+func TestAPIConfigBrandingRejectsFlatUnknownAndInvalidTypes(t *testing.T) {
+	h, _, _ := newAdminTestHandler(t)
+	unknown := httptest.NewRecorder()
+	h.APIConfigBrandingSave(unknown, httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/branding", strings.NewReader(`{"title":"legacy"}`)))
+	if unknown.Code != http.StatusBadRequest {
+		t.Fatalf("flat legacy field status=%d body=%s", unknown.Code, unknown.Body.String())
+	}
+	invalid := httptest.NewRecorder()
+	h.APIConfigBrandingSave(invalid, httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/branding", strings.NewReader(`{"seo":{"noindex":"true"}}`)))
+	if invalid.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid type status=%d body=%s", invalid.Code, invalid.Body.String())
+	}
+	invalidCode := httptest.NewRecorder()
+	h.APIConfigBrandingSave(invalidCode, httptest.NewRequest(http.MethodPatch, "/api/v1/server/admin/branding", strings.NewReader(`{"seo":{"verification":{"google":"bad code"}}}`)))
+	if invalidCode.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid verification status=%d body=%s", invalidCode.Code, invalidCode.Body.String())
+	}
+}
+
+func TestConfigBrandingPageRendersSEOAndMultipartFields(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, authService)
+	r := httptest.NewRequest(http.MethodGet, "/server/admin/branding", nil)
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ConfigBranding(w, r)
+	for _, want := range []string{`enctype="multipart/form-data"`, `name="csrf_token"`, `name="branding.description"`, `name="seo.keywords"`, `name="seo.opengraph.image"`, `name="seo.twitter.card"`, `name="seo.verification.google"`, `name="seo.verification.custom"`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("branding page missing %q", want)
+		}
+	}
+}
+
+func TestConfigBrandingSaveStoresValidatedImageAsset(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	h.cfg.Paths.Data = t.TempDir()
+	cookie := seedAdminSession(t, h, authService)
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, value := range map[string]string{"branding.theme": "dark", "seo.twitter.card": "summary_large_image"} {
+		if err := form.WriteField(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	part, err := form.CreateFormFile("logo_file", "logo.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("\x89PNG\r\n\x1a\nasset")); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/branding", &body)
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ConfigBrandingSave(w, r)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("upload status=%d body=%s", w.Code, w.Body.String())
+	}
+	name := h.cfg.Server.Branding.LogoURL
+	if name == "" || filepath.Base(name) != name {
+		t.Fatalf("saved asset name=%q", name)
+	}
+	info, err := os.Stat(filepath.Join(h.cfg.Paths.Data, "assets", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("saved asset mode=%v", info.Mode())
+	}
+}
+
+func TestConfigBrandingSaveRejectsOversizedImageWithoutWritingAsset(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	dataDir := t.TempDir()
+	h.cfg.Paths.Data = dataDir
+	cookie := seedAdminSession(t, h, authService)
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, value := range map[string]string{"branding.theme": "dark", "seo.twitter.card": "summary_large_image"} {
+		if err := form.WriteField(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	part, err := form.CreateFormFile("logo_file", "large.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("x"), 256<<10)...)
+	if _, err := part.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/server/admin/branding", &body)
+	r.Header.Set("Content-Type", form.FormDataContentType())
+	r.AddCookie(cookie)
+	w := httptest.NewRecorder()
+	h.ConfigBrandingSave(w, r)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized upload status=%d", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), `enctype="multipart/form-data"`) || !strings.Contains(w.Body.String(), `name="branding.title"`) {
+		t.Fatal("oversized upload response did not re-render the branding form")
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "assets")); !os.IsNotExist(err) {
+		t.Fatalf("oversized upload created assets directory: err=%v", err)
 	}
 }
 
@@ -1461,26 +1585,80 @@ func TestConfigLogsAuditRendersSeededEvents(t *testing.T) {
 // list it, then revoke it and confirm it is gone.
 func TestConfigUsersInvitesCreateListRevoke(t *testing.T) {
 	h, authService, st := newAdminTestHandler(t)
+	h.cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	cookie := seedAdminSession(t, h, authService)
 	inviteSvc := service.NewInviteService(st)
+	if err := h.userRoleService.Seed(t.Context(), []service.UserRoleSeed{{Name: "user", Permissions: []string{"read"}}, {Name: "reviewer", Permissions: []string{"read", "moderate"}}}); err != nil {
+		t.Fatalf("seed invite roles: %v", err)
+	}
 
 	// Create.
-	form := url.Values{"username": {"newuser"}, "email": {"newuser@caslink.test"}, "expires_in": {"24h"}}
+	form := url.Values{"username": {"newuser"}, "expires_in": {"24h"}, "role": {"reviewer"}}
 	r := httptest.NewRequest(http.MethodPost, "/server/admin/users/invites?lang=fr", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.AddCookie(cookie)
 	w := httptest.NewRecorder()
 	i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigUsersInvitesAction)).ServeHTTP(w, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("create invite: expected 200, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/server/admin/users/invites" {
+		t.Fatalf("create invite: expected 303 to page, got %d location=%q: %s", w.Code, w.Header().Get("Location"), w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), "/server/auth/invite/user/") {
-		t.Fatal("create invite: expected the one-time acceptance link in the response")
+	if strings.Contains(w.Body.String(), "/server/auth/invite/user/") {
+		t.Fatal("create invite response exposed the one-time acceptance link")
 	}
-	for _, want := range []string{"Invitation créée", "Invitation créée pour newuser.", "Partagez ce lien à usage unique", "Lien d’invitation à usage unique"} {
-		if !strings.Contains(w.Body.String(), want) {
+	var deliveryCookie *http.Cookie
+	for _, setCookie := range w.Result().Cookies() {
+		if setCookie.Name == "caslink_delivery" {
+			deliveryCookie = setCookie
+		}
+	}
+	if deliveryCookie == nil || deliveryCookie.Path != "/server/admin/users/invites" || !deliveryCookie.HttpOnly || deliveryCookie.SameSite != http.SameSiteStrictMode || deliveryCookie.MaxAge != 60 {
+		t.Fatalf("delivery cookie does not meet the one-use contract: %#v", deliveryCookie)
+	}
+	get := httptest.NewRequest(http.MethodGet, "/server/admin/users/invites?lang=fr", nil)
+	get.AddCookie(cookie)
+	get.AddCookie(deliveryCookie)
+	getResponse := httptest.NewRecorder()
+	i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigUsersInvites)).ServeHTTP(getResponse, get)
+	if getResponse.Code != http.StatusOK || getResponse.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("delivery GET status/cache = %d/%q", getResponse.Code, getResponse.Header().Get("Cache-Control"))
+	}
+	for _, want := range []string{"Invitation créée", "Invitation créée pour newuser.", "Partagez ce lien à usage unique", "Lien d’invitation à usage unique", "/server/auth/invite/user/"} {
+		if !strings.Contains(getResponse.Body.String(), want) {
 			t.Errorf("localized created invite page is missing %q", want)
 		}
+	}
+	var secretURL string
+	body := getResponse.Body.String()
+	start := strings.Index(body, `id="invite-link"`)
+	if start >= 0 {
+		valueAt := strings.Index(body[start:], `value="`)
+		if valueAt >= 0 {
+			valueAt += start + len(`value="`)
+			end := strings.IndexByte(body[valueAt:], '"')
+			if end >= 0 {
+				secretURL = body[valueAt : valueAt+end]
+			}
+		}
+	}
+	if secretURL == "" {
+		t.Fatal("one-use acceptance URL was not rendered")
+	}
+	var cleared bool
+	for _, setCookie := range getResponse.Result().Cookies() {
+		if setCookie.Name == "caslink_delivery" && setCookie.MaxAge == -1 {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatal("delivery cookie was not cleared after display")
+	}
+	reload := httptest.NewRequest(http.MethodGet, "/server/admin/users/invites", nil)
+	reload.AddCookie(cookie)
+	reload.AddCookie(deliveryCookie)
+	reloaded := httptest.NewRecorder()
+	h.ConfigUsersInvites(reloaded, reload)
+	if strings.Contains(reloaded.Body.String(), secretURL) {
+		t.Fatal("one-use acceptance URL appeared on a second page load")
 	}
 
 	// It should now appear in the active list.
@@ -1491,6 +1669,9 @@ func TestConfigUsersInvitesCreateListRevoke(t *testing.T) {
 	if len(invites) != 1 {
 		t.Fatalf("expected exactly 1 active invite, got %d", len(invites))
 	}
+	if invites[0].Role != "reviewer" {
+		t.Fatalf("invite role = %q, want reviewer", invites[0].Role)
+	}
 	inviteID := invites[0].ID
 
 	// Revoke.
@@ -1499,8 +1680,8 @@ func TestConfigUsersInvitesCreateListRevoke(t *testing.T) {
 	rr.AddCookie(cookie)
 	wr := httptest.NewRecorder()
 	h.ConfigUsersInvitesRevoke(wr, rr)
-	if wr.Code != http.StatusFound {
-		t.Fatalf("revoke invite: expected 302, got %d: %s", wr.Code, wr.Body.String())
+	if wr.Code != http.StatusSeeOther {
+		t.Fatalf("revoke invite: expected 303, got %d: %s", wr.Code, wr.Body.String())
 	}
 
 	// After revocation the active list is empty.
@@ -1515,6 +1696,10 @@ func TestConfigUsersInvitesCreateListRevoke(t *testing.T) {
 
 func TestConfigUsersInvitesPageLocalizesAndAssociatesControls(t *testing.T) {
 	h, authService, _ := newAdminTestHandler(t)
+	h.cfg.Server.Users.Registration.InviteExpiration = "7d"
+	if err := h.userRoleService.Seed(t.Context(), []service.UserRoleSeed{{Name: "user", Permissions: []string{"read"}}}); err != nil {
+		t.Fatal(err)
+	}
 	request := httptest.NewRequest(http.MethodGet, "/server/admin/users/invites?lang=fr", nil)
 	request.AddCookie(seedAdminSession(t, h, authService))
 	response := httptest.NewRecorder()
@@ -1526,17 +1711,29 @@ func TestConfigUsersInvitesPageLocalizesAndAssociatesControls(t *testing.T) {
 		`<input id="invite-username" type="text"`,
 		`<label for="invite-expires-in">Expire dans</label>`,
 		`<select id="invite-expires-in" name="expires_in">`,
+		`<label for="invite-role">Rôle</label>`,
+		`<select id="invite-role" name="role">`,
 		i18n.Pluralize("fr", "plurals.duration.hours", 1),
 		i18n.Pluralize("fr", "plurals.duration.hours", 6),
 		i18n.Pluralize("fr", "plurals.duration.days", 7),
 		">Générer une invitation</button>",
-		`Invitations actives`,
+		`Invitations utilisateur`,
+		`<th>Statut</th>`,
 		`<th>Utilisations</th>`,
 		`<th>Actions</th>`,
 		`name="csrf_token"`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("localized user invites page is missing %q", want)
+		}
+	}
+	sevenDayOption := strings.Index(body, `value="7d"`)
+	if sevenDayOption < 0 {
+		t.Errorf("configured seven-day invite expiry is missing: %s", body)
+	} else {
+		optionEnd := strings.Index(body[sevenDayOption:], "</option>")
+		if optionEnd < 0 || !strings.Contains(body[sevenDayOption:sevenDayOption+optionEnd], "selected") {
+			t.Errorf("configured seven-day invite expiry is not selected: %s", body)
 		}
 	}
 	for _, unexpected := range []string{"User Invites", "Create Invite", "Expires In", "Generate Invite", "Active Invites", "No active invites."} {
@@ -1546,8 +1743,104 @@ func TestConfigUsersInvitesPageLocalizesAndAssociatesControls(t *testing.T) {
 	}
 }
 
+func TestConfigUsersInvitesPageShowsAllInviteStatuses(t *testing.T) {
+	h, authService, st := newAdminTestHandler(t)
+	if err := h.userRoleService.Seed(t.Context(), []service.UserRoleSeed{{Name: "user", Permissions: []string{"read"}}}); err != nil {
+		t.Fatal(err)
+	}
+	_, active, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "active-user", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, revoked, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "revoked-user", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.inviteService.RevokeInvite(t.Context(), revoked.ID); err != nil {
+		t.Fatal(err)
+	}
+	expiredAt := time.Now().Add(-time.Hour)
+	_, expired, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "expired-user", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `UPDATE invites SET expires_at=? WHERE id=?`, expiredAt.Unix(), expired.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, used, err := h.inviteService.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindUserRegistration, Username: "used-user", Role: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UsersDB.ExecContext(t.Context(), `UPDATE invites SET use_count=1, used_at=? WHERE id=?`, time.Now().Unix(), used.ID); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/server/admin/users/invites", nil)
+	request.AddCookie(seedAdminSession(t, h, authService))
+	response := httptest.NewRecorder()
+	h.ConfigUsersInvites(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("invite history page status=%d body=%s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	for _, expected := range []string{
+		"active-user", "revoked-user", "expired-user", "used-user",
+		i18n.T("en", "admin.admins.invite_status_active"),
+		i18n.T("en", "admin.admins.invite_status_revoked"),
+		i18n.T("en", "admin.admins.invite_status_expired"),
+		i18n.T("en", "admin.admins.invite_status_used"),
+	} {
+		if !strings.Contains(body, expected) {
+			t.Errorf("invite history page is missing %q", expected)
+		}
+	}
+	activeRevoke := "/server/admin/users/invites/" + strconv.FormatInt(active.ID, 10) + "/revoke"
+	if !strings.Contains(body, activeRevoke) {
+		t.Errorf("active invite revoke action %q is missing", activeRevoke)
+	}
+	for _, invite := range []*service.Invite{revoked, expired, used} {
+		path := "/server/admin/users/invites/" + strconv.FormatInt(invite.ID, 10) + "/revoke"
+		if strings.Contains(body, path) {
+			t.Errorf("inactive invite still has a revoke action: %q", path)
+		}
+	}
+}
+
+func TestConfigUsersInvitesPageSelectsConfiguredExpiration(t *testing.T) {
+	h, authService, _ := newAdminTestHandler(t)
+	if err := h.userRoleService.Seed(t.Context(), []service.UserRoleSeed{{Name: "user", Permissions: []string{"read"}}}); err != nil {
+		t.Fatal(err)
+	}
+	cookie := seedAdminSession(t, h, authService)
+	for _, expiration := range []string{"1h", "6h", "24h", "48h", "7d"} {
+		h.cfg.Server.Users.Registration.InviteExpiration = expiration
+		request := httptest.NewRequest(http.MethodGet, "/server/admin/users/invites", nil)
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		h.ConfigUsersInvites(response, request)
+		body := response.Body.String()
+		for _, option := range []string{"1h", "6h", "24h", "48h", "7d"} {
+			wantSelected := option == expiration
+			start := strings.Index(body, `<option value="`+option+`"`)
+			markup := "missing"
+			selected := false
+			if start >= 0 {
+				if end := strings.Index(body[start:], "</option>"); end >= 0 {
+					markup = body[start : start+end+len("</option>")]
+					selected = strings.Contains(markup, ` selected=`)
+				}
+			}
+			if selected != wantSelected {
+				t.Errorf("configured expiration %s: option %s selected = %t, want %t; markup=%q", expiration, option, selected, wantSelected, markup)
+			}
+		}
+	}
+}
+
 func TestConfigUsersInvitesRejectUnsupportedExpiry(t *testing.T) {
 	h, authService, st := newAdminTestHandler(t)
+	if err := h.userRoleService.Seed(t.Context(), []service.UserRoleSeed{{Name: "user", Permissions: []string{"read"}}}); err != nil {
+		t.Fatal(err)
+	}
 	cookie := seedAdminSession(t, h, authService)
 	form := url.Values{"username": {"expiresuser"}, "expires_in": {"2h"}}
 	request := httptest.NewRequest(http.MethodPost, "/server/admin/users/invites", strings.NewReader(form.Encode()))
@@ -1555,7 +1848,7 @@ func TestConfigUsersInvitesRejectUnsupportedExpiry(t *testing.T) {
 	request.AddCookie(cookie)
 	response := httptest.NewRecorder()
 	h.ConfigUsersInvitesAction(response, request)
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "supported invite expiry") {
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "supported invite expiry") {
 		t.Fatalf("unsupported expiry response = %d %s", response.Code, response.Body.String())
 	}
 	invitations, err := service.NewInviteService(st).ListInvitesByKind(t.Context(), service.InviteKindUserRegistration, 0)

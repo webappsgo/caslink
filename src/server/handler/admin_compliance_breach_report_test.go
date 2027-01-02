@@ -22,7 +22,7 @@ func TestAPIComplianceBreachReportDownloadsRedactedJSONAndMarkdown(t *testing.T)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	breach, err := h.breachService.Create(t.Context(), service.BreachCreate{
-		Severity: "high", Type: "data exposure", Summary: "Issue for private-user", Description: "Contact private-user@example.test",
+		Severity: "high", Type: "data exposure", Summary: "Issue for private-user", Description: "Contact private-user@example.test from 10.1.2.3; see /etc/passwd and https://reports.example.test/view?token=report-secret",
 		OccurredAt: now.Add(-time.Hour), DiscoveredAt: now, DetectionMethod: "manual", AffectedData: []string{"email"},
 		AffectedCount: 2, Compliance: h.cfg.Server.Compliance, Containment: "private-user secured the service",
 	}, nil, "system", "", "")
@@ -56,12 +56,19 @@ func TestAPIComplianceBreachReportDownloadsRedactedJSONAndMarkdown(t *testing.T)
 			t.Errorf("report omits required field %q: %s", key, jsonReport.Body.String())
 		}
 	}
-	if strings.Contains(jsonReport.Body.String(), "private-user") || strings.Contains(jsonReport.Body.String(), "private-user@example.test") {
-		t.Fatalf("report exposed a user identity: %s", jsonReport.Body.String())
+	for _, secret := range []string{"private-user", "private-user@example.test", "10.1.2.3", "/etc/passwd", "report-secret"} {
+		if strings.Contains(jsonReport.Body.String(), secret) {
+			t.Fatalf("report output exposed %q: %s", secret, jsonReport.Body.String())
+		}
 	}
 	markdownReport := requestReport("md", h.APIComplianceBreachReport)
-	if markdownReport.Code != http.StatusOK || markdownReport.Header().Get("Content-Type") != "text/markdown; charset=utf-8" || !strings.Contains(markdownReport.Body.String(), "# Authority report:") || strings.Contains(markdownReport.Body.String(), "private-user") {
+	if markdownReport.Code != http.StatusOK || markdownReport.Header().Get("Content-Type") != "text/markdown; charset=utf-8" || !strings.Contains(markdownReport.Body.String(), "# Authority report:") {
 		t.Fatalf("Markdown report response = status %d, body %s", markdownReport.Code, markdownReport.Body.String())
+	}
+	for _, secret := range []string{"private-user", "private-user@example.test", "10.1.2.3", "/etc/passwd", "report-secret"} {
+		if strings.Contains(markdownReport.Body.String(), secret) {
+			t.Fatalf("Markdown report exposed %q: %s", secret, markdownReport.Body.String())
+		}
 	}
 	generatedAt, err := time.Parse(time.RFC3339Nano, report["generated_at"].(string))
 	if err != nil || !strings.Contains(markdownReport.Body.String(), "Generated at: "+requestTimestamp(httptest.NewRequest(http.MethodGet, "/", nil), generatedAt)) {

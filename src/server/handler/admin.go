@@ -17,6 +17,7 @@ import (
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/geoip"
+	"github.com/webappsgo/caslink/src/notify"
 	"github.com/webappsgo/caslink/src/scheduler"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/service/extauth"
@@ -41,8 +42,10 @@ type AdminHandler struct {
 	emailService             *service.EmailService
 	emailTemplates           *service.EmailTemplateService
 	clusterService           *service.ClusterService
+	startedAt                time.Time
 	scheduler                *scheduler.Scheduler
 	version                  string
+	healthStatusProvider     func() string
 	mode                     string
 	adminPath                string // configurable admin path segment, default "administration"
 	cfg                      *config.ServerConfig
@@ -58,15 +61,16 @@ type AdminHandler struct {
 	restartServer            func()
 	markRestartRequired      func([]string)
 	clusterRemovalGate       func()
+	clusterLeaveMu           sync.Mutex
+	clusterLeaveInProgress   bool
 	restartSupported         bool
 	updateRestartServer      func()
 	serverSSLRenewer         func(context.Context, string) (time.Time, error)
 	sslRenewalMu             sync.Mutex
 	sslLastAttempt           time.Time
 	sslLastErrorCode         string
-	creationCodeMu           sync.Mutex
-	creationCodeDisclosures  map[int64]string
 	updateRateLimit          func(config.RateLimitConfig)
+	refreshAllowlist         func() error
 	schedulerConfigMu        sync.RWMutex
 	updateTrustedProxies     func(config.TrustedProxiesConfig)
 	updateRootHealthAlias    func(bool)
@@ -76,20 +80,33 @@ type AdminHandler struct {
 	qrService                *service.QRService
 	billingService           *service.BillingService
 	notificationService      *service.NotificationService
+	webhookDispatcher        *notify.WebhookDispatcher
 	breachService            *service.BreachService
 	complianceReports        *service.ComplianceReportService
 	notificationSockets      *notificationSocketRegistry
 	authTesters              extauth.Testers // external-provider "test connection" boundaries (mockable in tests)
-	operatorTokenRegenerator func(context.Context, *service.Admin, *http.Request, string, string, string) (string, error)
+	operatorTokenRegenerator func(context.Context, *service.Admin, *http.Request, string, string, string, string, string) (string, error)
+	clusterAPIKeyAction      func(context.Context, *service.Admin, *http.Request, bool, string, string, string, string, string, string, string) error
 	rootSecretRotationSetup  func(*service.RootSecretRotationService)
 }
 
+// ModerationUserStatusResponse is the successful disable/enable user response.
+type ModerationUserStatusResponse struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
 // SetOperatorTokenRegenerator installs the server-owned token rotation flow.
-// The callback must verify the supplied credential against the authenticated
-// session's method, require TOTP when enabled, rotate and propagate the token,
-// revoke old-token sessions, record the required audit event, and fail closed.
-func (h *AdminHandler) SetOperatorTokenRegenerator(regenerate func(context.Context, *service.Admin, *http.Request, string, string, string) (string, error)) {
+// The callback verifies the supplied credential against the authenticated
+// session, requires its second factor, rotates and propagates the token, revokes
+// old-token sessions, records the audit event, and fails closed.
+func (h *AdminHandler) SetOperatorTokenRegenerator(regenerate func(context.Context, *service.Admin, *http.Request, string, string, string, string, string) (string, error)) {
 	h.operatorTokenRegenerator = regenerate
+}
+
+// SetClusterAPIKeyAction installs the server-owned reauthentication and key update flow.
+func (h *AdminHandler) SetClusterAPIKeyAction(action func(context.Context, *service.Admin, *http.Request, bool, string, string, string, string, string, string, string) error) {
+	h.clusterAPIKeyAction = action
 }
 
 func (h *AdminHandler) SetBlocklistManager(manager *service.BlocklistManager) { h.blocklists = manager }
@@ -105,9 +122,19 @@ func (h *AdminHandler) SetWebHeadersConfig(headers config.WebHeadersConfig) {
 // SetRenderer attaches the embedded renderer used by admin pages.
 func (h *AdminHandler) SetRenderer(renderer *tmpl.Renderer) { h.renderer = renderer }
 
+// SetHealthStatusProvider supplies a live server status for the admin chrome.
+func (h *AdminHandler) SetHealthStatusProvider(provider func() string) {
+	h.healthStatusProvider = provider
+}
+
 // SetNotificationService attaches the server's persistent notification center.
 func (h *AdminHandler) SetNotificationService(notifications *service.NotificationService) {
 	h.notificationService = notifications
+}
+
+// SetWebhookDispatcher attaches the server's notification webhook dispatcher.
+func (h *AdminHandler) SetWebhookDispatcher(dispatcher *notify.WebhookDispatcher) {
+	h.webhookDispatcher = dispatcher
 }
 
 // SetRestartCallback attaches the process restart used by reload-requiring settings.
@@ -201,6 +228,17 @@ func (h *AdminHandler) SetBillingService(billing *service.BillingService) { h.bi
 func (h *AdminHandler) SetRootSecretRotationSetup(setup func(*service.RootSecretRotationService)) {
 	h.rootSecretRotationSetup = setup
 }
+
+// SetAllowlistRefresh installs the runtime cache refresh after list mutations.
+func (h *AdminHandler) SetAllowlistRefresh(refresh func() error) {
+	h.refreshAllowlist = refresh
+}
+
+// ClusterService returns the service instance shared by cluster handlers.
+func (h *AdminHandler) ClusterService() *service.ClusterService { return h.clusterService }
+
+// SetProcessStartedAt records the process start time used by initial cluster registration.
+func (h *AdminHandler) SetProcessStartedAt(value time.Time) { h.startedAt = value }
 
 // NewAdminHandler creates a new admin handler
 func NewAdminHandler(
@@ -450,7 +488,12 @@ func (h *AdminHandler) getAdminFromSession(r *http.Request) *service.Admin {
 		return nil
 	}
 
-	admin, err := h.authService.ValidateSession(r.Context(), cookie.Value)
+	var admin *service.Admin
+	if r.Method == http.MethodHead {
+		admin, err = h.authService.ValidateSessionReadOnly(r.Context(), cookie.Value)
+	} else {
+		admin, err = h.authService.ValidateSession(r.Context(), cookie.Value)
+	}
 	if err != nil {
 		return nil
 	}
@@ -484,7 +527,18 @@ func (h *AdminHandler) renderDashboard(w http.ResponseWriter, r *http.Request, a
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
+	showMFARecommendation := !admin.TOTPEnabled
+	if showMFARecommendation && h.authService != nil {
+		hasPasskey, err := h.authService.HasPasskeyCredentials(r.Context(), "admin", admin.ID)
+		if err != nil {
+			log.Printf("admin MFA status lookup failed for admin %d: %v", admin.ID, err)
+			showMFARecommendation = false
+		} else {
+			showMFARecommendation = !hasPasskey
+		}
+	}
 	data := h.adminTemplateData(r, admin, "Dashboard", "")
+	data.ShowMFARecommendation = showMFARecommendation
 	h.renderer.Render(w, "template/admin/dashboard.tmpl", data)
 }
 
@@ -516,6 +570,10 @@ type adminUserListState struct {
 	CreateUsername string
 	CreateEmail    string
 	CreateRole     string
+	ReservedNames  string
+	ReservedSource string
+	SettingsError  string
+	SettingsSaved  bool
 	AllowAdmin     bool
 	AllowModerator bool
 	ActivationURL  string
@@ -542,6 +600,17 @@ func (h *AdminHandler) renderUserList(w http.ResponseWriter, r *http.Request, ad
 	}
 	data := h.adminTemplateData(r, admin, "Users", "/users")
 	data.CSRFToken = csrfTokenFromRequest(r)
+	if state.SettingsError == "" && state.ReservedNames == "" && len(h.cfg.Server.Users.ReservedNames) > 0 {
+		state.ReservedNames = strings.Join(h.cfg.Server.Users.ReservedNames, "\n")
+	}
+	if state.ReservedSource == "" {
+		if h.store.ClusterEnabled() {
+			state.ReservedSource = "database"
+		} else if source, err := config.ConfigValueSource(h.configDir, "user.reserved_names"); err == nil {
+			state.ReservedSource = source
+		}
+	}
+	state.SettingsSaved = r.URL.Query().Get("reserved_names_saved") == "1"
 	h.renderer.Render(w, "template/admin/user_list.tmpl", struct {
 		adminPageData
 		Users  []*service.AdminUser
@@ -608,7 +677,7 @@ func (h *AdminHandler) SuspendUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.recordAudit(r, &admin.ID, "user.suspended", "user:"+strconv.FormatInt(id, 10), "suspended_by="+admin.Username+";reason="+reason)
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 
 	http.Redirect(w, r, h.basePath()+"/users/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
 }
@@ -715,8 +784,8 @@ func (h *AdminHandler) APIDisableUser(w http.ResponseWriter, r *http.Request) {
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "user.suspended", "user:"+strconv.FormatInt(id, 10), "suspended_by="+h.auditAdminUsername(r, actor)+";reason=")
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
-	respondJSON(w, http.StatusOK, map[string]string{"id": strconv.FormatInt(id, 10), "status": "disabled"})
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
+	respondJSON(w, http.StatusOK, ModerationUserStatusResponse{ID: strconv.FormatInt(id, 10), Status: "disabled"})
 }
 
 // APIEnableUser enables a regular-user account and preserves pending
@@ -742,7 +811,7 @@ func (h *AdminHandler) APIEnableUser(w http.ResponseWriter, r *http.Request) {
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "user.unsuspended", "user:"+strconv.FormatInt(id, 10), "unsuspended_by="+h.auditAdminUsername(r, actor))
-	respondJSON(w, http.StatusOK, map[string]string{"id": strconv.FormatInt(id, 10), "status": status})
+	respondJSON(w, http.StatusOK, ModerationUserStatusResponse{ID: strconv.FormatInt(id, 10), Status: status})
 }
 
 // APISuspendUser handles POST /api/v1/server/{adminPath}/users/{id}/suspend
@@ -766,7 +835,7 @@ func (h *AdminHandler) APISuspendUser(w http.ResponseWriter, r *http.Request) {
 	}
 	actor := apiActorID(r)
 	h.recordAudit(r, actor, "user.suspended", "user:"+strconv.FormatInt(id, 10), "suspended_by="+h.auditAdminUsername(r, actor)+";reason="+req.Reason)
-	setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataSessionRevocation)
+	setClearSiteDataHeader(w, clearSiteDataSessionRevocation)
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "suspended"})
 }

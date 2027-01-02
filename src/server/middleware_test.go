@@ -16,11 +16,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
 
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/logger"
@@ -158,14 +162,14 @@ func TestPrivacySignalMiddlewareExposesGPCOnEveryRoute(t *testing.T) {
 
 func TestPrivacySignalMiddlewareCanDisableGPCHandling(t *testing.T) {
 	var got bool
-	handler := PrivacySignalMiddleware(nil, nil, config.WebHeadersConfig{HonorSecGPC: false})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	handler := PrivacySignalMiddleware(nil, nil, config.WebHeadersConfig{HonorGPC: false})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		got = requestprivacy.GPCOptOut(r)
 	}))
 	r := httptest.NewRequest(http.MethodGet, "/unrelated", nil)
 	r.Header.Set("Sec-GPC", "1")
 	handler.ServeHTTP(httptest.NewRecorder(), r)
 	if got {
-		t.Fatal("GPC signal should be ignored when honor_sec_gpc is disabled")
+		t.Fatal("GPC signal should be ignored when honor_gpc is disabled")
 	}
 }
 
@@ -233,8 +237,8 @@ func TestPrivacySignalMiddlewareHonorsConfiguredDNT(t *testing.T) {
 		configured config.WebHeadersConfig
 		want       bool
 	}{
-		{name: "disabled by default", configured: config.WebHeadersConfig{HonorSecGPC: true}, want: false},
-		{name: "enabled by configuration", configured: config.WebHeadersConfig{HonorSecGPC: true, HonorDNT: true}, want: true},
+		{name: "disabled by default", configured: config.WebHeadersConfig{HonorGPC: true}, want: false},
+		{name: "enabled by configuration", configured: config.WebHeadersConfig{HonorGPC: true, HonorDNT: true}, want: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var got bool
@@ -254,7 +258,7 @@ func TestPrivacySignalMiddlewareHonorsConfiguredDNT(t *testing.T) {
 func TestPrivacySignalMiddlewareAuditsGPC(t *testing.T) {
 	st := newSchemaTestStore(t)
 	audit := service.NewAuditService(st)
-	handler := PrivacySignalMiddleware(audit, nil, config.WebHeadersConfig{HonorSecGPC: true})(okHandler())
+	handler := PrivacySignalMiddleware(audit, nil, config.WebHeadersConfig{HonorGPC: true})(okHandler())
 	r := httptest.NewRequest(http.MethodGet, "/unrelated", nil)
 	r.Header.Set("Sec-GPC", "1")
 	handler.ServeHTTP(httptest.NewRecorder(), r)
@@ -387,11 +391,11 @@ func TestSecurityHeadersMiddlewareOmitsHTTPSUpgradesOnOverlayRequests(t *testing
 
 // TestSecurityHeadersMiddlewareDevNoTLS verifies HSTS is absent without TLS
 // and CSP is sent as report-only in dev mode, and that an existing
-// X-Request-Id is echoed back rather than regenerated.
+// X-Request-Id is generated per request, regardless of caller input.
 func TestSecurityHeadersMiddlewareDevNoTLS(t *testing.T) {
 	mw := SecurityHeadersMiddleware(false, true, "/api/v1")
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Request-Id", "existing-id")
+	req.Header.Set("X-Request-Id", "550E8400-E29B-41D4-A716-446655440000")
 	w := httptest.NewRecorder()
 	mw(okHandler()).ServeHTTP(w, req)
 
@@ -405,32 +409,139 @@ func TestSecurityHeadersMiddlewareDevNoTLS(t *testing.T) {
 	if h.Get("Content-Security-Policy-Report-Only") == "" {
 		t.Error("expected Content-Security-Policy-Report-Only header in dev mode")
 	}
-	if got := h.Get("X-Request-Id"); got != "existing-id" {
-		t.Errorf("X-Request-Id = %q, want echoed existing-id", got)
+	got := h.Get("X-Request-Id")
+	if _, err := uuid.Parse(got); err != nil || got == "550e8400-e29b-41d4-a716-446655440000" {
+		t.Errorf("X-Request-Id = %q, want a fresh UUID", got)
+	}
+}
+
+func TestSecurityHeadersMiddlewareReplacesInvalidRequestID(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Request-Id", "invalid-id")
+	w := httptest.NewRecorder()
+	SecurityHeadersMiddleware(false, false, "/api/v1")(okHandler()).ServeHTTP(w, req)
+	got := w.Header().Get("X-Request-Id")
+	if _, err := uuid.Parse(got); err != nil {
+		t.Fatalf("X-Request-Id = %q, want UUID: %v", got, err)
+	}
+	if req.Header.Get("X-Request-Id") != got {
+		t.Fatalf("request X-Request-Id = %q, response X-Request-Id = %q", req.Header.Get("X-Request-Id"), got)
+	}
+}
+
+func TestSecurityHeadersMiddlewareSharesRequestIDWithDownstreamMiddleware(t *testing.T) {
+	var downstreamID string
+	next := chimiddleware.RequestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downstreamID = chimiddleware.GetReqID(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	response := httptest.NewRecorder()
+	SecurityHeadersMiddleware(false, false, "/api/v1")(next).ServeHTTP(response, request)
+	if downstreamID == "" || downstreamID != response.Header().Get("X-Request-Id") || downstreamID != request.Header.Get("X-Request-Id") {
+		t.Fatalf("request IDs differ: downstream=%q request=%q response=%q", downstreamID, request.Header.Get("X-Request-Id"), response.Header().Get("X-Request-Id"))
 	}
 }
 
 func TestSecurityHeadersMiddlewareUsesCanonicalWebPolicy(t *testing.T) {
 	cfg := config.DefaultConfig()
+	cfg.Server.Domains = []string{"caslink.example.com"}
 	cfg.Web.CSP.Mode = "report-only"
 	cfg.Web.HSTS.MaxAgeSeconds = 3600
 	cfg.Web.HSTS.IncludeSubdomains = false
-	mw := SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web)
+	mw := SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web, cfg, nil)
 	w := httptest.NewRecorder()
-	mw(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	mw(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://caslink.example.com/", nil))
 	if w.Header().Get("Content-Security-Policy") != "" || w.Header().Get("Content-Security-Policy-Report-Only") == "" {
 		t.Fatalf("CSP mode was not applied: headers=%v", w.Header())
 	}
 	if got := w.Header().Get("Strict-Transport-Security"); got != "max-age=3600" {
 		t.Fatalf("HSTS directives = %q, want max-age=3600 without preload-ineligible directives", got)
 	}
+	if got := w.Header().Get("Cross-Origin-Embedder-Policy"); got != "unsafe-none" {
+		t.Fatalf("Cross-Origin-Embedder-Policy = %q, want unsafe-none", got)
+	}
+	wantReportingEndpoints := `default="https://caslink.example.com/api/v1/server/reports/default", nel="https://caslink.example.com/api/v1/server/reports/nel"`
+	if got := w.Header().Get("Reporting-Endpoints"); got != wantReportingEndpoints {
+		t.Fatalf("Reporting-Endpoints = %q, want %q", got, wantReportingEndpoints)
+	}
+	if got := w.Header().Values("Report-To"); len(got) != 1 || !strings.Contains(got[0], `"group":"default"`) || !strings.Contains(got[0], `}, {"group":"nel"`) {
+		t.Fatalf("Report-To = %q, want one comma-separated default and nel group field", got)
+	}
+	var nel struct {
+		ReportTo          string  `json:"report_to"`
+		MaxAge            int     `json:"max_age"`
+		IncludeSubdomains bool    `json:"include_subdomains"`
+		FailureFraction   float64 `json:"failure_fraction"`
+	}
+	if err := json.Unmarshal([]byte(w.Header().Get("NEL")), &nel); err != nil {
+		t.Fatalf("decode NEL header: %v", err)
+	}
+	if nel.ReportTo != "nel" || nel.MaxAge != 2592000 || !nel.IncludeSubdomains || nel.FailureFraction != 1 {
+		t.Fatalf("NEL header = %+v", nel)
+	}
+	for _, overlayHost := range []string{"caslinkexample.onion", "caslinkexample.b32.i2p"} {
+		overlayRequest := httptest.NewRequest(http.MethodGet, "https://caslink.example.com/", nil)
+		overlayRequest = overlayRequest.WithContext(config.WithOverlayHost(overlayRequest.Context(), overlayHost))
+		overlayResponse := httptest.NewRecorder()
+		mw(okHandler()).ServeHTTP(overlayResponse, overlayRequest)
+		if got := overlayResponse.Header().Get("Reporting-Endpoints"); !strings.Contains(got, "https://"+overlayHost+"/api/v1/server/reports/") {
+			t.Fatalf("overlay %q Reporting-Endpoints = %q", overlayHost, got)
+		}
+		if got := overlayResponse.Header().Get("Report-To"); !strings.Contains(got, "https://"+overlayHost+"/api/v1/server/reports/default") || !strings.Contains(got, "https://"+overlayHost+"/api/v1/server/reports/nel") {
+			t.Fatalf("overlay %q Report-To = %q", overlayHost, got)
+		}
+	}
+	cfg.Web.Headers.COOP = "same-origin-allow-popups"
+	cfg.Web.Headers.COEP = "require-corp"
+	cfg.Web.Headers.CORP = "same-site"
+	cfg.Web.Headers.OriginAgentCluster = false
+	cfg.Web.Headers.DNSPrefetchControl = "off"
+	w = httptest.NewRecorder()
+	SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web, cfg, nil)(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://caslink.example.com/", nil))
+	if w.Header().Get("Cross-Origin-Opener-Policy") != "same-origin-allow-popups" || w.Header().Get("Cross-Origin-Embedder-Policy") != "require-corp" || w.Header().Get("Cross-Origin-Resource-Policy") != "same-site" || w.Header().Get("Origin-Agent-Cluster") != "" || w.Header().Get("X-DNS-Prefetch-Control") != "off" {
+		t.Fatalf("configured cross-origin headers were not applied: %v", w.Header())
+	}
+	wantPermissionsPolicy := strings.Join([]string{
+		"autoplay=(self)", "encrypted-media=(self)", "fullscreen=(self)", "payment=(self)",
+		"picture-in-picture=(self)", "publickey-credentials-get=(self)", "storage-access=(self)",
+		"accelerometer=()", "camera=()", "display-capture=()", "geolocation=()", "gyroscope=()",
+		"hid=()", "idle-detection=()", "magnetometer=()", "microphone=()", "midi=()",
+		"screen-wake-lock=()", "serial=()", "usb=()", "xr-spatial-tracking=()",
+	}, ", ")
+	if got := w.Header().Get("Permissions-Policy"); got != wantPermissionsPolicy {
+		t.Fatalf("Permissions-Policy = %q, want %q", got, wantPermissionsPolicy)
+	}
 
 	cfg.Web.CSP.Enabled = false
 	cfg.Web.HSTS.Enabled = false
 	w = httptest.NewRecorder()
-	SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web)(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web, cfg, nil)(okHandler()).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://caslink.example.com/", nil))
 	if w.Header().Get("Content-Security-Policy") != "" || w.Header().Get("Content-Security-Policy-Report-Only") != "" || w.Header().Get("Strict-Transport-Security") != "" {
 		t.Fatalf("disabled CSP/HSTS policy emitted headers: %v", w.Header())
+	}
+}
+
+func TestSecurityHeadersMiddlewareReadsReloadedPolicy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.Domains = []string{"caslink.example.com"}
+	initial := cfg.Web.Headers
+	var current atomic.Pointer[config.WebHeadersConfig]
+	current.Store(&initial)
+	middleware := SecurityHeadersMiddlewareForConfig(true, false, "/api/v1", cfg.Server.Tracking, cfg.Web, cfg, &current)
+	request := httptest.NewRequest(http.MethodGet, "https://caslink.example.com/", nil)
+	response := httptest.NewRecorder()
+	middleware(okHandler()).ServeHTTP(response, request)
+	if response.Header().Get("Cross-Origin-Embedder-Policy") != "unsafe-none" || response.Header().Get("NEL") == "" {
+		t.Fatalf("initial security headers = %v", response.Header())
+	}
+	updated := initial
+	updated.COEP = "require-corp"
+	current.Store(&updated)
+	response = httptest.NewRecorder()
+	middleware(okHandler()).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "https://caslink.example.com/", nil))
+	if response.Header().Get("Cross-Origin-Embedder-Policy") != "require-corp" || response.Header().Get("NEL") == "" || !strings.Contains(response.Header().Get("Reporting-Endpoints"), `nel=`) {
+		t.Fatalf("reloaded security headers = %v", response.Header())
 	}
 }
 
@@ -676,11 +787,15 @@ func TestRateLimitMiddlewareBucketsInvalidAndExpiredSessionsByIP(t *testing.T) {
 		t.Fatalf("read user ID: %v", err)
 	}
 	auth := service.NewAuthService(st)
-	sessionID, err := auth.CreateUserSession(ctx, userID, false)
+	sessionToken, err := auth.CreateUserSession(ctx, userID, false)
 	if err != nil {
 		t.Fatalf("create expiring session: %v", err)
 	}
-	expiredCookie, err := auth.SignSessionCookie(ctx, "user", sessionID)
+	sessionID, err := auth.SessionIDFromCookie(ctx, "user", sessionToken)
+	if err != nil {
+		t.Fatalf("resolve expiring session: %v", err)
+	}
+	expiredCookie, err := auth.SignSessionCookie(ctx, "user", sessionToken)
 	if err != nil {
 		t.Fatalf("sign expiring session: %v", err)
 	}
@@ -968,6 +1083,207 @@ func TestRateLimitMiddlewareReadClassAppliesToGET(t *testing.T) {
 	}
 }
 
+func TestRateLimitMiddlewareActiveRequestLimitRejectsWithoutQueueAndReleasesSlot(t *testing.T) {
+	limiter := NewRateLimiter()
+	limiter.SetMaxActiveRequests(1)
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	var handlerCalls atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlerCalls.Add(1)
+		started <- struct{}{}
+		<-release
+		w.WriteHeader(http.StatusNoContent)
+	})
+	middleware := RateLimitMiddleware(limiter)(handler)
+	request := func() *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		middleware.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+		return response
+	}
+	firstResponse := make(chan *httptest.ResponseRecorder, 1)
+	go func() { firstResponse <- request() }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not enter the handler")
+	}
+
+	secondResponse := make(chan *httptest.ResponseRecorder, 1)
+	go func() { secondResponse <- request() }()
+	select {
+	case response := <-secondResponse:
+		if response.Code != http.StatusServiceUnavailable {
+			t.Fatalf("request at capacity status = %d, want 503", response.Code)
+		}
+		if got := response.Header().Get("Retry-After"); got != "1" {
+			t.Fatalf("Retry-After = %q, want 1", got)
+		}
+	case <-started:
+		releaseAll()
+		t.Fatal("request at capacity entered the handler instead of being rejected")
+	case <-time.After(2 * time.Second):
+		releaseAll()
+		t.Fatal("request at capacity did not return promptly")
+	}
+	if got := handlerCalls.Load(); got != 1 {
+		t.Fatalf("handler calls while the first request is active = %d, want 1", got)
+	}
+
+	releaseAll()
+	select {
+	case response := <-firstResponse:
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("first request status = %d, want 204", response.Code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request did not finish after release")
+	}
+	if response := request(); response.Code != http.StatusNoContent {
+		t.Fatalf("request after slot release status = %d, want 204", response.Code)
+	}
+}
+
+func TestRateLimitMiddlewareActiveRequestLimitCapsConcurrentHandlers(t *testing.T) {
+	const limit = 3
+	const overflowCount = 12
+	limiter := NewRateLimiter()
+	limiter.SetMaxActiveRequests(limit)
+	started := make(chan struct{}, limit+overflowCount)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	var active atomic.Int32
+	var peak atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		current := active.Add(1)
+		for observed := peak.Load(); current > observed; observed = peak.Load() {
+			if peak.CompareAndSwap(observed, current) {
+				break
+			}
+		}
+		started <- struct{}{}
+		<-release
+		active.Add(-1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	middleware := RateLimitMiddleware(limiter)(handler)
+	request := func() int {
+		response := httptest.NewRecorder()
+		middleware.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+		return response.Code
+	}
+	acceptedResponses := make(chan int, limit)
+	for range limit {
+		go func() { acceptedResponses <- request() }()
+	}
+	for range limit {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("request did not enter an available handler slot")
+		}
+	}
+
+	rejectedResponses := make(chan *httptest.ResponseRecorder, overflowCount)
+	for range overflowCount {
+		go func() {
+			response := httptest.NewRecorder()
+			middleware.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+			rejectedResponses <- response
+		}()
+	}
+	for index := range overflowCount {
+		select {
+		case response := <-rejectedResponses:
+			if response.Code != http.StatusServiceUnavailable {
+				releaseAll()
+				t.Fatalf("overflow request %d status = %d, want 503", index+1, response.Code)
+			}
+			if got := response.Header().Get("Retry-After"); got != "1" {
+				releaseAll()
+				t.Fatalf("overflow request %d Retry-After = %q, want 1", index+1, got)
+			}
+		case <-time.After(2 * time.Second):
+			releaseAll()
+			t.Fatalf("overflow request %d waited instead of returning 503", index+1)
+		}
+	}
+	if got := active.Load(); got != limit {
+		t.Fatalf("active handlers before release = %d, want %d", got, limit)
+	}
+	if got := peak.Load(); got != limit {
+		t.Fatalf("peak concurrent handlers = %d, want exactly %d", got, limit)
+	}
+
+	releaseAll()
+	for range limit {
+		select {
+		case status := <-acceptedResponses:
+			if status != http.StatusNoContent {
+				t.Errorf("accepted request status = %d, want 204", status)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("accepted request did not finish after release")
+		}
+	}
+	if got := active.Load(); got != 0 {
+		t.Fatalf("active handlers after release = %d, want 0", got)
+	}
+	if status := request(); status != http.StatusNoContent {
+		t.Fatalf("request after all slots released status = %d, want 204", status)
+	}
+}
+
+func TestAllowlistedRequestBypassesRateLimitsButStillRunsAuthentication(t *testing.T) {
+	st := newSchemaTestStore(t)
+	if _, err := st.ServerDB.Exec(`INSERT INTO security_allowlist (cidr,description,added_at,added_by) VALUES (?,?,?,?)`, "198.51.100.15/32", "monitor", time.Now().UTC().Format(time.RFC3339Nano), "test"); err != nil {
+		t.Fatalf("store trusted IP allowlist: %v", err)
+	}
+	serverConfig := config.DefaultConfig()
+	serverConfig.Security.Allowlist = []config.AllowlistConfigEntry{{CIDR: "192.0.2.0/24"}}
+	server := &Server{store: st, config: serverConfig}
+	limiter := NewRateLimiter()
+	policy := config.DefaultConfig().RateLimit
+	policy.Read = config.RateLimitClass{Requests: 1, Window: 60}
+	limiter.SetPolicy(policy)
+	auth := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+	})
+	handler := server.allowlistMiddleware(RateLimitMiddleware(limiter)(auth))
+	for i := 0; i < 3; i++ {
+		request := httptest.NewRequest(http.MethodGet, "/users", nil)
+		request.RemoteAddr = "192.0.2.14:1234"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("allowlisted request %d status = %d, want authentication's %d", i+1, response.Code, http.StatusUnauthorized)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		request := httptest.NewRequest(http.MethodGet, "/users", nil)
+		request.RemoteAddr = "198.51.100.15:1234"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("database-allowlisted request %d status = %d, want authentication's %d", i+1, response.Code, http.StatusUnauthorized)
+		}
+	}
+	for i, want := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
+		request := httptest.NewRequest(http.MethodGet, "/users", nil)
+		request.RemoteAddr = "198.51.100.22:1234"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != want {
+			t.Fatalf("non-allowlisted request %d status = %d, want %d", i+1, response.Code, want)
+		}
+	}
+}
+
 // TestRateLimitMiddlewareLoginPathLimited verifies POST /server/auth/login
 // is limited to 5 requests, with the 6th returning 429 and the canonical
 // RATE_LIMITED error envelope.
@@ -1241,6 +1557,34 @@ func TestRealIPMiddlewareUsesUpdatedProxyHeaderImmediately(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if got := response.Header().Get("resolved-client"); got != "203.0.113.11" {
 		t.Fatalf("resolved client IP = %q, want 203.0.113.11", got)
+	}
+}
+
+func TestCustomDomainMiddlewareRejectsUnknownHostAndPreservesAcceptedHost(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.Domains = []string{"primary.example.com"}
+	middleware := CustomDomainMiddleware(nil, cfg)
+	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		if got := config.RequestFQDNConfigured(r, cfg); got != "primary.example.com" {
+			t.Errorf("resolved request host = %q, want primary.example.com", got)
+		}
+	}))
+
+	primary := httptest.NewRequest(http.MethodGet, "/", nil)
+	primary.Host = "primary.example.com"
+	primaryResponse := httptest.NewRecorder()
+	handler.ServeHTTP(primaryResponse, primary)
+	if primaryResponse.Code != http.StatusNoContent {
+		t.Fatalf("primary host status = %d, want %d", primaryResponse.Code, http.StatusNoContent)
+	}
+
+	unknown := httptest.NewRequest(http.MethodGet, "/", nil)
+	unknown.Host = "attacker.example"
+	unknownResponse := httptest.NewRecorder()
+	handler.ServeHTTP(unknownResponse, unknown)
+	if unknownResponse.Code != http.StatusNotFound {
+		t.Fatalf("unknown host status = %d, want %d", unknownResponse.Code, http.StatusNotFound)
 	}
 }
 
@@ -1731,16 +2075,27 @@ func TestOptionalUserAuthAttachesValidSessionAndRestrictsPasswordChangeSession(t
 func TestUserAuthMiddlewareExpiredFetchSignalsSessionExpiry(t *testing.T) {
 	st := newSchemaTestStore(t)
 	mw := UserAuthMiddleware(service.NewAuthService(st))
-	req := httptest.NewRequest(http.MethodGet, "/users/dashboard", nil)
-	req.Header.Set("Sec-Fetch-Dest", "empty")
-	req.AddCookie(&http.Cookie{Name: "user_session", Value: "expired-session"})
-	w := httptest.NewRecorder()
-	mw(okHandler()).ServeHTTP(w, req)
-	if w.Code != http.StatusUnauthorized || w.Header().Get("X-Caslink-Session-Expired") != "true" || !strings.Contains(w.Body.String(), `"TOKEN_EXPIRED"`) {
-		t.Fatalf("fetch expiry response = status %d, header %q, body %s", w.Code, w.Header().Get("X-Caslink-Session-Expired"), w.Body.String())
-	}
-	if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
-		t.Fatalf("Content-Type = %q, want JSON", got)
+	for _, requestKind := range []string{"fetch-metadata", "json-accept", "xhr"} {
+		t.Run(requestKind, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/users/dashboard", nil)
+			switch requestKind {
+			case "fetch-metadata":
+				req.Header.Set("Sec-Fetch-Dest", "empty")
+			case "json-accept":
+				req.Header.Set("Accept", "application/json")
+			default:
+				req.Header.Set("X-Requested-With", "XMLHttpRequest")
+			}
+			req.AddCookie(&http.Cookie{Name: "user_session", Value: "expired-session"})
+			w := httptest.NewRecorder()
+			mw(okHandler()).ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized || w.Header().Get("X-Caslink-Session-Expired") != "true" || !strings.Contains(w.Body.String(), `"TOKEN_EXPIRED"`) {
+				t.Fatalf("expiry response = status %d, header %q, body %s", w.Code, w.Header().Get("X-Caslink-Session-Expired"), w.Body.String())
+			}
+			if got := w.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+				t.Fatalf("Content-Type = %q, want JSON", got)
+			}
+		})
 	}
 }
 
@@ -1831,7 +2186,11 @@ func TestPasswordChangeRestrictionPassesDeletedSessionsToAuthMiddleware(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessionID, err := authService.CreateSession(t.Context(), adminID, false)
+	sessionToken, err := authService.CreateSession(t.Context(), adminID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID, err := authService.SessionIDFromCookie(t.Context(), "admin", sessionToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1840,7 +2199,7 @@ func TestPasswordChangeRestrictionPassesDeletedSessionsToAuthMiddleware(t *testi
 	}
 	request := httptest.NewRequest(http.MethodGet, "/server/administration/", nil)
 	request.Header.Set("Sec-Fetch-Dest", "empty")
-	request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("admin"), Value: sessionID})
+	request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("admin"), Value: sessionToken})
 	response := httptest.NewRecorder()
 	handler := PasswordChangeRestrictionMiddleware(authService)(AdminAuthMiddleware(authService, "administration")(okHandler()))
 	handler.ServeHTTP(response, request)
@@ -1875,6 +2234,42 @@ func TestUserAuthMiddlewareExposesOnlySessionFingerprint(t *testing.T) {
 	request.AddCookie(&http.Cookie{Name: "user_session", Value: sessionID})
 	response := httptest.NewRecorder()
 	UserAuthMiddleware(authService)(handler).ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", response.Code)
+	}
+	if gotFingerprint != wantFingerprint {
+		t.Fatalf("fingerprint = %q, want SHA-256 fingerprint", gotFingerprint)
+	}
+	if gotFingerprint == sessionID {
+		t.Fatal("middleware exposed the raw session ID as its fingerprint")
+	}
+}
+
+func TestAdminAuthMiddlewareExposesOnlySessionFingerprint(t *testing.T) {
+	st := newSchemaTestStore(t)
+	authService := service.NewAuthService(st)
+	if err := authService.CreatePrimaryAdmin(t.Context(), "fingerprint-admin", "fingerprint-admin-password", "fingerprint-admin@example.test"); err != nil {
+		t.Fatal(err)
+	}
+	adminID, err := authService.PrimaryAdminID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID, err := authService.CreateSession(t.Context(), adminID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSum := sha256.Sum256([]byte(sessionID))
+	wantFingerprint := hex.EncodeToString(wantSum[:])
+	var gotFingerprint string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotFingerprint, _ = r.Context().Value(credentialFingerprintContextKey).(string)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	request := httptest.NewRequest(http.MethodGet, "/server/administration", nil)
+	request.AddCookie(&http.Cookie{Name: authService.SessionCookieName("admin"), Value: sessionID})
+	response := httptest.NewRecorder()
+	AdminAuthMiddleware(authService, "administration")(handler).ServeHTTP(response, request)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", response.Code)
 	}
@@ -2171,6 +2566,8 @@ func TestTokenScopeAllowsREST(t *testing.T) {
 		{name: "read-write allows post", owner: "user", scope: "read-write", path: "/api/v1/users", method: http.MethodPost, want: true},
 		{name: "read-write allows put", owner: "user", scope: "read-write", path: "/api/v1/users", method: http.MethodPut, want: true},
 		{name: "read-write allows patch", owner: "user", scope: "read-write", path: "/api/v1/users", method: http.MethodPatch, want: true},
+		{name: "read-write blocks account deletion request", owner: "user", scope: "read-write", path: "/api/v1/users/data/delete", method: http.MethodPost},
+		{name: "read-write allows account deletion cancellation", owner: "user", scope: "read-write", path: "/api/v1/users/data/delete/request-1/cancel", method: http.MethodPost, want: true},
 		{name: "read-write blocks delete", owner: "user", scope: "read-write", path: "/api/v1/users/1", method: http.MethodDelete},
 		{name: "read-write blocks trace", owner: "user", scope: "read-write", path: "/api/v1/users", method: http.MethodTrace},
 		{name: "unknown scope denied", owner: "user", scope: "custom", path: "/api/v1/users", method: http.MethodGet},
@@ -2215,6 +2612,7 @@ func TestBearerAuthMiddlewareEnforcesTokenScopes(t *testing.T) {
 		{name: "read get", scope: "read", method: http.MethodGet, path: "/api/v1/users", want: http.StatusOK},
 		{name: "read post denied", scope: "read", method: http.MethodPost, path: "/api/v1/users", want: http.StatusForbidden},
 		{name: "read-write post", scope: "read-write", method: http.MethodPost, path: "/api/v1/users", want: http.StatusOK},
+		{name: "read-write account deletion denied", scope: "read-write", method: http.MethodPost, path: "/api/v1/users/data/delete", want: http.StatusForbidden},
 		{name: "read-write delete denied", scope: "read-write", method: http.MethodDelete, path: "/api/v1/users/1", want: http.StatusForbidden},
 		{name: "read-write trace denied", scope: "read-write", method: http.MethodTrace, path: "/api/v1/users", want: http.StatusForbidden},
 		{name: "server rejects owner token class", scope: "global", method: http.MethodGet, path: "/api/v1/users", want: http.StatusUnauthorized, plaintext: "own_0123456789abcdefghijklmnopqrstu"},
@@ -2240,6 +2638,61 @@ func TestBearerAuthMiddlewareEnforcesTokenScopes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBearerAuthMiddlewareHeadDoesNotRecordTokenUse(t *testing.T) {
+	st := newSchemaTestStore(t)
+	tokens := service.NewTokenService(st)
+	owner, err := service.NewAuthService(st).RegisterUser(t.Context(), "head-token-owner", "head-token-owner@example.test", "head-token-owner-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plaintext, err := tokens.CreateToken(t.Context(), owner.ID, "user", "head-read-only", []string{"read"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokenID int64
+	if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT id FROM tokens WHERE owner_type='user' AND owner_id=? AND name='head-read-only'`, owner.ID).Scan(&tokenID); err != nil {
+		t.Fatalf("load test token id: %v", err)
+	}
+	lastUsed := func() sql.NullTime {
+		t.Helper()
+		var value sql.NullTime
+		if err := st.UsersDB.QueryRowContext(t.Context(), `SELECT last_used_at FROM tokens WHERE id=?`, tokenID).Scan(&value); err != nil {
+			t.Fatalf("load token last-used time: %v", err)
+		}
+		return value
+	}
+	request := func(method string) *http.Request {
+		req := httptest.NewRequest(method, "/api/v1/users", nil)
+		req.Header.Set("Authorization", "Bearer "+plaintext)
+		return req
+	}
+	response := httptest.NewRecorder()
+	BearerAuthMiddleware(tokens)(okHandler()).ServeHTTP(response, request(http.MethodHead))
+	if response.Code != http.StatusOK {
+		t.Fatalf("HEAD status = %d, want 200", response.Code)
+	}
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if used := lastUsed(); used.Valid {
+			t.Fatalf("HEAD recorded token use at %s", used.Time)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	response = httptest.NewRecorder()
+	BearerAuthMiddleware(tokens)(okHandler()).ServeHTTP(response, request(http.MethodGet))
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", response.Code)
+	}
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if used := lastUsed(); used.Valid {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("GET did not record token use")
 }
 
 func TestRequireAdminTokenScope(t *testing.T) {
@@ -2324,6 +2777,14 @@ func TestStatusRecorderDefaultsTo200OnWrite(t *testing.T) {
 	}
 	if sr.bytes != 5 {
 		t.Errorf("bytes = %d, want 5", sr.bytes)
+	}
+}
+
+func TestStatusRecorderUnwrapsResponseWriter(t *testing.T) {
+	w := httptest.NewRecorder()
+	sr := &statusRecorder{ResponseWriter: w}
+	if got := sr.Unwrap(); got != w {
+		t.Fatalf("Unwrap() = %T, want underlying response writer", got)
 	}
 }
 
@@ -2557,18 +3018,18 @@ func TestMFARequirementMiddlewareBlocksRequiredAccountsAndAllowsEnrollment(t *te
 	admin := &service.Admin{ID: 7, Username: "alice"}
 	user := &service.User{ID: 9, Username: "bob"}
 	for _, tc := range []struct {
-		name, path, apiBase, wantURL string
-		accountType                  string
-		wantStatus                   int
+		name, method, path, apiBase, wantURL string
+		accountType                          string
+		wantStatus                           int
 	}{
-		{name: "admin page blocked", path: "/server/admin/alice/profile", accountType: "admin", wantURL: "/server/admin/alice/profile/security", wantStatus: http.StatusForbidden},
-		{name: "admin enrollment allowed", path: "/server/admin/alice/profile/security", accountType: "admin", wantStatus: http.StatusOK},
-		{name: "admin API enrollment allowed", path: "/api/v1/server/admin/alice/profile/security/totp/setup", apiBase: "/api/v1", accountType: "admin", wantStatus: http.StatusOK},
-		{name: "user page blocked", path: "/users/profile", accountType: "user", wantURL: "/users/security", wantStatus: http.StatusForbidden},
-		{name: "user API enrollment allowed", path: "/api/v1/users/security/2fa/start", apiBase: "/api/v1", accountType: "user", wantStatus: http.StatusOK},
+		{name: "admin page blocked", method: http.MethodGet, path: "/server/admin/alice/profile", accountType: "admin", wantURL: "/server/admin/alice/profile/security", wantStatus: http.StatusForbidden},
+		{name: "admin enrollment allowed", method: http.MethodGet, path: "/server/admin/alice/profile/security", accountType: "admin", wantStatus: http.StatusOK},
+		{name: "admin API enrollment allowed", method: http.MethodGet, path: "/api/v1/server/admin/alice/profile/security/totp/setup", apiBase: "/api/v1", accountType: "admin", wantStatus: http.StatusOK},
+		{name: "user page blocked", method: http.MethodGet, path: "/users/profile", accountType: "user", wantURL: "/users/security", wantStatus: http.StatusForbidden},
+		{name: "user API enrollment allowed", method: http.MethodPost, path: "/api/v1/users/security/2fa/start", apiBase: "/api/v1", accountType: "user", wantStatus: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			request := httptest.NewRequest(tc.method, tc.path, nil)
 			if tc.accountType == "admin" {
 				request = request.WithContext(context.WithValue(request.Context(), adminContextKey, admin))
 			} else {
@@ -2612,18 +3073,18 @@ func TestMFARequirementMiddlewareRequiresAConfiguredFactorMethod(t *testing.T) {
 
 func TestMFAEnrollmentRouteAllowlistIsNarrow(t *testing.T) {
 	for _, tc := range []struct {
-		path string
-		want bool
+		method, path string
+		want         bool
 	}{
-		{path: "/users/security", want: true},
-		{path: "/users/security/recovery-keys/ack", want: true},
-		{path: "/api/v1/users/reauthenticate", want: true},
-		{path: "/api/v1/users/security/sessions", want: false},
-		{path: "/server/admin/alice/profile/security/totp/verify", want: true},
-		{path: "/server/admin/alice/profile/security/sessions", want: false},
+		{method: http.MethodGet, path: "/users/security", want: true},
+		{method: http.MethodPost, path: "/users/security/recovery-keys/ack", want: true},
+		{method: http.MethodPost, path: "/api/v1/users/reauthenticate", want: true},
+		{method: http.MethodGet, path: "/api/v1/users/security/sessions", want: false},
+		{method: http.MethodPost, path: "/server/admin/alice/profile/security/totp/verify", want: true},
+		{method: http.MethodGet, path: "/server/admin/alice/profile/security/sessions", want: false},
 	} {
-		if got := mfaEnrollmentRouteAllowed(http.MethodGet, tc.path, "admin", "/api/v1"); got != tc.want {
-			t.Errorf("mfaEnrollmentRouteAllowed(%q) = %t, want %t", tc.path, got, tc.want)
+		if got := mfaEnrollmentRouteAllowed(tc.method, tc.path, "admin", "/api/v1"); got != tc.want {
+			t.Errorf("mfaEnrollmentRouteAllowed(%s, %q) = %t, want %t", tc.method, tc.path, got, tc.want)
 		}
 	}
 }
@@ -2643,5 +3104,59 @@ func TestMFAEnrollmentLogoutExemptionMatchesRegisteredPOSTRoutes(t *testing.T) {
 		if got := mfaEnrollmentRouteAllowed(tc.method, tc.path, "admin", "/api/v1"); got != tc.want {
 			t.Errorf("mfaEnrollmentRouteAllowed(%s, %q) = %t, want %t", tc.method, tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestAdminMFAEnrollmentAllowlistMatchesRegisteredMethods(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		want         bool
+	}{
+		{method: http.MethodGet, path: "/server/admin/alice/profile/security", want: true},
+		{method: http.MethodPost, path: "/server/admin/alice/profile/security", want: false},
+		{method: http.MethodGet, path: "/api/v1/server/admin/alice/profile/security", want: true},
+		{method: http.MethodGet, path: "/server/admin/alice/profile/security/totp/setup", want: true},
+		{method: http.MethodPost, path: "/server/admin/alice/profile/security/totp/setup", want: true},
+		{method: http.MethodGet, path: "/server/admin/alice/profile/security/totp/verify", want: false},
+		{method: http.MethodPost, path: "/api/v1/server/admin/alice/profile/security/totp/verify", want: true},
+		{method: http.MethodGet, path: "/server/admin/alice/profile/security/sessions", want: false},
+		{method: http.MethodPost, path: "/server/admin/alice/profile/security/sessions/revoke", want: false},
+	} {
+		if got := mfaEnrollmentRouteAllowed(tc.method, tc.path, "admin", "/api/v1"); got != tc.want {
+			t.Errorf("mfaEnrollmentRouteAllowed(%s, %q) = %t, want %t", tc.method, tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestDatabaseMirrorSyncMaintenanceMiddleware(t *testing.T) {
+	var downstreamCalls int
+	handler := DatabaseMirrorSyncMaintenanceMiddleware(func() bool { return true }, "/api/v1")(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			downstreamCalls++
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	)
+	writeRequest := httptest.NewRequest(http.MethodPost, "/api/v1/urls", strings.NewReader(`{"url":"https://example.test"}`))
+	writeRequest.Header.Set("Accept", "application/json")
+	writeResponse := httptest.NewRecorder()
+	handler.ServeHTTP(writeResponse, writeRequest)
+	var envelope struct {
+		OK      bool              `json:"ok"`
+		Error   string            `json:"error"`
+		Details map[string]string `json:"details"`
+	}
+	if writeResponse.Code != http.StatusServiceUnavailable || writeResponse.Header().Get("Retry-After") != "5" {
+		t.Fatalf("write response status=%d Retry-After=%q", writeResponse.Code, writeResponse.Header().Get("Retry-After"))
+	}
+	if err := json.Unmarshal(writeResponse.Body.Bytes(), &envelope); err != nil || envelope.OK || envelope.Error != "MAINTENANCE" || envelope.Details["reason"] != "database_sync" {
+		t.Fatalf("write maintenance envelope = %+v, error %v", envelope, err)
+	}
+	if downstreamCalls != 0 {
+		t.Fatalf("maintenance middleware called downstream %d times for write", downstreamCalls)
+	}
+	readResponse := httptest.NewRecorder()
+	handler.ServeHTTP(readResponse, httptest.NewRequest(http.MethodGet, "/api/v1/urls", nil))
+	if readResponse.Code != http.StatusNoContent || downstreamCalls != 1 {
+		t.Fatalf("read response status=%d downstream calls=%d, want 204 and one call", readResponse.Code, downstreamCalls)
 	}
 }

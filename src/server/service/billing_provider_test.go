@@ -173,6 +173,34 @@ func TestStripeProviderHostedCheckoutAndRefund(t *testing.T) {
 	}
 }
 
+func TestStripeIdempotentChargeRetriesTruncatedResponse(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/v1/payment_intents" || r.Header.Get("Idempotency-Key") != "retry-charge" {
+			t.Errorf("request path/idempotency key = %q/%q", r.URL.Path, r.Header.Get("Idempotency-Key"))
+		}
+		if requests == 1 {
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"pi_123","status":`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"pi_123","status":"succeeded"}`)
+	}))
+	defer server.Close()
+	provider := newStripeProvider(nil)
+	provider.client = billingProviderClient(server)
+
+	reference, err := provider.ChargeRecurring(context.Background(), BillingRecurringChargeRequest{
+		AccountID: "account-1", InvoiceID: "invoice-1", CustomerReference: "cus_1",
+		PaymentMethodReference: "pm_1", AmountMinor: 500, Currency: "USD", IdempotencyKey: "retry-charge",
+	}, map[string]string{"api_key": "sk_test_key"}, true)
+	if err != nil || reference != "pi_123" || requests != 2 {
+		t.Fatalf("ChargeRecurring = %q, %v, requests=%d; want pi_123, nil, 2", reference, err, requests)
+	}
+}
+
 func TestStripeProviderRecurringChargeResponses(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -206,6 +234,31 @@ func TestStripeProviderRecurringChargeResponses(t *testing.T) {
 	}
 }
 
+func TestPaddleCheckoutDoesNotRetryTruncatedResponse(t *testing.T) {
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if got := r.Header.Get("Idempotency-Key"); got != "" {
+			t.Errorf("Paddle transaction sent unsupported idempotency header %q", got)
+		}
+		w.Header().Set("Content-Length", "128")
+		_, _ = io.WriteString(w, `{"data":`)
+	}))
+	defer server.Close()
+	provider := newPaddleProvider(nil, nil)
+	provider.client = billingProviderClient(server)
+	_, err := provider.CreateCheckout(context.Background(), BillingCheckoutRequest{
+		AccountID: "account-1", PlanID: "plan-1", InvoiceID: "invoice-1",
+		ReturnURL: "https://caslink.example/return", IdempotencyKey: "checkout-1",
+	}, map[string]string{"api_key": "paddle-key", "price_id_plan-1": "pri_123"}, true)
+	if err == nil {
+		t.Fatal("truncated Paddle transaction response unexpectedly succeeded")
+	}
+	if calls != 1 {
+		t.Fatalf("Paddle transaction create calls = %d, want one non-retried request", calls)
+	}
+}
+
 func TestPaddleProviderCheckoutAndSignedWebhook(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/transactions" || r.Header.Get("Authorization") != "Bearer paddle-key" {
@@ -234,13 +287,102 @@ func TestPaddleProviderCheckoutAndSignedWebhook(t *testing.T) {
 	_, _ = fmt.Fprintf(mac, "%s:", timestamp)
 	_, _ = mac.Write(body)
 	header := http.Header{"Paddle-Signature": []string{"ts=" + timestamp + ";h1=" + hex.EncodeToString(mac.Sum(nil))}}
-	webhook, err := webhookProvider.ValidateWebhook(body, header)
+	webhook, err := webhookProvider.ValidateWebhook(context.Background(), body, header)
 	if err != nil || webhook.EventID != "evt_1" || webhook.EventType != "transaction.completed" || webhook.Reference != "txn_123" {
 		t.Fatalf("Paddle ValidateWebhook = %+v, %v", webhook, err)
 	}
 	header.Set("Paddle-Signature", "ts=1;h1="+hex.EncodeToString(mac.Sum(nil)))
-	if _, err := webhookProvider.ValidateWebhook(body, header); err != ErrBillingInvalid {
+	if _, err := webhookProvider.ValidateWebhook(context.Background(), body, header); err != ErrBillingInvalid {
 		t.Fatalf("expired Paddle signature error = %v", err)
+	}
+}
+
+func TestBillingSubscriptionLookupsRetryTruncatedBodies(t *testing.T) {
+	paddleLookups, paypalLookups := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/subscriptions/paddle-sub":
+			paddleLookups++
+			if paddleLookups == 1 {
+				w.Header().Set("Content-Length", "128")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"data":{"status":`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"data":{"status":"active"}}`)
+		case "/v1/oauth2/token":
+			_, _ = io.WriteString(w, `{"access_token":"access-token"}`)
+		case "/v1/billing/subscriptions/paypal-sub":
+			paypalLookups++
+			if paypalLookups == 1 {
+				w.Header().Set("Content-Length", "128")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"status":`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"status":"ACTIVE"}`)
+		case "/v1/billing/subscriptions/paypal-sub/cancel":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	paddle := newPaddleProvider(nil, nil)
+	paddle.client = billingProviderClient(server)
+	status, err := paddle.subscriptionStatus(context.Background(), "paddle-sub", map[string]string{"api_key": "paddle-key"}, true)
+	if err != nil || status != "active" || paddleLookups != 2 {
+		t.Fatalf("Paddle subscription lookup = %q, %v, requests=%d; want active, nil, 2", status, err, paddleLookups)
+	}
+
+	paypal := newPayPalProvider(nil, nil)
+	paypal.client = billingProviderClient(server)
+	err = paypal.CancelProviderSubscription(context.Background(), "paypal-sub", map[string]string{"client_id": "client", "client_secret": "secret"}, true)
+	if err != nil || paypalLookups != 2 {
+		t.Fatalf("PayPal subscription cancellation = %v, lookups=%d; want nil and 2", err, paypalLookups)
+	}
+}
+
+func TestPayPalIdempotentCheckoutRetriesTruncatedResponse(t *testing.T) {
+	checkoutRequests := 0
+	requestID := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/oauth2/token":
+			_, _ = io.WriteString(w, `{"access_token":"access-token"}`)
+		case "/v2/checkout/orders":
+			checkoutRequests++
+			gotID := r.Header.Get("PayPal-Request-Id")
+			if requestID == "" {
+				requestID = gotID
+			} else if requestID != gotID {
+				t.Errorf("PayPal request ID changed across attempts: %q != %q", gotID, requestID)
+			}
+			if gotID == "" {
+				t.Error("PayPal request ID missing")
+			}
+			if checkoutRequests == 1 {
+				w.Header().Set("Content-Length", "128")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(w, `{"id":"order-1","links":`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"order-1","links":[{"rel":"approve","href":"https://checkout.paypal.example/order-1"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	provider := newPayPalProvider(nil, nil)
+	provider.client = billingProviderClient(server)
+
+	checkout, err := provider.CreateCheckout(context.Background(), BillingCheckoutRequest{
+		AccountID: "account-1", InvoiceID: "invoice-1", AmountMinor: 1250, Currency: "USD",
+		ReturnURL: "https://caslink.example/return", IdempotencyKey: "paypal-checkout-retry",
+	}, map[string]string{"client_id": "client", "client_secret": "secret"}, true)
+	if err != nil || checkout.ProviderReference != "order-1" || checkoutRequests != 2 {
+		t.Fatalf("PayPal CreateCheckout = %+v, %v, requests=%d; want order-1, nil, 2", checkout, err, checkoutRequests)
 	}
 }
 
@@ -295,7 +437,7 @@ func TestPayPalProviderCheckoutRefundAndWebhookVerification(t *testing.T) {
 	webhookProvider.client = billingProviderClient(server)
 	body := []byte(`{"id":"evt_1","event_type":"PAYMENT.CAPTURE.COMPLETED","resource":{"id":"cap-1"}}`)
 	headers := http.Header{"Paypal-Auth-Algo": []string{"SHA256withRSA"}, "Paypal-Cert-Url": []string{"https://api.paypal.com/cert"}, "Paypal-Transmission-Id": []string{"transmission-1"}, "Paypal-Transmission-Sig": []string{"signature"}, "Paypal-Transmission-Time": []string{time.Now().UTC().Format(time.RFC3339)}}
-	webhook, err := webhookProvider.ValidateWebhook(body, headers)
+	webhook, err := webhookProvider.ValidateWebhook(context.Background(), body, headers)
 	if err != nil || webhook.EventID != "evt_1" || webhook.EventType != "PAYMENT.CAPTURE.COMPLETED" || webhook.Reference != "cap-1" {
 		t.Fatalf("PayPal ValidateWebhook = %+v, %v", webhook, err)
 	}

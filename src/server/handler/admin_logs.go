@@ -2,12 +2,18 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,13 +24,21 @@ import (
 	"github.com/go-chi/chi/v5"
 	commonformat "github.com/webappsgo/caslink/src/common/format"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
+	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/logger"
 )
 
 const (
-	adminLogDefaultLimit = 100
-	adminLogMaxLimit     = 100
-	adminLogMaxBytes     = 8 << 20
+	adminLogDefaultLimit   = 100
+	adminLogPageMaxLimit   = 100
+	adminLogAPIMaxLimit    = 500
+	adminLogMaxBytes       = 8 << 20
+	adminLogCursorVersion  = 1
+	adminLogMaxCursorBytes = 2048
 )
+
+var errInvalidAdminLogCursor = errors.New("invalid admin log cursor")
 
 var adminLogKinds = map[string]string{
 	"access":   "access.log",
@@ -81,6 +95,27 @@ type auditLogFilters struct {
 	Event    string
 }
 
+type adminLogEntryFilter struct {
+	Query    string
+	Since    time.Time
+	Until    time.Time
+	HasSince bool
+	HasUntil bool
+}
+
+type adminLogCursor struct {
+	Version      int    `json:"v"`
+	Kind         string `json:"k"`
+	SnapshotSize int64  `json:"s"`
+	EndOffset    int64  `json:"e"`
+	FilterHash   string `json:"f"`
+}
+
+type adminLogLine struct {
+	Value  string
+	Offset int64
+}
+
 func (f auditLogFilters) matches(event auditLogRecord, now time.Time) bool {
 	if f.Category != "" && event.Category != f.Category {
 		return false
@@ -123,7 +158,7 @@ func (f auditLogFilters) matches(event auditLogRecord, now time.Time) bool {
 	if f.Actor != "" && !strings.Contains(strings.ToLower(event.Actor.ID+" "+event.Actor.Type), strings.ToLower(f.Actor)) {
 		return false
 	}
-	if f.IP != "" && !strings.Contains(strings.ToLower(event.Actor.IP), strings.ToLower(f.IP)) {
+	if f.IP != "" && !strings.Contains(strings.ToLower(event.Actor.IP+" "+event.Target.ID), strings.ToLower(f.IP)) {
 		return false
 	}
 	if f.Event != "" && !strings.Contains(strings.ToLower(event.Event), strings.ToLower(f.Event)) {
@@ -163,9 +198,17 @@ func scanAuditLog(path string, filters auditLogFilters, callback func(auditLogRe
 	categories, severities := map[string]int{}, map[string]int{}
 	now := time.Now().UTC()
 	for scanner.Scan() {
-		var event auditLogRecord
-		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil || event.Event == "" {
+		decoded, decodeErr := logger.DecodeAuditLine(scanner.Bytes())
+		if decodeErr != nil || decoded.Event == "" {
 			continue
+		}
+		event := auditLogRecord{ID: decoded.ID, Time: decoded.Time, Event: decoded.Event, Category: decoded.Category, Severity: decoded.Severity, Result: decoded.Result, NodeID: decoded.NodeID, Prev: decoded.Prev, Details: map[string]any{}}
+		event.Actor = auditLogActor{Type: decoded.Actor.Type, ID: decoded.Actor.ID, IP: decoded.Actor.IP, UserAgent: decoded.Actor.UserAgent}
+		if decoded.Target != nil {
+			event.Target = auditLogTarget{Type: decoded.Target.Type, ID: decoded.Target.ID}
+		}
+		if details, ok := decoded.Details.(map[string]any); ok {
+			event.Details = details
 		}
 		if !filters.matches(event, now) {
 			continue
@@ -410,7 +453,7 @@ func (h *AdminHandler) AdminLogAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	var content strings.Builder
 	content.WriteString(`<h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.audit")) + `</h1>`)
-	retention := "none"
+	retention := "0"
 	if h.cfg != nil && h.cfg.Logs.Audit.Keep != "" {
 		retention = h.cfg.Logs.Audit.Keep
 	}
@@ -483,7 +526,11 @@ func (h *AdminHandler) exportAuditLog(w http.ResponseWriter, r *http.Request, fi
 		}
 		writeRecord := func(event auditLogRecord) error {
 			details, _ := json.Marshal(event.Details)
-			return writer.Write([]string{event.Time, event.Event, event.Category, event.Severity, event.Actor.Type, event.Actor.ID, event.Target.Type, event.Target.ID, event.Actor.IP, event.Result, string(details)})
+			fields := []string{event.Time, event.Event, event.Category, event.Severity, event.Actor.Type, event.Actor.ID, event.Target.Type, event.Target.ID, event.Actor.IP, event.Result, string(details)}
+			for index, value := range fields {
+				fields[index] = jsonutil.SanitizeText(value, "")
+			}
+			return writer.Write(fields)
 		}
 		if exportRange == "current" {
 			for _, event := range current {
@@ -511,15 +558,15 @@ func (h *AdminHandler) exportAuditLog(w http.ResponseWriter, r *http.Request, fi
 				return err
 			}
 		}
-		encoded, err := json.MarshalIndent(event, "  ", "  ")
-		if err != nil {
+		var encoded bytes.Buffer
+		if err := jsonutil.Write(&encoded, event); err != nil {
 			return err
 		}
 		first = false
-		if _, err := w.Write(encoded); err != nil {
+		if _, err := w.Write(bytes.TrimSuffix(encoded.Bytes(), []byte("\n"))); err != nil {
 			return err
 		}
-		_, err = io.WriteString(w, "\n")
+		_, err := io.WriteString(w, "\n")
 		return err
 	}
 	if exportRange == "current" {
@@ -541,7 +588,8 @@ func (h *AdminHandler) logPath(kind string) (string, bool) {
 	if !ok || h.cfg == nil || strings.TrimSpace(h.cfg.Paths.Log) == "" {
 		return "", false
 	}
-	return filepath.Join(h.cfg.Paths.Log, name), true
+	path, err := config.ResolveLogPath(h.cfg.Paths.Log, name)
+	return path, err == nil
 }
 
 func (h *AdminHandler) logKinds() map[string]string {
@@ -551,6 +599,17 @@ func (h *AdminHandler) logKinds() map[string]string {
 	}
 	if h.cfg != nil && strings.TrimSpace(h.cfg.Logs.Audit.Filename) != "" {
 		kinds["audit"] = h.cfg.Logs.Audit.Filename
+	}
+	if h.cfg != nil {
+		for kind, name := range map[string]string{
+			"access": h.cfg.Logs.Access.File, "server": h.cfg.Logs.Server.File,
+			"error": h.cfg.Logs.Error.File, "security": h.cfg.Logs.Security.File,
+			"debug": h.cfg.Logs.Debug.File,
+		} {
+			if strings.TrimSpace(name) != "" {
+				kinds[kind] = name
+			}
+		}
 	}
 	return kinds
 }
@@ -562,7 +621,10 @@ func (h *AdminHandler) logFiles() ([]adminLogFile, error) {
 	kinds := h.logKinds()
 	files := make([]adminLogFile, 0, len(kinds))
 	for kind, name := range kinds {
-		path := filepath.Join(h.cfg.Paths.Log, name)
+		path, pathErr := config.ResolveLogPath(h.cfg.Paths.Log, name)
+		if pathErr != nil {
+			continue
+		}
 		info, err := os.Lstat(path)
 		if os.IsNotExist(err) {
 			continue
@@ -579,7 +641,52 @@ func (h *AdminHandler) logFiles() ([]adminLogFile, error) {
 	return files, nil
 }
 
-func (h *AdminHandler) readLogPage(kind string, page, limit int, search string) ([]string, int, bool, error) {
+func parseAdminLogEntryFilter(query url.Values) (adminLogEntryFilter, error) {
+	filter := adminLogEntryFilter{Query: strings.TrimSpace(query.Get("q"))}
+	if len(filter.Query) > 200 {
+		return adminLogEntryFilter{}, errors.New("log query is too long")
+	}
+	for name, destination := range map[string]*time.Time{"since": &filter.Since, "until": &filter.Until} {
+		value := strings.TrimSpace(query.Get(name))
+		if value == "" {
+			continue
+		}
+		parsed, err := time.Parse(time.RFC3339Nano, value)
+		_, offset := parsed.Zone()
+		if err != nil || offset != 0 {
+			return adminLogEntryFilter{}, fmt.Errorf("%s must be a UTC RFC 3339 timestamp", name)
+		}
+		*destination = parsed.UTC()
+		if name == "since" {
+			filter.HasSince = true
+		} else {
+			filter.HasUntil = true
+		}
+	}
+	if filter.HasSince && filter.HasUntil && !filter.Since.Before(filter.Until) {
+		return adminLogEntryFilter{}, errors.New("since must be earlier than until")
+	}
+	return filter, nil
+}
+
+func adminLogEntryMatches(line string, filter adminLogEntryFilter) bool {
+	if filter.Query != "" && !strings.Contains(strings.ToLower(line), strings.ToLower(filter.Query)) {
+		return false
+	}
+	if !filter.HasSince && !filter.HasUntil {
+		return true
+	}
+	when, ok := exportLineTime(line)
+	if !ok {
+		return false
+	}
+	if filter.HasSince && when.Before(filter.Since) {
+		return false
+	}
+	return !filter.HasUntil || when.Before(filter.Until)
+}
+
+func (h *AdminHandler) readLogPage(kind string, page, limit int, filter adminLogEntryFilter) ([]string, int, bool, error) {
 	path, ok := h.logPath(kind)
 	if !ok {
 		return nil, 0, false, os.ErrNotExist
@@ -621,11 +728,10 @@ func (h *AdminHandler) readLogPage(kind string, page, limit int, search string) 
 	if len(lines) == 1 && lines[0] == "" {
 		lines = nil
 	}
-	if search != "" {
-		needle := strings.ToLower(search)
+	if filter.Query != "" || filter.HasSince || filter.HasUntil {
 		filtered := make([]string, 0, len(lines))
 		for _, line := range lines {
-			if strings.Contains(strings.ToLower(line), needle) {
+			if adminLogEntryMatches(line, filter) {
 				filtered = append(filtered, line)
 			}
 		}
@@ -640,7 +746,11 @@ func (h *AdminHandler) readLogPage(kind string, page, limit int, search string) 
 	if start < 0 {
 		start = 0
 	}
-	return lines[start:end], total, truncated, nil
+	pageLines := lines[start:end]
+	for left, right := 0, len(pageLines)-1; left < right; left, right = left+1, right-1 {
+		pageLines[left], pageLines[right] = pageLines[right], pageLines[left]
+	}
+	return pageLines, total, truncated, nil
 }
 
 func adminLogPagination(r *http.Request) (int, int) {
@@ -652,10 +762,195 @@ func adminLogPagination(r *http.Request) (int, int) {
 	if err != nil || limit < 1 {
 		limit = adminLogDefaultLimit
 	}
-	if limit > adminLogMaxLimit {
-		limit = adminLogMaxLimit
+	if limit > adminLogPageMaxLimit {
+		limit = adminLogPageMaxLimit
 	}
 	return page, limit
+}
+
+func adminLogFilterHash(kind string, filter adminLogEntryFilter) string {
+	bindings := struct {
+		Kind  string `json:"kind"`
+		Query string `json:"query"`
+		Since string `json:"since"`
+		Until string `json:"until"`
+	}{Kind: kind, Query: filter.Query}
+	if filter.HasSince {
+		bindings.Since = filter.Since.Format(time.RFC3339Nano)
+	}
+	if filter.HasUntil {
+		bindings.Until = filter.Until.Format(time.RFC3339Nano)
+	}
+	encoded, _ := json.Marshal(bindings)
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+func encodeAdminLogCursor(kind string, snapshotSize, endOffset int64, filter adminLogEntryFilter) string {
+	cursor := adminLogCursor{
+		Version:      adminLogCursorVersion,
+		Kind:         kind,
+		SnapshotSize: snapshotSize,
+		EndOffset:    endOffset,
+		FilterHash:   adminLogFilterHash(kind, filter),
+	}
+	encoded, _ := json.Marshal(cursor)
+	return base64.RawURLEncoding.EncodeToString(encoded)
+}
+
+func decodeAdminLogCursor(value, kind string, filter adminLogEntryFilter) (adminLogCursor, error) {
+	if value == "" || len(value) > adminLogMaxCursorBytes {
+		return adminLogCursor{}, errInvalidAdminLogCursor
+	}
+	encoded, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		return adminLogCursor{}, errInvalidAdminLogCursor
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(encoded)))
+	decoder.DisallowUnknownFields()
+	var cursor adminLogCursor
+	if err := decoder.Decode(&cursor); err != nil || cursor.Version != adminLogCursorVersion || cursor.Kind != kind || cursor.SnapshotSize < 0 || cursor.EndOffset < 0 || cursor.EndOffset > cursor.SnapshotSize || cursor.FilterHash != adminLogFilterHash(kind, filter) {
+		return adminLogCursor{}, errInvalidAdminLogCursor
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return adminLogCursor{}, errInvalidAdminLogCursor
+	}
+	return cursor, nil
+}
+
+func parseAdminLogAPILimit(query url.Values) (int, error) {
+	limit := adminLogDefaultLimit
+	values, ok := query["limit"]
+	if !ok {
+		return limit, nil
+	}
+	if len(values) != 1 {
+		return 0, errors.New("limit must be supplied once")
+	}
+	parsed, err := strconv.Atoi(values[0])
+	if err != nil || parsed < 1 || parsed > adminLogAPIMaxLimit {
+		return 0, errors.New("limit must be between 1 and 500")
+	}
+	return parsed, nil
+}
+
+func parseAdminLogAPIQuery(query url.Values) (int, adminLogEntryFilter, string, error) {
+	allowed := map[string]bool{"cursor": true, "lang": true, "limit": true, "q": true, "since": true, "until": true}
+	for key, values := range query {
+		if !allowed[key] || len(values) != 1 {
+			return 0, adminLogEntryFilter{}, "", errors.New("unsupported or repeated query parameter")
+		}
+	}
+	limit, err := parseAdminLogAPILimit(query)
+	if err != nil {
+		return 0, adminLogEntryFilter{}, "", err
+	}
+	filter, err := parseAdminLogEntryFilter(query)
+	if err != nil {
+		return 0, adminLogEntryFilter{}, "", err
+	}
+	return limit, filter, query.Get("cursor"), nil
+}
+
+func (h *AdminHandler) readLogCursorPage(kind string, limit int, filter adminLogEntryFilter, rawCursor string) ([]string, string, error) {
+	path, ok := h.logPath(kind)
+	if !ok {
+		return nil, "", os.ErrNotExist
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, "", os.ErrNotExist
+	}
+	f, err := safeOpenLog(path, info)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	snapshotSize := info.Size()
+	endOffset := snapshotSize
+	if rawCursor != "" {
+		cursor, err := decodeAdminLogCursor(rawCursor, kind, filter)
+		if err != nil {
+			return nil, "", err
+		}
+		if snapshotSize < cursor.SnapshotSize {
+			return nil, "", errInvalidAdminLogCursor
+		}
+		snapshotSize = cursor.SnapshotSize
+		endOffset = cursor.EndOffset
+	}
+	if endOffset == 0 {
+		return []string{}, "", nil
+	}
+
+	blockStart := endOffset - adminLogMaxBytes
+	if blockStart < 0 {
+		blockStart = 0
+	}
+	section := io.NewSectionReader(f, blockStart, endOffset-blockStart)
+	data, err := io.ReadAll(section)
+	if err != nil {
+		return nil, "", err
+	}
+	if endOffset < snapshotSize {
+		lastNewline := strings.LastIndexByte(string(data), '\n')
+		if lastNewline < 0 {
+			if blockStart > 0 {
+				return []string{}, encodeAdminLogCursor(kind, snapshotSize, blockStart, filter), nil
+			}
+			return []string{}, "", nil
+		}
+		data = data[:lastNewline+1]
+	}
+	lineOffset := blockStart
+	if blockStart > 0 {
+		newline := strings.IndexByte(string(data), '\n')
+		if newline < 0 {
+			return []string{}, encodeAdminLogCursor(kind, snapshotSize, blockStart, filter), nil
+		}
+		lineOffset += int64(newline + 1)
+		data = data[newline+1:]
+	}
+
+	matched := make([]adminLogLine, 0, min(limit, 500))
+	remaining := string(data)
+	for len(remaining) > 0 {
+		lineStart := lineOffset
+		lineEnd := strings.IndexByte(remaining, '\n')
+		line := remaining
+		lineBytes := len(remaining)
+		if lineEnd >= 0 {
+			line = remaining[:lineEnd]
+			lineBytes = lineEnd + 1
+		}
+		lineOffset += int64(lineBytes)
+		remaining = remaining[lineBytes:]
+		line = strings.TrimSuffix(line, "\r")
+		if line != "" && adminLogEntryMatches(line, filter) {
+			matched = append(matched, adminLogLine{Value: line, Offset: lineStart})
+		}
+	}
+
+	start := 0
+	if len(matched) > limit {
+		start = len(matched) - limit
+	}
+	entries := make([]string, 0, len(matched)-start)
+	for i := len(matched) - 1; i >= start; i-- {
+		entries = append(entries, matched[i].Value)
+	}
+	if start > 0 {
+		return entries, encodeAdminLogCursor(kind, snapshotSize, matched[start].Offset, filter), nil
+	}
+	if blockStart > 0 {
+		return entries, encodeAdminLogCursor(kind, snapshotSize, lineOffset, filter), nil
+	}
+	return entries, "", nil
 }
 
 func (h *AdminHandler) AdminLogFiles(w http.ResponseWriter, r *http.Request) {
@@ -686,7 +981,7 @@ func (h *AdminHandler) AdminLogFiles(w http.ResponseWriter, r *http.Request) {
 	tr := func(key string) string { return template.HTMLEscapeString(i18n.Tr(r, "admin.logs."+key)) }
 	dataView := `<div class="empty-state" aria-labelledby="log-files-empty-title"><svg class="empty-state-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2 2 21h20L12 2zm0 5.2 6.1 11.3H5.9L12 7.2zm-1 3.3v4h2v-4h-2zm0 5v2h2v-2h-2z"/></svg><h3 class="empty-state-title" id="log-files-empty-title">` + tr("empty_title") + `</h3><p class="empty-state-message">` + tr("empty_message") + `</p></div>`
 	if len(files) > 0 {
-		dataView = `<form method="get" action="` + template.HTMLEscapeString(h.basePath()) + `/logs"><label>` + tr("type_label") + `<select name="type">` + types.String() + `</select></label><label>` + tr("lines_label") + `<select name="limit"><option value="25">` + tr("last_25") + `</option><option value="50">` + tr("last_50") + `</option><option value="100" selected>` + tr("last_100") + `</option></select></label><label>` + template.HTMLEscapeString(i18n.Tr(r, "common.search")) + ` <input type="search" name="q" maxlength="200"></label><label>` + tr("auto_refresh") + `<select name="auto_refresh"><option value="on" selected>` + template.HTMLEscapeString(i18n.Tr(r, "common.on")) + `</option><option value="off">` + template.HTMLEscapeString(i18n.Tr(r, "common.off")) + `</select></label><button type="submit">` + tr("view") + `</button></form><div class="table-wrapper"><table class="data-table"><caption>` + tr("files_heading") + `</caption><thead><tr><th scope="col">` + tr("file") + `</th><th scope="col">` + tr("bytes") + `</th><th scope="col">` + tr("modified") + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "common.download")) + `</th></tr></thead><tbody>` + rows.String() + `</tbody></table></div>`
+		dataView = `<form method="get" action="` + template.HTMLEscapeString(h.basePath()) + `/logs"><label>` + tr("type_label") + `<select name="type">` + types.String() + `</select></label><label>` + tr("lines_label") + `<select name="limit"><option value="25">` + tr("last_25") + `</option><option value="50">` + tr("last_50") + `</option><option value="100" selected>` + tr("last_100") + `</option></select></label><label>` + template.HTMLEscapeString(i18n.Tr(r, "common.search")) + ` <input type="search" name="q" maxlength="200"></label><button type="submit">` + tr("view") + `</button></form><div class="table-wrapper"><table class="data-table"><caption>` + tr("files_heading") + `</caption><thead><tr><th scope="col">` + tr("file") + `</th><th scope="col">` + tr("bytes") + `</th><th scope="col">` + tr("modified") + `</th><th scope="col">` + template.HTMLEscapeString(i18n.Tr(r, "common.download")) + `</th></tr></thead><tbody>` + rows.String() + `</tbody></table></div>`
 	}
 	content := `<h1 class="page-title">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.title")) + `</h1><section class="section-card" aria-labelledby="log-files-title"><h2 id="log-files-title">` + tr("files_heading") + `</h2>` + dataView + `<p><a href="` + template.HTMLEscapeString(h.basePath()) + `/logs/audit">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.audit")) + `</a></p></section>`
 	if h.renderer == nil {
@@ -712,17 +1007,21 @@ func (h *AdminHandler) AdminLogEntries(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
-	refresh := r.URL.Query().Get("auto_refresh")
-	if refresh != "" && refresh != "on" && refresh != "off" {
+	refresh := r.URL.Query().Get("refresh")
+	if refresh != "" && refresh != "30" {
 		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
-	search := strings.TrimSpace(r.URL.Query().Get("q"))
-	if len(search) > 200 {
+	refreshOn := refresh == "30"
+	if refreshOn {
+		page = 1
+	}
+	filter, err := parseAdminLogEntryFilter(r.URL.Query())
+	if err != nil {
 		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
-	entries, total, truncated, err := h.readLogPage(kind, page, limit, search)
+	entries, total, truncated, err := h.readLogPage(kind, page, limit, filter)
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -779,16 +1078,15 @@ func (h *AdminHandler) AdminLogEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		content += fmt.Sprintf(`<option value="%d"%s>%s</option>`, option, selected, template.HTMLEscapeString(limitLabel))
 	}
-	autoRefresh := r.URL.Query().Get("auto_refresh")
-	if autoRefresh == "" {
-		autoRefresh = "on"
+	refreshURL := logPageRefreshURL(r, kind, limit, !refreshOn)
+	refreshLabel := "auto_refresh_on"
+	if !refreshOn {
+		refreshLabel = "auto_refresh_off"
 	}
-	content += fmt.Sprintf(`</select></label><label>%s <input type="search" name="q" maxlength="200" value="%s"></label><label>%s<select name="auto_refresh"><option value="on"%s>%s</option><option value="off"%s>%s</option></select></label><button type="submit">%s</button></form><p>%s`,
-		template.HTMLEscapeString(i18n.Tr(r, "common.search")), template.HTMLEscapeString(search), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.auto_refresh")), selectedOption(autoRefresh, "on"), template.HTMLEscapeString(i18n.Tr(r, "common.on")), selectedOption(autoRefresh, "off"), template.HTMLEscapeString(i18n.Tr(r, "common.off")), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.apply")), template.HTMLEscapeString(i18n.Trf(r, "admin.logs.showing_recent_lines", "count", commonformat.Count(lang, int64(limit)))))
-	if autoRefresh != "off" {
-		refreshURL := h.basePath() + "/logs/" + kind + logPageQuery(r, kind, page, limit)
-		w.Header().Set("Refresh", "30; url="+refreshURL)
-	}
+	sinceValue := strings.TrimSpace(r.URL.Query().Get("since"))
+	untilValue := strings.TrimSpace(r.URL.Query().Get("until"))
+	content += fmt.Sprintf(`</select></label><label>%s <input type="search" name="q" maxlength="200" value="%s"></label><label>%s <input type="text" name="since" maxlength="35" inputmode="text" value="%s"></label><label>%s <input type="text" name="until" maxlength="35" inputmode="text" value="%s"></label><button type="submit">%s</button></form><p><a href="%s">%s</a> · %s`,
+		template.HTMLEscapeString(i18n.Tr(r, "common.search")), template.HTMLEscapeString(filter.Query), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_since")), template.HTMLEscapeString(sinceValue), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_until")), template.HTMLEscapeString(untilValue), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.apply")), template.HTMLEscapeString(refreshURL), template.HTMLEscapeString(i18n.Tr(r, "admin.logs."+refreshLabel)), template.HTMLEscapeString(i18n.Trf(r, "admin.logs.showing_recent_lines", "count", commonformat.Count(lang, int64(limit)))))
 	if truncated {
 		content += ` ` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.truncated_notice"))
 	}
@@ -804,7 +1102,7 @@ func (h *AdminHandler) AdminLogEntries(w http.ResponseWriter, r *http.Request) {
 	if kind == "security" && h.cfg != nil && h.cfg.Logs.Security.Type == "cef" {
 		content += `<option value="cef">` + template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_cef")) + `</option>`
 	}
-	content += fmt.Sprintf(`</select><label for="log-export-since">%s</label><input id="log-export-since" name="since" type="text" maxlength="35" inputmode="text" aria-describedby="log-export-help"><label for="log-export-until">%s</label><input id="log-export-until" name="until" type="text" maxlength="35" inputmode="text" aria-describedby="log-export-help"><label for="log-export-query">%s</label><input id="log-export-query" name="q" type="search" maxlength="200"><label for="log-export-limit">%s</label><input id="log-export-limit" name="limit" type="number" min="1" max="100000" value="100000"><button class="btn" type="submit">%s</button></fieldset></form></div>`,
+	content += fmt.Sprintf(`</select><label for="log-export-since">%s</label><input id="log-export-since" name="since" type="text" maxlength="35" inputmode="text" aria-describedby="log-export-help"><label for="log-export-until">%s</label><input id="log-export-until" name="until" type="text" maxlength="35" inputmode="text" aria-describedby="log-export-help"><label for="log-export-query">%s</label><input id="log-export-query" name="q" type="search" maxlength="200"><label for="log-export-limit">%s</label><input id="log-export-limit" name="limit" type="number" min="1" max="100000" value="100000"><div class="form-actions"><button class="btn" type="submit">%s</button></div></fieldset></form></div>`,
 		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_since")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_until")),
 		template.HTMLEscapeString(i18n.Tr(r, "admin.logs.export_query")),
@@ -815,28 +1113,37 @@ func (h *AdminHandler) AdminLogEntries(w http.ResponseWriter, r *http.Request) {
 			template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(kind), template.HTMLEscapeString(csrfTokenFromRequest(r)), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.confirm_clear")), template.HTMLEscapeString(i18n.Tr(r, "admin.logs.clear_logs")))
 	}
 	content += `</section>`
-	h.adminLayout(w, r, name, "/logs", template.HTML(content), "", "")
-}
-
-func selectedOption(value, option string) string {
-	if value == option {
-		return ` selected`
-	}
-	return ""
+	h.adminLayoutWithMetaRefresh(w, r, name, "/logs", template.HTML(content), "", "", refreshOn)
 }
 
 func logPageQuery(r *http.Request, kind string, page, limit int) string {
 	q := r.URL.Query()
 	q.Del("type")
+	q.Del("auto_refresh")
+	q.Del("refresh")
 	q.Set("page", strconv.Itoa(page))
 	q.Set("limit", strconv.Itoa(limit))
 	if kind != "" {
 		q.Set("type", kind)
 	}
-	if q.Get("auto_refresh") == "" {
-		q.Set("auto_refresh", "on")
-	}
 	return "?" + q.Encode()
+}
+
+func logPageRefreshURL(r *http.Request, kind string, limit int, enabled bool) string {
+	query := r.URL.Query()
+	query.Del("type")
+	query.Del("auto_refresh")
+	query.Set("page", "1")
+	query.Set("limit", strconv.Itoa(limit))
+	if kind != "" {
+		query.Set("type", kind)
+	}
+	if enabled {
+		query.Set("refresh", "30")
+	} else {
+		query.Del("refresh")
+	}
+	return r.URL.Path + "?" + query.Encode()
 }
 
 func (h *AdminHandler) AdminLogTruncate(w http.ResponseWriter, r *http.Request) {
@@ -899,22 +1206,29 @@ func (h *AdminHandler) APIAdminLogFiles(w http.ResponseWriter, r *http.Request) 
 
 func (h *AdminHandler) APIAdminLogEntries(w http.ResponseWriter, r *http.Request) {
 	kind := chi.URLParam(r, "type")
-	page, limit := adminLogPagination(r)
-	if page > 1000000 {
-		jsonAdminErr(w, http.StatusBadRequest, "VALIDATION_FAILED", i18n.Tr(r, "errors.bad_request"))
-		return
-	}
-	search := strings.TrimSpace(r.URL.Query().Get("q"))
-	if len(search) > 200 {
-		jsonAdminErr(w, http.StatusBadRequest, "VALIDATION_FAILED", i18n.Tr(r, "errors.bad_request"))
-		return
-	}
-	entries, total, truncated, err := h.readLogPage(kind, page, limit, search)
+	limit, filter, cursor, err := parseAdminLogAPIQuery(r.URL.Query())
 	if err != nil {
-		jsonAdminErr(w, http.StatusNotFound, "NOT_FOUND", i18n.Tr(r, "errors.not_found"))
+		jsonAdminErr(w, http.StatusBadRequest, "VALIDATION_FAILED", i18n.Tr(r, "errors.bad_request"))
 		return
 	}
-	jsonAdminOK(w, map[string]any{"type": kind, "page": page, "limit": limit, "total": total, "truncated": truncated, "entries": entries})
+	entries, nextCursor, err := h.readLogCursorPage(kind, limit, filter, cursor)
+	if errors.Is(err, errInvalidAdminLogCursor) {
+		jsonAdminErr(w, http.StatusBadRequest, "VALIDATION_FAILED", i18n.Tr(r, "errors.bad_request"))
+		return
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			jsonAdminErr(w, http.StatusNotFound, "NOT_FOUND", i18n.Tr(r, "errors.not_found"))
+		} else {
+			jsonAdminErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", i18n.Tr(r, "errors.server_error"))
+		}
+		return
+	}
+	var next any
+	if nextCursor != "" {
+		next = nextCursor
+	}
+	jsonAdminOK(w, map[string]any{"entries": entries, "next_cursor": next})
 }
 
 func (h *AdminHandler) APIAdminLogDownload(w http.ResponseWriter, r *http.Request) {

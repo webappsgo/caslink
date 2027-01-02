@@ -11,7 +11,7 @@ import (
 
 func TestRuntimeCSSHandlerServesConfigHashedStylesheet(t *testing.T) {
 	cfg := config.DefaultConfig()
-	cfg.Web.UI.Accent = "#bd93f9"
+	cfg.Server.Branding.PrimaryColor = "#bd93f9"
 	cfg.Server.Notifications.WebUI.Duration = 4
 	handler := runtimeCSSHandler(cfg)
 

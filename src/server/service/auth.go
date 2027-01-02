@@ -10,12 +10,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/notify"
+	"github.com/webappsgo/caslink/src/server/routecontract"
 	"github.com/webappsgo/caslink/src/server/store"
 	"github.com/webappsgo/caslink/src/server/validate"
 )
@@ -28,6 +31,10 @@ type AuthService struct {
 	webhooks          *notify.WebhookDispatcher
 	sessionPolicy     SessionPolicy
 	passwordPolicy    config.PasswordPolicyConfig
+	reservedNamesMu   sync.RWMutex
+	reservedUsernames []string
+	allowlist         []config.AllowlistConfigEntry
+	allowlistLookup   func(netip.Addr) bool
 	auditService      *AuditService
 }
 
@@ -37,6 +44,12 @@ var ErrAdminInviteConflict = errors.New("administrator invite conflicts with an 
 var ErrAdminNotFound = errors.New("administrator not found")
 var ErrPrimaryAdminProtected = errors.New("primary administrator cannot be disabled or deleted")
 var ErrLastEnabledAdmin = errors.New("cannot disable the last enabled administrator")
+
+func execContextWithTimeout(ctx context.Context, db store.DatabaseAccess, query string, args ...any) (sql.Result, error) {
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return db.ExecContext(writeCtx, query, args...)
+}
 
 // SessionPolicy contains the fixed absolute and inactivity limits for web sessions.
 type SessionPolicy struct {
@@ -112,6 +125,14 @@ func (s *AuthService) SetPasswordPolicy(policy config.PasswordPolicyConfig) {
 	s.passwordPolicy = policy
 }
 
+func (s *AuthService) SetAllowlist(entries []config.AllowlistConfigEntry) {
+	s.allowlist = append([]config.AllowlistConfigEntry(nil), entries...)
+}
+
+func (s *AuthService) SetAllowlistLookup(lookup func(netip.Addr) bool) {
+	s.allowlistLookup = lookup
+}
+
 func (s *AuthService) SessionCookieName(userType string) string {
 	if userType == "admin" {
 		return s.sessionPolicy.AdminCookieName
@@ -126,24 +147,24 @@ func (s *AuthService) SessionMaxAge(userType string) time.Duration {
 	return s.sessionPolicy.UserMaxAge
 }
 
-// SignSessionCookie encodes an account-type-bound session payload and signs it
+// SignSessionCookie encodes an account-type-bound session token and signs it
 // with the cluster-shared cookie signing key.
-func (s *AuthService) SignSessionCookie(ctx context.Context, accountType, sessionID string) (string, error) {
-	if s == nil || s.store == nil || (accountType != "admin" && accountType != "user") || sessionID == "" || strings.Contains(sessionID, ".") {
+func (s *AuthService) SignSessionCookie(ctx context.Context, accountType, sessionToken string) (string, error) {
+	if s == nil || s.store == nil || (accountType != "admin" && accountType != "user") || sessionToken == "" || strings.Contains(sessionToken, ".") {
 		return "", ErrInvalidWebSession
 	}
 	current, _, err := s.store.CookieSigningSecrets(ctx)
 	if err != nil {
 		return "", fmt.Errorf("load cookie signing key: %w", err)
 	}
-	payload := accountType + ":" + sessionID
+	payload := accountType + ":" + sessionToken
 	mac := hmac.New(sha256.New, current)
 	_, _ = mac.Write([]byte("v1." + payload))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
-// VerifySessionCookie checks a signed cookie with the current or unexpired
-// previous cluster key and returns its opaque database session ID.
+// VerifySessionCookie checks a signed cookie and resolves its one-way token
+// hash to the opaque database session ID.
 func (s *AuthService) VerifySessionCookie(ctx context.Context, accountType, cookieValue string) (string, error) {
 	if s == nil || s.store == nil || (accountType != "admin" && accountType != "user") {
 		return "", ErrInvalidWebSession
@@ -161,8 +182,8 @@ func (s *AuthService) VerifySessionCookie(ctx context.Context, accountType, cook
 	if !strings.HasPrefix(payload, prefix) || len(payload) == len(prefix) {
 		return "", ErrInvalidWebSession
 	}
-	sessionID := strings.TrimPrefix(payload, prefix)
-	if strings.Contains(sessionID, ".") {
+	sessionToken := strings.TrimPrefix(payload, prefix)
+	if strings.Contains(sessionToken, ".") {
 		return "", ErrInvalidWebSession
 	}
 	provided, err := base64.RawURLEncoding.DecodeString(cookieValue[separator+1:])
@@ -181,7 +202,11 @@ func (s *AuthService) VerifySessionCookie(ctx context.Context, accountType, cook
 		mac := hmac.New(sha256.New, key)
 		_, _ = mac.Write(message)
 		if hmac.Equal(provided, mac.Sum(nil)) {
-			return sessionID, nil
+			sessionID, err := s.sessionIDForToken(ctx, accountType, sessionToken)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", ErrInvalidWebSession
+			}
+			return sessionID, err
 		}
 	}
 	return "", ErrInvalidWebSession
@@ -191,7 +216,63 @@ func (s *AuthService) sessionIDFromCookie(ctx context.Context, accountType, valu
 	if strings.Contains(value, ".") {
 		return s.VerifySessionCookie(ctx, accountType, value)
 	}
-	return value, nil
+	sessionID, err := s.sessionIDForToken(ctx, accountType, value)
+	if err == nil {
+		return sessionID, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	db, table, err := s.sessionDatabase(accountType)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var resolvedID string
+	if err := db.QueryRowContext(ctx, `SELECT id FROM `+table+` WHERE id=?`, value).Scan(&resolvedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrInvalidWebSession
+		}
+		return "", err
+	}
+	return resolvedID, nil
+}
+
+func (s *AuthService) sessionIDForToken(ctx context.Context, accountType, sessionToken string) (string, error) {
+	if s == nil || s.store == nil || sessionToken == "" {
+		return "", ErrInvalidWebSession
+	}
+	db, table, err := s.sessionDatabase(accountType)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var sessionID string
+	if err := db.QueryRowContext(ctx, `SELECT id FROM `+table+` WHERE token_hash=?`, hashToken(sessionToken)).Scan(&sessionID); err != nil {
+		return "", err
+	}
+	return sessionID, nil
+}
+
+func (s *AuthService) sessionDatabase(accountType string) (store.DatabaseAccess, string, error) {
+	if s == nil || s.store == nil {
+		return nil, "", ErrInvalidWebSession
+	}
+	switch accountType {
+	case "admin":
+		return s.store.ServerDB, "admin_sessions", nil
+	case "user":
+		return s.store.UsersDB, "user_sessions", nil
+	default:
+		return nil, "", ErrInvalidWebSession
+	}
+}
+
+// SessionIDFromCookie resolves the opaque row ID represented by a session cookie.
+func (s *AuthService) SessionIDFromCookie(ctx context.Context, accountType, value string) (string, error) {
+	return s.sessionIDFromCookie(ctx, accountType, value)
 }
 
 // SetWebhookDispatcher enables queued server-admin security notifications.
@@ -219,10 +300,24 @@ func (s *AuthService) SetDefaultUserRoleID(roleID string) {
 	}
 }
 
+// SetReservedUsernames updates the additional regular-user-only blocklist.
+func (s *AuthService) SetReservedUsernames(names []string) {
+	s.reservedNamesMu.Lock()
+	s.reservedUsernames = append([]string(nil), names...)
+	s.reservedNamesMu.Unlock()
+}
+
+func (s *AuthService) validateUsername(username string, admin bool) error {
+	s.reservedNamesMu.RLock()
+	names := append([]string(nil), s.reservedUsernames...)
+	s.reservedNamesMu.RUnlock()
+	return validate.ValidateUsernameWithCustomNames(username, admin, names)
+}
+
 // ExternalUsernameAvailable validates a username in the user or admin namespace.
 func (s *AuthService) ExternalUsernameAvailable(ctx context.Context, username string, admin bool) error {
 	username = validate.NormalizeNameCandidate(username)
-	if err := validate.ValidateUsername(username, admin); err != nil {
+	if err := s.validateUsername(username, admin); err != nil {
 		return err
 	}
 	if !admin {
@@ -231,6 +326,8 @@ func (s *AuthService) ExternalUsernameAvailable(ctx context.Context, username st
 	if err := validate.ValidateAdminRouteUsername(username); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int
 	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE lower(username) = ?`, username).Scan(&count); err != nil {
 		return fmt.Errorf("check admin username: %w", err)
@@ -284,6 +381,8 @@ type User struct {
 
 // AuthenticateAdmin authenticates an admin by username and password
 func (s *AuthService) AuthenticateAdmin(ctx context.Context, username, password string) (*Admin, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	query := `SELECT id, username, email, password_hash, is_primary, COALESCE(disabled, 0), CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM admins WHERE username = ?`
 
@@ -314,7 +413,7 @@ func (s *AuthService) AuthenticateAdmin(ctx context.Context, username, password 
 	// Update last login
 	updateQuery := `UPDATE admins SET last_login = ? WHERE id = ?`
 	// Best-effort update — don't fail auth if last_login update fails
-	_, _ = s.store.UsersDB.ExecContext(ctx, updateQuery, time.Now(), admin.ID)
+	_, _ = execContextWithTimeout(ctx, s.store.UsersDB, updateQuery, time.Now(), admin.ID)
 
 	return &admin, nil
 }
@@ -322,6 +421,8 @@ func (s *AuthService) AuthenticateAdmin(ctx context.Context, username, password 
 // VerifyAdminPassword confirms a server administrator's current password
 // before a security-sensitive account change.
 func (s *AuthService) VerifyAdminPassword(ctx context.Context, adminID int64, password string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var passwordHash string
 	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT password_hash FROM admins WHERE id=?`, adminID).Scan(&passwordHash); err != nil {
 		return fmt.Errorf("failed to load administrator password: %w", err)
@@ -408,7 +509,7 @@ func (s *AuthService) replacePassword(ctx context.Context, accountKind string, a
 	if accountKind == "admin" {
 		table = "admins"
 	}
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE `+table+` SET password_hash=?,password_changed_at=?,must_change_password=0 WHERE id=?`, encodedHash, time.Now().UTC().Unix(), accountID)
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE `+table+` SET password_hash=?,password_changed_at=?,must_change_password=0 WHERE id=?`, encodedHash, time.Now().UTC().Unix(), accountID)
 	if err != nil {
 		return fmt.Errorf("update password: %w", err)
 	}
@@ -424,16 +525,22 @@ func (s *AuthService) passwordWasUsed(ctx context.Context, accountKind string, a
 		table = "admins"
 	}
 	var currentHash string
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT password_hash FROM `+table+` WHERE id=?`, accountID).Scan(&currentHash); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT password_hash FROM `+table+` WHERE id=?`, accountID).Scan(&currentHash)
+	cancelQuery()
+	if err != nil {
 		return false, fmt.Errorf("load current password: %w", err)
 	}
 	if verifyPasswordArgon2id(plaintext, currentHash) {
 		return true, nil
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT hash FROM password_history WHERE account_kind=? AND account_id=? ORDER BY created_at DESC,id DESC LIMIT ?`, accountKind, accountID, s.passwordPolicy.HistoryCount)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT hash FROM password_history WHERE account_kind=? AND account_id=? ORDER BY created_at DESC,id DESC LIMIT ?`, accountKind, accountID, s.passwordPolicy.HistoryCount)
 	if err != nil {
+		cancelQuery()
 		return false, fmt.Errorf("load password history: %w", err)
 	}
+	defer cancelQuery()
 	for rows.Next() {
 		var oldHash string
 		if err := rows.Scan(&oldHash); err != nil {
@@ -458,7 +565,7 @@ func (s *AuthService) passwordWasUsed(ctx context.Context, accountKind string, a
 // CreatePrimaryAdmin creates the first admin account during setup
 func (s *AuthService) CreatePrimaryAdmin(ctx context.Context, username, password, email string) error {
 	username = validate.NormalizeNameCandidate(username)
-	if err := validate.ValidateUsername(username, true); err != nil {
+	if err := s.validateUsername(username, true); err != nil {
 		return err
 	}
 	if err := validate.ValidateAdminRouteUsername(username); err != nil {
@@ -466,7 +573,9 @@ func (s *AuthService) CreatePrimaryAdmin(ctx context.Context, username, password
 	}
 	// Check if any admin exists
 	var count int
-	err := s.store.UsersDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM admins").Scan(&count)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, "SELECT COUNT(*) FROM admins").Scan(&count)
+	cancelQuery()
 	if err != nil {
 		return fmt.Errorf("failed to check existing admins: %w", err)
 	}
@@ -486,7 +595,7 @@ func (s *AuthService) CreatePrimaryAdmin(ctx context.Context, username, password
 	          VALUES (?, ?, ?, ?, 1, ?)`
 
 	now := time.Now().UTC()
-	_, err = s.store.UsersDB.ExecContext(ctx, query, username, email, passwordHash, now.Unix(), now)
+	_, err = execContextWithTimeout(ctx, s.store.UsersDB, query, username, email, passwordHash, now.Unix(), now)
 	if err != nil {
 		return fmt.Errorf("failed to create admin: %w", err)
 	}
@@ -502,7 +611,7 @@ func (s *AuthService) CreatePrimaryAdmin(ctx context.Context, username, password
 func (s *AuthService) CompleteAdminInvite(ctx context.Context, invites *InviteService, token, username, email, password string) (*Admin, error) {
 	username = validate.NormalizeNameCandidate(username)
 	email = strings.ToLower(strings.TrimSpace(email))
-	if err := validate.ValidateUsername(username, true); err != nil {
+	if err := s.validateUsername(username, true); err != nil {
 		return nil, err
 	}
 	if err := validate.ValidateAdminRouteUsername(username); err != nil {
@@ -522,7 +631,7 @@ func (s *AuthService) CompleteAdminInvite(ctx context.Context, invites *InviteSe
 	var createdAdmin *Admin
 	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
 		var invite Invite
-		var expiresAt int64
+		var expiresAt sql.NullInt64
 		var revoked int
 		if err := tx.QueryRowContext(ctx, `SELECT id, kind, max_uses, use_count, expires_at, revoked, created_by FROM invites WHERE token_hash = ?`, hash).Scan(
 			&invite.ID, &invite.Kind, &invite.MaxUses, &invite.UseCount, &expiresAt, &revoked, &invite.CreatedBy,
@@ -535,7 +644,10 @@ func (s *AuthService) CompleteAdminInvite(ctx context.Context, invites *InviteSe
 		if invite.Kind != InviteKindAdminRegistration {
 			return ErrInviteKindMismatch
 		}
-		invite.ExpiresAt = time.Unix(expiresAt, 0)
+		if expiresAt.Valid {
+			invite.ExpiresAt = time.Unix(expiresAt.Int64, 0)
+			invite.HasExpiry = true
+		}
 		invite.Revoked = revoked != 0
 		if err := invite.checkUsable(time.Now()); err != nil {
 			return err
@@ -556,7 +668,7 @@ func (s *AuthService) CompleteAdminInvite(ctx context.Context, invites *InviteSe
 		if err != nil {
 			return fmt.Errorf("read invited administrator ID: %w", err)
 		}
-		consumed, err := tx.ExecContext(ctx, `UPDATE invites SET use_count = use_count + 1, used_at = COALESCE(used_at, ?), used_by = ? WHERE id = ? AND token_hash = ? AND kind = ? AND revoked = 0 AND expires_at > ? AND (max_uses = 0 OR use_count < max_uses)`, now.Unix(), adminID, invite.ID, hash, InviteKindAdminRegistration, now.Unix())
+		consumed, err := tx.ExecContext(ctx, `UPDATE invites SET use_count = use_count + 1, used_at = COALESCE(used_at, ?), used_by = ? WHERE id = ? AND token_hash = ? AND kind = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > ?) AND (max_uses = 0 OR use_count < max_uses)`, now.Unix(), adminID, invite.ID, hash, InviteKindAdminRegistration, now.Unix())
 		if err != nil {
 			return fmt.Errorf("consume administrator invite: %w", err)
 		}
@@ -578,6 +690,8 @@ func (s *AuthService) CompleteAdminInvite(ctx context.Context, invites *InviteSe
 
 // PrimaryAdminID returns the database ID for the primary administrator.
 func (s *AuthService) PrimaryAdminID(ctx context.Context) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var id int64
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id FROM admins WHERE is_primary = 1 LIMIT 1`).Scan(&id)
 	return id, err
@@ -607,26 +721,13 @@ func passwordChangedAtUnix(value any) (int64, bool, error) {
 		return int64(typed), true, nil
 	case float64:
 		return int64(typed), true, nil
-	case time.Time:
-		return typed.UTC().Unix(), true, nil
 	case []byte:
 		return passwordChangedAtUnix(string(typed))
 	case string:
 		if timestamp, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64); err == nil {
 			return timestamp, true, nil
 		}
-		for _, layout := range []string{
-			time.RFC3339Nano,
-			"2006-01-02 15:04:05.999999999-07:00",
-			"2006-01-02 15:04:05.999999999 -0700 MST",
-			"2006-01-02 15:04:05.999999999",
-			"2006-01-02 15:04:05",
-		} {
-			if parsed, err := time.Parse(layout, strings.TrimSpace(typed)); err == nil {
-				return parsed.UTC().Unix(), true, nil
-			}
-		}
-		return 0, false, fmt.Errorf("unsupported legacy timestamp %q", typed)
+		return 0, false, fmt.Errorf("unsupported timestamp %q", typed)
 	default:
 		return 0, false, fmt.Errorf("unsupported timestamp type %T", value)
 	}
@@ -642,9 +743,11 @@ func (s *AuthService) PasswordChangeRequired(ctx context.Context, accountKind st
 	if accountKind == "admin" {
 		table = "admins"
 	}
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	var changedAt any
 	var required bool
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT password_changed_at,must_change_password FROM `+table+` WHERE id=?`, accountID).Scan(&changedAt, &required); err != nil {
+	if err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT password_changed_at,must_change_password FROM `+table+` WHERE id=?`, accountID).Scan(&changedAt, &required); err != nil {
 		return false, fmt.Errorf("load password lifecycle: %w", err)
 	}
 	changedAtUnix, changedAtSet, err := passwordChangedAtUnix(changedAt)
@@ -659,7 +762,7 @@ func (s *AuthService) PasswordChangeRequired(ctx context.Context, accountKind st
 		}
 	}
 	if required {
-		if _, err := s.store.UsersDB.ExecContext(ctx, `UPDATE `+table+` SET must_change_password=1 WHERE id=?`, accountID); err != nil {
+		if _, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE `+table+` SET must_change_password=1 WHERE id=?`, accountID); err != nil {
 			return false, fmt.Errorf("persist required password change: %w", err)
 		}
 	}
@@ -669,6 +772,8 @@ func (s *AuthService) PasswordChangeRequired(ctx context.Context, accountKind st
 // SessionMustChangePassword reports whether a web session is restricted to
 // the forced password-change flow.
 func (s *AuthService) SessionMustChangePassword(ctx context.Context, accountKind, sessionID string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var err error
 	sessionID, err = s.sessionIDFromCookie(ctx, accountKind, sessionID)
 	if err != nil {
@@ -709,6 +814,8 @@ func (s *AuthService) SessionMustChangePassword(ctx context.Context, accountKind
 }
 
 func (s *AuthService) authenticateAdminIdentifier(ctx context.Context, identifier, password string) (*Admin, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var admin Admin
 	var passwordHash string
@@ -722,7 +829,7 @@ func (s *AuthService) authenticateAdminIdentifier(ctx context.Context, identifie
 	if err != nil || !verifyPasswordArgon2id(password, passwordHash) {
 		return nil, fmt.Errorf("invalid credentials")
 	}
-	_, _ = s.store.UsersDB.ExecContext(ctx, `UPDATE admins SET last_login=? WHERE id=?`, time.Now(), admin.ID)
+	_, _ = execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE admins SET last_login=? WHERE id=?`, time.Now(), admin.ID)
 	return &admin, nil
 }
 
@@ -748,7 +855,7 @@ func (s *AuthService) IssuePartialSessionWithAuthMethod(ctx context.Context, use
 	digest := sha256.Sum256([]byte(token))
 	hash := hex.EncodeToString(digest[:])
 	now := time.Now().UTC().Unix()
-	_, err = s.store.UsersDB.ExecContext(ctx, `INSERT INTO partial_sessions(id,user_type,user_id,auth_method,created_at,expires_at) VALUES(?,?,?,?,?,?)`, hash, userType, userID, authMethod, now, now+300)
+	_, err = execContextWithTimeout(ctx, s.store.UsersDB, `INSERT INTO partial_sessions(id,user_type,user_id,auth_method,created_at,expires_at) VALUES(?,?,?,?,?,?)`, hash, userType, userID, authMethod, now, now+300)
 	if err != nil {
 		return "", fmt.Errorf("create partial session: %w", err)
 	}
@@ -758,6 +865,8 @@ func (s *AuthService) IssuePartialSessionWithAuthMethod(ctx context.Context, use
 // PartialSessionAuthMethod returns the verified login method for a pending
 // second-factor flow without consuming the flow token.
 func (s *AuthService) PartialSessionAuthMethod(ctx context.Context, token string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	digest := sha256.Sum256([]byte(token))
 	hash := hex.EncodeToString(digest[:])
 	var method string
@@ -798,6 +907,8 @@ func (s *AuthService) ConsumePartialSession(ctx context.Context, token string) (
 // LookupPartialSession validates a continuation without consuming it, allowing
 // the caller to verify the second factor before the one-use delete.
 func (s *AuthService) LookupPartialSession(ctx context.Context, token string) (string, int64, time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	digest := sha256.Sum256([]byte(token))
 	hash := hex.EncodeToString(digest[:])
 	var userType string
@@ -811,6 +922,8 @@ func (s *AuthService) LookupPartialSession(ctx context.Context, token string) (s
 
 // GetAdminByID loads an administrator after a partial-session resolves its type.
 func (s *AuthService) GetAdminByID(ctx context.Context, id int64) (*Admin, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var admin Admin
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,is_primary,COALESCE(disabled,0),CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE id=?`, id).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
 	if err != nil {
@@ -820,6 +933,8 @@ func (s *AuthService) GetAdminByID(ctx context.Context, id int64) (*Admin, error
 }
 
 func (s *AuthService) GetAdminByUsername(ctx context.Context, username string) (*Admin, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var admin Admin
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT id,username,email,is_primary,COALESCE(disabled,0),CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END,created_at,last_login FROM admins WHERE lower(username)=lower(?)`, strings.TrimSpace(username)).Scan(&admin.ID, &admin.Username, &admin.Email, &admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -839,7 +954,10 @@ func (s *AuthService) SetAdminDisabled(ctx context.Context, username string, dis
 	changed := admin.Disabled != disabled
 	if disabled {
 		var enabled int
-		if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE COALESCE(disabled,0)=0 AND id<>?`, admin.ID).Scan(&enabled); err != nil {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM admins WHERE COALESCE(disabled,0)=0 AND id<>?`, admin.ID).Scan(&enabled)
+		cancelQuery()
+		if err != nil {
 			return nil, false, 0, err
 		}
 		if enabled == 0 {
@@ -849,18 +967,24 @@ func (s *AuthService) SetAdminDisabled(ctx context.Context, username string, dis
 	if !changed {
 		return admin, false, 0, nil
 	}
-	if _, err := s.store.UsersDB.ExecContext(ctx, `UPDATE admins SET disabled=? WHERE id=?`, disabled, admin.ID); err != nil {
+	if _, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE admins SET disabled=? WHERE id=?`, disabled, admin.ID); err != nil {
 		return nil, false, 0, err
 	}
 	revoked := 0
 	if disabled {
-		if _, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='admin' AND owner_id=?`, admin.ID); err != nil {
+		if err := s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+			events, err := tokenDeleteEvents(ctx, s.store, tx, `owner_type='admin' AND owner_id=?`, admin.ID)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='admin' AND owner_id=?`, admin.ID); err != nil {
+				return nil, err
+			}
+			return events, nil
+		}); err != nil {
 			return nil, false, 0, err
 		}
-		if _, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM api_tokens WHERE user_type='admin' AND user_id=?`, admin.ID); err != nil {
-			return nil, false, 0, err
-		}
-		result, err := s.store.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE admin_id=?`, admin.ID)
+		result, err := execContextWithTimeout(ctx, s.store.ServerDB, `DELETE FROM admin_sessions WHERE admin_id=?`, admin.ID)
 		if err != nil {
 			return nil, false, 0, err
 		}
@@ -882,29 +1006,33 @@ func (s *AuthService) DeleteAdmin(ctx context.Context, username string) (*Admin,
 	if admin.IsPrimary {
 		return nil, ErrPrimaryAdminProtected
 	}
-	if err := s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='admin' AND owner_id=?`, admin.ID); err != nil {
-			return err
+	if err := s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM admin_security_pubkeys WHERE admin_id=?`, admin.ID); err != nil {
+			return nil, fmt.Errorf("delete administrator public keys: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM api_tokens WHERE user_type='admin' AND user_id=?`, admin.ID); err != nil {
-			return err
+		events, err := tokenDeleteEvents(ctx, s.store, tx, `owner_type='admin' AND owner_id=?`, admin.ID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tokens WHERE owner_type='admin' AND owner_id=?`, admin.ID); err != nil {
+			return nil, err
 		}
 		result, err := tx.ExecContext(ctx, `DELETE FROM admins WHERE id=? AND is_primary=0`, admin.ID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rows, err := result.RowsAffected()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if rows != 1 {
-			return ErrPrimaryAdminProtected
+			return nil, ErrPrimaryAdminProtected
 		}
-		return nil
+		return events, nil
 	}); err != nil {
 		return nil, err
 	}
-	if _, err := s.store.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE admin_id=?`, admin.ID); err != nil {
+	if _, err := execContextWithTimeout(ctx, s.store.ServerDB, `DELETE FROM admin_sessions WHERE admin_id=?`, admin.ID); err != nil {
 		return nil, err
 	}
 	return admin, nil
@@ -912,6 +1040,8 @@ func (s *AuthService) DeleteAdmin(ctx context.Context, username string) (*Admin,
 
 // AdminCount returns only the number of server administrators, never their identities.
 func (s *AuthService) AdminCount(ctx context.Context) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int64
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins`).Scan(&count)
 	if err != nil {
@@ -925,6 +1055,8 @@ func (s *AuthService) HasPasskeyCredentials(ctx context.Context, userType string
 	if (userType != "admin" && userType != "user") || id <= 0 {
 		return false, fmt.Errorf("invalid account type")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM passkeys WHERE user_type=? AND user_id=? AND state='active'`, userType, id).Scan(&count)
 	return count > 0, err
@@ -944,11 +1076,14 @@ func (s *AuthService) CreateSessionWithMetadata(ctx context.Context, adminID int
 // CreateSessionWithAuthMethod records which built-in credential established
 // an administrator session so sensitive operations can reauthenticate it.
 func (s *AuthService) CreateSessionWithAuthMethod(ctx context.Context, adminID int64, ipAddress, userAgent, authMethod string) (string, error) {
-	if authMethod != "password" && authMethod != "server_token" {
+	if authMethod != "password" && authMethod != "server_token" && authMethod != "passkey" {
 		return "", fmt.Errorf("invalid administrator session authentication method")
 	}
 	var disabled bool
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COALESCE(disabled,0) FROM admins WHERE id=?`, adminID).Scan(&disabled); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COALESCE(disabled,0) FROM admins WHERE id=?`, adminID).Scan(&disabled)
+	cancelQuery()
+	if err != nil {
 		return "", err
 	}
 	if disabled {
@@ -958,6 +1093,10 @@ func (s *AuthService) CreateSessionWithAuthMethod(ctx context.Context, adminID i
 	if err != nil {
 		return "", fmt.Errorf("failed to generate session ID: %w", err)
 	}
+	sessionToken, err := generateSessionID()
+	if err != nil {
+		return "", fmt.Errorf("failed to generate session token: %w", err)
+	}
 
 	expiresAt := time.Now().Add(s.sessionPolicy.AdminMaxAge).Unix()
 
@@ -965,32 +1104,37 @@ func (s *AuthService) CreateSessionWithAuthMethod(ctx context.Context, adminID i
 	if err != nil {
 		return "", fmt.Errorf("check admin password lifecycle: %w", err)
 	}
-	_, err = s.store.ServerDB.ExecContext(ctx,
-		`INSERT INTO admin_sessions (id, admin_id, ip_address, user_agent, expires_at, auth_method) VALUES (?, ?, ?, ?, ?, ?)`,
-		sessionID, adminID, ipAddress, userAgent, expiresAt, authMethod,
+	_, err = execContextWithTimeout(ctx, s.store.ServerDB,
+		`INSERT INTO admin_sessions (id, token_hash, admin_id, ip_address, user_agent, expires_at, auth_method) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, hashToken(sessionToken), adminID, ipAddress, userAgent, expiresAt, authMethod,
 	)
 	if err != nil {
 		return "", fmt.Errorf("failed to create session: %w", err)
 	}
 
-	return sessionID, nil
+	return sessionToken, nil
 }
 
 // AdminSessionAuthMethod returns the authentication method for a live admin
 // session. Unknown or expired sessions fail closed.
 func (s *AuthService) AdminSessionAuthMethod(ctx context.Context, sessionID string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	sessionID, err := s.sessionIDFromCookie(ctx, "admin", sessionID)
 	if err != nil {
 		return "", err
 	}
 	var method string
-	if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT auth_method FROM admin_sessions WHERE id=? AND expires_at>?`, sessionID, time.Now().Unix()).Scan(&method); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.ServerDB.QueryRowContext(queryCtx, `SELECT auth_method FROM admin_sessions WHERE id=? AND expires_at>?`, sessionID, time.Now().Unix()).Scan(&method)
+	cancelQuery()
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return "", ErrInvalidWebSession
 		}
 		return "", err
 	}
-	if method != "password" && method != "server_token" {
+	if method != "password" && method != "server_token" && method != "passkey" {
 		return "", ErrInvalidWebSession
 	}
 	return method, nil
@@ -1002,7 +1146,7 @@ func (s *AuthService) RevokeAdminSessionsByAuthMethod(ctx context.Context, authM
 	if authMethod != "password" && authMethod != "server_token" {
 		return 0, fmt.Errorf("invalid administrator session authentication method")
 	}
-	result, err := s.store.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE auth_method=?`, authMethod)
+	result, err := execContextWithTimeout(ctx, s.store.ServerDB, `DELETE FROM admin_sessions WHERE auth_method=?`, authMethod)
 	if err != nil {
 		return 0, err
 	}
@@ -1012,6 +1156,16 @@ func (s *AuthService) RevokeAdminSessionsByAuthMethod(ctx context.Context, authM
 // ValidateSession validates an admin session from server.db and returns the admin
 // from users.db. SQLite does not support cross-file JOINs, so two queries are used.
 func (s *AuthService) ValidateSession(ctx context.Context, sessionID string) (*Admin, error) {
+	return s.validateSession(ctx, sessionID, !routecontract.IsHeadRequest(ctx))
+}
+
+// ValidateSessionReadOnly validates an administrator session without updating
+// its activity or cleaning up expired or disabled session records.
+func (s *AuthService) ValidateSessionReadOnly(ctx context.Context, sessionID string) (*Admin, error) {
+	return s.validateSession(ctx, sessionID, false)
+}
+
+func (s *AuthService) validateSession(ctx context.Context, sessionID string, updateActivity bool) (*Admin, error) {
 	var err error
 	sessionID, err = s.sessionIDFromCookie(ctx, "admin", sessionID)
 	if err != nil {
@@ -1019,10 +1173,12 @@ func (s *AuthService) ValidateSession(ctx context.Context, sessionID string) (*A
 	}
 	// Step 1: check both the absolute expiry and inactivity limit in server.db.
 	var adminID, expiresAt, lastActive int64
-	err = s.store.ServerDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.ServerDB.QueryRowContext(queryCtx,
 		`SELECT admin_id, expires_at, last_active FROM admin_sessions WHERE id = ?`,
 		sessionID,
 	).Scan(&adminID, &expiresAt, &lastActive)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil, ErrInvalidWebSession
 	}
@@ -1031,19 +1187,21 @@ func (s *AuthService) ValidateSession(ctx context.Context, sessionID string) (*A
 	}
 	now := time.Now().Unix()
 	if expiresAt <= now || now-lastActive >= int64(s.sessionPolicy.AdminIdleTimeout.Seconds()) {
-		if admin, err := s.GetAdminByID(ctx, adminID); err == nil && s.auditService != nil {
-			details := "admin_username=" + admin.Username + ";session_id=" + sessionID
-			if err := s.auditService.RecordEvent(ctx, &adminID, "admin", "admin.session_expired", "admin:"+admin.Username, details, "", ""); err != nil {
-				return nil, fmt.Errorf("record expired administrator session: %w", err)
+		if updateActivity {
+			if admin, err := s.GetAdminByID(ctx, adminID); err == nil && s.auditService != nil {
+				details := "admin_username=" + admin.Username + ";session_id=" + sessionID
+				if err := s.auditService.RecordEvent(ctx, &adminID, "admin", "admin.session_expired", "admin:"+admin.Username, details, "", ""); err != nil {
+					return nil, fmt.Errorf("record expired administrator session: %w", err)
+				}
 			}
-		}
-		if _, err := s.store.ServerDB.ExecContext(ctx, `DELETE FROM admin_sessions WHERE id=?`, sessionID); err != nil {
-			return nil, fmt.Errorf("remove expired administrator session: %w", err)
+			if _, err := execContextWithTimeout(ctx, s.store.ServerDB, `DELETE FROM admin_sessions WHERE id=?`, sessionID); err != nil {
+				return nil, fmt.Errorf("remove expired administrator session: %w", err)
+			}
 		}
 		return nil, ErrInvalidWebSession
 	}
-	if s.sessionPolicy.ExtendOnActivity {
-		if _, err := s.store.ServerDB.ExecContext(ctx,
+	if updateActivity && s.sessionPolicy.ExtendOnActivity {
+		if _, err := execContextWithTimeout(ctx, s.store.ServerDB,
 			`UPDATE admin_sessions SET last_active = ? WHERE id = ? AND expires_at > ?`, now, sessionID, now); err != nil {
 			return nil, fmt.Errorf("failed to update session activity: %w", err)
 		}
@@ -1051,12 +1209,14 @@ func (s *AuthService) ValidateSession(ctx context.Context, sessionID string) (*A
 
 	// Step 2: fetch admin from users.db
 	var admin Admin
-	err = s.store.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 15*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT id, username, email, is_primary, COALESCE(disabled,0), CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='admin' AND t.user_id=admins.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 		 FROM admins WHERE id = ?`,
 		adminID,
 	).Scan(&admin.ID, &admin.Username, &admin.Email,
 		&admin.IsPrimary, &admin.Disabled, &admin.TOTPEnabled, &admin.CreatedAt, &admin.LastLogin)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil, ErrInvalidWebSession
 	}
@@ -1064,7 +1224,9 @@ func (s *AuthService) ValidateSession(ctx context.Context, sessionID string) (*A
 		return nil, fmt.Errorf("failed to load admin: %w", err)
 	}
 	if admin.Disabled {
-		_ = s.DeleteSession(ctx, sessionID)
+		if updateActivity {
+			_ = s.DeleteSession(ctx, sessionID)
+		}
 		return nil, ErrInvalidWebSession
 	}
 
@@ -1085,16 +1247,21 @@ func (s *AuthService) RateLimitSessionIdentity(ctx context.Context, accountType,
 	switch accountType {
 	case "admin":
 		var adminID, expiresAt, lastActive int64
-		err := s.store.ServerDB.QueryRowContext(ctx,
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.ServerDB.QueryRowContext(queryCtx,
 			`SELECT admin_id, expires_at, last_active FROM admin_sessions WHERE id = ?`, sessionID,
 		).Scan(&adminID, &expiresAt, &lastActive)
+		cancelQuery()
 		if err != nil || expiresAt <= now || now-lastActive >= int64(s.sessionPolicy.AdminIdleTimeout.Seconds()) {
 			return "", false
 		}
 		var disabled bool
-		if err := s.store.UsersDB.QueryRowContext(ctx,
+		queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+		err = s.store.UsersDB.QueryRowContext(queryCtx,
 			`SELECT COALESCE(disabled, 0) FROM admins WHERE id = ?`, adminID,
-		).Scan(&disabled); err != nil || disabled {
+		).Scan(&disabled)
+		cancelQuery()
+		if err != nil || disabled {
 			return "", false
 		}
 		return fmt.Sprintf("account:admin:%d", adminID), true
@@ -1102,13 +1269,15 @@ func (s *AuthService) RateLimitSessionIdentity(ctx context.Context, accountType,
 		var userID int64
 		var suspended bool
 		idleCutoff := now - int64(s.sessionPolicy.UserIdleTimeout.Seconds())
-		err := s.store.UsersDB.QueryRowContext(ctx,
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx,
 			`SELECT u.id, COALESCE(u.suspended, 0)
 			 FROM user_sessions s
 			 JOIN users u ON s.user_id = u.id
 			 WHERE s.id = ? AND s.expires_at > ? AND s.last_active > ?`,
 			sessionID, now, idleCutoff,
 		).Scan(&userID, &suspended)
+		cancelQuery()
 		if err != nil || suspended {
 			return "", false
 		}
@@ -1122,6 +1291,7 @@ func (s *AuthService) RateLimitSessionIdentity(ctx context.Context, accountType,
 // absolute expiration times.
 type RefreshedSession struct {
 	ID                string
+	Token             string
 	UserType          string
 	UserID            int64
 	ExpiresAt         time.Time
@@ -1153,13 +1323,17 @@ func (s *AuthService) rotateWebSession(ctx context.Context, userType, sessionID 
 	if err != nil {
 		return nil, fmt.Errorf("generate refreshed session ID: %w", err)
 	}
+	newToken, err := generateSessionID()
+	if err != nil {
+		return nil, fmt.Errorf("generate refreshed session token: %w", err)
+	}
 	idleTimeout := s.sessionPolicy.UserIdleTimeout
 	role := store.UsersRole
 	if userType == "admin" {
 		idleTimeout = s.sessionPolicy.AdminIdleTimeout
 		role = store.ServerRole
 	}
-	result := &RefreshedSession{ID: newID, UserType: userType}
+	result := &RefreshedSession{ID: newID, Token: newToken, UserType: userType}
 	err = s.store.Write(ctx, role, func(tx *sql.Tx) error {
 		now := time.Now().UTC().Unix()
 		idleCutoff := now - int64(idleTimeout.Seconds())
@@ -1193,9 +1367,9 @@ func (s *AuthService) rotateWebSession(ctx context.Context, userType, sessionID 
 		}
 		var update sql.Result
 		if userType == "admin" {
-			update, err = tx.ExecContext(ctx, `UPDATE admin_sessions SET id = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`, newID, now, sessionID, now, lastActive)
+			update, err = tx.ExecContext(ctx, `UPDATE admin_sessions SET id = ?, token_hash = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`, newID, hashToken(newToken), now, sessionID, now, lastActive)
 		} else {
-			update, err = tx.ExecContext(ctx, `UPDATE user_sessions SET id = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`, newID, now, sessionID, now, lastActive)
+			update, err = tx.ExecContext(ctx, `UPDATE user_sessions SET id = ?, token_hash = ?, last_active = ? WHERE id = ? AND expires_at > ? AND last_active = ?`, newID, hashToken(newToken), now, sessionID, now, lastActive)
 		}
 		if err != nil {
 			return err
@@ -1230,7 +1404,7 @@ func (s *AuthService) DeleteSession(ctx context.Context, sessionID string) error
 	if err != nil {
 		return err
 	}
-	_, err = s.store.ServerDB.ExecContext(ctx,
+	_, err = execContextWithTimeout(ctx, s.store.ServerDB,
 		`DELETE FROM admin_sessions WHERE id = ?`, sessionID)
 	return err
 }
@@ -1240,6 +1414,11 @@ func (s *AuthService) DeleteSession(ctx context.Context, sessionID string) error
 func (s *AuthService) SetSAMLSessionIdentity(ctx context.Context, userType, sessionID, source, nameID, sessionIndex string) error {
 	if s == nil || s.store == nil || sessionID == "" || !strings.HasPrefix(source, "saml:") || nameID == "" {
 		return ErrInvalidWebSession
+	}
+	var err error
+	sessionID, err = s.sessionIDFromCookie(ctx, userType, sessionID)
+	if err != nil {
+		return err
 	}
 	var db store.DatabaseAccess
 	var table string
@@ -1251,7 +1430,7 @@ func (s *AuthService) SetSAMLSessionIdentity(ctx context.Context, userType, sess
 	default:
 		return fmt.Errorf("unsupported session account type %q", userType)
 	}
-	result, err := db.ExecContext(ctx, `UPDATE `+table+` SET source=?,auth_source=?,saml_name_id=?,saml_session_index=? WHERE id=?`, source, source, nameID, sessionIndex, sessionID)
+	result, err := execContextWithTimeout(ctx, db, `UPDATE `+table+` SET source=?,auth_source=?,saml_name_id=?,saml_session_index=? WHERE id=?`, source, source, nameID, sessionIndex, sessionID)
 	if err != nil {
 		return err
 	}
@@ -1267,9 +1446,14 @@ func (s *AuthService) SetSAMLSessionIdentity(ctx context.Context, userType, sess
 
 // SetOIDCSessionIdentity records the verified provider and IdP claims on a
 // newly created browser session. API bearer tokens do not use session rows.
-func (s *AuthService) SetOIDCSessionIdentity(ctx context.Context, userType, sessionID, provider, sid, sub, encryptedIDToken string) error {
-	if s == nil || s.store == nil || sessionID == "" || provider == "" || sub == "" || encryptedIDToken == "" {
+func (s *AuthService) SetOIDCSessionIdentity(ctx context.Context, userType, sessionID, provider, sid, sub string) error {
+	if s == nil || s.store == nil || sessionID == "" || provider == "" || sub == "" {
 		return ErrInvalidWebSession
+	}
+	var err error
+	sessionID, err = s.sessionIDFromCookie(ctx, userType, sessionID)
+	if err != nil {
+		return err
 	}
 	var db store.DatabaseAccess
 	var table string
@@ -1282,7 +1466,7 @@ func (s *AuthService) SetOIDCSessionIdentity(ctx context.Context, userType, sess
 		return fmt.Errorf("unsupported session account type %q", userType)
 	}
 	source := "oidc:" + provider
-	result, err := db.ExecContext(ctx, `UPDATE `+table+` SET source=?,auth_source=?,idp_sid=?,idp_sub=?,idp_id_token=? WHERE id=?`, source, source, nullableSessionClaim(sid), sub, encryptedIDToken, sessionID)
+	result, err := execContextWithTimeout(ctx, db, `UPDATE `+table+` SET source=?,idp_sid=?,idp_sub=? WHERE id=?`, source, nullableSessionClaim(sid), sub, sessionID)
 	if err != nil {
 		return err
 	}
@@ -1296,15 +1480,15 @@ func (s *AuthService) SetOIDCSessionIdentity(ctx context.Context, userType, sess
 	return nil
 }
 
-// OIDCLogoutSession returns the provider, encrypted ID token, and account
-// identity bound to a verified browser session before that session is removed.
-func (s *AuthService) OIDCLogoutSession(ctx context.Context, userType, cookieValue string) (string, string, int64, error) {
+// OIDCLogoutSession returns the provider and account identity bound to a
+// verified browser session before that session is removed.
+func (s *AuthService) OIDCLogoutSession(ctx context.Context, userType, cookieValue string) (string, int64, error) {
 	if s == nil || s.store == nil {
-		return "", "", 0, ErrInvalidWebSession
+		return "", 0, ErrInvalidWebSession
 	}
 	sessionID, err := s.sessionIDFromCookie(ctx, userType, cookieValue)
 	if err != nil {
-		return "", "", 0, err
+		return "", 0, err
 	}
 	var db store.DatabaseAccess
 	var table, owner string
@@ -1314,18 +1498,21 @@ func (s *AuthService) OIDCLogoutSession(ctx context.Context, userType, cookieVal
 	case "user":
 		db, table, owner = s.store.UsersDB, "user_sessions", "user_id"
 	default:
-		return "", "", 0, ErrInvalidWebSession
+		return "", 0, ErrInvalidWebSession
 	}
-	var source, token string
+	var source string
 	var accountID int64
-	query := `SELECT source,COALESCE(idp_id_token,''),` + owner + ` FROM ` + table + ` WHERE id=? AND expires_at>?`
-	if err := db.QueryRowContext(ctx, query, sessionID, time.Now().Unix()).Scan(&source, &token, &accountID); err != nil {
-		return "", "", 0, err
+	query := `SELECT source,` + owner + ` FROM ` + table + ` WHERE id=? AND expires_at>?`
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = db.QueryRowContext(queryCtx, query, sessionID, time.Now().Unix()).Scan(&source, &accountID)
+	cancelQuery()
+	if err != nil {
+		return "", 0, err
 	}
-	if !strings.HasPrefix(source, "oidc:") || token == "" {
-		return "", "", 0, ErrInvalidWebSession
+	if !strings.HasPrefix(source, "oidc:") {
+		return "", 0, ErrInvalidWebSession
 	}
-	return strings.TrimPrefix(source, "oidc:"), token, accountID, nil
+	return strings.TrimPrefix(source, "oidc:"), accountID, nil
 }
 
 func nullableSessionClaim(value string) any {
@@ -1361,7 +1548,7 @@ func (s *AuthService) RevokeOIDCIdentitySessions(ctx context.Context, provider, 
 		db    store.DatabaseAccess
 		table string
 	}{{s.store.ServerDB, "admin_sessions"}, {s.store.UsersDB, "user_sessions"}} {
-		result, err := target.db.ExecContext(ctx, `DELETE FROM `+target.table+` WHERE source=? AND `+identityColumn+`=?`, "oidc:"+provider, identityValue)
+		result, err := execContextWithTimeout(ctx, target.db, `DELETE FROM `+target.table+` WHERE source=? AND `+identityColumn+`=?`, "oidc:"+provider, identityValue)
 		if err != nil {
 			return total, err
 		}
@@ -1376,13 +1563,13 @@ func (s *AuthService) RevokeOIDCIdentitySessions(ctx context.Context, provider, 
 
 // SetOIDCPartialSessionIdentity carries verified IdP identifiers across the
 // browser's required MFA step without storing the plaintext continuation.
-func (s *AuthService) SetOIDCPartialSessionIdentity(ctx context.Context, token, provider, sid, sub, encryptedIDToken string) error {
-	if s == nil || s.store == nil || token == "" || provider == "" || sub == "" || encryptedIDToken == "" {
+func (s *AuthService) SetOIDCPartialSessionIdentity(ctx context.Context, token, provider, sid, sub string) error {
+	if s == nil || s.store == nil || token == "" || provider == "" || sub == "" {
 		return errors.New("invalid OIDC partial session identity")
 	}
 	digest := sha256.Sum256([]byte(token))
 	hash := hex.EncodeToString(digest[:])
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE partial_sessions SET source=?,idp_sid=?,idp_sub=?,idp_id_token=? WHERE id=? AND expires_at>?`, "oidc:"+provider, nullableSessionClaim(sid), sub, encryptedIDToken, hash, time.Now().UTC().Unix())
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE partial_sessions SET source=?,idp_sid=?,idp_sub=? WHERE id=? AND expires_at>?`, "oidc:"+provider, nullableSessionClaim(sid), sub, hash, time.Now().UTC().Unix())
 	if err != nil {
 		return err
 	}
@@ -1397,23 +1584,25 @@ func (s *AuthService) SetOIDCPartialSessionIdentity(ctx context.Context, token, 
 }
 
 // OIDCPartialSessionIdentity returns verified IdP claims for a live MFA flow.
-func (s *AuthService) OIDCPartialSessionIdentity(ctx context.Context, token string) (string, string, string, string, error) {
+func (s *AuthService) OIDCPartialSessionIdentity(ctx context.Context, token string) (string, string, string, error) {
 	digest := sha256.Sum256([]byte(token))
 	hash := hex.EncodeToString(digest[:])
 	var source string
-	var sid, sub, idToken sql.NullString
+	var sid, sub sql.NullString
 	var expires int64
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT source,idp_sid,idp_sub,idp_id_token,expires_at FROM partial_sessions WHERE id=?`, hash).Scan(&source, &sid, &sub, &idToken, &expires)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT source,idp_sid,idp_sub,expires_at FROM partial_sessions WHERE id=?`, hash).Scan(&source, &sid, &sub, &expires)
+	cancelQuery()
 	if err != nil || expires <= time.Now().UTC().Unix() {
-		return "", "", "", "", errors.New("invalid or expired OIDC partial session")
+		return "", "", "", errors.New("invalid or expired OIDC partial session")
 	}
 	if source == "local" {
-		return "", "", "", "", nil
+		return "", "", "", nil
 	}
-	if !strings.HasPrefix(source, "oidc:") || !sub.Valid || !idToken.Valid {
-		return "", "", "", "", errors.New("invalid OIDC partial session identity")
+	if !strings.HasPrefix(source, "oidc:") || !sub.Valid {
+		return "", "", "", errors.New("invalid OIDC partial session identity")
 	}
-	return strings.TrimPrefix(source, "oidc:"), sid.String, sub.String, idToken.String, nil
+	return strings.TrimPrefix(source, "oidc:"), sid.String, sub.String, nil
 }
 
 // RevokeSAMLIdentitySessions terminates active local sessions matching the
@@ -1435,7 +1624,7 @@ func (s *AuthService) RevokeSAMLIdentitySessions(ctx context.Context, source, na
 			query += ` AND saml_session_index=?`
 			args = append(args, sessionIndex)
 		}
-		if _, err := target.db.ExecContext(ctx, query, args...); err != nil {
+		if _, err := execContextWithTimeout(ctx, target.db, query, args...); err != nil {
 			return err
 		}
 	}
@@ -1459,13 +1648,17 @@ func (s *AuthService) SAMLSessionIdentity(ctx context.Context, userType, session
 		return "", "", "", err
 	}
 	var source, nameID, sessionIndex string
-	err = db.QueryRowContext(ctx, `SELECT auth_source,saml_name_id,saml_session_index FROM `+table+` WHERE id=?`, rawID).Scan(&source, &nameID, &sessionIndex)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = db.QueryRowContext(queryCtx, `SELECT auth_source,saml_name_id,saml_session_index FROM `+table+` WHERE id=?`, rawID).Scan(&source, &nameID, &sessionIndex)
+	cancelQuery()
 	return source, nameID, sessionIndex, err
 }
 
 // NeedsSetup checks if the application needs first-run setup
 // Returns true if no admin accounts exist
 func (s *AuthService) NeedsSetup(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var count int
 	err := s.store.UsersDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM admins").Scan(&count)
 	if err != nil {
@@ -1488,6 +1681,9 @@ func (s *AuthService) RegisterUser(ctx context.Context, username, email, passwor
 	// Normalize username and email (case-insensitive per PART 23)
 	username = validate.NormalizeNameCandidate(username)
 	email = strings.ToLower(strings.TrimSpace(email))
+	if err := s.validateUsername(username, false); err != nil {
+		return nil, fmt.Errorf("unable to complete registration")
+	}
 
 	// Enforce the shared username/org-slug namespace (AI.md "Global
 	// uniqueness"): the username must not already exist as a username OR an org
@@ -1501,7 +1697,9 @@ func (s *AuthService) RegisterUser(ctx context.Context, username, email, passwor
 
 	// Check if email already exists
 	var count int
-	err := s.store.UsersDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM users WHERE email = ?", email).Scan(&count)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, "SELECT COUNT(*) FROM users WHERE email = ?", email).Scan(&count)
+	cancelQuery()
 	if err != nil {
 		return nil, fmt.Errorf("failed to check email: %w", err)
 	}
@@ -1520,7 +1718,7 @@ func (s *AuthService) RegisterUser(ctx context.Context, username, email, passwor
 	          VALUES (?, ?, ?, ?, 0, ?, ?)`
 
 	now := time.Now().UTC()
-	result, err := s.store.UsersDB.ExecContext(ctx, query, username, email, passwordHash, now.Unix(), s.defaultUserRoleID, now)
+	result, err := execContextWithTimeout(ctx, s.store.UsersDB, query, username, email, passwordHash, now.Unix(), s.defaultUserRoleID, now)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create user: %w", err)
 	}
@@ -1555,17 +1753,20 @@ func (s *AuthService) AuthenticateUser(ctx context.Context, identifier, password
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 
 	// Try username or email
-	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login, password_hash, COALESCE(suspended, 0)
+	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login, password_hash, COALESCE(suspended, 0), account_status
 	          FROM users WHERE (username = ? OR email = ?)`
 
 	var user User
 	var passwordHash string
 	var suspended bool
+	var accountStatus string
 
-	err := s.store.UsersDB.QueryRowContext(ctx, query, identifier, identifier).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, identifier, identifier).Scan(
 		&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.Timezone, &user.AvatarType, &user.AvatarURL,
-		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin, &passwordHash, &suspended,
+		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin, &passwordHash, &suspended, &accountStatus,
 	)
+	cancelQuery()
 
 	if err == sql.ErrNoRows {
 		// Run Argon2id against a dummy hash so timing is identical to
@@ -1578,14 +1779,14 @@ func (s *AuthService) AuthenticateUser(ctx context.Context, identifier, password
 		return nil, fmt.Errorf("failed to query user: %w", err)
 	}
 
-	if !verifyPasswordArgon2id(password, passwordHash) || suspended {
+	if !verifyPasswordArgon2id(password, passwordHash) || suspended || accountStatus != "active" {
 		return nil, fmt.Errorf("invalid credentials")
 	}
 
 	// Update last login
 	updateQuery := `UPDATE users SET last_login = ? WHERE id = ?`
 	// Best-effort update — don't fail auth if last_login update fails
-	_, _ = s.store.UsersDB.ExecContext(ctx, updateQuery, time.Now(), user.ID)
+	_, _ = execContextWithTimeout(ctx, s.store.UsersDB, updateQuery, time.Now(), user.ID)
 
 	return &user, nil
 }
@@ -1604,11 +1805,18 @@ func (s *AuthService) CreateUserSessionWithMetadata(ctx context.Context, userID 
 	if err != nil {
 		return "", false, fmt.Errorf("failed to generate session ID: %w", err)
 	}
+	sessionToken, err := generateSessionID()
+	if err != nil {
+		return "", false, fmt.Errorf("failed to generate session token: %w", err)
+	}
 	var priorSessions, knownIP, knownAgent int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*),
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*),
 		COALESCE(SUM(CASE WHEN ip_address=? AND ip_address<>'' THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN user_agent=? AND user_agent<>'' THEN 1 ELSE 0 END),0)
-		FROM user_sessions WHERE user_id=?`, ipAddress, userAgent, userID).Scan(&priorSessions, &knownIP, &knownAgent); err != nil {
+		FROM user_sessions WHERE user_id=?`, ipAddress, userAgent, userID).Scan(&priorSessions, &knownIP, &knownAgent)
+	cancelQuery()
+	if err != nil {
 		return "", false, fmt.Errorf("failed to inspect previous sessions: %w", err)
 	}
 	newLogin := priorSessions > 0 && ((ipAddress != "" && knownIP == 0) || (userAgent != "" && knownAgent == 0))
@@ -1619,20 +1827,47 @@ func (s *AuthService) CreateUserSessionWithMetadata(ctx context.Context, userID 
 	if err != nil {
 		return "", false, fmt.Errorf("check user password lifecycle: %w", err)
 	}
-	_, err = s.store.UsersDB.ExecContext(ctx,
-		`INSERT INTO user_sessions (id, user_id, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		sessionID, userID, ipAddress, userAgent, expiresAt,
-	)
+	err = s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO user_sessions (id, token_hash, user_id, ip_address, user_agent, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			sessionID, hashToken(sessionToken), userID, ipAddress, userAgent, expiresAt,
+		); err != nil {
+			return fmt.Errorf("insert user session: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET last_login=? WHERE id=?`, time.Now().UTC(), userID); err != nil {
+			return fmt.Errorf("update user last login: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM account_auth_failures WHERE user_type='user' AND user_id=?`, userID); err != nil {
+			return fmt.Errorf("reset user authentication failures: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM account_auth_lockouts WHERE user_type='user' AND user_id=?`, userID); err != nil {
+			return fmt.Errorf("clear user authentication lockout: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO user_activity(user_id,event_type,result) VALUES(?,'login','success')`, userID); err != nil {
+			return fmt.Errorf("record successful user login: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return "", false, fmt.Errorf("failed to create session: %w", err)
 	}
 
-	return sessionID, newLogin, nil
+	return sessionToken, newLogin, nil
 }
 
 // ValidateUserSession validates a user session from user_sessions and returns the user.
 // Both tables are in users.db so a JOIN is used.
 func (s *AuthService) ValidateUserSession(ctx context.Context, sessionID string) (*User, error) {
+	return s.validateUserSession(ctx, sessionID, !routecontract.IsHeadRequest(ctx))
+}
+
+// ValidateUserSessionReadOnly validates a regular-user session without
+// updating its activity timestamp.
+func (s *AuthService) ValidateUserSessionReadOnly(ctx context.Context, sessionID string) (*User, error) {
+	return s.validateUserSession(ctx, sessionID, false)
+}
+
+func (s *AuthService) validateUserSession(ctx context.Context, sessionID string, updateActivity bool) (*User, error) {
 	var err error
 	sessionID, err = s.sessionIDFromCookie(ctx, "user", sessionID)
 	if err != nil {
@@ -1647,10 +1882,12 @@ func (s *AuthService) ValidateUserSession(ctx context.Context, sessionID string)
 	var suspended bool
 	now := time.Now().Unix()
 	idleCutoff := now - int64(s.sessionPolicy.UserIdleTimeout.Seconds())
-	err = s.store.UsersDB.QueryRowContext(ctx, query, sessionID, now, idleCutoff).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, query, sessionID, now, idleCutoff).Scan(
 		&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.Timezone, &user.AvatarType, &user.AvatarURL,
 		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin, &suspended,
 	)
+	cancelQuery()
 
 	if err == sql.ErrNoRows {
 		return nil, ErrInvalidWebSession
@@ -1661,8 +1898,8 @@ func (s *AuthService) ValidateUserSession(ctx context.Context, sessionID string)
 	if suspended {
 		return nil, ErrInvalidWebSession
 	}
-	if s.sessionPolicy.ExtendOnActivity {
-		if _, err := s.store.UsersDB.ExecContext(ctx,
+	if updateActivity && s.sessionPolicy.ExtendOnActivity {
+		if _, err := execContextWithTimeout(ctx, s.store.UsersDB,
 			`UPDATE user_sessions SET last_active = ? WHERE id = ? AND expires_at > ? AND last_active > ?`, now, sessionID, now, idleCutoff); err != nil {
 			return nil, fmt.Errorf("failed to update session activity: %w", err)
 		}
@@ -1682,10 +1919,12 @@ func (s *AuthService) GetUserByID(ctx context.Context, userID int64) (*User, err
 	          FROM users WHERE id = ?`
 	var user User
 	var suspended bool
-	err := s.store.UsersDB.QueryRowContext(ctx, query, userID).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, userID).Scan(
 		&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.Timezone, &user.AvatarType, &user.AvatarURL,
 		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin, &suspended,
 	)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("user not found")
 	}
@@ -1713,10 +1952,12 @@ func (s *AuthService) GetUserByIdentifier(ctx context.Context, identifier string
 	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM users WHERE (username = ? OR email = ?)`
 	var user User
-	err := s.store.UsersDB.QueryRowContext(ctx, query, identifier, identifier).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, identifier, identifier).Scan(
 		&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.Timezone, &user.AvatarType, &user.AvatarURL,
 		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin,
 	)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("user not found")
 	}
@@ -1736,11 +1977,13 @@ func (s *AuthService) GetUserByUsername(ctx context.Context, username string) (*
 	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM users WHERE lower(username)=?`
 	var user User
-	err := s.store.UsersDB.QueryRowContext(ctx, query, username).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, username).Scan(
 		&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.Timezone, &user.AvatarType, &user.AvatarURL,
 		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable,
 		&user.TOTPEnabled, &user.CreatedAt, &user.LastLogin,
 	)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("user not found")
 	}
@@ -1772,7 +2015,9 @@ func (s *AuthService) createPasswordResetToken(ctx context.Context, email string
 		query = "SELECT id FROM users WHERE email = ?"
 	}
 
-	err := s.store.UsersDB.QueryRowContext(ctx, query, email).Scan(&userID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, email).Scan(&userID)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		// Don't reveal if email exists per PART 23 (generic error)
 		// Still return success to prevent enumeration
@@ -1797,7 +2042,7 @@ func (s *AuthService) createPasswordResetToken(ctx context.Context, email string
 	                VALUES (?, ?, ?, ?)`
 
 	expiresAt := time.Now().Add(lifetime).Unix()
-	_, err = s.store.UsersDB.ExecContext(ctx, insertQuery, tokenHash, userType, userID, expiresAt)
+	_, err = execContextWithTimeout(ctx, s.store.UsersDB, insertQuery, tokenHash, userType, userID, expiresAt)
 	if err != nil {
 		return "", fmt.Errorf("failed to create reset token: %w", err)
 	}
@@ -1807,6 +2052,8 @@ func (s *AuthService) createPasswordResetToken(ctx context.Context, email string
 
 // ValidatePasswordResetToken validates a reset token and returns the user ID
 func (s *AuthService) ValidatePasswordResetToken(ctx context.Context, token string) (int64, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	tokenHash := hashToken(token)
 
 	query := `SELECT user_id, user_type FROM password_resets
@@ -1856,7 +2103,7 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 	// before touching the password.
 	tokenHash := hashToken(token)
 	markUsedQuery := `UPDATE password_resets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL`
-	res, err := s.store.UsersDB.ExecContext(ctx, markUsedQuery, time.Now().Unix(), tokenHash)
+	res, err := execContextWithTimeout(ctx, s.store.UsersDB, markUsedQuery, time.Now().Unix(), tokenHash)
 	if err != nil {
 		return fmt.Errorf("failed to consume reset token: %w", err)
 	}
@@ -1876,10 +2123,10 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 	// Invalidate all existing sessions per PART 23 line 20534.
 	// Admin sessions live in server.db; user sessions live in users.db.
 	if userType == "admin" {
-		_, _ = s.store.ServerDB.ExecContext(ctx,
+		_, _ = execContextWithTimeout(ctx, s.store.ServerDB,
 			`DELETE FROM admin_sessions WHERE admin_id = ?`, userID)
 	} else {
-		_, _ = s.store.UsersDB.ExecContext(ctx,
+		_, _ = execContextWithTimeout(ctx, s.store.UsersDB,
 			`DELETE FROM user_sessions WHERE user_id = ?`, userID)
 	}
 	if err := s.ClearAuthenticationFailures(ctx, userType, userID); err != nil {
@@ -1891,10 +2138,12 @@ func (s *AuthService) ResetPassword(ctx context.Context, token, newPassword stri
 
 // VerifyPassword verifies a user's current password
 func (s *AuthService) VerifyPassword(userID int64, password string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	query := `SELECT password_hash FROM users WHERE id = ?`
 
 	var passwordHash string
-	err := s.store.UsersDB.QueryRow(query, userID).Scan(&passwordHash)
+	err := s.store.UsersDB.QueryRowContext(ctx, query, userID).Scan(&passwordHash)
 	if err != nil {
 		return fmt.Errorf("failed to get password hash: %w", err)
 	}
@@ -1964,7 +2213,7 @@ func (s *AuthService) UpdateUserPrivacy(ctx context.Context, userID int64, updat
 		}
 	}
 	args = append(args, userID)
-	if _, err := s.store.UsersDB.ExecContext(ctx, "UPDATE users SET "+strings.Join(fields, ", ")+" WHERE id=?", args...); err != nil {
+	if _, err := execContextWithTimeout(ctx, s.store.UsersDB, "UPDATE users SET "+strings.Join(fields, ", ")+" WHERE id=?", args...); err != nil {
 		return nil, fmt.Errorf("failed to update privacy settings: %w", err)
 	}
 	return s.GetUserByID(ctx, userID)
@@ -1982,29 +2231,31 @@ func (s *AuthService) UpdateUserProfile(ctx context.Context, userID int64, displ
 	if email != nil {
 		normalized := strings.ToLower(strings.TrimSpace(*email))
 		var count int
-		err := s.store.UsersDB.QueryRowContext(ctx,
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx,
 			`SELECT COUNT(*) FROM users WHERE email = ? AND id != ?`, normalized, userID).Scan(&count)
+		cancelQuery()
 		if err != nil {
 			return nil, fmt.Errorf("failed to check email: %w", err)
 		}
 		if count > 0 {
 			return nil, ErrEmailAlreadyInUse
 		}
-		if _, err := s.store.UsersDB.ExecContext(ctx,
+		if _, err := execContextWithTimeout(ctx, s.store.UsersDB,
 			`UPDATE users SET email = ?, email_verified = 0 WHERE id = ?`, normalized, userID); err != nil {
 			return nil, fmt.Errorf("failed to update email: %w", err)
 		}
 	}
 	if displayName != nil {
 		trimmed := strings.TrimSpace(*displayName)
-		if _, err := s.store.UsersDB.ExecContext(ctx,
+		if _, err := execContextWithTimeout(ctx, s.store.UsersDB,
 			`UPDATE users SET display_name = ? WHERE id = ?`, trimmed, userID); err != nil {
 			return nil, fmt.Errorf("failed to update display name: %w", err)
 		}
 	}
 	if bio != nil {
 		trimmed := strings.TrimSpace(*bio)
-		if _, err := s.store.UsersDB.ExecContext(ctx,
+		if _, err := execContextWithTimeout(ctx, s.store.UsersDB,
 			`UPDATE users SET bio = ? WHERE id = ?`, trimmed, userID); err != nil {
 			return nil, fmt.Errorf("failed to update bio: %w", err)
 		}
@@ -2013,10 +2264,12 @@ func (s *AuthService) UpdateUserProfile(ctx context.Context, userID int64, displ
 	query := `SELECT id, username, email, email_verified, display_name, bio, timezone, avatar_type, avatar_url, visibility, org_visibility, show_email, show_activity, show_orgs, searchable, CASE WHEN EXISTS (SELECT 1 FROM totp_secrets t WHERE t.user_type='user' AND t.user_id=users.id AND t.state='active') THEN 1 ELSE 0 END, created_at, last_login
 	          FROM users WHERE id = ?`
 	var user User
-	err := s.store.UsersDB.QueryRowContext(ctx, query, userID).Scan(
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, query, userID).Scan(
 		&user.ID, &user.Username, &user.Email, &user.EmailVerified, &user.DisplayName, &user.Bio, &user.Timezone, &user.AvatarType, &user.AvatarURL,
 		&user.Visibility, &user.OrgVisibility, &user.ShowEmail, &user.ShowActivity, &user.ShowOrgs, &user.Searchable, &user.TOTPEnabled, &user.CreatedAt, &user.LastLogin,
 	)
+	cancelQuery()
 	if err != nil {
 		return nil, fmt.Errorf("failed to reload user: %w", err)
 	}
@@ -2031,7 +2284,7 @@ func (s *AuthService) UpdateUserTimezone(ctx context.Context, userID int64, zone
 			return fmt.Errorf("invalid timezone")
 		}
 	}
-	if _, err := s.store.UsersDB.ExecContext(ctx, `UPDATE users SET timezone = ? WHERE id = ?`, zone, userID); err != nil {
+	if _, err := execContextWithTimeout(ctx, s.store.UsersDB, `UPDATE users SET timezone = ? WHERE id = ?`, zone, userID); err != nil {
 		return fmt.Errorf("failed to update timezone: %w", err)
 	}
 	return nil
@@ -2060,6 +2313,7 @@ type Session struct {
 	UserType   string
 	IPAddress  string
 	UserAgent  string
+	Source     string
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
 	LastActive time.Time
@@ -2084,6 +2338,8 @@ func (s *AuthService) SessionCreatedAt(ctx context.Context, userType, sessionID 
 	if sessionID == "" {
 		return time.Time{}, ErrInvalidWebSession
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var err error
 	sessionID, err = s.sessionIDFromCookie(ctx, userType, sessionID)
 	if err != nil {
@@ -2106,6 +2362,8 @@ func (s *AuthService) SessionCreatedAt(ctx context.Context, userType, sessionID 
 // GetUserSessions retrieves all active sessions for a user.
 // Admin sessions are read from server.db; user sessions from users.db.
 func (s *AuthService) GetUserSessions(ctx context.Context, userID int64, userType string) ([]Session, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	now := time.Now().Unix()
 
 	var rows *sql.Rows
@@ -2151,6 +2409,57 @@ func (s *AuthService) GetUserSessions(ctx context.Context, userID int64, userTyp
 	return sessions, nil
 }
 
+// GetUserSessionsPage returns one owner's active user sessions ordered by
+// last activity, together with the total number of active sessions.
+func (s *AuthService) GetUserSessionsPage(ctx context.Context, userID int64, page, limit int) ([]Session, int, error) {
+	if s == nil || s.store == nil || userID <= 0 {
+		return nil, 0, fmt.Errorf("user session store is unavailable")
+	}
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 || limit > 250 {
+		limit = 250
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	now := time.Now().Unix()
+	var total int
+	if err := s.store.UsersDB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM user_sessions WHERE user_id = ? AND expires_at > ?`,
+		userID, now).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count active user sessions: %w", err)
+	}
+	rows, err := s.store.UsersDB.QueryContext(ctx,
+		`SELECT id, user_id, ip_address, COALESCE(user_agent,''), source, expires_at, created_at, last_active
+		 FROM user_sessions
+		 WHERE user_id = ? AND expires_at > ?
+		 ORDER BY last_active DESC
+		 LIMIT ? OFFSET ?`,
+		userID, now, limit, int64(page-1)*int64(limit))
+	if err != nil {
+		return nil, 0, fmt.Errorf("query active user sessions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	sessions := make([]Session, 0, limit)
+	for rows.Next() {
+		var session Session
+		var expiresUnix, createdUnix, lastActiveUnix int64
+		if err := rows.Scan(&session.ID, &session.UserID, &session.IPAddress, &session.UserAgent, &session.Source, &expiresUnix, &createdUnix, &lastActiveUnix); err != nil {
+			return nil, 0, fmt.Errorf("scan active user session: %w", err)
+		}
+		session.UserType = "user"
+		session.ExpiresAt = time.Unix(expiresUnix, 0).UTC()
+		session.CreatedAt = time.Unix(createdUnix, 0).UTC()
+		session.LastActive = time.Unix(lastActiveUnix, 0).UTC()
+		sessions = append(sessions, session)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate active user sessions: %w", err)
+	}
+	return sessions, total, nil
+}
+
 // RevokeAdminSessionForOwner removes one active session only when it belongs
 // to the acting administrator and is not the session making the request.
 func (s *AuthService) RevokeAdminSessionForOwner(ctx context.Context, adminID int64, sessionID, currentSessionID string) (bool, error) {
@@ -2171,7 +2480,7 @@ func (s *AuthService) RevokeAdminSessionForOwner(ctx context.Context, adminID in
 	if sessionID == currentSessionID {
 		return false, nil
 	}
-	result, err := s.store.ServerDB.ExecContext(ctx,
+	result, err := execContextWithTimeout(ctx, s.store.ServerDB,
 		`DELETE FROM admin_sessions WHERE id=? AND admin_id=? AND expires_at>?`, sessionID, adminID, time.Now().Unix())
 	if err != nil {
 		return false, fmt.Errorf("revoke administrator session: %w", err)
@@ -2188,7 +2497,7 @@ func (s *AuthService) RevokeSession(ctx context.Context, sessionID string) error
 	if err != nil {
 		return err
 	}
-	_, err = s.store.UsersDB.ExecContext(ctx,
+	_, err = execContextWithTimeout(ctx, s.store.UsersDB,
 		`DELETE FROM user_sessions WHERE id = ?`, sessionID)
 	return err
 }
@@ -2196,13 +2505,23 @@ func (s *AuthService) RevokeSession(ctx context.Context, sessionID string) error
 // RevokeAllUserSessions revokes all sessions for a user except the current one.
 // Routes to admin_sessions (server.db) or user_sessions (users.db) based on userType.
 func (s *AuthService) RevokeAllUserSessions(ctx context.Context, userID int64, userType string, exceptSessionID string) error {
+	if userType != "admin" && userType != "user" {
+		return fmt.Errorf("unsupported session account type %q", userType)
+	}
+	if exceptSessionID != "" {
+		resolvedID, err := s.sessionIDFromCookie(ctx, userType, exceptSessionID)
+		if err != nil {
+			return err
+		}
+		exceptSessionID = resolvedID
+	}
 	if userType == "admin" {
-		_, err := s.store.ServerDB.ExecContext(ctx,
+		_, err := execContextWithTimeout(ctx, s.store.ServerDB,
 			`DELETE FROM admin_sessions WHERE admin_id = ? AND id != ?`,
 			userID, exceptSessionID)
 		return err
 	}
-	_, err := s.store.UsersDB.ExecContext(ctx,
+	_, err := execContextWithTimeout(ctx, s.store.UsersDB,
 		`DELETE FROM user_sessions WHERE user_id = ? AND id != ?`,
 		userID, exceptSessionID)
 	return err

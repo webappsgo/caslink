@@ -35,17 +35,37 @@ func TimestampLocale(lang string, value time.Time) string {
 
 // FormatTimeWithPreferences formats a timestamp using a user's display choices.
 func FormatTimeWithPreferences(value time.Time, lang string, zone *time.Location, dateFormat, timeFormat string) string {
-	dateLayout, timeLayout := preferenceLayouts(lang, dateFormat, timeFormat)
-	if dateLayout == "" && timeLayout == "" {
+	if (dateFormat == "" || dateFormat == "auto") && (timeFormat == "" || timeFormat == "auto") {
 		return FormatTimeInZone(value, lang, zone)
 	}
-	if dateLayout == "" {
-		dateLayout = localeFormat(lang, "date")
+	dateLayout, timeLayout := preferenceLayouts(lang, dateFormat, timeFormat)
+	localeDate, separator, localeTime := localeDateTimeParts(lang)
+	if dateFormat == "" || dateFormat == "auto" {
+		dateLayout = localeDate
 	}
-	if timeLayout == "" {
-		timeLayout = localeFormat(lang, "time")
+	if timeFormat == "" || timeFormat == "auto" {
+		timeLayout = localeTime
 	}
-	return formatLayout(value, lang, zone, dateLayout+" "+timeLayout)
+	return formatLayout(value, lang, zone, dateLayout+separator+timeLayout)
+}
+
+func localeDateTimeParts(lang string) (string, string, string) {
+	layout := localeFormat(lang, "datetime")
+	position := -1
+	for _, marker := range []string{"15:04", "3:04"} {
+		if candidate := strings.Index(layout, marker); candidate >= 0 && (position < 0 || candidate < position) {
+			position = candidate
+		}
+	}
+	if position < 0 {
+		return localeFormat(lang, "date"), " ", localeFormat(lang, "time")
+	}
+	dateEnd := strings.LastIndex(layout[:position], "2006")
+	if dateEnd < 0 {
+		return localeFormat(lang, "date"), " ", layout[position:]
+	}
+	dateEnd += len("2006")
+	return layout[:dateEnd], layout[dateEnd:position], layout[position:]
 }
 
 func preferenceLayouts(lang, dateFormat, timeFormat string) (string, string) {

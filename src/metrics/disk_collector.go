@@ -7,6 +7,10 @@ func DiskCapacity(path string) (total, free uint64, err error) {
 	return diskCapacity(path)
 }
 
+func DiskVolumeID(path string) (string, error) {
+	return diskVolumeID(path)
+}
+
 // diskCollector exposes AI.md PART 21's system disk usage metrics
 // (system_disk_usage_percent/_used_bytes/_total_bytes, labeled by path) for
 // a single directory, gated on server.metrics.include_system. Values are

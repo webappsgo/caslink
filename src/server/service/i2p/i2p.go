@@ -99,19 +99,20 @@ var errI2PDExitedDuringStartup = errors.New("dedicated i2pd exited during startu
 // Manager owns the SAM session, dedicated backend listener, and optional i2pd
 // child process. Start is asynchronous so I2P bootstrap never delays HTTP.
 type Manager struct {
-	mu            sync.RWMutex
-	cfg           Config
-	dirs          Directories
-	status        Status
-	service       *service
-	listener      net.Listener
-	parent        context.Context
-	ctx           context.Context
-	cancel        context.CancelFunc
-	done          chan struct{}
-	started       bool
-	closed        bool
-	listenerReady func(net.Listener) error
+	mu               sync.RWMutex
+	cfg              Config
+	dirs             Directories
+	status           Status
+	service          *service
+	listener         net.Listener
+	parent           context.Context
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan struct{}
+	started          bool
+	restartRequested bool
+	closed           bool
+	listenerReady    func(net.Listener) error
 }
 
 // NewManager creates an I2P manager without contacting a provider or touching
@@ -221,6 +222,39 @@ func (m *Manager) UpdateConfig(cfg Config) error {
 	m.status = Status{State: StateDisabled, Provider: ProviderNone}
 	m.mu.Unlock()
 	return m.Start()
+}
+
+// RequestRestart asks the manager to restart using its current configuration
+// without making the caller wait for shutdown or provider startup.
+func (m *Manager) RequestRestart(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	closed := m.closed
+	cfg := m.cfg
+	m.mu.RUnlock()
+	if closed {
+		return errors.New("i2p manager is closed")
+	}
+	m.mu.Lock()
+	if m.restartRequested {
+		m.mu.Unlock()
+		return nil
+	}
+	m.restartRequested = true
+	m.mu.Unlock()
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			m.restartRequested = false
+			m.mu.Unlock()
+		}()
+		if err := m.UpdateConfig(cfg); err != nil {
+			log.Printf("WARN: requested I2P restart failed: %v", err)
+		}
+	}()
+	return nil
 }
 
 // RegenerateAddress deletes the persisted destination, then starts I2P and

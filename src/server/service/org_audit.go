@@ -383,10 +383,13 @@ func (s *OrgAuditService) SetRetentionDays(ctx context.Context, orgID int64, day
 
 // Cleanup removes audit events only after each organization's configured retention window.
 func (s *OrgAuditService) Cleanup(ctx context.Context) (int64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if _, err := s.store.UsersDB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS org_audit_retention (org_id INTEGER PRIMARY KEY, retention_days INTEGER NOT NULL)`); err != nil {
-		return 0, err
+	schemaCtx, cancelSchema := context.WithTimeout(ctx, 10*time.Second)
+	_, schemaErr := s.store.UsersDB.ExecContext(schemaCtx, `CREATE TABLE IF NOT EXISTS org_audit_retention (org_id INTEGER PRIMARY KEY, retention_days INTEGER NOT NULL)`)
+	cancelSchema()
+	if schemaErr != nil {
+		return 0, schemaErr
 	}
 	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT org_id,retention_days FROM org_audit_retention`)
 	if err != nil {
@@ -432,7 +435,7 @@ func (s *OrgAuditService) Cleanup(ctx context.Context) (int64, error) {
 			days = 730
 		}
 		cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
-		res, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM org_audit_log WHERE org_id=? AND created_at<?`, id, cutoff)
+		res, err := s.execUsersWriteWithTimeout(ctx, 60*time.Second, `DELETE FROM org_audit_log WHERE org_id=? AND created_at<?`, id, cutoff)
 		if err != nil {
 			return removed, err
 		}
@@ -442,6 +445,17 @@ func (s *OrgAuditService) Cleanup(ctx context.Context) (int64, error) {
 		}
 		removed += n
 	}
-	_, _ = s.store.UsersDB.ExecContext(ctx, `DELETE FROM org_audit_exports WHERE created_at < ?`, time.Now().UTC().Add(-24*time.Hour))
+	_, _ = s.execUsersWriteWithTimeout(ctx, 60*time.Second, `DELETE FROM org_audit_exports WHERE created_at < ?`, time.Now().UTC().Add(-24*time.Hour))
 	return removed, nil
+}
+
+func (s *OrgAuditService) execUsersWriteWithTimeout(ctx context.Context, timeout time.Duration, query string, args ...any) (sql.Result, error) {
+	if writer, ok := s.store.UsersDB.(interface {
+		ExecContextWithTimeout(context.Context, time.Duration, string, ...any) (sql.Result, error)
+	}); ok {
+		return writer.ExecContextWithTimeout(ctx, timeout, query, args...)
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, timeout)
+	defer cancelWrite()
+	return s.store.UsersDB.ExecContext(writeCtx, query, args...)
 }

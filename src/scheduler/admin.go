@@ -60,7 +60,7 @@ type HistoryEntry struct {
 // findTask returns the registered task with the given id, or nil.
 func (s *Scheduler) findTask(id string) *task {
 	for _, t := range s.tasks {
-		if t.id == id {
+		if t.id == id || s.taskStateID(t) == id {
 			return t
 		}
 	}
@@ -70,9 +70,11 @@ func (s *Scheduler) findTask(id string) *task {
 // snapshot builds a TaskView for t, reading its live flags under t.mu and
 // joining the persisted counters from scheduler_tasks.
 func (s *Scheduler) snapshot(ctx context.Context, t *task) TaskView {
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	t.mu.Lock()
 	v := TaskView{
-		ID:           t.id,
+		ID:           s.taskStateID(t),
 		Name:         t.name,
 		Type:         t.taskType,
 		Schedule:     t.schedule,
@@ -86,8 +88,8 @@ func (s *Scheduler) snapshot(ctx context.Context, t *task) TaskView {
 	var lastRunUnix sql.NullInt64
 	var lastStatus, lastError sql.NullString
 	var runCount, failCount int64
-	row := s.store.ServerDB.QueryRowContext(ctx,
-		`SELECT last_run, last_status, last_error, run_count, fail_count FROM scheduler_tasks WHERE id = ?`, t.id)
+	row := s.store.ServerDB.QueryRowContext(queryCtx,
+		`SELECT last_run, last_status, last_error, run_count, fail_count FROM scheduler_tasks WHERE id = ?`, s.taskStateID(t))
 	if err := row.Scan(&lastRunUnix, &lastStatus, &lastError, &runCount, &failCount); err == nil {
 		if lastRunUnix.Valid && lastRunUnix.Int64 > 0 {
 			v.LastRun = time.Unix(lastRunUnix.Int64, 0)
@@ -142,13 +144,13 @@ func (s *Scheduler) UpdateTaskSettings(ctx context.Context, id string, enabled *
 	if enabled == nil && schedule == nil {
 		return errors.New("scheduler: no task settings provided")
 	}
-	if enabled != nil && !*enabled && nonSkippableTasks[id] {
+	if enabled != nil && !*enabled && nonSkippableTasks[t.id] {
 		return ErrTaskNotSkippable
 	}
-	if schedule != nil && id == "cluster_prune" && strings.TrimSpace(*schedule) != "@every 1m" {
+	if schedule != nil && t.id == "cluster_prune" && strings.TrimSpace(*schedule) != "@every 1m" {
 		return ErrTaskScheduleImmutable
 	}
-	if schedule != nil && id == "cluster_prune" && enabled == nil {
+	if schedule != nil && t.id == "cluster_prune" && enabled == nil {
 		return nil
 	}
 	var parsed *cronSchedule
@@ -162,6 +164,9 @@ func (s *Scheduler) UpdateTaskSettings(ctx context.Context, id string, enabled *
 		}
 		normalizedSchedule = strings.TrimSpace(*schedule)
 		nextRun = parsed.Next(time.Now(), s.loc)
+		if t.taskType == "local" && isDatasetTask(t.id) {
+			nextRun = nextRun.Add(s.datasetStagger())
+		}
 	}
 	setClauses := make([]string, 0, 3)
 	args := make([]any, 0, 5)
@@ -173,19 +178,23 @@ func (s *Scheduler) UpdateTaskSettings(ctx context.Context, id string, enabled *
 		setClauses = append(setClauses, "schedule=?", "next_run=?")
 		args = append(args, normalizedSchedule, nextRun.Unix())
 	}
-	args = append(args, id)
+	stateID := s.taskStateID(t)
+	args = append(args, stateID)
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	dbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
 	var storedID string
-	if err := s.store.ServerDB.QueryRowContext(dbCtx, `SELECT id FROM scheduler_tasks WHERE id=?`, id).Scan(&storedID); err != nil {
+	if err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT id FROM scheduler_tasks WHERE id=?`, stateID).Scan(&storedID); err != nil {
+		cancelQuery()
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrTaskNotFound
 		}
 		return err
 	}
-	if _, err := s.store.ServerDB.ExecContext(dbCtx,
+	cancelQuery()
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWrite()
+	if _, err := s.store.ServerDB.ExecContext(writeCtx,
 		`UPDATE scheduler_tasks SET `+strings.Join(setClauses, ",")+` WHERE id=?`, args...); err != nil {
 		return err
 	}
@@ -242,11 +251,11 @@ func (s *Scheduler) TaskHistory(ctx context.Context, id string, limit int) ([]Hi
 		limit = 100
 	}
 
-	dbCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	rows, err := s.store.ServerDB.QueryContext(dbCtx,
+	rows, err := s.store.ServerDB.QueryContext(queryCtx,
 		`SELECT started_at, finished_at, status, COALESCE(error,''), COALESCE(duration_ms,0)
-		 FROM scheduler_history WHERE task_id=? ORDER BY started_at DESC, id DESC LIMIT ?`, id, limit)
+		FROM scheduler_history WHERE task_id=? ORDER BY started_at DESC, id DESC LIMIT ?`, s.taskStateID(s.findTask(id)), limit)
 	if err != nil {
 		return nil, err
 	}

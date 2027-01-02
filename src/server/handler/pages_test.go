@@ -11,10 +11,12 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/requestprivacy"
@@ -54,7 +56,7 @@ func TestAdminBillingPageMetadataFollowsFeatureFlag(t *testing.T) {
 	}
 }
 
-func TestAuthPageMetadataFollowsMultiUserFeatureFlag(t *testing.T) {
+func TestAuthPageMetadataIncludesRequiredMultiUserRoutes(t *testing.T) {
 	cfg := config.DefaultConfig()
 	optionalPaths := map[string]bool{
 		"/server/auth/register":            false,
@@ -62,22 +64,15 @@ func TestAuthPageMetadataFollowsMultiUserFeatureFlag(t *testing.T) {
 		"/server/auth/invite/user/{token}": false,
 		"/server/auth/activate/{token}":    false,
 	}
-	assertPaths := func(wantPresent bool) {
-		t.Helper()
-		for path := range optionalPaths {
-			found := false
-			for _, page := range AuthPageMetadata(cfg, false) {
-				found = found || page.Path == path
-			}
-			if found != wantPresent {
-				t.Errorf("auth page metadata contains %s = %t, want %t", path, found, wantPresent)
-			}
+	for path := range optionalPaths {
+		found := false
+		for _, page := range AuthPageMetadata(cfg, false) {
+			found = found || page.Path == path
+		}
+		if !found {
+			t.Errorf("required multi-user auth page metadata omits %s", path)
 		}
 	}
-	cfg.Server.Users.Enabled = false
-	assertPaths(false)
-	cfg.Server.Users.Enabled = true
-	assertPaths(true)
 	for _, page := range AuthPageMetadata(cfg, false) {
 		if page.Path == "/server/auth/invite/user/{token}" && !page.Exclude {
 			t.Error("tokenized user invite page must be excluded from the sitemap")
@@ -322,13 +317,15 @@ func TestHealthPageRendersLocalizedDynamicCheckRows(t *testing.T) {
 		`class="status status-ok">✅ OK`, `class="status status-warning">⚠️ Degraded`,
 		`class="status status-error">❌ Error`, `class="info-list stats-grid"`,
 		"📥 Total Requests", "📅 Requests (24 hours)", "🔌 Active Connections",
-		`class="auto-refresh"`, `id="countdown">30</span>s`, `http-equiv="refresh" content="30"`,
+		`class="auto-refresh" hidden`, `id="countdown">30</span>s`, `data-health-auto-refresh`,
+		`aria-pressed="false" data-pause-label="Pause" data-resume-label="Resume">Pause</button>`,
+		`class="btn btn-secondary btn-sm" href="/server/healthz">Refresh</a>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("health page missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"health.check.unknown", "blocklist_ads", "geoip_country", "cve_nvd", "trivy_db", "replica_eu", "replication_publisher"} {
+	for _, forbidden := range []string{"health.check.unknown", "blocklist_ads", "geoip_country", "cve_nvd", "trivy_db", "replica_eu", "replication_publisher", `http-equiv="refresh"`} {
 		if strings.Contains(body, forbidden) {
 			t.Errorf("health page exposed untranslated check key %q", forbidden)
 		}
@@ -533,6 +530,16 @@ func TestSecurityPagePublishesPGPLinkWhenKeypairExists(t *testing.T) {
 	if response.Code != http.StatusOK || strings.Contains(response.Body.String(), `href="/.well-known/pgp-key.asc"`) {
 		t.Fatalf("security page without a keypair status=%d body=%s", response.Code, response.Body.String())
 	}
+	expiry := regexp.MustCompile(`<time datetime="([^"]+)">([^<]+)</time>`).FindStringSubmatch(response.Body.String())
+	if len(expiry) != 3 {
+		t.Fatalf("security page omitted the localized security.txt expiry: %s", response.Body.String())
+	}
+	if _, err := time.Parse(time.RFC3339, expiry[1]); err != nil {
+		t.Fatalf("security.txt expiry datetime %q is invalid: %v", expiry[1], err)
+	}
+	if expiry[1] == expiry[2] {
+		t.Fatalf("security.txt expiry is displayed as its raw datetime: %q", expiry[2])
+	}
 
 	manager, err := securitykey.NewManager(t.TempDir(), []byte("security-page-test-secret-32-bytes-long"), nil)
 	if err != nil {
@@ -698,20 +705,11 @@ func TestOperatorHeaderAndFooterUseStrictSanitization(t *testing.T) {
 		t.Fatalf("header content was not sanitized/rendered: %s", header)
 	}
 	footerElement := strings.Index(body, `<footer class="site-footer">`)
-	footerStart := -1
-	if footerElement >= 0 {
-		footerStart = strings.Index(body[footerElement:], "<div")
-		if footerStart >= 0 {
-			footerStart += footerElement
-		}
-	}
-	if footerStart < 0 {
+	footerEnd := strings.Index(body[footerElement:], `</footer>`)
+	if footerElement < 0 || footerEnd < 0 {
 		t.Fatalf("footer branding block missing: %s", body)
 	}
-	footer := body[footerStart:]
-	if end := strings.Index(footer, "</div>"); end >= 0 {
-		footer = footer[:end]
-	}
+	footer := body[footerElement : footerElement+footerEnd]
 	if !strings.Contains(footer, "<p>Footer note</p>") || strings.Contains(footer, "<table") || strings.Contains(footer, "<td") || !strings.Contains(footer, "<h3>Heading</h3>") {
 		t.Fatalf("footer content did not follow the strict policy and heading shift: %s", footer)
 	}
@@ -1479,24 +1477,39 @@ func TestSecurityReportStatusHeadDoesNotConsumeToken(t *testing.T) {
 	if err := st.InsertSecurityReport(report); err != nil {
 		t.Fatal(err)
 	}
+	registry := routecontract.NewRegistry(routecontract.Options{APIVersion: "v1", AdminPath: "admin"}, nil)
+	router := routecontract.WrapRouter(chi.NewRouter(), registry)
+	router.Get("/server/security/report/{tracking_id}", h.SecurityReportStatus)
 	target := "/server/security/report/" + trackingID + "?token=" + url.QueryEscape(token)
-	headRequest := httptest.NewRequest(http.MethodGet, target, nil)
-	headRequest = headRequest.WithContext(routecontract.WithHeadRequest(headRequest.Context()))
-	headRequest = withChiParam(headRequest, "tracking_id", trackingID)
+	headRequest := httptest.NewRequest(http.MethodHead, target, nil)
 	headResponse := httptest.NewRecorder()
-	h.SecurityReportStatus(headResponse, headRequest)
+	router.ServeHTTP(headResponse, headRequest)
 	if headResponse.Code != http.StatusOK {
 		t.Fatalf("HEAD status code = %d, want %d: %s", headResponse.Code, http.StatusOK, headResponse.Body.String())
 	}
 	getRequest := httptest.NewRequest(http.MethodGet, target, nil)
-	getRequest = withChiParam(getRequest, "tracking_id", trackingID)
 	getResponse := httptest.NewRecorder()
-	h.SecurityReportStatus(getResponse, getRequest)
+	router.ServeHTTP(getResponse, getRequest)
 	if getResponse.Code != http.StatusOK {
 		t.Fatalf("GET after HEAD = %d, want %d: %s", getResponse.Code, http.StatusOK, getResponse.Body.String())
 	}
+	for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "Referrer-Policy", "Vary"} {
+		want := getResponse.Header().Get(name)
+		if name == "Content-Length" && want == "" && getResponse.Body.Len() > 0 {
+			want = strconv.Itoa(getResponse.Body.Len())
+		}
+		if got := headResponse.Header().Get(name); got != want {
+			t.Errorf("HEAD %s = %q, GET = %q", name, got, want)
+		}
+	}
+	if headResponse.Body.Len() != 0 {
+		t.Errorf("HEAD returned %d body bytes", headResponse.Body.Len())
+	}
+	if cookies := headResponse.Header().Values("Set-Cookie"); len(cookies) != 0 {
+		t.Errorf("HEAD set cookies: %q", cookies)
+	}
 	reusedResponse := httptest.NewRecorder()
-	h.SecurityReportStatus(reusedResponse, getRequest)
+	router.ServeHTTP(reusedResponse, getRequest)
 	if reusedResponse.Code != http.StatusNotFound {
 		t.Fatalf("second GET = %d, want %d", reusedResponse.Code, http.StatusNotFound)
 	}
@@ -1783,9 +1796,8 @@ func TestConsentSaveWithdrawalClearsSiteData(t *testing.T) {
 	}
 }
 
-func TestConsentWithdrawalCanDisableSiteDataHeader(t *testing.T) {
+func TestConsentWithdrawalAlwaysClearsSiteDataHeader(t *testing.T) {
 	h := newPagesTestHandler(t)
-	h.cfg.Web.Headers.ClearSiteDataOnConsentWithdrawal = false
 	previous, err := json.Marshal(consentState{Essential: true, Preferences: true, Analytics: true, Timestamp: time.Now().Unix()})
 	if err != nil {
 		t.Fatal(err)
@@ -1796,8 +1808,8 @@ func TestConsentWithdrawalCanDisableSiteDataHeader(t *testing.T) {
 	r.AddCookie(&http.Cookie{Name: "cookie_consent", Value: url.PathEscape(string(previous))})
 	w := httptest.NewRecorder()
 	h.Consent(w, r)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != "" {
-		t.Fatalf("consent withdrawal status=%d headers=%v, want redirect without Clear-Site-Data", w.Code, w.Header())
+	if w.Code != http.StatusSeeOther || w.Header().Get("Clear-Site-Data") != `"cache", "storage"` {
+		t.Fatalf("consent withdrawal status=%d headers=%v, want redirect with Clear-Site-Data", w.Code, w.Header())
 	}
 }
 
@@ -1930,7 +1942,6 @@ func TestNewPageDataUsesSoldMessageWhenDataSold(t *testing.T) {
 
 func TestPreferencesRendersThemeAndLanguageControls(t *testing.T) {
 	h := newPagesTestHandler(t)
-	h.cfg.Server.Users.Enabled = true
 	r := httptest.NewRequest(http.MethodGet, "/server/preferences", nil)
 	r.AddCookie(&http.Cookie{Name: "theme", Value: "light"})
 	consent, _ := json.Marshal(consentState{Essential: true, Preferences: true, Timestamp: time.Now().Unix()})
@@ -1940,7 +1951,7 @@ func TestPreferencesRendersThemeAndLanguageControls(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", w.Code)
 	}
-	for _, want := range []string{`id="theme"`, `id="lang"`, `value="light" selected`, `name="csrf_token"`, `href="/server/preferences/tokens"`, `href="/server/preferences/sync"`} {
+	for _, want := range []string{`id="theme"`, `id="lang"`, `value="light" selected`, `name="csrf_token"`, `href="/server/preferences/sync"`} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("preferences page missing %q", want)
 		}
@@ -1967,18 +1978,16 @@ func TestPreferencesHidesDisabledCookieCategoriesAndShowsGPCNotice(t *testing.T)
 
 func TestRegisteredPreferencePagesFollowEnabledFeaturesAndLocale(t *testing.T) {
 	cfg := config.DefaultConfig()
-	cfg.Server.Users.Enabled = false
 	pages := RegisteredPreferencePages(cfg, "en")
 	if len(pages) != 1 || pages[0].Path != "/server/preferences/sync" {
-		t.Fatalf("pages without users = %+v", pages)
+		t.Fatalf("preference pages = %+v", pages)
 	}
-	cfg.Server.Users.Enabled = true
 	pages = RegisteredPreferencePages(cfg, "fr")
-	if len(pages) != 2 || pages[0].Path != "/server/preferences/tokens" || pages[1].Path != "/server/preferences/sync" {
+	if len(pages) != 1 || pages[0].Path != "/server/preferences/sync" {
 		t.Fatalf("pages with users = %+v", pages)
 	}
-	if pages[0].Title != "Jetons API" || pages[0].Description == "" {
-		t.Fatalf("localized token page = %+v", pages[0])
+	if pages[0].Title == "" || pages[0].Description == "" {
+		t.Fatalf("localized sync page = %+v", pages[0])
 	}
 }
 
@@ -1996,7 +2005,6 @@ func TestRegisteredHubPagesUseDeclaredOrder(t *testing.T) {
 
 func TestRegisteredHubPageRegistriesFollowEnabledFeaturesAndExcludeActions(t *testing.T) {
 	cfg := config.DefaultConfig()
-	cfg.Server.Users.Enabled = false
 	registries, err := RegisteredHubPageRegistries(cfg)
 	if err != nil {
 		t.Fatalf("RegisteredHubPageRegistries() error = %v", err)
@@ -2010,24 +2018,12 @@ func TestRegisteredHubPageRegistriesFollowEnabledFeaturesAndExcludeActions(t *te
 	}
 	preferencePages := registries[1].Pages()
 	if len(preferencePages) != 1 || preferencePages[0].Path != "/server/preferences/sync" {
-		t.Fatalf("Preferences registry without user accounts = %+v", preferencePages)
+		t.Fatalf("Preferences registry = %+v", preferencePages)
 	}
 	for _, page := range append(helpPages, preferencePages...) {
 		if page.Path == "/server/preferences/sync/import" {
 			t.Fatal("GET import action must not be registered as a rendered page")
 		}
-	}
-	cfg.Server.Users.Enabled = true
-	registries, err = RegisteredHubPageRegistries(cfg)
-	if err != nil {
-		t.Fatalf("RegisteredHubPageRegistries() with user accounts error = %v", err)
-	}
-	preferencePages = registries[1].Pages()
-	if len(preferencePages) != 2 {
-		t.Fatalf("Preferences registry with user accounts = %+v", preferencePages)
-	}
-	if preferencePages[0].Path != "/server/preferences/tokens" || preferencePages[1].Path != "/server/preferences/sync" {
-		t.Fatalf("global Preferences registry order = %+v", preferencePages)
 	}
 }
 
@@ -2255,16 +2251,20 @@ func TestAPIPrivacyReturnsLocalizedBuiltInText(t *testing.T) {
 	i18n.LanguageMiddleware(http.HandlerFunc(h.APIPrivacy)).ServeHTTP(response, request)
 	var envelope struct {
 		Data struct {
-			Content map[string]string `json:"content"`
+			Content map[string]any `json:"content"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatalf("decode privacy API response: %v", err)
 	}
 	for _, key := range []string{"data_collection", "data_usage", "data_security"} {
-		if strings.Contains(envelope.Data.Content[key], "We collect only what is necessary") || envelope.Data.Content[key] == "" {
+		content, ok := envelope.Data.Content[key].(string)
+		if !ok || strings.Contains(content, "We collect only what is necessary") || content == "" {
 			t.Errorf("privacy API content %q is empty or untranslated: %q", key, envelope.Data.Content[key])
 		}
+	}
+	if extension, ok := envelope.Data.Content["extension"].(string); !ok || extension != "" {
+		t.Errorf("privacy API extension should be an empty string when unset: %#v", envelope.Data.Content["extension"])
 	}
 }
 
@@ -2459,15 +2459,4 @@ func TestPageUtilityHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("preference token feature flag", func(t *testing.T) {
-		cfg := config.DefaultConfig()
-		cfg.Server.Users.Enabled = false
-		if PreferenceTokensEnabled(cfg) {
-			t.Fatal("token preferences enabled when user feature is disabled")
-		}
-		cfg.Server.Users.Enabled = true
-		if !PreferenceTokensEnabled(cfg) || PreferenceTokensEnabled(nil) {
-			t.Fatal("token preferences feature flag did not follow configuration")
-		}
-	})
 }

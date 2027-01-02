@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/webappsgo/caslink/src/backup"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/mode"
 	"github.com/webappsgo/caslink/src/paths"
@@ -48,6 +49,32 @@ func captureStdout(t *testing.T, run func()) string {
 		t.Fatal(err)
 	}
 	return output.String()
+}
+
+func TestResolveSSLEnabledTriState(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		mode        string
+		letsencrypt bool
+		port        int
+		want        bool
+	}{
+		{name: "auto without certificate or issuance", mode: "auto", port: 8080, want: false},
+		{name: "auto with issuance enabled", mode: "auto", letsencrypt: true, port: 8080, want: true},
+		{name: "forced on", mode: "true", port: 8080, want: true},
+		{name: "forced off", mode: "false", letsencrypt: true, port: 443, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Server.SSL.EnabledMode = test.mode
+			cfg.Server.SSL.LetsEncrypt.Enabled = test.letsencrypt
+			cfg.Server.Port = test.port
+			resolveSSLEnabled(cfg, t.TempDir())
+			if cfg.Server.SSL.Enabled != test.want || cfg.SSL.Enabled != test.want {
+				t.Fatalf("resolved SSL enabled = server:%t root:%t, want %t", cfg.Server.SSL.Enabled, cfg.SSL.Enabled, test.want)
+			}
+		})
+	}
 }
 
 func TestPrintHelpIncludesCoreCommandsAndPaths(t *testing.T) {
@@ -257,6 +284,10 @@ func TestHandleUpdateBranchPersistsOnlySupportedChannels(t *testing.T) {
 
 func TestStageAndRestartServerUpdate(t *testing.T) {
 	release := &updater.Release{TagName: "v1.2.3"}
+	configDir, logDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(logDir, "audit.log"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	stageErr := errors.New("stage failed")
 	restartErr := errors.New("restart failed")
 	tests := []struct {
@@ -277,7 +308,7 @@ func TestStageAndRestartServerUpdate(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			stageCalls, restartCalls := 0, 0
 			err := stageAndRestartServerUpdate(
-				context.Background(), release, "/config", "/data", "/logs", test.elevated,
+				context.Background(), release, configDir, "/data", logDir, test.elevated,
 				func(_ context.Context, got *updater.Release, dataDir string) error {
 					stageCalls++
 					if got != release || dataDir != "/data" {
@@ -374,6 +405,42 @@ func TestShowServerStatusReportsHealthAndI2PState(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Errorf("status output %q does not contain %q", output, want)
 		}
+	}
+}
+
+func TestShowServerStatusRetriesTransientHealthResponse(t *testing.T) {
+	healthRequests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/server/healthz":
+			healthRequests++
+			if healthRequests == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, "healthy\n")
+		case "/api/healthz":
+			_, _ = io.WriteString(w, `{"data":{"features":{"i2p":{"enabled":false,"state":"disabled"}}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	parsed, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var port int
+	if _, err := fmt.Sscanf(parsed.Host, "127.0.0.1:%d", &port); err != nil {
+		t.Fatalf("parse test server port: %v", err)
+	}
+	output := captureStdout(t, func() {
+		if err := showServerStatus("caslink-test", &config.ServerConfig{Server: config.ServerSettings{Port: port}}, mode.Detect("", "production"), filepath.Join(t.TempDir(), "missing.pid")); err != nil {
+			t.Fatalf("showServerStatus() error = %v", err)
+		}
+	})
+	if healthRequests != 2 || !strings.Contains(output, "Health:  healthy") {
+		t.Fatalf("health requests=%d output=%q, want retry and healthy status", healthRequests, output)
 	}
 }
 
@@ -674,16 +741,17 @@ func TestMaintenanceBackupAndRestoreRoundTrip(t *testing.T) {
 	root := t.TempDir()
 	configDir := filepath.Join(root, "config")
 	dataDir := filepath.Join(root, "data")
+	cacheDir := filepath.Join(root, "cache")
 	backupDir := filepath.Join(root, "backups")
-	for _, dir := range []string{configDir, dataDir} {
+	for _, dir := range []string{configDir, dataDir, filepath.Join(cacheDir, "tmp")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(configDir, "server.yml"), []byte("server: {}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := handleMaintenance(context.Background(), "backup", nil, configDir, dataDir, "", backupDir, "", "", "caslink-test"); err != nil {
+	if err := handleMaintenance(context.Background(), "backup", nil, configDir, dataDir, cacheDir, backupDir, "", "", "caslink-test"); err != nil {
+		if errors.Is(err, backup.ErrSkippedDiskFull) {
+			t.Skipf("maintenance backup correctly enforced the 90%% disk limit: %v", err)
+		}
 		t.Fatalf("maintenance backup error = %v", err)
 	}
 	entries, err := os.ReadDir(backupDir)
@@ -772,11 +840,12 @@ func TestRunWithReadyReturnsStartupFailureWithoutCallingReadyHook(t *testing.T) 
 }
 
 func TestClusterRestartEnvironmentOmitsDatabaseAndCacheSecrets(t *testing.T) {
-	t.Setenv("DATABASE_PASSWORD", "database-secret")
+	t.Setenv("DB_PASSWORD", "database-secret")
+	t.Setenv("DB_TOKEN", "database-token")
 	t.Setenv("CACHE_PASSWORD", "cache-secret")
 	t.Setenv("CASLINK_TEST_ENV", "preserved")
 	for _, entry := range clusterRestartEnvironment() {
-		if strings.HasPrefix(entry, "DATABASE_PASSWORD=") || strings.HasPrefix(entry, "CACHE_PASSWORD=") {
+		if strings.HasPrefix(entry, "DB_PASSWORD=") || strings.HasPrefix(entry, "DB_TOKEN=") || strings.HasPrefix(entry, "CACHE_PASSWORD=") {
 			t.Errorf("restart environment leaked a service secret: %q", entry)
 		}
 	}
@@ -895,7 +964,7 @@ func TestPrepareElevatedUpdateWithoutStagedFiles(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("elevated staged updates are not applied on Windows")
 	}
-	version, err := prepareElevatedUpdate(context.Background(), t.TempDir(), t.TempDir())
+	version, err := prepareElevatedUpdate(context.Background(), t.TempDir(), t.TempDir(), t.TempDir())
 	if err != nil {
 		t.Fatalf("prepareElevatedUpdate() error = %v", err)
 	}
@@ -906,7 +975,7 @@ func TestPrepareElevatedUpdateWithoutStagedFiles(t *testing.T) {
 
 func TestRemoveStagedUpdateRemovesCandidateAndMetadata(t *testing.T) {
 	dataDir := t.TempDir()
-	for _, path := range []string{updater.StagedBinaryPath(dataDir), updater.StagedUpdateMetadataPath(dataDir)} {
+	for _, path := range []string{updater.StagedBinaryPath(dataDir), updater.StagedDigestPath(dataDir), updater.StagedUpdateMetadataPath(dataDir)} {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -914,8 +983,10 @@ func TestRemoveStagedUpdateRemovesCandidateAndMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removeStagedUpdate(dataDir)
-	for _, path := range []string{updater.StagedBinaryPath(dataDir), updater.StagedUpdateMetadataPath(dataDir)} {
+	if err := removeStagedUpdate(dataDir); err != nil {
+		t.Fatalf("removeStagedUpdate() error = %v", err)
+	}
+	for _, path := range []string{updater.StagedBinaryPath(dataDir), updater.StagedDigestPath(dataDir), updater.StagedUpdateMetadataPath(dataDir)} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("staged path %q remains or could not be checked: %v", path, err)
 		}
@@ -980,7 +1051,7 @@ func TestCurrentBranchInvalidValueFallsBackToStable(t *testing.T) {
 	if err := os.MkdirAll(areaDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(areaDir, "maintenance.yml"), []byte("server:\n  update:\n    branch: nonsense\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(areaDir, "maintenance.yml"), []byte("update:\n  branch: nonsense\n"), 0o600); err != nil {
 		t.Fatalf("failed to seed branch file: %v", err)
 	}
 	if got := currentBranch(dir); got != "stable" {
@@ -996,7 +1067,7 @@ func TestCurrentBranchTrimsWhitespace(t *testing.T) {
 	if err := os.MkdirAll(areaDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(areaDir, "maintenance.yml"), []byte("server:\n  update:\n    branch: '  beta  '\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(areaDir, "maintenance.yml"), []byte("update:\n  branch: '  beta  '\n"), 0o600); err != nil {
 		t.Fatalf("failed to seed branch file: %v", err)
 	}
 	if got := currentBranch(dir); got != "beta" {

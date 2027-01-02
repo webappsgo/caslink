@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{t .Lang "admin.nav.security"}}</h1></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{t .Lang "admin.nav.security"}}</h1></header>
 <section class="section-card" aria-labelledby="admin-active-sessions-title">
   <h2 id="admin-active-sessions-title">{{t .Lang "pages.active_sessions"}}</h2>
   {{if .Flash}}<p role="status">{{.Flash}}</p>{{end}}
@@ -34,7 +34,7 @@
 {{end}}</pre>
   <div class="form-actions">
     <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="admin-recovery-key-values">{{t .Lang "pages.download_txt"}}</button>
-    <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
   </div>
   {{else}}
   <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/totp/recovery-keys"}}">
@@ -60,7 +60,7 @@
 {{end}}</pre>
   <div class="form-actions">
     <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="admin-recovery-key-values">{{t .Lang "pages.download_txt"}}</button>
-    <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+    <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
   </div>
   <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/recovery-keys/ack"}}">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -69,7 +69,7 @@
     <div class="form-actions"><button type="submit" class="btn btn-primary">{{t .Lang "pages.confirm_totp_activation"}}</button></div>
   </form>
   {{else if .TOTPSecret}}
-  <p>{{t .Lang "pages.scan_totp_qr"}} <code id="admin-totp-secret" class="copy-value break-anywhere">{{.TOTPSecret}}</code> <button type="button" class="btn btn-secondary btn-sm copy-btn" data-js-copy aria-controls="admin-totp-secret" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button></p>
+  <p>{{t .Lang "pages.scan_totp_qr"}} <code id="admin-totp-secret" class="copy-value break-anywhere">{{.TOTPSecret}}</code> <button type="button" class="btn btn-secondary btn-sm copy-btn" data-js-copy aria-controls="admin-totp-secret" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button></p>
   <img src="{{.TOTPQR}}" alt="{{t .Lang "pages.totp_setup_qr_alt"}}" width="200" height="200">
   <form method="post" action="{{path .BasePath "/" .Admin.Username "/profile/security/totp/verify"}}">
     <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -125,7 +125,7 @@
     <pre tabindex="0" id="admin-recovery-key-values" class="break-anywhere"></pre>
     <div class="form-actions">
       <button type="button" class="btn btn-secondary" data-js-download-text aria-controls="admin-recovery-key-values">{{t .Lang "pages.download_txt"}}</button>
-      <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
+      <button type="button" class="btn btn-secondary copy-btn" data-js-copy aria-controls="admin-recovery-key-values" data-copied-label="{{t .Lang "common.copied"}}" aria-label="{{t .Lang "common.copy_to_clipboard"}}"><span class="copy-icon" aria-hidden="true">⧉</span><span class="copy-text text-muted" aria-live="polite">{{t .Lang "common.copy"}}</span></button>
     </div>
     <div class="form-group"><label class="check"><input id="admin-recovery-confirm" type="checkbox"><span class="check-box"></span><span class="check-label">{{t .Lang "pages.saved_keys_checkbox"}}</span></label></div>
   </div>

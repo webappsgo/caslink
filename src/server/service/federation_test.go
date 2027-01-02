@@ -86,27 +86,9 @@ func TestURLDeletionWithSeparateDatabasesQueuesFederationTombstone(t *testing.T)
 			t.Errorf("close store: %v", err)
 		}
 	})
-	if _, err := st.ServerDB.Exec(`CREATE TABLE federation_tombstone_outbox (announcement_id TEXT PRIMARY KEY, updated_at DATETIME NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.ServerDB.Exec(`INSERT INTO federation_tombstone_outbox(announcement_id,updated_at) VALUES('legacy',?)`, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-
 	svc, err := NewFederationService(st, t.TempDir(), true)
 	if err != nil {
 		t.Fatalf("NewFederationService() error = %v", err)
-	}
-	var migrated int
-	if err := st.UsersDB.QueryRow(`SELECT COUNT(*) FROM federation_tombstone_outbox WHERE announcement_id='legacy'`).Scan(&migrated); err != nil || migrated != 1 {
-		t.Fatalf("migrated outbox rows = %d, error = %v; want 1", migrated, err)
-	}
-	var legacyTable int
-	if err := st.ServerDB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='federation_tombstone_outbox'`).Scan(&legacyTable); err != nil || legacyTable != 0 {
-		t.Fatalf("legacy outbox table count = %d, error = %v; want 0", legacyTable, err)
-	}
-	if _, err := st.UsersDB.Exec(`DELETE FROM federation_tombstone_outbox WHERE announcement_id='legacy'`); err != nil {
-		t.Fatal(err)
 	}
 
 	ctx := context.Background()
@@ -326,6 +308,45 @@ func TestFederationPublishFeedPaginationAndUnpublishTombstone(t *testing.T) {
 	if !found {
 		t.Fatalf("unpublish did not yield a tombstone: %+v", items.Data)
 	}
+}
+
+func TestFederationReadsHaveOperationDeadlines(t *testing.T) {
+	svc, st := federationTestService(t, true)
+	db := &deadlineRecordingDB{DatabaseAccess: st.UsersDB}
+	st.UsersDB = db
+	if _, err := svc.ListPeers(context.Background()); err != nil {
+		t.Fatalf("ListPeers: %v", err)
+	}
+	requireQueryDeadline(t, db, 5*time.Second, 1)
+	db.deadlines = nil
+	if _, err := svc.ListReceived(context.Background(), 10); err != nil {
+		t.Fatalf("ListReceived: %v", err)
+	}
+	requireQueryDeadline(t, db, 5*time.Second, 1)
+	db.deadlines = nil
+	now := time.Now().UTC()
+	if _, err := svc.Feed(context.Background(), "deadline-peer", now.Add(-time.Minute), now, 10, ""); err != nil {
+		t.Fatalf("Feed: %v", err)
+	}
+	if len(db.deadlines) != 3 {
+		t.Fatalf("Feed recorded %d query deadlines, want 3", len(db.deadlines))
+	}
+	for index, want := range []time.Duration{60 * time.Second, 60 * time.Second, 15 * time.Second} {
+		remaining := db.deadlines[index].remaining
+		if remaining < want-time.Second || remaining > want {
+			t.Errorf("federation query %d deadline has %s remaining, want within 1s of %s", index, remaining, want)
+		}
+	}
+}
+
+func TestFederationBulkWritesUseSixtySecondDeadline(t *testing.T) {
+	svc, st := federationTestService(t, true)
+	db := &deadlineRecordingDB{DatabaseAccess: st.UsersDB}
+	st.UsersDB = db
+	if _, err := svc.PurgeReceived(context.Background()); err != nil {
+		t.Fatalf("PurgeReceived: %v", err)
+	}
+	requireWriteDeadline(t, db, 60*time.Second, 1)
 }
 
 func TestFederationReceiveRejectsInvalidFeedAndAppliesUpdatesIdempotently(t *testing.T) {

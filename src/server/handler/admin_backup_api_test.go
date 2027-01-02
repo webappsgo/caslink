@@ -26,6 +26,16 @@ func backupRequestWithID(id string) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
 }
 
+func backupArchiveEntries(entries []os.DirEntry) []os.DirEntry {
+	archives := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tar.gz") || strings.HasSuffix(entry.Name(), ".tar.gz.enc") {
+			archives = append(archives, entry)
+		}
+	}
+	return archives
+}
+
 func TestAPIBackupDetailRejectsTraversal(t *testing.T) {
 	h, _, _ := newAdminTestHandler(t)
 	h.cfg.Paths.Backup = t.TempDir()
@@ -115,6 +125,10 @@ func TestAPIBackupDeleteProtectsIncrementalBaseAndAuditsRejection(t *testing.T) 
 func TestAPIBackupCreateAuditsVerifiedMetadata(t *testing.T) {
 	h, _, st := newAdminTestHandler(t)
 	configDir, dataDir, backupDir := h.configDir, t.TempDir(), t.TempDir()
+	h.cfg.Paths.Cache = filepath.Join(t.TempDir(), "cache")
+	if err := os.MkdirAll(filepath.Join(h.cfg.Paths.Cache, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	h.cfg.Paths.Data = dataDir
 	h.cfg.Paths.Backup = backupDir
 	h.cfg.Server.Maintenance.Cleanup.DiskThreshold = 100
@@ -131,7 +145,8 @@ func TestAPIBackupCreateAuditsVerifiedMetadata(t *testing.T) {
 		_ = st.ServerDB.QueryRow(`SELECT details FROM audit_log WHERE action IN ('backup.failed','backup.skipped_disk_full') ORDER BY id DESC LIMIT 1`).Scan(&failure)
 		t.Fatalf("backup create status=%d body=%s failure=%s", response.Code, response.Body.String(), failure)
 	}
-	archives, err := os.ReadDir(backupDir)
+	entries, err := os.ReadDir(backupDir)
+	archives := backupArchiveEntries(entries)
 	if err != nil || len(archives) != 1 {
 		t.Fatalf("backup archives=%d err=%v", len(archives), err)
 	}
@@ -272,7 +287,7 @@ func TestConfigBackupManagementRendersDeclaredNoJSPActions(t *testing.T) {
 	for _, want := range []string{
 		`7 bytes`,
 		`action="/server/admin/backup/password"`, `name="current_password"`, `name="confirm_password"`,
-		`action="/server/admin/backup/settings"`, `name="max_backups"`, `name="hourly_enabled"`,
+		`action="/server/admin/backup"`, `name="max_backups"`, `name="hourly_enabled"`,
 		`action="/server/admin/backup/test"`, `name="backup_file"`, `name="password"`,
 		`action="/server/admin/backup/caslink_backup_2026-12-02.tar.gz/delete"`,
 		`action="/server/admin/backup/restore"`, `name="csrf_token"`,
@@ -315,7 +330,7 @@ func TestConfigBackupManagementLocalizesAllLocalesContentAndFlash(t *testing.T) 
 		invalidResponse := httptest.NewRecorder()
 		i18n.LanguageMiddleware(http.HandlerFunc(h.ConfigBackupPassword)).ServeHTTP(invalidResponse, invalidRequest)
 		invalidMessage := i18n.T(lang, "admin.backup.invalid_request")
-		if !strings.Contains(invalidResponse.Body.String(), invalidMessage) {
+		if invalidResponse.Code != http.StatusUnprocessableEntity || !strings.Contains(invalidResponse.Body.String(), invalidMessage) || !strings.Contains(invalidResponse.Body.String(), i18n.T(lang, "admin.backup.encryption_title")) {
 			t.Errorf("backup password error language=%s missing %q: %s", lang, invalidMessage, invalidResponse.Body.String())
 		}
 		if lang == "es" {
@@ -339,8 +354,20 @@ func TestConfigBackupPasswordRequiresCurrentPasswordAndStoresEncryptedValue(t *t
 	request.AddCookie(cookie)
 	response := httptest.NewRecorder()
 	h.ConfigBackupPassword(response, request)
-	if response.Code == http.StatusSeeOther {
-		t.Fatal("backup password changed without the current admin password")
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), i18n.T("en", "admin.backup.admin_password_invalid")) || !strings.Contains(response.Body.String(), "Backup encryption") {
+		t.Fatalf("backup password refusal without the current admin password: status=%d body=%s", response.Code, response.Body.String())
+	}
+	mismatch := url.Values{"current_password": {currentPassword}, "password": {"archive-password"}, "confirm_password": {"different-password"}}
+	request = httptest.NewRequest(http.MethodPost, "/server/admin/backup/password", strings.NewReader(mismatch.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response = httptest.NewRecorder()
+	h.ConfigBackupPassword(response, request)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), i18n.T("en", "admin.backup.password_confirmation_invalid")) || !strings.Contains(response.Body.String(), "Backup encryption") {
+		t.Fatalf("mismatched backup password confirmation: status=%d body=%s", response.Code, response.Body.String())
+	}
+	if _, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password"); err != nil || found {
+		t.Fatalf("mismatched confirmation changed the backup secret: found=%v err=%v", found, err)
 	}
 	ok := url.Values{"current_password": {currentPassword}, "password": {"archive-password"}, "confirm_password": {"archive-password"}}
 	request = httptest.NewRequest(http.MethodPost, "/server/admin/backup/password", strings.NewReader(ok.Encode()))
@@ -366,6 +393,21 @@ func TestConfigBackupPasswordRemoveReauthenticatesAndRemovesSecret(t *testing.T)
 		t.Fatal(err)
 	}
 	h.cfg.Server.Backup.Encryption.Enabled = true
+	badForm := url.Values{"current_password": {"wrong-password"}}
+	badRequest := httptest.NewRequest(http.MethodPost, "/server/admin/backup/password/remove", strings.NewReader(badForm.Encode()))
+	badRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badRequest.AddCookie(cookie)
+	badResponse := httptest.NewRecorder()
+	h.ConfigBackupPasswordRemove(badResponse, badRequest)
+	if badResponse.Code != http.StatusForbidden || !strings.Contains(badResponse.Body.String(), i18n.T("en", "admin.backup.admin_password_invalid")) || !strings.Contains(badResponse.Body.String(), "Backup encryption") {
+		t.Fatalf("invalid current password refusal: status=%d body=%s", badResponse.Code, badResponse.Body.String())
+	}
+	if !h.cfg.Server.Backup.Encryption.Enabled {
+		t.Fatal("invalid current password refusal changed backup encryption state")
+	}
+	if _, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password"); err != nil || !found {
+		t.Fatalf("invalid current password refusal changed the stored backup secret: found=%v err=%v", found, err)
+	}
 	form := url.Values{"current_password": {currentPassword}}
 	request := httptest.NewRequest(http.MethodPost, "/server/admin/backup/password/remove", strings.NewReader(form.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -389,8 +431,14 @@ func TestConfigBackupPasswordRemoveReauthenticatesAndRemovesSecret(t *testing.T)
 	request.AddCookie(cookie)
 	response = httptest.NewRecorder()
 	h.ConfigBackupPasswordRemove(response, request)
-	if response.Code != http.StatusConflict {
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), i18n.T("en", "admin.backup.compliance_remove")) || !strings.Contains(response.Body.String(), "Backup encryption") || strings.Contains(response.Body.String(), `"ok":false`) {
 		t.Fatalf("compliance removal status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !h.cfg.Server.Backup.Encryption.Enabled {
+		t.Fatal("compliance refusal changed the in-memory backup encryption state")
+	}
+	if _, found, err := config.GetSecretValue(h.configDir, "backup.encryption.password"); err != nil || !found {
+		t.Fatalf("compliance refusal changed the stored backup secret: found=%v err=%v", found, err)
 	}
 }
 
@@ -398,11 +446,11 @@ func TestConfigBackupSettingsValidatesAndPersistsValues(t *testing.T) {
 	h, auth, st := newAdminTestHandler(t)
 	cookie := seedAdminSession(t, h, auth)
 	form := url.Values{"max_backups": {"3"}, "keep_weekly": {"2"}, "keep_monthly": {"4"}, "keep_yearly": {"1"}, "max_total_size": {"25%"}, "hourly_enabled": {"0", "1"}}
-	request := httptest.NewRequest(http.MethodPost, "/server/admin/backup/settings", strings.NewReader(form.Encode()))
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/backup", strings.NewReader(form.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.AddCookie(cookie)
 	response := httptest.NewRecorder()
-	h.ConfigBackupSettings(response, request)
+	h.ConfigBackupPost(response, request)
 	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/admin/backup?result=settings" {
 		t.Fatalf("settings status=%d location=%q body=%s", response.Code, response.Header().Get("Location"), response.Body.String())
 	}
@@ -413,6 +461,20 @@ func TestConfigBackupSettingsValidatesAndPersistsValues(t *testing.T) {
 	var updatedBy string
 	if err := st.ServerDB.QueryRow(`SELECT updated_by FROM config WHERE key='backup.retention.max_backups'`).Scan(&updatedBy); err != nil || updatedBy != "steward" {
 		t.Fatalf("settings updated_by=%q err=%v", updatedBy, err)
+	}
+}
+
+func TestConfigBackupPostRoutesPasswordFormToBackupCreation(t *testing.T) {
+	h, auth, _ := newAdminTestHandler(t)
+	cookie := seedAdminSession(t, h, auth)
+	form := url.Values{"password": {"archive-secret"}, "unexpected": {"value"}}
+	request := httptest.NewRequest(http.MethodPost, "/server/admin/backup", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	h.ConfigBackupPost(response, request)
+	if !strings.Contains(response.Body.String(), i18n.T("en", "admin.backup.invalid_request")) {
+		t.Fatalf("password form did not reach backup creation validation: %s", response.Body.String())
 	}
 }
 

@@ -22,8 +22,8 @@ type adminDatabasePageData struct {
 	Host                string
 	Port                string
 	Name                string
-	DBUsername          string
-	SSLMode             string
+	DBUser              string
+	TLSMode             string
 	ShowLibSQL          bool
 	ShowRemote          bool
 	ShowSSL             bool
@@ -76,8 +76,8 @@ func (h *AdminHandler) AdminDatabasePage(w http.ResponseWriter, r *http.Request)
 	contentData := adminDatabasePageData{
 		adminPageData: page,
 		CurrentDriver: currentDriver, Driver: driver, URL: db.URL, URLSecretConfigured: urlSecret,
-		Host: db.Host, Port: databasePortText(db.Port), Name: db.Name, DBUsername: db.Username,
-		SSLMode: db.SSLMode, ShowLibSQL: driver == "libsql", ShowRemote: driver != "sqlite",
+		Host: db.Host, Port: databasePortText(db.Port), Name: db.Name, DBUser: db.Username,
+		TLSMode: databaseTLSMode(db), ShowLibSQL: driver == "libsql", ShowRemote: driver != "sqlite",
 		ShowSSL: driver != "sqlite" && driver != "libsql", TokenConfigured: token,
 		PasswordConfigured: password, RestartRequired: r.URL.Query().Get("restart_required") == "1",
 		FieldErrors: map[string]string{},
@@ -88,7 +88,7 @@ func (h *AdminHandler) AdminDatabasePage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	data := h.adminTemplateData(r, admin, i18n.Tr(r, "admin.database_settings.title"), "settings")
-	data.Content = conformAdminContent(fragment, r, i18n.Tr(r, "admin.database_settings.title"), "", "")
+	data.Content = applyAdminBreadcrumb(conformAdminContent(fragment, r, i18n.Tr(r, "admin.database_settings.title"), "", ""), data.Breadcrumb, data.Lang)
 	h.renderer.Render(w, "template/admin/generic.tmpl", data)
 }
 
@@ -111,6 +111,13 @@ func databasePortText(port int) string {
 		return ""
 	}
 	return strconv.Itoa(port)
+}
+
+func databaseTLSMode(db config.DatabaseConfig) string {
+	if db.TLS != nil {
+		return db.TLS.Mode
+	}
+	return db.SSLMode
 }
 
 func (h *AdminHandler) AdminDatabaseSave(w http.ResponseWriter, r *http.Request) {
@@ -184,8 +191,8 @@ func (h *AdminHandler) databaseSettingsFromForm(w http.ResponseWriter, r *http.R
 	input := databaseSettingsInput{
 		Driver: strings.TrimSpace(r.Form.Get("driver")), URL: strings.TrimSpace(r.Form.Get("url")),
 		Host: databaseFormValue(r, "host", saved.Host), Port: port,
-		Name: databaseFormValue(r, "name", saved.Name), Username: databaseFormValue(r, "username", saved.Username),
-		SSLMode: databaseFormValue(r, "ssl_mode", saved.SSLMode), URLSet: true,
+		Name: databaseFormValue(r, "name", saved.Name), User: databaseFormValue(r, "user", saved.Username),
+		TLSMode: databaseFormValue(r, "tls_mode", databaseTLSMode(saved)), URLSet: true,
 	}
 	if input.Driver == "" {
 		input.Driver = saved.Driver
@@ -261,14 +268,14 @@ func (h *AdminHandler) renderDatabaseFormError(w http.ResponseWriter, r *http.Re
 	if errors.As(err, &fieldError) {
 		fieldErrors[fieldError.field] = i18n.Tr(r, "admin.database_settings.validation_failed")
 	}
-	db := config.DatabaseConfig{Driver: input.Driver, URL: input.URL, Host: input.Host, Port: input.Port, Name: input.Name, Username: input.Username, SSLMode: input.SSLMode}
+	db := config.DatabaseConfig{Driver: input.Driver, URL: input.URL, Host: input.Host, Port: input.Port, Name: input.Name, Username: input.User, SSLMode: input.TLSMode}
 	if db.Driver == "" {
 		db.Driver = "sqlite"
 	}
 	pageData := adminDatabasePageData{
 		adminPageData: page,
 		CurrentDriver: databaseActiveDriver(h.cfg), Driver: db.Driver, URL: db.URL,
-		Host: db.Host, Port: databasePortText(db.Port), Name: db.Name, DBUsername: db.Username, SSLMode: db.SSLMode,
+		Host: db.Host, Port: databasePortText(db.Port), Name: db.Name, DBUser: db.Username, TLSMode: databaseTLSMode(db),
 		ShowLibSQL: db.Driver == "libsql", ShowRemote: db.Driver != "sqlite", ShowSSL: db.Driver != "sqlite" && db.Driver != "libsql",
 		URLSecretConfigured: hasDatabaseSecret(h.configDir, "db.url"),
 		TokenConfigured:     hasDatabaseSecret(h.configDir, "db.token"), PasswordConfigured: hasDatabaseSecret(h.configDir, "db.password"),
@@ -289,7 +296,7 @@ func (h *AdminHandler) renderDatabaseFormError(w http.ResponseWriter, r *http.Re
 		return
 	}
 	data := h.adminTemplateData(r, admin, i18n.Tr(r, "admin.database_settings.title"), "settings")
-	data.Content = conformAdminContent(fragment, r, i18n.Tr(r, "admin.database_settings.title"), "", "")
+	data.Content = applyAdminBreadcrumb(conformAdminContent(fragment, r, i18n.Tr(r, "admin.database_settings.title"), "", ""), data.Breadcrumb, data.Lang)
 	h.renderer.Render(w, "template/admin/generic.tmpl", data)
 }
 

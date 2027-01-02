@@ -10,6 +10,7 @@ import (
 	mysqldriver "github.com/go-sql-driver/mysql"
 	pgxstdlib "github.com/jackc/pgx/v5/stdlib"
 	mssqldriver "github.com/microsoft/go-mssqldb"
+	sqlitedriver "modernc.org/sqlite"
 )
 
 type bindStyle uint8
@@ -36,6 +37,8 @@ func init() {
 	sql.Register("mysql-usr-rebind", rebindingDriver{base: mysqlDriver(), style: bindQuestion, prefix: "usr_", dialect: "mysql"})
 	sql.Register("sqlserver-srv-rebind", rebindingDriver{base: &mssqldriver.Driver{}, style: bindAtPNumbered, prefix: "srv_", dialect: "sqlserver"})
 	sql.Register("sqlserver-usr-rebind", rebindingDriver{base: &mssqldriver.Driver{}, style: bindAtPNumbered, prefix: "usr_", dialect: "sqlserver"})
+	sql.Register("sqlite-srv-rebind", rebindingDriver{base: &sqlitedriver.Driver{}, style: bindQuestion, prefix: "srv_", dialect: "sqlite"})
+	sql.Register("sqlite-usr-rebind", rebindingDriver{base: &sqlitedriver.Driver{}, style: bindQuestion, prefix: "usr_", dialect: "sqlite"})
 }
 
 // mysqlDriver returns the standard MySQL driver through its exported type.
@@ -126,9 +129,10 @@ func swapNamedValues(args []driver.NamedValue) {
 var tableTargetPattern = regexp.MustCompile(`(?i)(\b(?:TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?|FROM\s+|JOIN\s+|INTO\s+|UPDATE\s+|REFERENCES\s+|ALTER\s+TABLE\s+|DELETE\s+FROM\s+))([\x60"\[]?)([a-z_][a-z0-9_]*)([\x60"\]]?)`)
 var indexNamePattern = regexp.MustCompile(`(?i)(\bINDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?)([\x60"\[]?)([a-z_][a-z0-9_]*)([\x60"\]]?)`)
 var indexTablePattern = regexp.MustCompile(`(?i)(\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[^;]*?\bON\s+)([a-z_][a-z0-9_]*)`)
-var systemSchemaNames = map[string]bool{"information_schema": true, "pg_catalog": true, "sys": true, "dbo": true, "sqlite_master": true}
+var systemSchemaNames = map[string]bool{"information_schema": true, "pg_catalog": true, "sys": true, "dbo": true, "sqlite_master": true, "cache_meta": true, "mirror_journal": true}
 
 var sqlServerLimitPattern = regexp.MustCompile(`(?is)^(.*)\s+LIMIT\s+(\?|[0-9]+)(?:\s+OFFSET\s+(\?|[0-9]+))?\s*;?\s*$`)
+var sqlServerExistsPattern = regexp.MustCompile(`(?is)^\s*SELECT\s+EXISTS\s*(\(.*\))\s*;?\s*$`)
 var insertOrIgnorePattern = regexp.MustCompile(`(?i)^\s*INSERT\s+OR\s+IGNORE\s+INTO\b`)
 var sqliteEpochFunctionPattern = regexp.MustCompile(`(?i)strftime\('%s',\s*'now'\)`)
 var sqliteDateFunctionPattern = regexp.MustCompile(`(?i)strftime\('%Y-%m-%d',\s*([a-z_][a-z0-9_.]*)\)`)
@@ -180,6 +184,7 @@ var autoIncrementPattern = regexp.MustCompile(`(?i)INTEGER\s+PRIMARY\s+KEY\s+AUT
 var textKeyPattern = regexp.MustCompile(`(?i)\bTEXT\s+((?:NOT\s+NULL\s+)?(?:PRIMARY\s+KEY|UNIQUE))\b`)
 var sqliteEpochPattern = regexp.MustCompile(`(?i)\(strftime\('%s',\s*'now'\)\)`)
 var datetimePattern = regexp.MustCompile(`(?i)\bDATETIME\b`)
+var sqlTimestampColumnPattern = regexp.MustCompile(`(?i)(\b[a-z_][a-z0-9_]*\s+)TIMESTAMP\b`)
 var conflictNothingPattern = regexp.MustCompile(`(?is)\s+ON\s+CONFLICT\s*\(([^)]*)\)\s+DO\s+NOTHING\s*;?\s*$`)
 var conflictUpdateWherePattern = regexp.MustCompile(`(?is)\s+ON\s+CONFLICT\s*\([^)]*\)\s+DO\s+UPDATE\s+SET\s+(.+?)\s+WHERE\s+(.+?)\s*;?\s*$`)
 var conflictUpdatePattern = regexp.MustCompile(`(?is)\s+ON\s+CONFLICT\s*\([^)]*\)\s+DO\s+UPDATE\s+SET\s+(.+?)\s*;?\s*$`)
@@ -190,13 +195,23 @@ var partialIndexPredicatePattern = regexp.MustCompile(`(?is)(CREATE\s+(?:UNIQUE\
 var createTableIfMissingPattern = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\s*(\()`)
 var createIndexIfMissingPattern = regexp.MustCompile(`(?is)^\s*CREATE\s+(UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([a-z_][a-z0-9_]*)\s+ON\s+([a-z_][a-z0-9_]*)\s*(\([^;]+)`)
 var sqlServerAddColumnPattern = regexp.MustCompile(`(?i)\bALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+COLUMN\s+`)
-var sqlServerIndexedTextPattern = regexp.MustCompile(`(?i)\b(short_code|token_hash|credential_id|key_hash|domain|auth_source|external_id|owner_type|user_type|ip)\s+TEXT\b`)
-var mysqlIndexedTextColumnPattern = regexp.MustCompile(`(?i)\b(short_code|token_hash|credential_id|key_hash|domain|auth_source|external_id|owner_type|user_type|ip)\b\s*(,|\))`)
+var sqlServerConstraintColumnsPattern = regexp.MustCompile(`(?i)\b(?:PRIMARY\s+KEY|UNIQUE)\s*\(([^)]*)\)`)
+var sqlServerForeignKeyColumnPattern = regexp.MustCompile(`(?i)(\b[a-z_][a-z0-9_]*\s+)TEXT(\s+(?:NOT\s+NULL\s+)?REFERENCES\b)`)
+var sqlServerIndexedTextPattern = regexp.MustCompile(`(?i)\b(short_code|token_hash|credential_id|key_hash|domain|auth_source|external_id|owner_type|user_type|ip|created_at|source|idp_sid|idp_sub|category|actor_type|actor_id|task_id|status|kind|set_id|request_id|subject_ref|visibility|role_id|account_kind|account_id)\s+TEXT\b`)
+var mysqlIndexedTextColumnPattern = regexp.MustCompile(`(?i)\b(short_code|token_hash|credential_id|key_hash|domain|auth_source|source|external_id|owner_type|user_type|ip)\b\s*(,|\))`)
+var mysqlTextColumnTypePattern = regexp.MustCompile(`(?i)\b(?:TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b`)
+var mysqlTextTypePattern = regexp.MustCompile(`(?i)\b(?:TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT)\b`)
+var mysqlTableKeyPattern = regexp.MustCompile(`(?i)^\s*(?:PRIMARY\s+KEY|UNIQUE(?:\s+KEY)?(?:\s+[a-z_][a-z0-9_]*)?)\s*\(([^)]*)\)`)
+var mysqlTextTimestampDefaultPattern = regexp.MustCompile(`(?i)\bTEXT(\s+(?:NOT\s+NULL\s+)?DEFAULT\s+)CURRENT_TIMESTAMP\b`)
+var mysqlTextLiteralDefaultPattern = regexp.MustCompile(`(?is)\b((?:TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB)\b.*?\bDEFAULT\s+)('(?:''|[^'])*'|"(?:""|[^"])*")`)
 var portableInsertPattern = regexp.MustCompile(`(?is)^\s*INSERT\s+INTO\s+([a-z_][a-z0-9_]*)\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)\s+ON\s+CONFLICT\s*\(([^)]*)\)\s+DO\s+NOTHING\s*;?\s*$`)
 var portableUpsertPattern = regexp.MustCompile(`(?is)^\s*INSERT\s+INTO\s+([a-z_][a-z0-9_]*)\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)\s+ON\s+CONFLICT\s*\(([^)]*)\)\s+DO\s+UPDATE\s+SET\s+(.+?)\s*;?\s*$`)
 var portableUpsertWherePattern = regexp.MustCompile(`(?is)^\s*INSERT\s+INTO\s+([a-z_][a-z0-9_]*)\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)\s+ON\s+CONFLICT\s*\(([^)]*)\)\s+DO\s+UPDATE\s+SET\s+(.+?)\s+WHERE\s+(.+?)\s*;?\s*$`)
 var upsertAssignmentPattern = regexp.MustCompile(`(?i)\s*([a-z_][a-z0-9_]*)\s*=\s*excluded\.([a-z_][a-z0-9_]*)\s*`)
 var keyIdentifierPattern = regexp.MustCompile(`(?i)\bkey\b`)
+var mysqlGroupsIdentifierPattern = regexp.MustCompile(`(?i)\bgroups\b`)
+var mysqlEventIdentifierPattern = regexp.MustCompile(`(?i)\bevent\b`)
+var keyKeywordPrefixes = map[string]struct{}{"primary": {}, "foreign": {}, "duplicate": {}, "unique": {}, "fulltext": {}, "spatial": {}}
 var schemaDDLPattern = regexp.MustCompile(`(?i)^\s*(CREATE\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|ALTER\s+TABLE)\b`)
 
 func sqlServerTableDDL(query string) string {
@@ -205,6 +220,21 @@ func sqlServerTableDDL(query string) string {
 	}
 	if match := createIndexIfMissingPattern.FindStringSubmatch(query); len(match) == 5 {
 		return "IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'" + match[2] + "' AND object_id = OBJECT_ID(N'" + match[3] + "')) CREATE " + match[1] + "INDEX " + match[2] + " ON " + match[3] + match[4]
+	}
+	return query
+}
+
+func sqlServerConstrainedTextColumns(query string) string {
+	query = sqlServerForeignKeyColumnPattern.ReplaceAllString(query, "${1}NVARCHAR(450)${2}")
+	for _, constraint := range sqlServerConstraintColumnsPattern.FindAllStringSubmatch(query, -1) {
+		for _, column := range splitSQLCSV(constraint[1]) {
+			column = strings.Trim(column, " `\"[]")
+			if !schemaIdentifierPattern.MatchString(column) {
+				continue
+			}
+			pattern := regexp.MustCompile(`(?i)(\b` + regexp.QuoteMeta(column) + `\s+)TEXT\b`)
+			query = pattern.ReplaceAllString(query, "${1}NVARCHAR(191)")
+		}
 	}
 	return query
 }
@@ -323,7 +353,7 @@ func sqlServerUpdateAssignments(raw, table string) string {
 	return strings.Join(updates, ",")
 }
 
-func quoteSQLServerKey(query string) string {
+func quoteSQLReservedIdentifier(query string, pattern *regexp.Regexp, quotedIdentifier string, keywordPrefixes map[string]struct{}) string {
 	var out strings.Builder
 	for i := 0; i < len(query); {
 		if delimiter, ok := quotedDelimiter(query, i); ok {
@@ -347,7 +377,7 @@ func quoteSQLServerKey(query string) string {
 			i++
 		}
 		segment := query[start:i]
-		matches := keyIdentifierPattern.FindAllStringIndex(segment, -1)
+		matches := pattern.FindAllStringIndex(segment, -1)
 		last := 0
 		for _, match := range matches {
 			out.WriteString(segment[last:match[0]])
@@ -357,10 +387,10 @@ func quoteSQLServerKey(query string) string {
 				fields := strings.Fields(before)
 				previous = strings.TrimRight(fields[len(fields)-1], "([,")
 			}
-			if strings.EqualFold(previous, "primary") || strings.EqualFold(previous, "foreign") {
+			if _, keepKeyword := keywordPrefixes[strings.ToLower(previous)]; keepKeyword {
 				out.WriteString(segment[match[0]:match[1]])
 			} else {
-				out.WriteString("[key]")
+				out.WriteString(quotedIdentifier)
 			}
 			last = match[1]
 		}
@@ -378,6 +408,7 @@ func adaptSQLDialect(query, dialect string) string {
 			query = textKeyPattern.ReplaceAllString(query, "VARCHAR(255) $1")
 			query = sqliteEpochPattern.ReplaceAllString(query, "(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP)::BIGINT)")
 			query = datetimePattern.ReplaceAllString(query, "TIMESTAMP")
+			query = sqlTimestampColumnPattern.ReplaceAllString(query, "${1}TIMESTAMPTZ")
 			query = booleanDefaultPattern.ReplaceAllStringFunc(query, func(match string) string {
 				parts := booleanDefaultPattern.FindStringSubmatch(match)
 				defaultValue := "FALSE"
@@ -397,14 +428,20 @@ func adaptSQLDialect(query, dialect string) string {
 		if schemaDDLPattern.MatchString(query) {
 			query = autoIncrementPattern.ReplaceAllString(query, "INTEGER PRIMARY KEY AUTO_INCREMENT")
 			query = textKeyPattern.ReplaceAllString(query, "VARCHAR(191) $1")
-			query = sqliteEpochPattern.ReplaceAllString(query, "(UNIX_TIMESTAMP())")
+			query = sqlTimestampColumnPattern.ReplaceAllString(query, "${1}DATETIME")
+			if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "CREATE TABLE") {
+				query = adaptMySQLTextDefaults(query)
+			} else {
+				query = adaptMySQLTextColumnDefault(query)
+			}
+			query = sqliteEpochPattern.ReplaceAllString(query, "0")
 			query = partialIndexPredicatePattern.ReplaceAllString(query, "$1")
 			if strings.Contains(strings.ToUpper(query), "CREATE ") && strings.Contains(strings.ToUpper(query), " INDEX ") {
 				query = mysqlIndexedTextColumnPattern.ReplaceAllStringFunc(query, func(match string) string {
 					parts := mysqlIndexedTextColumnPattern.FindStringSubmatch(match)
 					indexPrefix := "191"
-					if strings.EqualFold(parts[1], "auth_source") || strings.EqualFold(parts[1], "external_id") {
-						if strings.Contains(strings.ToLower(query), "auth_source") && strings.Contains(strings.ToLower(query), "external_id") {
+					if strings.EqualFold(parts[1], "source") || strings.EqualFold(parts[1], "external_id") {
+						if strings.Contains(strings.ToLower(query), "source") && strings.Contains(strings.ToLower(query), "external_id") {
 							indexPrefix = "95"
 						}
 					} else if strings.EqualFold(parts[1], "owner_type") || strings.EqualFold(parts[1], "user_type") || strings.EqualFold(parts[1], "ip") {
@@ -438,13 +475,20 @@ func adaptSQLDialect(query, dialect string) string {
 			updates := excludedValuePattern.ReplaceAllString(match[1], "VALUES($1)")
 			query = conflictUpdatePattern.ReplaceAllString(query, " ON DUPLICATE KEY UPDATE "+updates)
 		}
+		query = quoteSQLReservedIdentifier(query, keyIdentifierPattern, "`key`", keyKeywordPrefixes)
+		query = quoteSQLReservedIdentifier(query, mysqlGroupsIdentifierPattern, "`groups`", nil)
+		query = quoteSQLReservedIdentifier(query, mysqlEventIdentifierPattern, "`event`", nil)
 	case "sqlserver":
 		if schemaDDLPattern.MatchString(query) {
 			query = autoIncrementPattern.ReplaceAllString(query, "INT IDENTITY(1,1) PRIMARY KEY")
 			query = textKeyPattern.ReplaceAllString(query, "NVARCHAR(450) $1")
+			query = sqlServerConstrainedTextColumns(query)
 			query = sqlServerIndexedTextPattern.ReplaceAllString(query, "$1 NVARCHAR(191)")
+			query = sqlTimestampColumnPattern.ReplaceAllString(query, "${1}DATETIME2(7)")
 			query = regexp.MustCompile(`(?i)\bTEXT\b`).ReplaceAllString(query, "NVARCHAR(MAX)")
 			query = regexp.MustCompile(`(?i)\bBOOLEAN\b`).ReplaceAllString(query, "BIT")
+			query = regexp.MustCompile(`(?i)\bDEFAULT\s+FALSE\b`).ReplaceAllString(query, "DEFAULT 0")
+			query = regexp.MustCompile(`(?i)\bDEFAULT\s+TRUE\b`).ReplaceAllString(query, "DEFAULT 1")
 			query = regexp.MustCompile(`(?i)\bBLOB\b`).ReplaceAllString(query, "VARBINARY(MAX)")
 			query = sqliteEpochPattern.ReplaceAllString(query, "(DATEDIFF(SECOND, '1970-01-01', SYSUTCDATETIME()))")
 			query = sqlServerAddColumnPattern.ReplaceAllString(query, "ALTER TABLE $1 ADD ")
@@ -456,12 +500,123 @@ func adaptSQLDialect(query, dialect string) string {
 			query = insertOrIgnorePattern.ReplaceAllString(query, "INSERT INTO")
 		}
 		query = sqlServerUpsert(query)
-		query = quoteSQLServerKey(query)
+		query = sqlServerExistsPattern.ReplaceAllString(query, "SELECT CASE WHEN EXISTS $1 THEN 1 ELSE 0 END")
+		query = quoteSQLReservedIdentifier(query, keyIdentifierPattern, "[key]", keyKeywordPrefixes)
 	}
 	return query
 }
 
+func adaptMySQLTextDefaults(query string) string {
+	open := strings.IndexByte(query, '(')
+	if open < 0 {
+		return query
+	}
+	depth := 0
+	var quote byte
+	close := -1
+	for idx := open; idx < len(query); idx++ {
+		current := query[idx]
+		if quote != 0 {
+			if current == quote {
+				if idx+1 < len(query) && query[idx+1] == quote {
+					idx++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		switch current {
+		case '\'', '"', '`':
+			quote = current
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				close = idx
+				idx = len(query)
+			}
+		}
+	}
+	if close < 0 {
+		return query
+	}
+	columns := splitSQLCSV(query[open+1 : close])
+	for clauseIndex, clause := range columns {
+		match := mysqlTableKeyPattern.FindStringSubmatch(clause)
+		if len(match) != 2 {
+			continue
+		}
+		for _, key := range splitSQLCSV(match[1]) {
+			key = strings.Trim(strings.TrimSpace(key), "`\"[]")
+			for columnIndex, column := range columns {
+				fields := strings.Fields(column)
+				if len(fields) == 0 || !strings.EqualFold(strings.Trim(fields[0], "`\"[]"), key) {
+					continue
+				}
+				columns[columnIndex] = mysqlTextTypePattern.ReplaceAllString(column, "VARCHAR(191)")
+				break
+			}
+		}
+		columns[clauseIndex] = clause
+	}
+	for idx, column := range columns {
+		if strings.Contains(strings.ToUpper(column), " REFERENCES ") {
+			column = mysqlTextTypePattern.ReplaceAllString(column, "VARCHAR(191)")
+		}
+		if !mysqlTextColumnTypePattern.MatchString(column) {
+			columns[idx] = column
+			continue
+		}
+		columns[idx] = adaptMySQLTextColumnDefault(column)
+	}
+	return query[:open+1] + strings.Join(columns, ", ") + query[close:]
+}
+
+func adaptMySQLTextColumnDefault(column string) string {
+	column = mysqlTextTimestampDefaultPattern.ReplaceAllString(column, "DATETIME${1}CURRENT_TIMESTAMP")
+	return mysqlTextLiteralDefaultPattern.ReplaceAllString(column, "${1}(${2})")
+}
+
+func qualifyRoleObject(name, prefix string) string {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "srv_") || strings.HasPrefix(lower, "usr_") {
+		return name
+	}
+	return prefix + name
+}
+
 func prefixSQLTables(query, prefix string) string {
+	hasRolePrefix := func(name string) bool {
+		name = strings.ToLower(name)
+		return strings.HasPrefix(name, "srv_") || strings.HasPrefix(name, "usr_")
+	}
+	tableNames := map[string]struct{}{}
+	for i := 0; i < len(query); {
+		if delimiter, ok := quotedDelimiter(query, i); ok {
+			i = scanQuoted(query, i, delimiter, false)
+			continue
+		}
+		if end, ok := scanLineComment(query, i); ok {
+			i = end
+			continue
+		}
+		if end, ok := scanBlockComment(query, i); ok {
+			i = end
+			continue
+		}
+		start := i
+		for i < len(query) && query[i] != '\'' && query[i] != '"' && query[i] != '`' && query[i] != '[' && !strings.HasPrefix(query[i:], "--") && !strings.HasPrefix(query[i:], "/*") {
+			i++
+		}
+		for _, match := range tableTargetPattern.FindAllStringSubmatch(query[start:i], -1) {
+			name := strings.ToLower(match[3])
+			if !systemSchemaNames[name] && !hasRolePrefix(name) {
+				tableNames[name] = struct{}{}
+			}
+		}
+	}
 	// SQL in this store uses static identifiers. Avoid modifying literals and
 	// comments by applying the narrowly scoped patterns to lexical segments.
 	var out strings.Builder
@@ -487,30 +642,23 @@ func prefixSQLTables(query, prefix string) string {
 			i++
 		}
 		segment := query[start:i]
-		tableNames := map[string]struct{}{}
-		for _, match := range tableTargetPattern.FindAllStringSubmatch(segment, -1) {
-			name := strings.ToLower(match[3])
-			if !systemSchemaNames[name] && !strings.HasPrefix(name, strings.ToLower(prefix)) {
-				tableNames[name] = struct{}{}
-			}
-		}
 		segment = tableTargetPattern.ReplaceAllStringFunc(segment, func(match string) string {
 			parts := tableTargetPattern.FindStringSubmatch(match)
-			if systemSchemaNames[strings.ToLower(parts[3])] || strings.EqualFold(parts[3], "set") || strings.HasPrefix(strings.ToLower(parts[3]), prefix) {
+			if systemSchemaNames[strings.ToLower(parts[3])] || strings.EqualFold(parts[3], "set") || hasRolePrefix(parts[3]) {
 				return match
 			}
 			return parts[1] + parts[2] + prefix + parts[3] + parts[4]
 		})
 		segment = indexNamePattern.ReplaceAllStringFunc(segment, func(match string) string {
 			parts := indexNamePattern.FindStringSubmatch(match)
-			if strings.HasPrefix(strings.ToLower(parts[3]), prefix) {
+			if hasRolePrefix(parts[3]) {
 				return match
 			}
 			return parts[1] + parts[2] + prefix + parts[3] + parts[4]
 		})
 		segment = indexTablePattern.ReplaceAllStringFunc(segment, func(match string) string {
 			parts := indexTablePattern.FindStringSubmatch(match)
-			if strings.HasPrefix(strings.ToLower(parts[2]), prefix) {
+			if hasRolePrefix(parts[2]) {
 				return match
 			}
 			return parts[1] + prefix + parts[2]

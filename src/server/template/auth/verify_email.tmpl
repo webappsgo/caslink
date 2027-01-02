@@ -6,15 +6,11 @@
   </header>
   <section class="section-card" aria-labelledby="email-verification-form-title">
     <h2 id="email-verification-form-title">{{t .Lang "common.details"}}</h2>
-    {{if .InvalidToken}}
-    <div class="alert alert-error" role="alert">{{t .Lang "auth.email_verification_invalid"}}</div>
-    {{else}}
     <p class="text-muted">{{t .Lang "auth.email_verification_body"}}</p>
     <form method="POST" action="{{.Action}}" class="mt-3">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <button type="submit" class="btn btn-primary btn--block">{{t .Lang "auth.email_verification_confirm"}}</button>
     </form>
-    {{end}}
   </section>
 </div>
 {{end}}

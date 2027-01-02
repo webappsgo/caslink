@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	clientcfg "github.com/webappsgo/caslink/src/client/config"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"golang.org/x/term"
 )
@@ -94,23 +96,53 @@ func discoverClientReleaseWithClient(cfg *clientcfg.CLIConfig, client *http.Clie
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return disc, errors.New(updateText(lang, "invalid_server_url", "url", cfg.Server))
 	}
-	req, err := http.NewRequest(http.MethodGet, base+"/api/autodiscover", nil)
-	if err != nil {
-		return disc, clientUpdateFailure(lang, "request_prepare_failed", err)
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	if cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
 	}
-	req.Header.Set("User-Agent", "caslink-cli/"+Version)
-	resp, err := client.Do(req)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	retries, retryDelay := cfg.RetryPolicy()
+	var responseStatus int
+	var responseStatusErr *httpretry.HTTPStatusError
+	var body []byte
+	err = httpretry.DoWithResponse(ctx, client, retries, retryDelay, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, base+"/api/autodiscover", nil)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		}
+		req.Header.Set("User-Agent", "caslink-cli/"+Version)
+		return req, nil
+	}, func(resp *http.Response) error {
+		responseStatus = resp.StatusCode
+		responseStatusErr = httpretry.StatusError(resp)
+		if responseStatus != http.StatusOK {
+			return responseStatusErr
+		}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if readErr == nil && len(body) > 1<<20 {
+			return errors.New("autodiscover response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
+		var statusError *httpretry.HTTPStatusError
+		if errors.As(err, &statusError) {
+			return disc, errors.New(updateText(lang, "autodiscover_http", "status", fmt.Sprint(responseStatus)))
+		}
 		return disc, clientUpdateFailure(lang, "request_failed", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return disc, errors.New(updateText(lang, "autodiscover_http", "status", fmt.Sprint(resp.StatusCode)))
+	if responseStatus != http.StatusOK {
+		return disc, errors.New(updateText(lang, "autodiscover_http", "status", fmt.Sprint(responseStatus)))
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&disc); err != nil {
+	if err := json.Unmarshal(body, &disc); err != nil {
 		return disc, clientUpdateFailure(lang, "autodiscover_decode_failed", err)
 	}
 	if !disc.OK {
@@ -316,48 +348,71 @@ func downloadClientUpdate(cfg *clientcfg.CLIConfig, disc clientDiscovery, releas
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", clientUpdateFailure(lang, "request_prepare_failed", err)
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Minute}
 	}
-	if cfg.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+	timeout := client.Timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
 	}
-	req.Header.Set("User-Agent", "caslink-cli/"+Version)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", clientUpdateFailure(lang, "download_request_failed", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", errors.New(updateText(lang, "download_http", "status", fmt.Sprint(resp.StatusCode)))
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	retries, retryDelay := cfg.RetryPolicy()
 	tmpDir, err := clientUpdateRunDir()
 	if err != nil {
 		return "", clientUpdateFailure(lang, "temp_directory_failed", err)
 	}
 	tmpPath := filepath.Join(tmpDir, "cli.update.tmp")
-	tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	var actual string
+	var responseStatus int
+	var readStarted bool
+	err = httpretry.DoWithResponse(ctx, client, retries, retryDelay, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		}
+		req.Header.Set("User-Agent", "caslink-cli/"+Version)
+		return req, nil
+	}, func(resp *http.Response) error {
+		responseStatus = resp.StatusCode
+		readStarted = false
+		if responseStatus != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		readStarted = true
+		tmp, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0700)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		written, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, (256<<20)+1))
+		if copyErr == nil && written > 256<<20 {
+			copyErr = errors.New("CLI update exceeds size limit")
+		}
+		if copyErr == nil {
+			copyErr = tmp.Sync()
+		}
+		closeErr := tmp.Close()
+		if copyErr != nil || closeErr != nil {
+			return errors.Join(copyErr, closeErr)
+		}
+		actual = hex.EncodeToString(h.Sum(nil))
+		return nil
+	})
 	if err != nil {
 		_ = os.RemoveAll(tmpDir)
-		return "", clientUpdateFailure(lang, "download_save_failed", err)
+		var statusError *httpretry.HTTPStatusError
+		if errors.As(err, &statusError) {
+			return "", errors.New(updateText(lang, "download_http", "status", fmt.Sprint(responseStatus)))
+		}
+		if readStarted {
+			return "", clientUpdateFailure(lang, "download_save_failed", err)
+		}
+		return "", clientUpdateFailure(lang, "download_request_failed", err)
 	}
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, 256<<20)); err != nil {
-		_ = tmp.Close()
-		_ = os.RemoveAll(tmpDir)
-		return "", clientUpdateFailure(lang, "download_save_failed", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.RemoveAll(tmpDir)
-		return "", clientUpdateFailure(lang, "download_save_failed", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return "", clientUpdateFailure(lang, "download_save_failed", err)
-	}
-	actual := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(actual, release.SHA256) {
 		_ = os.RemoveAll(tmpDir)
 		logUpdateEvent(cfg, "cli.update_checksum_invalid", map[string]string{"current_version": Version, "new_version": release.Version, "os_arch": platformKey()})

@@ -13,6 +13,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -74,22 +76,27 @@ func Default() Testers {
 
 // httpGet performs a bounded GET honoring the request context.
 func httpGet(ctx context.Context, target string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return nil, err
-	}
 	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	var body []byte
+	err := httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return httpretry.StatusError(resp)
+		}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if readErr == nil && len(body) > 1<<20 {
+			return errors.New("response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
+		var statusError *httpretry.HTTPStatusError
+		if errors.As(err, &statusError) {
+			return nil, fmt.Errorf("unexpected status %d", statusError.Status)
+		}
 		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	return body, nil
 }

@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 const oidcResponseLimit = 1 << 20
@@ -189,7 +191,7 @@ func (c *OIDCClient) AuthorizationURL(ctx context.Context, issuer, clientID, red
 // EndSessionURL builds an RP-Initiated Logout request from the provider's
 // validated discovery document and a fixed application return URI.
 func (c *OIDCClient) EndSessionURL(ctx context.Context, issuer, clientID, idTokenHint, postLogoutRedirectURI, state string) (string, error) {
-	if strings.TrimSpace(clientID) == "" || strings.TrimSpace(idTokenHint) == "" || strings.TrimSpace(postLogoutRedirectURI) == "" || strings.TrimSpace(state) == "" {
+	if strings.TrimSpace(clientID) == "" || strings.TrimSpace(postLogoutRedirectURI) == "" || strings.TrimSpace(state) == "" {
 		return "", errors.New("OIDC logout request is incomplete")
 	}
 	returnURL, err := url.Parse(postLogoutRedirectURI)
@@ -209,7 +211,9 @@ func (c *OIDCClient) EndSessionURL(ctx context.Context, issuer, clientID, idToke
 	}
 	q := u.Query()
 	q.Set("client_id", clientID)
-	q.Set("id_token_hint", idTokenHint)
+	if strings.TrimSpace(idTokenHint) != "" {
+		q.Set("id_token_hint", idTokenHint)
+	}
 	q.Set("post_logout_redirect_uri", postLogoutRedirectURI)
 	q.Set("state", state)
 	u.RawQuery = q.Encode()
@@ -245,7 +249,7 @@ func (c *OIDCClient) Exchange(ctx context.Context, issuer, clientID, clientSecre
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := c.httpClient().Do(req)
+	resp, err := httpretry.DoRequest(c.httpClient(), req, 3, time.Second)
 	if err != nil {
 		return OIDCIdentity{}, fmt.Errorf("exchange OIDC authorization code: %w", err)
 	}
@@ -586,23 +590,29 @@ func (c *OIDCClient) getJSON(ctx context.Context, target string, out any) error 
 	if err != nil || validateOIDCEndpoint("", u) != nil {
 		return errors.New("OIDC URL must use HTTPS (HTTP is allowed only for loopback)")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	var body []byte
+	err = httpretry.DoWithResponse(ctx, c.httpClient(), 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/json")
+		return req, nil
+	}, func(resp *http.Response) error {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return httpretry.StatusError(resp)
+		}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, oidcResponseLimit+1))
+		if readErr == nil && len(body) > oidcResponseLimit {
+			return errors.New("OIDC response exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-	}
-	if err := decodeBoundedJSON(resp.Body, out); err != nil {
-		return err
-	}
-	return nil
+	return json.Unmarshal(body, out)
 }
 
 func decodeBoundedJSON(reader io.Reader, out any) error {

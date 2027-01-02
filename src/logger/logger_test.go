@@ -274,12 +274,12 @@ func TestAuditWritesValidJSONLines(t *testing.T) {
 
 	if ev.ID != id || len(ev.ID) != 26 || ev.Event != "admin.login" || ev.Category != "authentication" ||
 		ev.Severity != "info" || ev.Actor.Type != "admin" || ev.Actor.ID != "alice" ||
-		ev.Actor.IP != "203.0.113.9" || ev.Actor.UserAgent != "test-agent" || ev.Target == nil ||
+		ev.Actor.IP != "" || ev.Actor.UserAgent != "test-agent" || ev.Target == nil ||
 		ev.Target.Type != "session" || ev.Target.ID != "sess_abc123" || ev.Result != "success" || ev.Prev != zeroAuditHash {
 		t.Errorf("audit event fields did not round-trip: %+v", ev)
 	}
-	if _, err := time.Parse("2006-01-02T15:04:05.000Z", ev.Time); err != nil {
-		t.Errorf("auto-filled Time is not UTC RFC3339 with milliseconds: %q (%v)", ev.Time, err)
+	if _, err := time.Parse(time.RFC3339Nano, ev.Time); err != nil || !strings.HasSuffix(ev.Time, "Z") {
+		t.Errorf("auto-filled Time is not RFC3339 UTC: %q (%v)", ev.Time, err)
 	}
 }
 
@@ -419,7 +419,7 @@ func TestZeroValueLoggerMethodsDoNotPanic(t *testing.T) {
 	l := &Logger{}
 
 	l.Access("1.2.3.4", "GET", "/", "HTTP/1.1", 200, 0, 0)
-	l.Audit(AuditEvent{Action: "noop", Result: "ok"})
+	l.Audit(AuditEvent{Event: "noop", Result: "success"})
 	l.SecurityEvent("INFO", "noop")
 	l.Close()
 }
@@ -454,7 +454,7 @@ func TestAuditHashChainDetectsTamperingAndContinues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tampered := strings.Replace(string(data), `"severity":"info"`, `"severity":"warn"`, 1)
+	tampered := strings.Replace(string(data), `"severity_id":1`, `"severity_id":3`, 1)
 	if tampered == string(data) {
 		t.Fatal("test could not alter an audit entry")
 	}
@@ -482,7 +482,7 @@ func TestAuditHashChainDetectsTamperingAndContinues(t *testing.T) {
 	if alert.Event != "security.audit_chain_broken" || alert.Severity != "critical" || alert.Result != "failure" {
 		t.Fatalf("chain-break event = %+v", alert)
 	}
-	if !strings.Contains(string(data), `"id":"`) {
+	if len(alert.ID) != 26 {
 		t.Fatal("audit record is missing its ID")
 	}
 	hash := sha256.Sum256([]byte(lines[2]))

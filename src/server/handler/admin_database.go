@@ -25,8 +25,8 @@ type databaseSettingsInput struct {
 	Host          string
 	Port          int
 	Name          string
-	Username      string
-	SSLMode       string
+	User          string
+	TLSMode       string
 	Password      *string
 	Token         *string
 	PasswordClear bool
@@ -86,6 +86,9 @@ func (h *AdminHandler) APIDatabaseSettingsTest(w http.ResponseWriter, r *http.Re
 		jsonAdminErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Database settings are unavailable.")
 		return
 	}
+	if !input.URLSet {
+		probe.URL = h.currentDatabaseURL()
+	}
 	if (input.Password == nil || *input.Password == "") && !input.PasswordClear {
 		probe.Password = h.currentDatabaseSecret("db.password")
 	}
@@ -109,8 +112,8 @@ func decodeDatabaseSettings(w http.ResponseWriter, r *http.Request) (databaseSet
 	}
 	allowed := map[string]bool{
 		"driver": true, "url": true, "token": true, "host": true,
-		"port": true, "name": true, "username": true, "password": true,
-		"ssl_mode": true,
+		"port": true, "name": true, "user": true, "password": true,
+		"tls_mode": true,
 	}
 	for key := range fields {
 		if !allowed[key] {
@@ -121,10 +124,13 @@ func decodeDatabaseSettings(w http.ResponseWriter, r *http.Request) (databaseSet
 	if err := decodeDatabaseText(fields, "driver", &input.Driver, true); err != nil {
 		return input, err
 	}
-	if err := decodeDatabaseText(fields, "url", &input.URL, true); err != nil {
-		return input, err
+	if raw, ok := fields["url"]; ok {
+		input.URLSet = true
+		if string(raw) != "null" && json.Unmarshal(raw, &input.URL) != nil {
+			return input, &databaseFieldError{field: "url", err: errors.New("must be a string or null")}
+		}
+		input.URL = strings.TrimSpace(input.URL)
 	}
-	_, input.URLSet = fields["url"]
 	if err := decodeDatabaseText(fields, "host", &input.Host, true); err != nil {
 		return input, err
 	}
@@ -154,10 +160,10 @@ func decodeDatabaseSettings(w http.ResponseWriter, r *http.Request) (databaseSet
 	if err := decodeDatabaseText(fields, "name", &input.Name, true); err != nil {
 		return input, err
 	}
-	if err := decodeDatabaseText(fields, "username", &input.Username, true); err != nil {
+	if err := decodeDatabaseText(fields, "user", &input.User, true); err != nil {
 		return input, err
 	}
-	if err := decodeDatabaseText(fields, "ssl_mode", &input.SSLMode, true); err != nil {
+	if err := decodeDatabaseText(fields, "tls_mode", &input.TLSMode, true); err != nil {
 		return input, err
 	}
 	if raw, ok := fields["password"]; ok {
@@ -213,14 +219,14 @@ func validateDatabaseSettings(input databaseSettingsInput) error {
 	if input.Port < 0 || input.Port > 65535 {
 		return &databaseFieldError{field: "port", err: errors.New("must be between 1 and 65535, or empty")}
 	}
-	switch input.SSLMode {
+	switch input.TLSMode {
 	case "", "disable", "prefer", "require", "verify-ca", "verify-full":
 	default:
-		return &databaseFieldError{field: "ssl_mode", err: errors.New("must be disable, prefer, require, verify-ca, or verify-full")}
+		return &databaseFieldError{field: "tls_mode", err: errors.New("must be empty, disable, prefer, require, verify-ca, or verify-full")}
 	}
 	dbConfig := config.DatabaseConfig{
 		Driver: input.Driver, URL: input.URL, Host: input.Host, Port: input.Port,
-		Name: input.Name, Username: input.Username, SSLMode: input.SSLMode,
+		Name: input.Name, Username: input.User, SSLMode: input.TLSMode,
 	}
 	if input.Password != nil {
 		dbConfig.Password = *input.Password
@@ -243,7 +249,7 @@ func validateDatabaseSettings(input databaseSettingsInput) error {
 func (h *AdminHandler) databaseConfigForInput(input databaseSettingsInput) config.DatabaseConfig {
 	return config.DatabaseConfig{
 		Driver: input.Driver, URL: input.URL, Host: input.Host, Port: input.Port,
-		Name: input.Name, Username: input.Username, SSLMode: input.SSLMode,
+		Name: input.Name, Username: input.User, SSLMode: input.TLSMode,
 		Password: databaseSecretValue(input.Password), Token: databaseSecretValue(input.Token),
 	}
 }
@@ -271,8 +277,8 @@ func (h *AdminHandler) saveDatabaseSettings(input databaseSettingsInput) ([]stri
 		"db.host":     input.Host,
 		"db.port":     input.Port,
 		"db.name":     input.Name,
-		"db.username": input.Username,
-		"db.sslmode":  input.SSLMode,
+		"db.user":     input.User,
+		"db.tls.mode": input.TLSMode,
 	}
 	secrets := make(map[string]*string)
 	if input.URLSet {
@@ -303,7 +309,7 @@ func (h *AdminHandler) saveDatabaseSettings(input databaseSettingsInput) ([]stri
 		}
 		secrets["db.token"] = &secret
 	}
-	keys := []string{"db.driver", "db.host", "db.port", "db.name", "db.username", "db.sslmode"}
+	keys := []string{"db.driver", "db.host", "db.port", "db.name", "db.user", "db.tls.mode"}
 	if input.URLSet {
 		keys = append(keys, "db.url")
 	}

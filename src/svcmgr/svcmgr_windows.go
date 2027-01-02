@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -22,6 +23,35 @@ func checkStatus(name string) string {
 		return "see sc query output"
 	}
 	return "unknown"
+}
+
+func hasUserService(name string) bool {
+	return exec.Command("schtasks", "/Query", "/TN", name).Run() == nil
+}
+
+func serviceHelpStatusFor(name string) helpStatus {
+	status := helpStatus{state: "stopped", autoStart: "disabled", pid: "not_running"}
+	output, err := exec.Command("sc", "queryex", name).CombinedOutput()
+	if err != nil {
+		return status
+	}
+	status.installed = true
+	if strings.Contains(string(output), "RUNNING") {
+		status.state = "running"
+		status.pid = "unknown"
+		for _, line := range strings.Split(string(output), "\n") {
+			if strings.Contains(line, "PID") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 {
+					status.pid = fields[len(fields)-1]
+				}
+			}
+		}
+	}
+	if config, configErr := exec.Command("sc", "qc", name).Output(); configErr == nil && !strings.Contains(string(config), "DISABLED") {
+		status.autoStart = "enabled"
+	}
+	return status
 }
 
 func install(m *Manager) error {
@@ -73,14 +103,24 @@ func disable(name string) error {
 }
 
 func startSvc(name string) error {
+	if hasUserService(name) {
+		return exec.Command("schtasks", "/Run", "/TN", name).Run()
+	}
 	return exec.Command("sc", "start", name).Run()
 }
 
 func stopSvc(name string) error {
+	if hasUserService(name) {
+		return exec.Command("schtasks", "/End", "/TN", name).Run()
+	}
 	return exec.Command("sc", "stop", name).Run()
 }
 
 func restartSvc(name string) error {
+	if hasUserService(name) {
+		_ = exec.Command("schtasks", "/End", "/TN", name).Run()
+		return exec.Command("schtasks", "/Run", "/TN", name).Run()
+	}
 	_ = exec.Command("sc", "stop", name).Run()
 	time.Sleep(2 * time.Second)
 	return exec.Command("sc", "start", name).Run()

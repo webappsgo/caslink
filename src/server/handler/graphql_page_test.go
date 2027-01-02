@@ -38,7 +38,7 @@ func TestGraphQLConsoleUsesSharedLocalizedLayoutAndWorksWithoutJavaScript(t *tes
 		`class="page-lead"`,
 		`id="graphiql"`,
 		`/static/vendor/graphiql/`,
-		`/static/js/docs-graphiql.js`,
+		`/static/js/pages/docs-graphiql.js`,
 		`<noscript>`,
 	} {
 		if !strings.Contains(body, want) {

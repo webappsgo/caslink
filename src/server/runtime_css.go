@@ -17,7 +17,7 @@ func runtimeCSSHandler(cfg *config.ServerConfig) http.HandlerFunc {
 			return
 		}
 		settings := cfg.Server.Notifications.WebUI
-		body, stamp := tmpl.RuntimeCSS(cfg.Web.UI.Accent, settings.Duration, settings.WarningDuration)
+		body, stamp := tmpl.RuntimeCSS(cfg.Server.Branding.PrimaryColor, settings.Duration, settings.WarningDuration)
 		if stamp == "" {
 			http.NotFound(w, r)
 			return

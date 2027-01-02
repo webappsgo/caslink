@@ -1,9 +1,40 @@
 package format
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
+
+func TestTimestampRoundTripsYear2038AndMaximumRanges(t *testing.T) {
+	cases := []struct {
+		seconds int64
+		want    string
+	}{
+		{2147483647, "2038-01-19T03:14:07Z"},
+		{2147483648, "2038-01-19T03:14:08Z"},
+		{2208988800, "2040-01-01T00:00:00Z"},
+		{253402300799, "9999-12-31T23:59:59Z"},
+	}
+	for _, test := range cases {
+		value := time.Unix(test.seconds, 0).UTC()
+		if value.Unix() != test.seconds || value.Format(time.RFC3339) != test.want {
+			t.Fatalf("Unix second %d converted to %s, want %s", test.seconds, value.Format(time.RFC3339), test.want)
+		}
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			t.Fatalf("marshal Unix second %d: %v", test.seconds, err)
+		}
+		var serialized time.Time
+		if err := json.Unmarshal(encoded, &serialized); err != nil {
+			t.Fatalf("unmarshal Unix second %d: %v", test.seconds, err)
+		}
+		parsed, err := time.Parse(time.RFC3339, serialized.Format(time.RFC3339))
+		if err != nil || parsed.Unix() != test.seconds || parsed.UTC().Format(time.RFC3339) != test.want {
+			t.Fatalf("parse serialized Unix second %d = %s, err=%v; want %s", test.seconds, parsed.Format(time.RFC3339), err, test.want)
+		}
+	}
+}
 
 func TestDurationUsesTwoLargestLocalizedUnits(t *testing.T) {
 	cases := []struct {
@@ -65,10 +96,14 @@ func TestFormatTimeInZoneUsesLocaleLayoutsAndDigits(t *testing.T) {
 		lang string
 		want string
 	}{
-		{"en", "12/31/2024 2:30 PM"},
-		{"de", "31.12.2024 14:30"},
-		{"ar", "٣١/١٢/٢٠٢٤ ٢:٣٠ م"},
-		{"ja", "2024/12/31 14:30"},
+		{"en", "December 31, 2024 at 14:30:00 UTC"},
+		{"de", "31.12.2024 14:30:00 UTC"},
+		{"es", "31/12/2024 14:30:00 UTC"},
+		{"fr", "31/12/2024 14:30:00 UTC"},
+		{"it", "31/12/2024 14:30:00 UTC"},
+		{"ar", "٣١/١٢/٢٠٢٤ ٢:٣٠:٠٠ م UTC"},
+		{"ja", "2024/12/31 14:30:00 UTC"},
+		{"zh", "2024-12-31 14:30:00 UTC"},
 	}
 	for _, test := range cases {
 		if got := FormatTimeInZone(value, test.lang, utc); got != test.want {
@@ -80,11 +115,17 @@ func TestFormatTimeInZoneUsesLocaleLayoutsAndDigits(t *testing.T) {
 func TestFormatTimeWithPreferencesHonorsDateAndClockChoices(t *testing.T) {
 	value := time.Date(2024, time.December, 31, 14, 30, 0, 0, time.UTC)
 	got := FormatTimeWithPreferences(value, "en", time.UTC, "YYYY-MM-DD", "24h")
-	if want := "2024-12-31 14:30"; got != want {
+	if want := "2024-12-31 at 14:30"; got != want {
 		t.Fatalf("FormatTimeWithPreferences() = %q, want %q", got, want)
 	}
 	if got, want := FormatTimeWithPreferences(value, "en", time.UTC, "auto", "auto"), FormatTimeInZone(value, "en", time.UTC); got != want {
 		t.Fatalf("automatic date and time = %q, want locale layout %q", got, want)
+	}
+	if got, want := FormatTimeWithPreferences(value, "en", time.UTC, "auto", "24h"), "December 31, 2024 at 14:30"; got != want {
+		t.Fatalf("automatic date with 24-hour time = %q, want %q", got, want)
+	}
+	if got, want := FormatTimeWithPreferences(value, "en", time.UTC, "YYYY-MM-DD", "auto"), "2024-12-31 at 14:30:00 UTC"; got != want {
+		t.Fatalf("ISO date with automatic time = %q, want %q", got, want)
 	}
 }
 

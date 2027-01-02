@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -92,7 +93,9 @@ func (s *RootSecretRotationService) RecoverPending(ctx context.Context) error {
 
 func (s *RootSecretRotationService) recoverPendingSecret(ctx context.Context, name string) error {
 	var intent string
-	err := s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name=?`, name+"_rotation_audit").Scan(&intent)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM app_secrets WHERE name=?`, name+"_rotation_audit").Scan(&intent)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) && name == "encryption_key" {
 		staged := filepath.Join(s.configDir, "secrets.yml.new")
 		if _, statErr := os.Stat(staged); statErr == nil {
@@ -120,10 +123,14 @@ func (s *RootSecretRotationService) recoverPendingSecret(ctx context.Context, na
 			if err != nil {
 				return err
 			}
-			if err := s.persistEncryptionRotation(ctx, s.encryptionKey, next, metadata, version); err != nil {
+			rotatedAt, err := readStagedKeyRotatedAt(staged)
+			if err != nil {
 				return err
 			}
-			if err := os.Rename(staged, filepath.Join(s.configDir, "secrets.yml")); err != nil {
+			if err := s.persistEncryptionRotation(ctx, s.encryptionKey, next, metadata, version, rotatedAt); err != nil {
+				return err
+			}
+			if err := s.activateStagedEncryptionKey(staged); err != nil {
 				return err
 			}
 			if err := s.reencryptDependentData(ctx, s.encryptionKey, next, version); err != nil {
@@ -149,6 +156,28 @@ func (s *RootSecretRotationService) recoverPendingSecret(ctx context.Context, na
 	if err := json.Unmarshal([]byte(intent), &metadata); err != nil {
 		return fmt.Errorf("decode %s rotation intent: %w", name, err)
 	}
+	if name == "encryption_key" {
+		staged := filepath.Join(s.configDir, "secrets.yml.new")
+		_, stagedErr := os.Stat(staged)
+		if errors.Is(stagedErr, os.ErrNotExist) {
+			var hasPrevious int
+			queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+			err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&hasPrevious)
+			cancelQuery()
+			if err != nil {
+				return err
+			}
+			if hasPrevious == 0 {
+				if err := s.deleteUncommittedEncryptionRotationIntent(ctx); err != nil {
+					return fmt.Errorf("discard encryption rotation intent without a staged key: %w", err)
+				}
+				_ = os.Remove(staged + ".rotation")
+				return nil
+			}
+		} else if stagedErr != nil {
+			return fmt.Errorf("inspect staged encryption key: %w", stagedErr)
+		}
+	}
 	if name == "installation_secret" {
 		old, err := s.appSecretBytes(ctx, "installation_secret_previous")
 		if err != nil {
@@ -162,26 +191,69 @@ func (s *RootSecretRotationService) recoverPendingSecret(ctx context.Context, na
 			return err
 		}
 	} else {
-		current, err := s.readCurrentEncryptionKey()
-		if err != nil {
-			staged := filepath.Join(s.configDir, "secrets.yml.new")
-			current, err = readStagedKey(staged)
-			if err != nil {
-				return fmt.Errorf("recover encryption rotation: replacement key missing: %w", err)
+		staged := filepath.Join(s.configDir, "secrets.yml.new")
+		current, currentErr := s.readCurrentEncryptionKey()
+		stagedKey, stagedErr := readStagedKey(staged)
+		if currentErr != nil {
+			if stagedErr != nil {
+				return fmt.Errorf("recover encryption rotation: active and staged keys are unavailable: %w", errors.Join(currentErr, stagedErr))
 			}
+			current = stagedKey
 			stagedVersion, versionErr := readStagedKeyVersion(staged)
 			if versionErr != nil {
 				return versionErr
+			}
+			rotatedAt, rotatedErr := readStagedKeyRotatedAt(staged)
+			if rotatedErr != nil {
+				return rotatedErr
 			}
 			old := s.encryptionKey
 			if len(old) != 32 {
 				return errors.New("recover encryption rotation: previous key unavailable")
 			}
-			if err := s.persistEncryptionRotation(ctx, old, current, metadata, stagedVersion); err != nil {
+			if _, err := s.previousEncryptionKey(ctx, current); errors.Is(err, sql.ErrNoRows) {
+				if err := s.persistEncryptionRotation(ctx, old, current, metadata, stagedVersion, rotatedAt); err != nil {
+					return err
+				}
+			}
+			if err := s.activateStagedEncryptionKey(staged); err != nil {
 				return err
 			}
-			if err := os.Rename(staged, filepath.Join(s.configDir, "secrets.yml")); err != nil {
+		} else if stagedErr == nil && !bytes.Equal(current, stagedKey) {
+			oldFromStaged, wrappedErr := s.previousEncryptionKey(ctx, stagedKey)
+			if errors.Is(wrappedErr, sql.ErrNoRows) {
+				version, versionErr := readStagedKeyVersion(staged)
+				if versionErr != nil {
+					return versionErr
+				}
+				rotatedAt, rotatedErr := readStagedKeyRotatedAt(staged)
+				if rotatedErr != nil {
+					return rotatedErr
+				}
+				if err := s.persistEncryptionRotation(ctx, current, stagedKey, metadata, version, rotatedAt); err != nil {
+					return err
+				}
+			} else if wrappedErr != nil {
+				return fmt.Errorf("recover encryption rotation: staged key cannot open the previous value: %w", wrappedErr)
+			} else if !bytes.Equal(oldFromStaged, current) {
+				return errors.New("recover encryption rotation: staged key does not match the active previous key")
+			}
+			if err := s.activateStagedEncryptionKey(staged); err != nil {
 				return err
+			}
+			current = stagedKey
+		} else if errors.Is(stagedErr, os.ErrNotExist) {
+			if _, keyErr := s.previousEncryptionKey(ctx, current); keyErr != nil {
+				handled, recoveryErr := s.recoverClusterEncryptionRotation(ctx, current, metadata)
+				if recoveryErr != nil {
+					return recoveryErr
+				}
+				if !handled {
+					if err := s.discardUnactivatedEncryptionRotation(ctx); err != nil {
+						return err
+					}
+				}
+				return nil
 			}
 		}
 		old, err := s.previousEncryptionKey(ctx, current)
@@ -218,6 +290,115 @@ func (s *RootSecretRotationService) Rotate(ctx context.Context, request RootSecr
 	return result, nil
 }
 
+func (s *RootSecretRotationService) writeEncryptionRotationIntent(ctx context.Context, intent string) error {
+	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	return s.store.WriteServer(ctx, func(tx *sql.Tx) error {
+		var previous int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&previous); err != nil {
+			return err
+		}
+		if previous != 0 {
+			return errors.New("rotation refused while a previous encryption key exists")
+		}
+		var pending int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_secrets WHERE name='encryption_key_rotation_audit'`).Scan(&pending); err != nil {
+			return err
+		}
+		if pending != 0 {
+			return errors.New("an encryption-key rotation is already pending recovery")
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_rotation_audit',?,1,?)`, intent, updatedAt)
+		return err
+	})
+}
+
+func (s *RootSecretRotationService) ensureNoEncryptionRotationStagingFiles() error {
+	for _, candidate := range []string{filepath.Join(s.configDir, "secrets.yml.new"), filepath.Join(s.configDir, "secrets.yml.new.rotation")} {
+		if _, err := os.Lstat(candidate); err == nil {
+			return fmt.Errorf("encryption rotation staging file already exists: %s", filepath.Base(candidate))
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *RootSecretRotationService) deleteUncommittedEncryptionRotationIntent(ctx context.Context) error {
+	return s.store.WriteServer(ctx, func(tx *sql.Tx) error {
+		var previous int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&previous); err != nil {
+			return err
+		}
+		if previous != 0 {
+			return errors.New("cannot remove encryption-key rotation intent after previous key persistence")
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM app_secrets WHERE name='encryption_key_rotation_audit'`)
+		return err
+	})
+}
+
+func (s *RootSecretRotationService) discardUnactivatedEncryptionRotation(ctx context.Context) error {
+	return s.store.WriteServer(ctx, func(tx *sql.Tx) error {
+		var pending int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM srv_secrets WHERE key='security.encryption_key_rotation'`).Scan(&pending); err != nil && s.store.ClusterEnabled() {
+			return err
+		}
+		if pending != 0 {
+			return errors.New("cannot discard encryption rotation while a cluster key handoff exists")
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM app_secrets WHERE name IN ('encryption_key_previous','encryption_key_previous_until','encryption_key_rotation_audit')`)
+		return err
+	})
+}
+
+func (s *RootSecretRotationService) recoverClusterEncryptionRotation(ctx context.Context, previous []byte, metadata struct {
+	Actor     string `json:"actor"`
+	Reason    string `json:"reason"`
+	SourceIP  string `json:"source_ip"`
+	StartedAt string `json:"started_at"`
+}) (bool, error) {
+	if !s.store.ClusterEnabled() {
+		return false, nil
+	}
+	var ciphertext string
+	var version int64
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT value_enc,version FROM srv_secrets WHERE key='security.encryption_key_rotation'`).Scan(&ciphertext, &version)
+	cancelQuery()
+	if errors.Is(err, sql.ErrNoRows) {
+		if err := s.discardUnactivatedEncryptionRotation(ctx); err != nil {
+			return true, err
+		}
+		return true, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	value, err := config.DecryptSecretValue(previous, ciphertext)
+	if err != nil {
+		return true, fmt.Errorf("decrypt cluster encryption-key handoff during recovery: %w", err)
+	}
+	secrets, names, next, err := decodeEncryptionKeyRotation(value, version)
+	if err != nil {
+		return true, err
+	}
+	old, err := s.previousEncryptionKey(ctx, next)
+	if err != nil || !bytes.Equal(old, previous) {
+		return true, errors.New("cluster encryption-key handoff does not match the staged previous key")
+	}
+	if err := config.ApplySecretsSnapshot(s.configDir, secrets, names); err != nil {
+		return true, fmt.Errorf("activate cluster encryption key during recovery: %w", err)
+	}
+	if err := s.reencryptDependentData(ctx, previous, next, int(version)); err != nil {
+		return true, err
+	}
+	s.encryptionKey = append([]byte(nil), next...)
+	if err := s.finishRotationAudit(ctx, "encryption_key", metadata.Actor, metadata.Reason, metadata.SourceIP, true); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request RootSecretRotationRequest) (RootSecretRotationResult, error) {
 	var result RootSecretRotationResult
 	if s == nil || s.store == nil {
@@ -226,7 +407,7 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 	if request.Name != "installation_secret" && request.Name != "encryption_key" {
 		return result, errors.New("only installation_secret and encryption_key can be rotated")
 	}
-	if strings.TrimSpace(request.Actor) == "" || strings.EqualFold(strings.TrimSpace(request.Actor), "server.token") {
+	if strings.TrimSpace(request.Actor) == "" || strings.EqualFold(strings.TrimSpace(request.Actor), "server.operator_token") {
 		return result, errors.New("rotation actor must identify an authorized principal, not a credential")
 	}
 	if n := utf8.RuneCountInString(strings.TrimSpace(request.Reason)); n < 10 || n > 500 {
@@ -239,14 +420,17 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 		request.SourceIP = "local"
 	}
 	now := time.Now().UTC()
+	updatedAt := now.Format(time.RFC3339Nano)
 	grace := installationSecretGrace
 	if request.Name == "encryption_key" {
 		grace = encryptionKeyGrace
 	}
 	result = RootSecretRotationResult{Name: request.Name, RotatedAt: now, PreviousTo: now.Add(grace)}
+	intent, _ := json.Marshal(map[string]any{"actor": request.Actor, "reason": strings.TrimSpace(request.Reason), "source_ip": request.SourceIP, "started_at": now.Format(time.RFC3339Nano)})
 	var previous, next []byte
 	var nextVersion int
 	var staged string
+	rotationPersisted := false
 	var err error
 	if request.Name == "installation_secret" {
 		previous, err = s.store.EnsureInstallationSecret()
@@ -261,20 +445,26 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 			return RootSecretRotationResult{}, errors.New("current encryption key is unavailable")
 		}
 		previous = append([]byte(nil), s.encryptionKey...)
+		if err := s.ensureNoEncryptionRotationStagingFiles(); err != nil {
+			return RootSecretRotationResult{}, err
+		}
+		if err := s.writeEncryptionRotationIntent(ctx, string(intent)); err != nil {
+			return RootSecretRotationResult{}, err
+		}
+		stagePath := filepath.Join(s.configDir, "secrets.yml.new")
+		defer func() {
+			if !rotationPersisted {
+				_ = os.Remove(stagePath)
+				_ = os.Remove(stagePath + ".rotation")
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				_ = s.deleteUncommittedEncryptionRotationIntent(cleanupCtx)
+			}
+		}()
 		staged, nextVersion, err = s.stageEncryptionKey(request, now)
 		if err != nil {
 			return RootSecretRotationResult{}, err
 		}
-		defer func() {
-			if staged != "" {
-				_ = os.Remove(staged)
-			}
-		}()
-		defer func() {
-			if staged != "" {
-				_ = os.Remove(staged + ".rotation")
-			}
-		}()
 		next, err = readStagedKey(staged)
 		if err != nil {
 			return RootSecretRotationResult{}, err
@@ -295,7 +485,6 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 		}
 		previousValue = "enc:v1:" + wrapped
 	}
-	intent, _ := json.Marshal(map[string]any{"actor": request.Actor, "reason": strings.TrimSpace(request.Reason), "source_ip": request.SourceIP, "started_at": now.Format(time.RFC3339Nano)})
 	err = s.store.WriteServer(ctx, func(tx *sql.Tx) error {
 		var existing string
 		err := tx.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name=?`, request.Name+"_previous").Scan(&existing)
@@ -305,17 +494,27 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 		if err != sql.ErrNoRows {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value) VALUES(?,?) ON CONFLICT(name) DO NOTHING`, request.Name+"_rotation_audit", string(intent)); err != nil {
+		if request.Name == "installation_secret" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING`, request.Name+"_rotation_audit", string(intent), updatedAt); err != nil {
+				return err
+			}
+		} else {
+			var persistedIntent string
+			if err := tx.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name='encryption_key_rotation_audit'`).Scan(&persistedIntent); err != nil {
+				return fmt.Errorf("encryption-key rotation intent is not durable: %w", err)
+			}
+			if persistedIntent != string(intent) {
+				return errors.New("encryption-key rotation intent changed before key staging")
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,1,?)`, request.Name+"_previous", previousValue, updatedAt); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,1,?)`, request.Name+"_previous", previousValue, now.Format(time.RFC3339)); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,1,?)`, request.Name+"_previous_until", result.PreviousTo.Format(time.RFC3339), now.Format(time.RFC3339)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,1,?)`, request.Name+"_previous_until", result.PreviousTo.Format(time.RFC3339Nano), updatedAt); err != nil {
 			return err
 		}
 		if request.Name == "installation_secret" {
-			_, err = tx.ExecContext(ctx, `UPDATE app_secrets SET value=?,version=version+1,updated_at=? WHERE name=?`, base64.StdEncoding.EncodeToString(next), now.Format(time.RFC3339), request.Name)
+			_, err = tx.ExecContext(ctx, `UPDATE app_secrets SET value=?,version=version+1,updated_at=? WHERE name=?`, base64.StdEncoding.EncodeToString(next), updatedAt, request.Name)
 			if err != nil {
 				return err
 			}
@@ -354,7 +553,7 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 					return err
 				}
 			}
-			plain, err := yaml.Marshal(base64.StdEncoding.EncodeToString(next))
+			plain, err := marshalEncryptionKeyRotationPayload(next, nextVersion, now.Format(time.RFC3339))
 			if err != nil {
 				return err
 			}
@@ -378,17 +577,9 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 		return RootSecretRotationResult{}, err
 	}
 	if request.Name == "encryption_key" {
-		if err := os.Rename(staged, filepath.Join(s.configDir, "secrets.yml")); err != nil {
+		rotationPersisted = true
+		if err := s.activateStagedEncryptionKey(staged); err != nil {
 			return result, fmt.Errorf("activate staged encryption key: %w", err)
-		}
-		dir, err := os.Open(s.configDir)
-		if err != nil {
-			return result, err
-		}
-		err = dir.Sync()
-		_ = dir.Close()
-		if err != nil {
-			return result, err
 		}
 		if err := s.reencryptDependentData(ctx, previous, next, nextVersion); err != nil {
 			return result, fmt.Errorf("reencrypt dependent data: %w", err)
@@ -405,6 +596,9 @@ func (s *RootSecretRotationService) rotateLocked(ctx context.Context, request Ro
 
 func (s *RootSecretRotationService) stageEncryptionKey(request RootSecretRotationRequest, now time.Time) (string, int, error) {
 	path := filepath.Join(s.configDir, "secrets.yml")
+	if err := s.ensureNoEncryptionRotationStagingFiles(); err != nil {
+		return "", 0, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", 0, fmt.Errorf("read secrets.yml: %w", err)
@@ -435,6 +629,7 @@ func (s *RootSecretRotationService) stageEncryptionKey(request RootSecretRotatio
 	}
 	setMappingScalar(security, "encryption_key", base64.StdEncoding.EncodeToString(next))
 	setMappingScalar(security, "encryption_key_version", strconv.Itoa(version))
+	setMappingScalar(security, "encryption_key_rotated_at", now.Format(time.RFC3339))
 	encoded, err := yaml.Marshal(&document)
 	if err != nil {
 		return "", 0, err
@@ -482,6 +677,19 @@ func writePrivateSynced(path string, data []byte) error {
 		return err
 	}
 	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	err = dir.Sync()
+	_ = dir.Close()
+	return err
+}
+
+func (s *RootSecretRotationService) activateStagedEncryptionKey(staged string) error {
+	if err := os.Rename(staged, filepath.Join(s.configDir, "secrets.yml")); err != nil {
+		return err
+	}
+	dir, err := os.Open(s.configDir)
 	if err != nil {
 		return err
 	}
@@ -576,9 +784,43 @@ func readStagedKeyVersion(path string) (int, error) {
 	return 0, errors.New("staged encryption key version is invalid")
 }
 
+func readStagedKeyRotatedAt(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var root map[string]any
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return "", err
+	}
+	security, _ := root["security"].(map[string]any)
+	rotatedAt := clusterYAMLTimestamp(security["encryption_key_rotated_at"])
+	if _, err := time.Parse(time.RFC3339, rotatedAt); err != nil {
+		return "", errors.New("staged encryption key rotation timestamp is invalid")
+	}
+	return rotatedAt, nil
+}
+
+func marshalEncryptionKeyRotationPayload(key []byte, version int, rotatedAt string) ([]byte, error) {
+	if len(key) != 32 || version < 1 {
+		return nil, errors.New("cluster encryption-key rotation payload is invalid")
+	}
+	if _, err := time.Parse(time.RFC3339, rotatedAt); err != nil {
+		return nil, errors.New("cluster encryption-key rotation timestamp is invalid")
+	}
+	return yaml.Marshal(map[string]any{
+		"security.encryption_key":            base64.StdEncoding.EncodeToString(key),
+		"security.encryption_key_version":    version,
+		"security.encryption_key_rotated_at": rotatedAt,
+	})
+}
+
 func (s *RootSecretRotationService) appSecretBytes(ctx context.Context, name string) ([]byte, error) {
 	var encoded string
-	if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name=?`, name).Scan(&encoded); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM app_secrets WHERE name=?`, name).Scan(&encoded)
+	cancelQuery()
+	if err != nil {
 		return nil, err
 	}
 	value, err := base64.StdEncoding.DecodeString(encoded)
@@ -607,18 +849,33 @@ func (s *RootSecretRotationService) readCurrentEncryptionKey() ([]byte, error) {
 }
 
 func (s *RootSecretRotationService) previousEncryptionKey(ctx context.Context, current []byte) ([]byte, error) {
+	return previousEncryptionKeyForGrace(ctx, s.store, current)
+}
+
+func previousEncryptionKeyForGrace(ctx context.Context, st *store.Store, current []byte) ([]byte, error) {
+	if st == nil || st.ServerDB == nil || len(current) != appcrypto.KeySize {
+		return nil, errors.New("previous encryption key is unavailable")
+	}
 	var encoded string
-	if err := s.store.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&encoded); err != nil {
+	var expires string
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err := st.ServerDB.QueryRowContext(queryCtx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='encryption_key_previous_until' WHERE p.name='encryption_key_previous'`).Scan(&encoded, &expires)
+	cancelQuery()
+	if err != nil {
 		return nil, err
 	}
+	until, err := time.Parse(time.RFC3339, expires)
+	if err != nil || !time.Now().UTC().Before(until) {
+		return nil, errors.New("previous encryption key grace has expired")
+	}
 	if !strings.HasPrefix(encoded, "enc:v1:") {
-		return base64.StdEncoding.DecodeString(encoded)
+		return nil, errors.New("previous encryption key is not wrapped")
 	}
 	plain, err := appcrypto.DecryptGCM(current, strings.TrimPrefix(encoded, "enc:v1:"))
 	if err != nil {
 		return nil, err
 	}
-	if len(plain) != 32 {
+	if len(plain) != appcrypto.KeySize {
 		return nil, errors.New("wrapped previous encryption key is invalid")
 	}
 	return plain, nil
@@ -629,12 +886,14 @@ func (s *RootSecretRotationService) persistEncryptionRotation(ctx context.Contex
 	Reason    string `json:"reason"`
 	SourceIP  string `json:"source_ip"`
 	StartedAt string `json:"started_at"`
-}, keyVersion int) error {
+}, keyVersion int, rotatedAt string) error {
 	w, err := appcrypto.EncryptGCM(next, previous)
 	if err != nil {
 		return err
 	}
-	until := time.Now().UTC().Add(encryptionKeyGrace).Format(time.RFC3339)
+	now := time.Now().UTC()
+	updatedAt := now.Format(time.RFC3339Nano)
+	until := now.Add(encryptionKeyGrace).Format(time.RFC3339Nano)
 	return s.store.WriteServer(ctx, func(tx *sql.Tx) error {
 		var exists int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM app_secrets WHERE name='encryption_key_previous'`).Scan(&exists); err != nil {
@@ -651,13 +910,13 @@ func (s *RootSecretRotationService) persistEncryptionRotation(ctx context.Contex
 			return errors.New("rotation refused while a previous encryption key exists")
 		}
 		intent, _ := json.Marshal(metadata)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_rotation_audit',?,1,CURRENT_TIMESTAMP)`, string(intent)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_rotation_audit',?,1,?) ON CONFLICT(name) DO NOTHING`, string(intent), updatedAt); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,CURRENT_TIMESTAMP)`, "enc:v1:"+w); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous',?,1,?)`, "enc:v1:"+w, updatedAt); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous_until',?,1,CURRENT_TIMESTAMP)`, until); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('encryption_key_previous_until',?,1,?)`, until, updatedAt); err != nil {
 			return err
 		}
 		if s.store.ClusterEnabled() {
@@ -693,7 +952,7 @@ func (s *RootSecretRotationService) persistEncryptionRotation(ctx context.Contex
 					return err
 				}
 			}
-			plain, err := yaml.Marshal(base64.StdEncoding.EncodeToString(next))
+			plain, err := marshalEncryptionKeyRotationPayload(next, keyVersion, rotatedAt)
 			if err != nil {
 				return err
 			}
@@ -738,7 +997,10 @@ func (s *RootSecretRotationService) reencryptDependentData(ctx context.Context, 
 		return err
 	}
 	var pendingExports int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM privacy_requests WHERE kind='export' AND status='ready' AND file_path IS NOT NULL AND file_path<>''`).Scan(&pendingExports); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT COUNT(*) FROM privacy_requests WHERE kind='export' AND status='ready' AND file_path IS NOT NULL AND file_path<>''`).Scan(&pendingExports)
+	cancelQuery()
+	if err != nil {
 		return fmt.Errorf("check encrypted privacy exports: %w", err)
 	}
 	if pendingExports > 0 && s.keyChangeHook == nil {
@@ -758,18 +1020,8 @@ func reencryptBillingData(ctx context.Context, st *store.Store, previous, next [
 		{"billing_tax_provider_credentials", "provider_id", "credentials_ciphertext", ""},
 		{"billing_payment_methods", "id", "provider_reference", ""},
 		{"billing_webhook_events", "id", "payload_ciphertext", ""},
-		{"privacy_cleanup_outbox", "id", "resource_path", "action='provider' AND resource_path<>''"},
 		{"privacy_cleanup_outbox", "id", "reference_enc", "reference_enc<>''"},
 	} {
-		if table.name == "privacy_cleanup_outbox" && table.column == "resource_path" {
-			exists, err := st.UsersTableHasColumn(ctx, table.name, table.column)
-			if err != nil {
-				return fmt.Errorf("inspect legacy privacy cleanup reference column: %w", err)
-			}
-			if !exists {
-				continue
-			}
-		}
 		type item struct{ id, value string }
 		if err := rotateRowsInBatches(ctx, func(ctx context.Context, cursor any) (*sql.Rows, error) {
 			query := fmt.Sprintf("SELECT %s,%s FROM %s", table.id, table.column, table.name)
@@ -810,9 +1062,9 @@ func reencryptBillingData(ctx context.Context, st *store.Store, previous, next [
 				}
 			}
 			query := fmt.Sprintf("UPDATE %s SET %s=? WHERE %s=?", table.name, table.column, table.id)
-			return st.WriteUsers(ctx, func(tx *sql.Tx) error {
+			return writeRootSecretRotationBatch(ctx, st, store.UsersRole, func(writeCtx context.Context, tx *sql.Tx) error {
 				for _, row := range updates {
-					if _, err := tx.ExecContext(ctx, query, row.value, row.id); err != nil {
+					if _, err := tx.ExecContext(writeCtx, query, row.value, row.id); err != nil {
 						return fmt.Errorf("reencrypt billing row %s in %s: %w", row.id, table.name, err)
 					}
 				}
@@ -841,6 +1093,15 @@ func reencryptValue(previous, next []byte, ciphertext string) (string, bool, err
 }
 
 const rootSecretRotationBatchSize = 500
+const rootSecretRotationBatchWriteTimeout = 60 * time.Second
+
+func writeRootSecretRotationBatch(ctx context.Context, st *store.Store, role store.DBRole, apply func(context.Context, *sql.Tx) error) error {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, rootSecretRotationBatchWriteTimeout)
+	defer cancelWrite()
+	return st.WriteWithTimeout(writeCtx, role, rootSecretRotationBatchWriteTimeout, func(tx *sql.Tx) error {
+		return apply(writeCtx, tx)
+	})
+}
 
 func rotateRowsInBatches[T any](
 	ctx context.Context,
@@ -851,8 +1112,10 @@ func rotateRowsInBatches[T any](
 ) error {
 	var cursor any
 	for {
-		rows, err := read(ctx, cursor)
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+		rows, err := read(queryCtx, cursor)
 		if err != nil {
+			cancelQuery()
 			return err
 		}
 		batch := make([]T, 0, rootSecretRotationBatchSize)
@@ -866,6 +1129,7 @@ func rotateRowsInBatches[T any](
 			batch = append(batch, item)
 		}
 		err = errors.Join(scanErr, rows.Err(), rows.Close())
+		cancelQuery()
 		if err != nil {
 			return err
 		}
@@ -928,18 +1192,14 @@ func reencryptTOTP(ctx context.Context, st *store.Store, previous, next []byte) 
 				}
 				sealed = envelope + ciphertext
 			} else {
-				ciphertext, err := appcrypto.EncryptGCM(next, []byte(row.secret))
-				if err != nil {
-					return fmt.Errorf("encrypt legacy TOTP row %d during key rotation: %w", row.id, err)
-				}
-				sealed = envelope + ciphertext
+				return fmt.Errorf("TOTP row %d has an unsupported secret envelope", row.id)
 			}
 			row.secret = sealed
 			updates = append(updates, row)
 		}
-		return st.WriteUsers(ctx, func(tx *sql.Tx) error {
+		return writeRootSecretRotationBatch(ctx, st, store.UsersRole, func(writeCtx context.Context, tx *sql.Tx) error {
 			for _, row := range updates {
-				if _, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET secret=? WHERE id=? AND secret=?`, row.secret, row.id, row.original); err != nil {
+				if _, err := tx.ExecContext(writeCtx, `UPDATE totp_secrets SET secret=? WHERE id=? AND secret=?`, row.secret, row.id, row.original); err != nil {
 					return err
 				}
 			}
@@ -984,12 +1244,12 @@ func reencryptCustomDomains(ctx context.Context, st *store.Store, previous, next
 			}
 			updates = append(updates, update{item: row, changed: anyChanged || changed})
 		}
-		return st.WriteUsers(ctx, func(tx *sql.Tx) error {
+		return writeRootSecretRotationBatch(ctx, st, store.UsersRole, func(writeCtx context.Context, tx *sql.Tx) error {
 			for _, row := range updates {
 				if !row.changed {
 					continue
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE custom_domains SET ssl_credentials=?,ssl_cert_pem=?,ssl_key_pem=? WHERE id=?`, row.credentials, row.cert, row.key, row.id); err != nil {
+				if _, err := tx.ExecContext(writeCtx, `UPDATE custom_domains SET ssl_credentials=?,ssl_cert_pem=?,ssl_key_pem=? WHERE id=?`, row.credentials, row.cert, row.key, row.id); err != nil {
 					return err
 				}
 			}
@@ -1029,12 +1289,12 @@ func reencryptSecurityReports(ctx context.Context, st *store.Store, previous, ne
 			}
 			updates = append(updates, update{item: row, changed: bodyChanged || changed})
 		}
-		return st.WriteServer(ctx, func(tx *sql.Tx) error {
+		return writeRootSecretRotationBatch(ctx, st, store.ServerRole, func(writeCtx context.Context, tx *sql.Tx) error {
 			for _, row := range updates {
 				if !row.changed {
 					continue
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE security_reports SET body_enc=?,contact_enc=? WHERE tracking_id=?`, row.body, row.contact, row.id); err != nil {
+				if _, err := tx.ExecContext(writeCtx, `UPDATE security_reports SET body_enc=?,contact_enc=? WHERE tracking_id=?`, row.body, row.contact, row.id); err != nil {
 					return err
 				}
 			}

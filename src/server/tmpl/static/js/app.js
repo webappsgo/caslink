@@ -337,8 +337,14 @@
 
   // Patch global fetch to add CSRF header on same-origin state-mutating calls.
   var _origFetch = window.fetch;
+  var pwaBuildRequestsPending = 0;
   window.fetch = function (input, init) {
     init = Object.assign({}, init || {});
+    if (window.Request && input instanceof window.Request) {
+      if (!init.method) init.method = input.method;
+      if (!init.signal) init.signal = input.signal;
+      if (!init.headers) init.headers = new Headers(input.headers);
+    }
     var bearerRequest = requestUsesBearer(input, init);
     var method = (init.method || 'GET').toUpperCase();
     var safeMethods = ['GET', 'HEAD', 'OPTIONS', 'TRACE'];
@@ -360,30 +366,251 @@
         }
       }
     }
-    var controller = window.AbortController ? new AbortController() : null;
     var priorSignal = init.signal;
-    var priorAbort = null;
-    var timeout = null;
-    if (controller) {
-      if (priorSignal) {
-        priorAbort = function () { controller.abort(); };
-        if (priorSignal.aborted) controller.abort();
-        else priorSignal.addEventListener('abort', priorAbort, { once: true });
-      }
-      init.signal = controller.signal;
-      timeout = window.setTimeout(function () { controller.abort(); }, 30000);
+    var sameOriginRequest = isSameOriginRequest(input);
+    var buildRequestFinished = false;
+    if (sameOriginRequest) pwaBuildRequestsPending++;
+    function finishBuildRequest() {
+      if (!sameOriginRequest || buildRequestFinished) return;
+      buildRequestFinished = true;
+      pwaBuildRequestsPending = Math.max(0, pwaBuildRequestsPending - 1);
+      if (pwaBuildRequestsPending !== 0 || !pwaBuildChangePending || pwaSensitiveActionPending) return;
+      var pending = pwaBuildChangePending;
+      pwaBuildChangePending = null;
+      checkBuild(pending.response);
     }
-    return _origFetch.call(window, input, init).then(function (response) {
-      if (!bearerRequest && response.headers && response.headers.get('X-Caslink-Session-Expired') === 'true') {
-        showSessionExpiredDialog();
+    var retryableMethod = safeMethods.indexOf(method) !== -1;
+    var replayableBody = !(init.body && typeof init.body.getReader === 'function') &&
+      !(window.Request && input instanceof window.Request && input.body && !retryableMethod);
+    var requestTemplate = null;
+    if (window.Request && input instanceof window.Request && replayableBody) {
+      try { requestTemplate = input.clone(); } catch (error) { return Promise.reject(error); }
+    }
+
+    function fetchAttempt(attempt) {
+      var requestInit = Object.assign({}, init);
+      var controller = window.AbortController ? new AbortController() : null;
+      var priorAbort = null;
+      var timeout = null;
+      var timedOut = false;
+      if (controller) {
+        if (priorSignal) {
+          priorAbort = function () { controller.abort(); };
+          if (priorSignal.aborted) controller.abort();
+          else priorSignal.addEventListener('abort', priorAbort, { once: true });
+        }
+        requestInit.signal = controller.signal;
+        timeout = window.setTimeout(function () {
+          timedOut = true;
+          controller.abort();
+        }, 30000);
       }
-      checkBuild(response);
-      return response;
-    }).finally(function () {
-      if (timeout) window.clearTimeout(timeout);
-      if (priorSignal && priorAbort) priorSignal.removeEventListener('abort', priorAbort);
-    });
+
+      function cleanup() {
+        if (timeout) window.clearTimeout(timeout);
+        if (priorSignal && priorAbort) priorSignal.removeEventListener('abort', priorAbort);
+      }
+
+      function retry(delay) {
+        cleanup();
+        setServerReconnectState('request', true);
+        return waitForReconnect(delay, priorSignal).then(function () {
+          return fetchAttempt(attempt + 1);
+        });
+      }
+
+      var requestInput = requestTemplate ? requestTemplate.clone() : input;
+      var networkRequest = _origFetch.call(window, requestInput, requestInit).catch(function (error) {
+        cleanup();
+        if (!sameOriginRequest || (priorSignal && priorSignal.aborted)) throw error;
+        setServerReconnectState('request', true);
+        if (retryableMethod && (timedOut || error.name === 'TypeError' || error.name === 'AbortError')) {
+          return waitForReconnect(reconnectDelay(attempt, ''), priorSignal).then(function () {
+            return fetchAttempt(attempt + 1);
+          });
+        }
+        throw error;
+      });
+
+      return networkRequest.then(function (response) {
+        var sameOriginResponse = isSameOriginResponse(response);
+        var restartStatus = response.status === 502 || response.status === 503 || response.status === 504;
+        // The server sets this marker before maintenance-mode requests reach their handlers.
+        var maintenanceRejectedRequest = response.status === 503 && response.headers && response.headers.get('X-Maintenance-Mode') === 'true';
+        if (sameOriginResponse && restartStatus && (retryableMethod || (maintenanceRejectedRequest && replayableBody))) {
+          return retry(reconnectDelay(attempt, response.headers && response.headers.get('Retry-After')));
+        }
+        cleanup();
+        if (!bearerRequest && response.headers && response.headers.get('X-Caslink-Session-Expired') === 'true') {
+          showSessionExpiredDialog();
+        }
+        if (sameOriginResponse) {
+          setServerReconnectState('request', restartStatus);
+          watchBuildAfterResponse(response, finishBuildRequest);
+        } else {
+          finishBuildRequest();
+        }
+        return response;
+      }, function (error) {
+        finishBuildRequest();
+        throw error;
+      });
+    }
+
+    return fetchAttempt(0);
   };
+
+  function reconnectDelay(attempt, retryAfter) {
+    var base = Math.min(30000, 1000 * Math.pow(2, Math.min(attempt, 5)));
+    var jittered = Math.min(30000, base + Math.random() * Math.min(5000, base / 2));
+    var maxRetryAfter = 15 * 60 * 1000;
+    var serverDelay = 0;
+    if (retryAfter) {
+      var seconds = Number(retryAfter);
+      if (/^\d+$/.test(retryAfter) && Number.isFinite(seconds)) {
+        serverDelay = Math.min(maxRetryAfter, seconds * 1000);
+      } else {
+        var retryAt = Date.parse(retryAfter);
+        serverDelay = Number.isFinite(retryAt) ? Math.min(maxRetryAfter, Math.max(0, retryAt - Date.now())) : 0;
+      }
+    }
+    return Math.max(jittered, serverDelay);
+  }
+
+  function waitForReconnect(delay, signal) {
+    return new Promise(function (resolve, reject) {
+      var deadline = Date.now() + delay;
+      var timer = null;
+      function cleanup() {
+        if (timer) window.clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', abort);
+      }
+      function abort() {
+        cleanup();
+        var error = new Error('The request was aborted');
+        error.name = 'AbortError';
+        reject(error);
+      }
+      function wait() {
+        var remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          cleanup();
+          resolve();
+          return;
+        }
+        timer = window.setTimeout(wait, Math.min(remaining, 2147483647));
+      }
+      if (signal) {
+        if (signal.aborted) {
+          abort();
+          return;
+        }
+        signal.addEventListener('abort', abort, { once: true });
+      }
+      wait();
+    });
+  }
+
+  function watchBuildAfterResponse(response, finishRequest) {
+    var reloadTimer = null;
+    var checked = false;
+    function scheduleCheck() {
+      if (reloadTimer) window.clearTimeout(reloadTimer);
+      reloadTimer = window.setTimeout(function () {
+        reloadTimer = null;
+        if (checked) return;
+        checked = true;
+        if (finishRequest) finishRequest();
+        checkBuild(response);
+      }, 0);
+    }
+    ['json', 'text', 'blob', 'arrayBuffer', 'formData'].forEach(function (reader) {
+      if (typeof response[reader] !== 'function') return;
+      var original = response[reader].bind(response);
+      response[reader] = function () {
+        if (reloadTimer) window.clearTimeout(reloadTimer);
+        return original.apply(null, arguments).then(function (value) {
+          var data = value && (value.data || value);
+          if (reader === 'json' && data && (data.token || data.secret || data.recovery_keys_saved_required || data.recovery_keys)) {
+            holdPWAUpdate();
+          }
+          scheduleCheck();
+          return value;
+        }, function (error) {
+          scheduleCheck();
+          throw error;
+        });
+      };
+    });
+    if (response.body && typeof response.body.getReader === 'function') {
+      var body = response.body;
+      var originalGetReader = body.getReader.bind(body);
+      var eventStream = /text\/event-stream/i.test(response.headers.get('Content-Type') || '');
+      var eventStreamDecoder = eventStream && window.TextDecoder ? new TextDecoder() : null;
+      var eventStreamState = { buffer: '', pendingCR: false, hasData: false };
+      body.getReader = function () {
+        if (reloadTimer) {
+          window.clearTimeout(reloadTimer);
+          reloadTimer = null;
+        }
+        var reader = originalGetReader.apply(null, arguments);
+        var originalRead = reader.read.bind(reader);
+        reader.read = function () {
+          return originalRead.apply(reader, arguments).then(function (result) {
+            if (result.done || eventStreamDecoder && hasCompletedEventStreamAction(result.value, eventStreamDecoder, eventStreamState)) scheduleCheck();
+            return result;
+          }, function (error) {
+            scheduleCheck();
+            throw error;
+          });
+        };
+        var originalCancel = reader.cancel.bind(reader);
+        reader.cancel = function (reason) {
+          return originalCancel(reason).then(function (value) {
+            scheduleCheck();
+            return value;
+          }, function (error) {
+            scheduleCheck();
+            throw error;
+          });
+        };
+        var originalReleaseLock = reader.releaseLock.bind(reader);
+        reader.releaseLock = function () {
+          originalReleaseLock();
+          scheduleCheck();
+        };
+        return reader;
+      };
+    }
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      scheduleCheck();
+    }
+  }
+
+  function hasCompletedEventStreamAction(chunk, decoder, state) {
+    if (!chunk) return false;
+    var text = decoder.decode(chunk, { stream: true });
+    if (state.pendingCR) {
+      text = '\r' + text;
+      state.pendingCR = false;
+    }
+    if (text.endsWith('\r')) {
+      state.pendingCR = true;
+      text = text.slice(0, -1);
+    }
+    var lines = (state.buffer + text.replace(/\r\n|\r/g, '\n')).split('\n');
+    state.buffer = lines.pop() || '';
+    var completedAction = false;
+    lines.forEach(function (line) {
+      if (line === '') {
+        if (state.hasData) completedAction = true;
+        state.hasData = false;
+      } else if (line.charAt(0) !== ':' && (line === 'data' || line.indexOf('data:') === 0)) {
+        state.hasData = true;
+      }
+    });
+    return completedAction;
+  }
 
   // ---- Copy-to-clipboard buttons ------------------------------------
 
@@ -391,6 +618,17 @@
     if (!element) return '';
     var values = element.matches('.copy-value') ? [element] : Array.from(element.querySelectorAll('.copy-value'));
     return values.map(function (value) { return value.textContent.trim(); }).filter(Boolean).join('\n');
+  }
+
+  function decodeBase64URL(value) {
+    var base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+    while (base64.length % 4) base64 += '=';
+    return Uint8Array.from(atob(base64), function (character) { return character.charCodeAt(0); });
+  }
+
+  function encodeBase64URL(value) {
+    return btoa(String.fromCharCode.apply(null, new Uint8Array(value)))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
 
   function renderRecoveryKeyValues(container, keys) {
@@ -436,20 +674,6 @@
         btn.classList.remove('is-copied');
       }, 2000);
     }).catch(function () {});
-  });
-
-  document.addEventListener('click', function (event) {
-    var btn = event.target.closest('[data-js-download-text]');
-    if (!btn) return;
-    var target = document.getElementById(btn.getAttribute('aria-controls'));
-    var text = visibleCopyText(target);
-    if (!text) return;
-    var url = URL.createObjectURL(new Blob([text + '\n'], { type: 'text/plain;charset=utf-8' }));
-    var link = document.createElement('a');
-    link.href = url;
-    link.download = 'caslink-recovery-keys.txt';
-    link.click();
-    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
   });
 
   // ---- Confirm-before-submit forms -----------------------------------
@@ -563,6 +787,20 @@
   var pwaUpdateAccepted = false;
   var pwaPendingNavigationUpdate = false;
   var pwaReloadStarted = false;
+  var pwaSensitiveActionPending = false;
+  var pwaBuildChangePending = null;
+
+  function holdPWAUpdate() {
+    pwaSensitiveActionPending = true;
+  }
+
+  function releasePWAUpdate() {
+    pwaSensitiveActionPending = false;
+    if (!pwaBuildChangePending) return;
+    var pending = pwaBuildChangePending;
+    pwaBuildChangePending = null;
+    checkBuild(pending.response);
+  }
 
   function pwaFormsAreDirty() {
     return Array.prototype.some.call(document.querySelectorAll('form'), function (form) {
@@ -737,6 +975,14 @@
     var recovered = false;
     try { recovered = sessionStorage.getItem('caslink_recovered') === '1'; } catch (e) {}
     if (recovered) return;
+    if (pwaBuildRequestsPending > 0) {
+      pwaBuildChangePending = { response: response };
+      return;
+    }
+    if (pwaSensitiveActionPending || document.querySelector('input[name="acknowledgement_id"]')) {
+      pwaBuildChangePending = { response: response };
+      return;
+    }
     if (pwaFormsAreDirty()) {
       showPWAUpdate({ waiting: null });
       return;
@@ -745,39 +991,34 @@
     window.location.reload();
   }
 
-  function startBuildMonitor() {
-    var reconnectBanner = document.getElementById('server-reconnecting');
-    var delay = 1000;
-    function poll() {
-      var controller = window.AbortController ? new AbortController() : null;
-      var timeout = controller ? window.setTimeout(function () { controller.abort(); }, 30000) : null;
-      window.fetch(appPath('/server/healthz'), { cache: 'no-store', signal: controller ? controller.signal : undefined })
-        .then(function (response) {
-          if (timeout) window.clearTimeout(timeout);
-          if (reconnectBanner) reconnectBanner.hidden = true;
-          if (!response.ok) {
-            var retryAfter = response.headers.get('Retry-After');
-            var error = new Error('Server is restarting');
-            if (retryAfter) {
-              var seconds = Number(retryAfter);
-              var retryDate = Date.parse(retryAfter);
-              error.retryAfter = Number.isFinite(seconds) ? Math.max(1, seconds) * 1000 : (Number.isFinite(retryDate) ? Math.max(1000, retryDate - Date.now()) : 1000);
-            }
-            throw error;
-          }
-          delay = 1000;
-          window.setTimeout(poll, 30000);
-        })
-        .catch(function (error) {
-          if (timeout) window.clearTimeout(timeout);
-          if (reconnectBanner) reconnectBanner.hidden = false;
-          var retry = error && error.retryAfter;
-          var wait = retry || Math.min(30000, delay) * (0.8 + Math.random() * 0.4);
-          delay = Math.min(30000, delay * 2);
-          window.setTimeout(poll, wait);
-        });
+  function isSameOriginResponse(response) {
+    if (!response || !response.url) return false;
+    try {
+      var responseURL = new URL(response.url, window.location.href);
+      return responseURL.origin === window.location.origin;
+    } catch (error) {
+      return false;
     }
-    window.setTimeout(poll, 30000);
+  }
+
+  function isSameOriginRequest(input) {
+    try {
+      var requestURL = input && typeof input === 'object' && 'url' in input ? input.url : input;
+      return new URL(requestURL, window.location.href).origin === window.location.origin;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  var serverReconnectSources = Object.create(null);
+
+  function setServerReconnectState(source, reconnecting) {
+    var banner = document.getElementById('server-reconnecting');
+    if (!banner) return;
+    serverReconnectSources[source] = reconnecting;
+    banner.hidden = !Object.keys(serverReconnectSources).some(function (key) {
+      return serverReconnectSources[key];
+    });
   }
 
   window.addEventListener('load', function () {
@@ -809,7 +1050,6 @@
   window.addEventListener('offline', updateOfflineState);
   window.addEventListener('online', updateOfflineState);
   updateOfflineState();
-  window.addEventListener('load', startBuildMonitor, { once: true });
   if ('serviceWorker' in navigator && window.isSecureContext) {
     window.addEventListener('load', function () {
       var workerRequired = document.querySelector('meta[name="service-worker"][content="required"]') !== null;
@@ -908,221 +1148,6 @@
         continueBtn.disabled = !confirmed.checked;
       });
     }
-  });
-
-  // ---- Passkey registration (users/security/passkeys) ----------------
-  // Replaces the former inline WebAuthn <script>. Uses fixed endpoints and
-  // no template data, so it lives entirely in this external file.
-
-  document.addEventListener('DOMContentLoaded', function () {
-    var adminPasskeyForm = document.getElementById('admin-passkey-form');
-    if (adminPasskeyForm) {
-      var adminPasskeySection = document.getElementById('admin-passkey-section');
-      var adminPasskeyStatus = document.getElementById('admin-passkey-status');
-      var adminPasskeyButton = document.getElementById('admin-passkey-register');
-      var adminRecovery = document.getElementById('admin-recovery-keys');
-      var adminRecoveryValues = document.getElementById('admin-recovery-key-values');
-      var adminRecoveryConfirm = document.getElementById('admin-recovery-confirm');
-
-      function decodeAdminPasskey(value) {
-        var base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-        while (base64.length % 4) base64 += '=';
-        return Uint8Array.from(atob(base64), function (character) { return character.charCodeAt(0); });
-      }
-
-      function encodeAdminPasskey(value) {
-        return btoa(String.fromCharCode.apply(null, new Uint8Array(value)))
-          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-      }
-
-      adminPasskeyForm.addEventListener('submit', async function (event) {
-        event.preventDefault();
-        try {
-          if (!window.PublicKeyCredential || !navigator.credentials) throw new Error(adminPasskeySection.getAttribute('data-unsupported-label'));
-          var setup = await fetch(adminPasskeySection.getAttribute('data-setup-url'), {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': adminPasskeySection.getAttribute('data-csrf-token') },
-            body: JSON.stringify({ current_password: document.getElementById('current-password').value })
-          });
-          var setupEnvelope = await setup.json();
-          if (!setup.ok || !setupEnvelope.ok) throw new Error(setupEnvelope.message || adminPasskeySection.getAttribute('data-error-label'));
-          var options = setupEnvelope.data.options;
-          options.publicKey.challenge = decodeAdminPasskey(options.publicKey.challenge);
-          options.publicKey.user.id = decodeAdminPasskey(options.publicKey.user.id);
-          options.publicKey.excludeCredentials = (options.publicKey.excludeCredentials || []).map(function (credential) {
-            return Object.assign({}, credential, { id: decodeAdminPasskey(credential.id) });
-          });
-          var credential = await navigator.credentials.create(options);
-          if (!credential) throw new Error(adminPasskeySection.getAttribute('data-error-label'));
-          var attestation = {
-            id: credential.id,
-            rawId: encodeAdminPasskey(credential.rawId),
-            type: credential.type,
-            response: {
-              attestationObject: encodeAdminPasskey(credential.response.attestationObject),
-              clientDataJSON: encodeAdminPasskey(credential.response.clientDataJSON)
-            },
-            clientExtensionResults: credential.getClientExtensionResults()
-          };
-          var name = document.getElementById('passkey-name').value.trim() || adminPasskeySection.getAttribute('data-passkey-default-name');
-          var registered = await fetch(adminPasskeySection.getAttribute('data-register-url'), {
-            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ csrf_token: adminPasskeySection.getAttribute('data-csrf-token'), challenge_id: setupEnvelope.data.challenge_id, credential: JSON.stringify(attestation), name: name })
-          });
-          var registerEnvelope = await registered.json();
-          if (!registered.ok || !registerEnvelope.ok) throw new Error(registerEnvelope.message || adminPasskeySection.getAttribute('data-error-label'));
-          if (registerEnvelope.data.recovery_keys) {
-            var adminAcknowledgementID = registerEnvelope.data.acknowledgement_id;
-            if (!adminAcknowledgementID) throw new Error(registerEnvelope.message || adminPasskeySection.getAttribute('data-confirm-error-label'));
-            renderRecoveryKeyValues(adminRecoveryValues, registerEnvelope.data.recovery_keys);
-            adminRecovery.hidden = false;
-            adminPasskeyStatus.textContent = '';
-            setBusy(adminPasskeyForm, false);
-            adminPasskeyButton.disabled = true;
-            adminRecoveryConfirm.focus();
-            adminRecoveryConfirm.addEventListener('change', async function () {
-              if (!adminRecoveryConfirm.checked) return;
-              adminRecoveryConfirm.disabled = true;
-              try {
-                var confirmed = await fetch(adminPasskeySection.getAttribute('data-confirm-url'), {
-                  method: 'POST', credentials: 'same-origin',
-                  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                  body: new URLSearchParams({ csrf_token: adminPasskeySection.getAttribute('data-csrf-token'), acknowledgement_id: adminAcknowledgementID, acknowledged: 'true' })
-                });
-                var confirmationEnvelope = await confirmed.json();
-                if (!confirmed.ok || !confirmationEnvelope.ok) throw new Error(confirmationEnvelope.message || adminPasskeySection.getAttribute('data-confirm-error-label'));
-                window.location.reload();
-              } catch (error) {
-                adminRecoveryConfirm.checked = false;
-                adminRecoveryConfirm.disabled = false;
-                adminPasskeyStatus.textContent = error.message || adminPasskeySection.getAttribute('data-confirm-error-label');
-              }
-            });
-            return;
-          }
-          adminPasskeyStatus.textContent = adminPasskeySection.getAttribute('data-success-label');
-          window.location.reload();
-        } catch (error) {
-          adminPasskeyStatus.textContent = error.message || adminPasskeySection.getAttribute('data-error-label');
-          setBusy(adminPasskeyForm, false);
-        }
-      });
-    }
-
-    var registerBtn = document.getElementById('register-btn');
-    if (!registerBtn) return;
-    var registerSection = document.getElementById('register-section');
-    var passkeyRecovery = document.getElementById('passkey-recovery-keys');
-    var passkeyRecoveryValues = document.getElementById('passkey-recovery-values');
-    var passkeyRecoveryConfirm = document.getElementById('passkey-recovery-confirm');
-    var passkeyActivate = document.getElementById('passkey-activate');
-
-    function showStatus(type, msg) {
-      var el = document.getElementById('register-status');
-      el.className = 'alert alert-' + (type === 'error' ? 'error' : 'success');
-      el.textContent = msg;
-      el.hidden = false;
-    }
-
-    if (!window.PublicKeyCredential) {
-      registerBtn.disabled = true;
-      showStatus('error', registerSection.getAttribute('data-passkey-unsupported-label') || '');
-      return;
-    }
-
-    function bufferDecode(value) {
-      return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), function (c) { return c.charCodeAt(0); });
-    }
-
-    function bufferEncode(value) {
-      return btoa(String.fromCharCode.apply(null, new Uint8Array(value)))
-        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-    }
-
-    registerBtn.addEventListener('click', function () {
-      var name = document.getElementById('passkey-name').value.trim() || registerSection.getAttribute('data-passkey-default-name') || '';
-      var currentPassword = document.getElementById('passkey-current-password').value;
-      var btn = this;
-      btn.disabled = true;
-      btn.textContent = registerSection.getAttribute('data-passkey-waiting-label') || '';
-
-      fetch(appPath('/users/passkeys/begin-register'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ current_password: currentPassword }),
-        credentials: 'same-origin'
-      })
-      .then(function (r) { return r.json(); })
-      .then(function (body) {
-        if (!body.ok) throw new Error(body.message || body.error);
-        var opts = body.data;
-        opts.publicKey.challenge = bufferDecode(opts.publicKey.challenge);
-        opts.publicKey.user.id = bufferDecode(opts.publicKey.user.id);
-        if (opts.publicKey.excludeCredentials) {
-          opts.publicKey.excludeCredentials = opts.publicKey.excludeCredentials.map(function (c) {
-            return { id: bufferDecode(c.id), type: c.type, transports: c.transports };
-          });
-        }
-        return navigator.credentials.create(opts);
-      })
-      .then(function (cred) {
-        var body = {
-          id: cred.id,
-          rawId: bufferEncode(cred.rawId),
-          type: cred.type,
-          response: {
-            attestationObject: bufferEncode(cred.response.attestationObject),
-            clientDataJSON: bufferEncode(cred.response.clientDataJSON)
-          }
-        };
-        return fetch(appPath('/users/passkeys/finish-register') + '?name=' + encodeURIComponent(name), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin',
-          body: JSON.stringify(body)
-        });
-      })
-      .then(function (r) { return r.json(); })
-      .then(function (body) {
-        if (!body.ok) throw new Error(body.message || body.error);
-        if (body.data && body.data.recovery_keys_saved_required) {
-          var acknowledgementID = body.data.acknowledgement_id;
-          if (!acknowledgementID) throw new Error(body.message || registerSection.getAttribute('data-confirm-error-label'));
-          renderRecoveryKeyValues(passkeyRecoveryValues, body.data.recovery_keys);
-          passkeyRecovery.hidden = false;
-          registerBtn.hidden = true;
-          passkeyRecoveryConfirm.addEventListener('change', function () {
-            passkeyActivate.disabled = !passkeyRecoveryConfirm.checked;
-          });
-          passkeyActivate.addEventListener('click', function () {
-            passkeyActivate.disabled = true;
-            fetch(registerSection.getAttribute('data-confirm-url'), {
-              method: 'POST', credentials: 'same-origin',
-              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-              body: new URLSearchParams({ csrf_token: registerSection.getAttribute('data-csrf-token'), acknowledgement_id: acknowledgementID, acknowledged: 'true' })
-            })
-            .then(function (response) { return response.json().then(function (data) { return { response: response, data: data }; }); })
-            .then(function (result) {
-              if (!result.response.ok || !result.data.ok) throw new Error(result.data.message || registerSection.getAttribute('data-passkey-failure-label'));
-              showStatus('success', registerSection.getAttribute('data-passkey-success-label') || '');
-              window.location.reload();
-            })
-            .catch(function (error) {
-              showStatus('error', error.message || registerSection.getAttribute('data-passkey-failure-label') || '');
-              passkeyActivate.disabled = false;
-            });
-          }, { once: true });
-          return;
-        }
-        showStatus('success', registerSection.getAttribute('data-passkey-success-label') || '');
-        setTimeout(function () { window.location.reload(); }, 1200);
-      })
-      .catch(function (err) {
-        showStatus('error', err.message || registerSection.getAttribute('data-passkey-failure-label') || '');
-        btn.disabled = false;
-        btn.textContent = registerSection.getAttribute('data-passkey-register-label') || '';
-      });
-    });
   });
 
   // ---- Cookie consent banner (PART 12) -------------------------------
@@ -1280,6 +1305,7 @@
     });
 
     wizard.querySelector('[data-setup-next]').addEventListener('click', function () {
+      releasePWAUpdate();
       showStep(3);
     });
 
@@ -1290,9 +1316,8 @@
       run(button, function () {
         return request('/config', {
           app_name: form.elements.app_name.value,
-          domain: form.elements.domain.value,
+          public_origin: form.elements.public_origin.value,
           mode: form.elements.mode.value,
-          timezone: form.elements.timezone.value
         }).then(function () { showStep(4); });
       });
     });
@@ -1369,7 +1394,9 @@
         }
         if (!totpVerified || !recoveryAck.checked) throw new Error(requestFailedLabel);
         return profileTOTPRequest('recovery-keys/ack', { acknowledgement_id: totpAcknowledgementID, acknowledged: true }).then(function () {
-          return saveSettings(true);
+          return saveSettings(true).then(function () {
+            releasePWAUpdate();
+          });
         });
       });
     });
@@ -1377,14 +1404,11 @@
     wizard.querySelector('[data-setup-action="services"]').addEventListener('click', function (event) {
       run(event.currentTarget, function () {
         return request('/services', {
-          multi_user: wizard.querySelector('#setup-multi-user').checked,
           https_enabled: wizard.querySelector('#setup-enable-https').value === 'true',
-          certificate_source: wizard.querySelector('#setup-certificate-source').value,
-          certificate_email: wizard.querySelector('#setup-certificate-email').value,
-          certificate_challenge: wizard.querySelector('#setup-certificate-challenge').value,
-          certificate_staging: wizard.querySelector('#setup-certificate-staging').checked,
-          certificate_path: wizard.querySelector('#setup-certificate-path').value,
-          private_key_path: wizard.querySelector('#setup-private-key-path').value
+          letsencrypt_enabled: wizard.querySelector('#setup-letsencrypt-enabled').checked,
+          letsencrypt_email: wizard.querySelector('#setup-certificate-email').value,
+          letsencrypt_challenge: wizard.querySelector('#setup-certificate-challenge').value,
+          letsencrypt_staging: wizard.querySelector('#setup-certificate-staging').checked
         }).then(function () { showStep(6); });
       });
     });
@@ -1394,7 +1418,7 @@
         return request('/complete').then(function (data) {
           statusBox.textContent = completeLabel;
           statusBox.hidden = false;
-          window.location.assign(appPath(data.admin_path || adminPath));
+          window.location.assign(data.login_path || appPath('/auth/login'));
         });
       });
     });
@@ -1426,91 +1450,25 @@
   });
 
   document.addEventListener('DOMContentLoaded', function () {
-    document.querySelectorAll('[data-passkey-login]').forEach(function (button) {
-      button.addEventListener('click', async function () {
-        var error = document.querySelector('[data-passkey-error]');
-        var identifierField = document.querySelector('#identifier');
-        button.disabled = true;
-        try {
-          if (!window.PublicKeyCredential || !navigator.credentials) throw new Error(button.getAttribute('data-unsupported-label'));
-          var challengeRequest = {};
-          if (identifierField) {
-            if (!identifierField.value.trim()) {
-              identifierField.focus();
-              identifierField.reportValidity();
-              button.disabled = false;
-              return;
-            }
-            challengeRequest.identifier = identifierField.value.trim();
-          }
-          var challenge = await fetch(appPath('/server/auth/passkey/challenge'), {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(challengeRequest)
-          });
-          var envelope = await challenge.json();
-          if (!challenge.ok || !envelope.ok) throw new Error(envelope.message || button.getAttribute('data-error-label'));
-          var options = envelope.data.options;
-          function decodeBase64URL(value) {
-            var base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-            while (base64.length % 4) base64 += '=';
-            return Uint8Array.from(atob(base64), function (character) { return character.charCodeAt(0); });
-          }
-          function encodeBase64URL(value) {
-            return btoa(String.fromCharCode.apply(null, new Uint8Array(value)))
-              .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-          }
-          options.publicKey.challenge = decodeBase64URL(options.publicKey.challenge);
-          options.publicKey.allowCredentials = (options.publicKey.allowCredentials || []).map(function (credential) {
-            return Object.assign({}, credential, { id: decodeBase64URL(credential.id) });
-          });
-          var credential = await navigator.credentials.get(options);
-          if (!credential) throw new Error(button.getAttribute('data-error-label'));
-          var assertion = {
-            id: credential.id,
-            rawId: encodeBase64URL(credential.rawId),
-            type: credential.type,
-            response: {
-              authenticatorData: encodeBase64URL(credential.response.authenticatorData),
-              clientDataJSON: encodeBase64URL(credential.response.clientDataJSON),
-              signature: encodeBase64URL(credential.response.signature),
-              userHandle: credential.response.userHandle ? encodeBase64URL(credential.response.userHandle) : null
-            },
-            clientExtensionResults: credential.getClientExtensionResults()
-          };
-          var verified = await fetch(appPath('/server/auth/passkey/verify'), {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(assertion)
-          });
-          if (verified.redirected) {
-            window.location.assign(verified.url);
-            return;
-          }
-          var result = await verified.json();
-          throw new Error(result.message || button.getAttribute('data-error-label'));
-        } catch (cause) {
-          error.textContent = cause.message || button.getAttribute('data-error-label');
-          button.disabled = false;
-        }
-      });
-    });
-  });
-
-  document.addEventListener('DOMContentLoaded', function () {
     document.querySelectorAll('[data-notification-live]').forEach(startNotificationLiveUpdates);
   });
 
   function startNotificationLiveUpdates(center) {
     var socketPath = center.getAttribute('data-notification-socket');
-    var pollPath = center.getAttribute('data-notification-poll');
-    if (!socketPath || !pollPath) return;
+    var historyPath = center.getAttribute('data-notification-history');
+    if (!socketPath || !historyPath) return;
 
     var socket = null;
     var reconnectTimer = null;
-    var pollTimer = null;
     var reconnectDelay = 1000;
     var stopped = false;
     var countPattern = center.getAttribute('data-notification-count-pattern') || '';
-
+    var datetimeLayout = center.getAttribute('data-notification-datetime-layout') || '';
+    var datetimeZone = center.getAttribute('data-notification-timezone') || '';
+    var dateLayout = center.getAttribute('data-notification-date-layout') || '';
+    var timeLayout = center.getAttribute('data-notification-time-layout') || '';
+    var datePreference = center.getAttribute('data-notification-date-format') || 'auto';
+    var timePreference = center.getAttribute('data-notification-time-format') || 'auto';
     function isSocketOpen() {
       return !!(window.WebSocket && socket && socket.readyState === window.WebSocket.OPEN);
     }
@@ -1529,6 +1487,101 @@
       } else {
         target.textContent = target.textContent.replace(/\d+/, String(count));
       }
+    }
+
+    function formatNotificationTime(date) {
+      var language = document.documentElement.lang || 'en';
+      var dateLayouts = { 'YYYY-MM-DD': '2006-01-02', 'MM/DD/YYYY': '01/02/2006', 'DD/MM/YYYY': '02/01/2006' };
+      var timeLayouts = { '24h': '15:04', '12h': '3:04 PM' };
+      var selectedDateLayout = datePreference === 'auto' || !datePreference ? dateLayout : dateLayouts[datePreference];
+      var selectedTimeLayout = timePreference === 'auto' || !timePreference ? timeLayout : timeLayouts[timePreference];
+      var layout = datePreference === 'auto' && timePreference === 'auto'
+        ? (datetimeLayout || [dateLayout, timeLayout].filter(Boolean).join(' '))
+        : (selectedDateLayout || dateLayout) + ' ' + (selectedTimeLayout || timeLayout);
+      if (!layout.trim()) return '';
+      var options = { timeZone: datetimeZone || undefined };
+      var parts = new Intl.DateTimeFormat('en-US', Object.assign({}, options, {
+        year: 'numeric', month: '2-digit', day: '2-digit', hour: 'numeric',
+        minute: '2-digit', second: '2-digit', hourCycle: 'h12', timeZoneName: 'short'
+      })).formatToParts(date).reduce(function (result, part) {
+        result[part.type] = part.value;
+        return result;
+      }, {});
+      var longMonth = new Intl.DateTimeFormat('en-US', Object.assign({}, options, { month: 'long' }))
+        .formatToParts(date).filter(function (part) { return part.type === 'month'; })[0];
+      var shortMonth = new Intl.DateTimeFormat('en-US', Object.assign({}, options, { month: 'short' }))
+        .formatToParts(date).filter(function (part) { return part.type === 'month'; })[0];
+      var longWeekday = new Intl.DateTimeFormat('en-US', Object.assign({}, options, { weekday: 'long' }))
+        .formatToParts(date).filter(function (part) { return part.type === 'weekday'; })[0];
+      var shortWeekday = new Intl.DateTimeFormat('en-US', Object.assign({}, options, { weekday: 'short' }))
+        .formatToParts(date).filter(function (part) { return part.type === 'weekday'; })[0];
+      var dayPeriod = new Intl.DateTimeFormat(language, Object.assign({}, options, {
+        hour: 'numeric', hourCycle: 'h12'
+      })).formatToParts(date).filter(function (part) { return part.type === 'dayPeriod'; })[0];
+      var replacements = {
+        'January': longMonth ? longMonth.value : parts.month,
+        'Jan': shortMonth ? shortMonth.value : parts.month,
+        'Monday': longWeekday ? longWeekday.value : '',
+        'Mon': shortWeekday ? shortWeekday.value : '',
+        '2006': parts.year,
+        '06': parts.year.slice(-2),
+        '01': parts.month,
+        '02': parts.day,
+        '2': String(Number(parts.day)),
+        '15': new Intl.DateTimeFormat('en-US', Object.assign({}, options, { hour: '2-digit', hourCycle: 'h23' })).format(date),
+        '03': String(Number(parts.hour)).padStart(2, '0'),
+        '3': String(Number(parts.hour)),
+        '04': parts.minute,
+        '4': String(Number(parts.minute)),
+        '05': parts.second,
+        '5': String(Number(parts.second)),
+        'PM': dayPeriod ? dayPeriod.value : parts.dayPeriod,
+        'MST': parts.timeZoneName || ''
+      };
+      var text = layout.replace(/January|Monday|2006|MST|Jan|Mon|06|01|02|15|03|04|05|PM|2|3|4|5/g, function (token) {
+        return replacements[token] || token;
+      });
+      var localeDigits = Array.from({ length: 10 }, function (_, digit) {
+        return new Intl.NumberFormat(language, { useGrouping: false }).format(digit);
+      });
+      text = text.replace(/[0-9]/g, function (digit) { return localeDigits[Number(digit)]; });
+      return text;
+    }
+
+    function syncNotificationHistory() {
+      var controller = window.AbortController ? new AbortController() : null;
+      var timeout = controller ? window.setTimeout(function () { controller.abort(); }, 30000) : null;
+      window.fetch(historyPath, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        signal: controller ? controller.signal : undefined
+      }).then(function (response) {
+        if (!response.ok) return null;
+        return response.json();
+      }).then(function (envelope) {
+        var data = envelope && envelope.data;
+        if (!data || !Array.isArray(data.items)) return;
+        data.items.slice().reverse().forEach(function (item) {
+          if (findNotification(item.id)) {
+            if (item.read) markReadLocally(item.id);
+            return;
+          }
+          appendNotification({
+            id: item.id,
+            level: item.type,
+            title: item.title,
+            body: item.message,
+            link: item.link,
+            created_at: item.created_at,
+            read: item.read
+          });
+        });
+        updateUnreadCount(data.unread_count);
+      }).catch(function () {}).finally(function () {
+        if (timeout) window.clearTimeout(timeout);
+      });
     }
 
     function notificationList() {
@@ -1551,7 +1604,8 @@
 
       var item = document.createElement('li');
       item.className = 'hub-item';
-      item.setAttribute('data-read', 'false');
+      var isRead = notification.read === true;
+      item.setAttribute('data-read', isRead ? 'true' : 'false');
       item.setAttribute('data-notification-id', notification.id);
       var stack = document.createElement('div');
       stack.className = 'stack';
@@ -1560,13 +1614,19 @@
       type.className = 'badge badge-neutral';
       var level = typeof notification.level === 'string' ? notification.level : '';
       type.textContent = center.getAttribute('data-notification-level-' + level) || level;
-      var title = document.createElement('strong');
+      var notificationLink = safeNotificationLink(notification.link);
+      var title = document.createElement(notificationLink ? 'a' : 'strong');
       title.className = 'hub-title';
+      if (notificationLink) title.href = notificationLink;
       title.textContent = notification.title;
-      var unread = document.createElement('span');
-      unread.className = 'badge badge-error';
-      unread.setAttribute('aria-label', center.getAttribute('data-notification-read-label') || '');
-      heading.append(type, document.createTextNode(' '), title, unread);
+      heading.append(type, document.createTextNode(' '), title);
+      if (!isRead) {
+        var unread = document.createElement('span');
+        unread.className = 'badge badge-error';
+        unread.setAttribute('role', 'img');
+        unread.setAttribute('aria-label', (center.getAttribute('data-notification-count-pattern') || '').replace('__COUNT__', '1'));
+        heading.appendChild(unread);
+      }
       stack.appendChild(heading);
       if (typeof notification.body === 'string' && notification.body !== '') {
         var body = document.createElement('p');
@@ -1580,34 +1640,37 @@
           var time = document.createElement('time');
           time.className = 'text-muted';
           time.dateTime = date.toISOString();
-          time.textContent = date.toLocaleString();
+          time.textContent = formatNotificationTime(date);
           stack.appendChild(time);
         }
       }
-      var form = document.createElement('form');
-      form.method = 'POST';
-      var actionBase = center.getAttribute('data-notification-read-action') || '';
-      form.action = center.hasAttribute('data-notification-read-action-has-id')
-        ? actionBase + encodeURIComponent(notification.id) + '/read'
-        : actionBase;
-      var csrf = document.createElement('input');
-      csrf.type = 'hidden';
-      csrf.name = 'csrf_token';
-      csrf.value = center.getAttribute('data-notification-csrf') || '';
-      var action = document.createElement('input');
-      action.type = 'hidden';
-      action.name = 'action';
-      action.value = 'mark_read';
-      var id = document.createElement('input');
-      id.type = 'hidden';
-      id.name = 'notification_id';
-      id.value = notification.id;
-      var button = document.createElement('button');
-      button.className = 'btn btn-secondary btn-sm';
-      button.type = 'submit';
-      button.textContent = center.getAttribute('data-notification-read-label') || '';
-      form.append(csrf, action, id, button);
-      item.append(stack, form);
+      item.appendChild(stack);
+      if (!isRead) {
+        var form = document.createElement('form');
+        form.method = 'POST';
+        var actionBase = center.getAttribute('data-notification-read-action') || '';
+        form.action = center.hasAttribute('data-notification-read-action-has-id')
+          ? actionBase + encodeURIComponent(notification.id) + '/read'
+          : actionBase;
+        var csrf = document.createElement('input');
+        csrf.type = 'hidden';
+        csrf.name = 'csrf_token';
+        csrf.value = center.getAttribute('data-notification-csrf') || '';
+        var action = document.createElement('input');
+        action.type = 'hidden';
+        action.name = 'action';
+        action.value = 'mark_read';
+        var id = document.createElement('input');
+        id.type = 'hidden';
+        id.name = 'notification_id';
+        id.value = notification.id;
+        var button = document.createElement('button');
+        button.className = 'btn btn-secondary btn-sm';
+        button.type = 'submit';
+        button.textContent = center.getAttribute('data-notification-read-label') || '';
+        form.append(csrf, action, id, button);
+        item.appendChild(form);
+      }
       list.prepend(item);
     }
 
@@ -1635,34 +1698,15 @@
       return null;
     }
 
-    function pollHistory() {
-      if (stopped || isSocketOpen()) return;
-      window.fetch(pollPath, {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: { Accept: 'text/html' }
-      }).then(function (response) {
-        if (!response.ok) return null;
-        return response.text();
-      }).then(function (html) {
-        if (!html || stopped || isSocketOpen()) return;
-        var parsed = new DOMParser().parseFromString(html, 'text/html');
-        var freshCenter = parsed.querySelector('[data-notification-live]');
-        if (!freshCenter) return;
-        center.replaceChildren.apply(center, Array.from(freshCenter.childNodes));
-        countPattern = freshCenter.getAttribute('data-notification-count-pattern') || countPattern;
-      }).catch(function () {});
-    }
-
-    function startPolling() {
-      pollHistory();
-      if (!pollTimer) pollTimer = window.setInterval(pollHistory, 20000);
-    }
-
-    function stopPolling() {
-      if (pollTimer) window.clearInterval(pollTimer);
-      pollTimer = null;
+    function safeNotificationLink(link) {
+      if (typeof link !== 'string' || link.charAt(0) !== '/' || link.charAt(1) === '/' || /[\\\u0000-\u001f\u007f]/.test(link)) return '';
+      try {
+        var target = new URL(link, window.location.origin);
+        if (target.origin !== window.location.origin || target.pathname.slice(0, 2) === '//') return '';
+        return target.pathname + target.search + target.hash;
+      } catch (error) {
+        return '';
+      }
     }
 
     function scheduleReconnect() {
@@ -1684,13 +1728,13 @@
       try {
         socket = new WebSocket(target.href);
       } catch (error) {
-        startPolling();
         scheduleReconnect();
         return;
       }
       socket.addEventListener('open', function () {
         reconnectDelay = 1000;
-        stopPolling();
+        setServerReconnectState('notification-websocket', false);
+        syncNotificationHistory();
       });
       socket.addEventListener('message', function (event) {
         var message;
@@ -1706,11 +1750,11 @@
       });
       socket.addEventListener('close', function () {
         socket = null;
-        startPolling();
+        if (!stopped) setServerReconnectState('notification-websocket', true);
         scheduleReconnect();
       });
       socket.addEventListener('error', function () {
-        if (socket && socket.readyState !== WebSocket.CLOSED) socket.close();
+        if (socket && socket.readyState !== window.WebSocket.CLOSED) socket.close();
       });
     }
 
@@ -1737,13 +1781,74 @@
 
     window.addEventListener('pagehide', function () {
       stopped = true;
-      stopPolling();
+      setServerReconnectState('notification-websocket', false);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (socket) socket.close(1000, 'page hidden');
     }, { once: true });
 
-    startPolling();
     if (window.WebSocket) connect();
   }
+
+  var healthRefresh = document.querySelector('.auto-refresh');
+  if (healthRefresh) {
+    var healthCountdown = document.getElementById('countdown');
+    var healthRefreshButton = healthRefresh.querySelector('[data-health-auto-refresh]');
+    if (healthCountdown && healthRefreshButton) {
+      var healthRemaining = 30;
+      var healthPaused = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      var healthInterval = null;
+      var healthPauseLabel = healthRefreshButton.getAttribute('data-pause-label') || '';
+      var healthResumeLabel = healthRefreshButton.getAttribute('data-resume-label') || '';
+      healthRefresh.removeAttribute('hidden');
+
+      function renderHealthRefreshState() {
+        healthRefreshButton.setAttribute('aria-pressed', healthPaused ? 'true' : 'false');
+        healthRefreshButton.textContent = healthPaused ? healthResumeLabel : healthPauseLabel;
+        healthCountdown.textContent = String(healthRemaining);
+      }
+
+      function stopHealthRefresh() {
+        if (healthInterval !== null) window.clearInterval(healthInterval);
+        healthInterval = null;
+      }
+
+      function startHealthRefresh() {
+        stopHealthRefresh();
+        healthInterval = window.setInterval(function () {
+          if (healthRemaining <= 1) {
+            stopHealthRefresh();
+            window.location.reload();
+            return;
+          }
+          healthRemaining -= 1;
+          healthCountdown.textContent = String(healthRemaining);
+        }, 1000);
+      }
+
+      renderHealthRefreshState();
+      if (!healthPaused) startHealthRefresh();
+      healthRefreshButton.addEventListener('click', function () {
+        healthPaused = !healthPaused;
+        if (healthPaused) {
+          stopHealthRefresh();
+        } else {
+          healthRemaining = 30;
+          startHealthRefresh();
+        }
+        renderHealthRefreshState();
+      });
+    }
+  }
+
+  window.CaslinkApp = Object.freeze({
+    appPath: appPath,
+    visibleCopyText: visibleCopyText,
+    setBusy: setBusy,
+    holdPWAUpdate: holdPWAUpdate,
+    releasePWAUpdate: releasePWAUpdate,
+    renderRecoveryKeyValues: renderRecoveryKeyValues,
+    decodeBase64URL: decodeBase64URL,
+    encodeBase64URL: encodeBase64URL
+  });
 
 })();

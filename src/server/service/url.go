@@ -78,6 +78,27 @@ func VerifyURLPassword(u *model.URL, plaintext string) bool {
 	return verifyPasswordArgon2id(plaintext, *u.PasswordHash)
 }
 
+func (s *URLService) insertURLWithRowEvent(ctx context.Context, query string, args ...any) (int64, error) {
+	var id int64
+	err := s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return nil, err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM urls WHERE short_code=?`, args[0]).Scan(&id); err != nil {
+			return nil, err
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		event, err := s.store.CaptureRowEventFromTx(ctx, tx, store.UsersRole, "urls", "upsert", map[string]any{"id": id})
+		if err != nil {
+			return nil, err
+		}
+		return []store.RowEvent{event}, nil
+	})
+	return id, err
+}
+
 // CreateURL creates a new shortened URL
 func (s *URLService) CreateURL(ctx context.Context, req *model.CreateURLRequest) (*model.URL, error) {
 	// Validate URL
@@ -145,17 +166,12 @@ func (s *URLService) CreateURL(ctx context.Context, req *model.CreateURLRequest)
 	          mobile_url, desktop_url, tablet_url)
 	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	result, err := s.store.UsersDB.ExecContext(ctx, query,
+	id, err := s.insertURLWithRowEvent(ctx, query,
 		shortCode, req.LongURL, req.Title, req.Description, nil, isCustom, passwordHash, expiresAt,
 		opts.visibility, opts.tags, opts.utmSource, opts.utmMedium, opts.utmCampaign, opts.utmTerm, opts.utmContent,
 		opts.geoMode, opts.geoCountries, opts.mobileURL, opts.desktopURL, opts.tabletURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert URL: %w", err)
-	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get insert ID: %w", err)
 	}
 
 	// Return created URL
@@ -296,10 +312,23 @@ func (s *URLService) UpdateURL(ctx context.Context, shortCode string, req *model
 	          visibility = ?, tags = ?, utm_source = ?, utm_medium = ?, utm_campaign = ?, utm_term = ?, utm_content = ?,
 	          geo_mode = ?, geo_countries = ?, mobile_url = ?, desktop_url = ?, tablet_url = ?, updated_at = CURRENT_TIMESTAMP
 	          WHERE short_code = ?`
-	if _, err := s.store.UsersDB.ExecContext(ctx, query,
-		longURL, title, description, passwordHash, expiresAt,
-		visibility, tagsCSV, utmSource, utmMedium, utmCampaign, utmTerm, utmContent,
-		geoMode, geoCountriesCSV, mobileURL, desktopURL, tabletURL, shortCode); err != nil {
+	err = s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		if _, err := tx.ExecContext(ctx, query,
+			longURL, title, description, passwordHash, expiresAt,
+			visibility, tagsCSV, utmSource, utmMedium, utmCampaign, utmTerm, utmContent,
+			geoMode, geoCountriesCSV, mobileURL, desktopURL, tabletURL, shortCode); err != nil {
+			return nil, err
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		event, err := s.store.CaptureRowEventFromTx(ctx, tx, store.UsersRole, "urls", "upsert", map[string]any{"id": existing.ID})
+		if err != nil {
+			return nil, err
+		}
+		return []store.RowEvent{event}, nil
+	})
+	if err != nil {
 		return nil, fmt.Errorf("failed to update URL: %w", err)
 	}
 
@@ -314,36 +343,78 @@ func (s *URLService) UpdateURL(ctx context.Context, shortCode string, req *model
 // (`DELETE /api/{api_version}/links/{code}`). Returns model.ErrURLNotFound
 // if the code does not exist.
 func (s *URLService) DeleteURL(ctx context.Context, shortCode string) error {
-	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+	return s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		var events []store.RowEvent
 		var currentID int64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM urls WHERE short_code = ?`, shortCode).Scan(&currentID); err != nil {
 			if err == sql.ErrNoRows {
-				return model.ErrURLNotFound
+				return nil, model.ErrURLNotFound
 			}
-			return fmt.Errorf("failed to locate URL before delete: %w", err)
+			return nil, fmt.Errorf("failed to locate URL before delete: %w", err)
 		}
 		var announcementID string
 		publicationErr := tx.QueryRowContext(ctx, `SELECT announcement_id FROM federation_publications WHERE url_id=? AND tombstone=0`, currentID).Scan(&announcementID)
 		if publicationErr != nil && publicationErr != sql.ErrNoRows && !isMissingFederationSchema(publicationErr) {
-			return fmt.Errorf("failed to inspect federation publication: %w", publicationErr)
+			return nil, fmt.Errorf("failed to inspect federation publication: %w", publicationErr)
+		}
+		for _, table := range []string{"clicks", "click_daily_stats", "qr_codes"} {
+			if s.store.MixedModeReplicationEnabled() {
+				rows, err := tx.QueryContext(ctx, `SELECT id FROM `+table+` WHERE url_id=?`, currentID)
+				if err != nil {
+					return nil, fmt.Errorf("failed to list URL %s before delete: %w", table, err)
+				}
+				var ids []int64
+				for rows.Next() {
+					var id int64
+					if err := rows.Scan(&id); err != nil {
+						_ = rows.Close()
+						return nil, fmt.Errorf("failed to scan URL %s before delete: %w", table, err)
+					}
+					ids = append(ids, id)
+				}
+				if err := rows.Err(); err != nil {
+					_ = rows.Close()
+					return nil, fmt.Errorf("failed to iterate URL %s before delete: %w", table, err)
+				}
+				if err := rows.Close(); err != nil {
+					return nil, fmt.Errorf("failed to close URL %s before delete: %w", table, err)
+				}
+				for _, id := range ids {
+					event, err := s.store.CaptureRowEventFromTx(ctx, tx, store.UsersRole, table, "delete", map[string]any{"id": id})
+					if err != nil {
+						return nil, err
+					}
+					events = append(events, event)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE url_id=?`, currentID); err != nil {
+				return nil, fmt.Errorf("failed to delete URL %s: %w", table, err)
+			}
 		}
 		result, err := tx.ExecContext(ctx, `DELETE FROM urls WHERE short_code = ? AND id = ?`, shortCode, currentID)
 		if err != nil {
-			return fmt.Errorf("failed to delete URL: %w", err)
+			return nil, fmt.Errorf("failed to delete URL: %w", err)
 		}
 		rows, err := result.RowsAffected()
 		if err != nil {
-			return fmt.Errorf("failed to confirm delete: %w", err)
+			return nil, fmt.Errorf("failed to confirm delete: %w", err)
 		}
 		if rows == 0 {
-			return model.ErrURLNotFound
+			return nil, model.ErrURLNotFound
+		}
+		if s.store.MixedModeReplicationEnabled() {
+			event, err := s.store.CaptureRowEventFromTx(ctx, tx, store.UsersRole, "urls", "delete", map[string]any{"id": currentID})
+			if err != nil {
+				return nil, err
+			}
+			events = append(events, event)
 		}
 		if announcementID != "" {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO federation_tombstone_outbox(announcement_id,updated_at) VALUES(?,?)`, announcementID, time.Now().UTC()); err != nil {
-				return fmt.Errorf("failed to queue federation tombstone: %w", err)
+				return nil, fmt.Errorf("failed to queue federation tombstone: %w", err)
 			}
 		}
-		return nil
+		return events, nil
 	})
 }
 
@@ -374,6 +445,8 @@ func (s *URLService) GetURLByCode(ctx context.Context, shortCode string) (*model
 // "user" or "org"; any other value scopes to nothing and yields
 // model.ErrURLNotFound.
 func (s *URLService) GetURLByCodeForOwner(ctx context.Context, shortCode, ownerType string, ownerID int64) (*model.URL, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var column string
 	switch ownerType {
 	case "user":
@@ -466,6 +539,8 @@ func scanURLRow(row rowScanner) (*model.URL, error) {
 }
 
 func (s *URLService) getURLByCodeRaw(ctx context.Context, shortCode string) (*model.URL, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	query := `SELECT ` + urlSelectColumns + ` FROM urls WHERE short_code = ?`
 
 	u, err := scanURLRow(s.store.UsersDB.QueryRowContext(ctx, query, shortCode))
@@ -501,7 +576,38 @@ func (s *URLService) RecordClick(ctx context.Context, urlID int64, ipAddress, us
 	query := `INSERT INTO clicks (url_id, ip_hash, country, city, user_agent, referrer, device)
 	          VALUES (?, ?, ?, ?, ?, ?, ?)`
 
-	_, err := s.store.UsersDB.ExecContext(ctx, query, urlID, ipHash, country, city, userAgent, referrer, device)
+	err := s.store.WriteWithRowEvents(ctx, store.UsersRole, func(tx *sql.Tx) ([]store.RowEvent, error) {
+		driver := s.store.DriverName()
+		var clickID int64
+		switch driver {
+		case "postgres", "postgresql":
+			if err := tx.QueryRowContext(ctx, query+` RETURNING id`, urlID, ipHash, country, city, userAgent, referrer, device).Scan(&clickID); err != nil {
+				return nil, err
+			}
+		case "sqlserver", "mssql":
+			insert := strings.Replace(query, `) VALUES`, `) OUTPUT INSERTED.id VALUES`, 1)
+			if err := tx.QueryRowContext(ctx, insert, urlID, ipHash, country, city, userAgent, referrer, device).Scan(&clickID); err != nil {
+				return nil, err
+			}
+		default:
+			result, err := tx.ExecContext(ctx, query, urlID, ipHash, country, city, userAgent, referrer, device)
+			if err != nil {
+				return nil, err
+			}
+			clickID, err = result.LastInsertId()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !s.store.MixedModeReplicationEnabled() {
+			return nil, nil
+		}
+		event, err := s.store.CaptureRowEventFromTx(ctx, tx, store.UsersRole, "clicks", "upsert", map[string]any{"id": clickID})
+		if err != nil {
+			return nil, err
+		}
+		return []store.RowEvent{event}, nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to record click: %w", err)
 	}
@@ -616,17 +722,12 @@ func (s *URLService) CreateURLForUser(ctx context.Context, userID int64, req *mo
 	          mobile_url, desktop_url, tablet_url)
 	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	result, err := s.store.UsersDB.ExecContext(ctx, query,
+	id, err := s.insertURLWithRowEvent(ctx, query,
 		shortCode, req.LongURL, req.Title, req.Description, userID, isCustom, passwordHash, expiresAt,
 		opts.visibility, opts.tags, opts.utmSource, opts.utmMedium, opts.utmCampaign, opts.utmTerm, opts.utmContent,
 		opts.geoMode, opts.geoCountries, opts.mobileURL, opts.desktopURL, opts.tabletURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert URL: %w", err)
-	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get insert ID: %w", err)
 	}
 
 	urlRecord := &model.URL{
@@ -703,17 +804,12 @@ func (s *URLService) CreateURLForOrg(ctx context.Context, orgID int64, req *mode
 	          mobile_url, desktop_url, tablet_url)
 	          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	result, err := s.store.UsersDB.ExecContext(ctx, query,
+	id, err := s.insertURLWithRowEvent(ctx, query,
 		shortCode, req.LongURL, req.Title, req.Description, orgID, isCustom, passwordHash, expiresAt,
 		opts.visibility, opts.tags, opts.utmSource, opts.utmMedium, opts.utmCampaign, opts.utmTerm, opts.utmContent,
 		opts.geoMode, opts.geoCountries, opts.mobileURL, opts.desktopURL, opts.tabletURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to insert URL: %w", err)
-	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get insert ID: %w", err)
 	}
 
 	urlRecord := &model.URL{
@@ -740,6 +836,8 @@ func (s *URLService) ListByUser(ctx context.Context, userID int64, limit int) ([
 // ListByUserPage returns a page of URLs created by a user, newest first,
 // per AI.md PART 14 query-param pagination convention (?page&limit).
 func (s *URLService) ListByUserPage(ctx context.Context, userID int64, limit, offset int) ([]*model.URL, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit <= 0 {
 		limit = 250
 	}
@@ -772,6 +870,8 @@ func (s *URLService) ListByUserPage(ctx context.Context, userID int64, limit, of
 // CountByUser returns the total number of URLs owned by a user, for
 // pagination totals on GET /api/v1/urls.
 func (s *URLService) CountByUser(ctx context.Context, userID int64) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var n int
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE user_id = ?`, userID).Scan(&n)
 	if err != nil {
@@ -783,6 +883,8 @@ func (s *URLService) CountByUser(ctx context.Context, userID int64) (int, error)
 // ListByOrgPage returns a page of URLs owned by an org, newest first,
 // mirroring ListByUserPage for org-scoped Bearer tokens.
 func (s *URLService) ListByOrgPage(ctx context.Context, orgID int64, limit, offset int) ([]*model.URL, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	if limit <= 0 {
 		limit = 250
 	}
@@ -815,6 +917,8 @@ func (s *URLService) ListByOrgPage(ctx context.Context, orgID int64, limit, offs
 // CountByOrg returns the total number of URLs owned by an org, for
 // pagination totals on org-scoped list endpoints.
 func (s *URLService) CountByOrg(ctx context.Context, orgID int64) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var n int
 	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM urls WHERE org_id = ?`, orgID).Scan(&n)
 	if err != nil {
@@ -846,6 +950,8 @@ func (s *URLService) validateCustomCode(code string) error {
 
 // codeExists checks if a short code already exists
 func (s *URLService) codeExists(ctx context.Context, code string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var exists bool
 	query := `SELECT EXISTS(SELECT 1 FROM urls WHERE short_code = ?)`
 	err := s.store.UsersDB.QueryRowContext(ctx, query, code).Scan(&exists)

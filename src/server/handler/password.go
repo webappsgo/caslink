@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/common/jsonutil"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/tmpl"
@@ -23,6 +24,14 @@ type PasswordHandler struct {
 	emailService *service.EmailService
 	renderer     *tmpl.Renderer
 	cfg          *config.ServerConfig
+}
+
+func passwordConfirmationMatches(raw json.RawMessage, password string) bool {
+	if raw == nil {
+		return true
+	}
+	var confirmation string
+	return json.Unmarshal(raw, &confirmation) == nil && confirmation == password
 }
 
 func (h *PasswordHandler) SetAuditService(auditService *service.AuditService) {
@@ -180,7 +189,7 @@ func (h *PasswordHandler) ForgotUsername(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	_ = json.NewEncoder(w).Encode(map[string]string{"message": message})
+	_ = jsonutil.Write(w, map[string]string{"message": message})
 }
 
 // ResetPasswordPage renders the password reset form
@@ -211,6 +220,7 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 	isForm := strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded")
 
 	var password, passwordConfirm string
+	confirmationProvided := isForm
 	if isForm {
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_form"), http.StatusBadRequest)
@@ -220,9 +230,9 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 		passwordConfirm = r.PostFormValue("confirm_password")
 	} else {
 		var req struct {
-			Token           string `json:"token"`
-			Password        string `json:"password"`
-			PasswordConfirm string `json:"password_confirm"`
+			Token           string          `json:"token"`
+			Password        string          `json:"password"`
+			ConfirmPassword json.RawMessage `json:"confirm_password"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.invalid_request_body"))
@@ -232,7 +242,13 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 			token = req.Token
 		}
 		password = req.Password
-		passwordConfirm = req.PasswordConfirm
+		if req.ConfirmPassword != nil {
+			confirmationProvided = true
+			passwordConfirm = ""
+			if passwordConfirmationMatches(req.ConfirmPassword, password) {
+				passwordConfirm = password
+			}
+		}
 	}
 
 	renderErr := func(msg string, invalidToken bool) {
@@ -251,12 +267,12 @@ func (h *PasswordHandler) ResetPassword(w http.ResponseWriter, r *http.Request) 
 		h.renderer.Render(w, "template/auth/reset.tmpl", data)
 	}
 
-	if password != passwordConfirm {
+	if confirmationProvided && password != passwordConfirm {
 		if isForm {
 			renderErr(i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"), false)
 			return
 		}
-		respondError(w, http.StatusBadRequest, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"))
+		respondError(w, http.StatusUnprocessableEntity, i18n.T(i18n.LangFromContext(r.Context()), "auth.password_mismatch"))
 		return
 	}
 	if len(password) < 8 {

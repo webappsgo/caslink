@@ -24,11 +24,15 @@ func TestSessionCookieMiddlewareVerifiesAndUnwrapsSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth := service.NewAuthService(st)
-	sessionID, err := auth.CreateUserSession(ctx, userID, false)
+	sessionToken, err := auth.CreateUserSession(ctx, userID, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed, err := auth.SignSessionCookie(ctx, "user", sessionID)
+	sessionID, err := auth.SessionIDFromCookie(ctx, "user", sessionToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := auth.SignSessionCookie(ctx, "user", sessionToken)
 	if err != nil {
 		t.Fatal(err)
 	}

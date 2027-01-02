@@ -3,7 +3,6 @@ package handler
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -102,19 +101,24 @@ type CacheInfo struct {
 	Fallback bool `json:"fallback"`
 }
 
+type DatabaseInfo struct {
+	Fallback bool `json:"fallback"`
+}
+
 // FeaturesInfo lists optional feature toggles.
 type FeaturesInfo struct {
-	Tor           TorInfo   `json:"tor"`
-	I2P           I2PInfo   `json:"i2p"`
-	GeoIP         string    `json:"geoip"`
-	Cache         CacheInfo `json:"cache"`
-	CustomSlugs   bool      `json:"custom_slugs"`
-	Analytics     bool      `json:"analytics"`
-	MultiUser     bool      `json:"multi_user"`
-	Organizations bool      `json:"organizations"`
-	CustomDomains bool      `json:"custom_domains"`
-	Billing       bool      `json:"billing"`
-	Federation    bool      `json:"federation"`
+	Tor           TorInfo       `json:"tor"`
+	I2P           I2PInfo       `json:"i2p"`
+	GeoIP         string        `json:"geoip"`
+	Cache         CacheInfo     `json:"cache"`
+	Database      *DatabaseInfo `json:"database,omitempty"`
+	CustomSlugs   bool          `json:"custom_slugs"`
+	Analytics     bool          `json:"analytics"`
+	MultiUser     bool          `json:"multi_user"`
+	Organizations bool          `json:"organizations"`
+	CustomDomains bool          `json:"custom_domains"`
+	Billing       bool          `json:"billing"`
+	Federation    bool          `json:"federation"`
 }
 
 // HealthMetadata carries branding and project feature state into the cached
@@ -128,7 +132,7 @@ type HealthMetadata struct {
 
 // HealthClusterSnapshot returns the public cluster summary from the latest
 // shared node registry without exposing private addresses or hostnames.
-func HealthClusterSnapshot(ctx context.Context, st *store.Store, configDir string) ClusterInfo {
+func HealthClusterSnapshot(ctx context.Context, st *store.Store, configDir string, localHeartbeatOK bool) ClusterInfo {
 	info := ClusterInfo{}
 	if st == nil || !st.ClusterEnabled() {
 		return info
@@ -143,26 +147,16 @@ func HealthClusterSnapshot(ctx context.Context, st *store.Store, configDir strin
 		info.Status = "disconnected"
 		return info
 	}
-	info.Status = "connected"
 	info.NodeCount = len(nodes)
 	for _, node := range nodes {
 		if strings.TrimSpace(node.PublicURL) != "" {
 			info.Nodes = append(info.Nodes, node.PublicURL)
 		}
 	}
-	var primaryID string
-	err = st.ServerDB.QueryRowContext(ctx, `SELECT value FROM srv_cluster_state WHERE key='primary_node_id' AND node_id=''`).Scan(&primaryID)
-	if err != nil && err != sql.ErrNoRows {
+	primaryID, err := cluster.PrimaryNodeID(ctx)
+	if err != nil {
 		info.Status = "disconnected"
 		return info
-	}
-	if primaryID == "" {
-		for _, node := range nodes {
-			if node.Status == "healthy" {
-				primaryID = node.ID
-				break
-			}
-		}
 	}
 	for _, node := range nodes {
 		if node.ID == primaryID {
@@ -174,12 +168,36 @@ func HealthClusterSnapshot(ctx context.Context, st *store.Store, configDir strin
 	if identity.ID == "" {
 		identity.ID = service.ClusterNodeID()
 	}
+	info.Status = clusterHealthStatus(nodes, identity.ID, localHeartbeatOK, time.Now())
 	if identity.ID == primaryID {
 		info.Role = "primary"
 	} else {
 		info.Role = "member"
 	}
 	return info
+}
+
+func clusterHealthStatus(nodes []service.ClusterNode, localID string, localHeartbeatOK bool, now time.Time) string {
+	if !localHeartbeatOK || localID == "" {
+		return "disconnected"
+	}
+	localFound := false
+	for _, node := range nodes {
+		if node.ID == localID {
+			localFound = true
+			if node.LastHeartbeat.IsZero() || now.Sub(node.LastHeartbeat) >= 90*time.Second {
+				return "disconnected"
+			}
+			continue
+		}
+		if node.Status != "healthy" {
+			return "degraded"
+		}
+	}
+	if !localFound {
+		return "disconnected"
+	}
+	return "connected"
 }
 
 // ChecksInfo holds subsystem liveness results. Values are stable status labels,
@@ -428,7 +446,7 @@ func healthAPIResponseFormat(r *http.Request) string {
 	switch {
 	case httputil.AcceptsMediaType(accept, "application/json"):
 		return "application/json"
-	case httputil.AcceptsMediaType(accept, "text/plain"), httputil.IsNonInteractiveClient(r):
+	case httputil.AcceptsMediaType(accept, "text/plain"), httputil.IsNonInteractiveClient(r), httputil.IsTextBrowser(r):
 		return "text/plain"
 	default:
 		return "application/json"
@@ -498,6 +516,15 @@ func writeFrontendHealthText(w http.ResponseWriter, r *http.Request, health Heal
 	if !writeHealthFeature(w, i18n.T(lang, "health.feature.geoip"), i18n.T(lang, "health.values.active"), "") {
 		return
 	}
+	if health.Features.Database != nil {
+		value := i18n.T(lang, "health.values.ok")
+		if health.Features.Database.Fallback {
+			value = i18n.T(lang, "health.values.fallback")
+		}
+		if !writeHealthFeature(w, i18n.T(lang, "health.check.database"), value, "") {
+			return
+		}
+	}
 	for _, feature := range []struct {
 		name    string
 		enabled bool
@@ -563,6 +590,10 @@ func MaintenanceHealthHandler(version, commitID, buildDate, mode string, mainten
 			Mode: mode, Timestamp: time.Now().UTC().Truncate(time.Second), Cluster: ClusterInfo{Enabled: false},
 			Features: FeaturesInfo{Tor: TorInfo{Enabled: true, State: "error", Status: "unavailable"}, I2P: I2PInfo{State: "error", Enabled: true, Status: "unavailable", Provider: "none"}},
 			Checks:   ChecksInfo{Database: "error", Cache: "ok", Disk: "ok", Scheduler: "error", Config: "ok"},
+		}
+		if info.Reason == "cluster_join" {
+			resp.Checks.Database = "ok"
+			resp.Checks.Scheduler = "ok"
 		}
 		apiRoute := strings.HasPrefix(r.URL.Path, "/api/")
 		format := healthAPIResponseFormat(r)
@@ -652,9 +683,17 @@ func APIHealthHandlerWithMetadataAndRefresh(version, commitID, buildDate, mode s
 			checks.Cache = "error"
 		}
 
-		if st != nil && st.CheckDatabase(ctx) == nil {
+		var databaseErr error
+		if st != nil {
+			databaseErr = st.CheckDatabase(ctx)
+		}
+		databaseFallback := st != nil && st.DBLocality() == "remote" && st.HasMirror() && st.Degraded()
+		switch {
+		case databaseFallback:
+			checks.Database = "degraded"
+		case st != nil && databaseErr == nil:
 			checks.Database = "ok"
-		} else {
+		default:
 			checks.Database = "error"
 		}
 
@@ -693,9 +732,9 @@ func APIHealthHandlerWithMetadataAndRefresh(version, commitID, buildDate, mode s
 		}
 
 		status := "healthy"
-		if checks.Database != "ok" {
+		if checks.Database == "error" {
 			status = "unhealthy"
-		} else if checks.Cache == "error" || checks.I2P == "degraded" || checks.Tor == "degraded" || hasDegradedBlocklist(checks.Blocklists) || hasDegradedBlocklist(checks.GeoIP) || hasDegradedBlocklist(checks.SecurityData) || hasDegradedBlocklist(checks.Replicas) {
+		} else if checks.Database == "degraded" || checks.Cache == "error" || checks.I2P == "degraded" || checks.Tor == "degraded" || hasDegradedBlocklist(checks.Blocklists) || hasDegradedBlocklist(checks.GeoIP) || hasDegradedBlocklist(checks.SecurityData) || hasDegradedBlocklist(checks.Replicas) {
 			status = "degraded"
 		}
 		degradedReasons := healthDegradedReasons(getDegradedReasons)
@@ -732,6 +771,11 @@ func APIHealthHandlerWithMetadataAndRefresh(version, commitID, buildDate, mode s
 		features := metadata.Features
 		features.GeoIP = "active"
 		features.Cache = CacheInfo{Fallback: cacheFallback}
+		if st != nil && st.DBLocality() == "remote" {
+			features.Database = &DatabaseInfo{Fallback: databaseFallback}
+		} else {
+			features.Database = nil
+		}
 		features.Tor = torInfo
 		features.I2P = i2pInfo
 		cluster := ClusterInfo{Enabled: false, Nodes: []string{}}
@@ -793,9 +837,9 @@ func normalizedRestartReasons(getReasons func() []string) []string {
 		return nil
 	}
 	allowed := map[string]struct{}{
-		"server.port": {}, "server.address": {}, "server.daemonize": {}, "server.pid": {},
-		"config.dir": {}, "data.dir": {}, "cache.dir": {}, "log.dir": {}, "backup.dir": {},
-		"log.audit.group": {}, "log.audit.file": {},
+		"server.port": {}, "server.address": {}, "server.daemonize": {}, "server.pid_file": {},
+		"config.dir": {}, "data.dir": {}, "cache.dir": {}, "logging.dir": {}, "backup.dir": {},
+		"logging.audit_log.group": {}, "logging.audit_log.file": {},
 	}
 	seen := make(map[string]struct{})
 	for _, reason := range getReasons() {
@@ -819,7 +863,7 @@ func healthDegradedReasons(getReasons func() []string) []string {
 	if getReasons == nil {
 		return nil
 	}
-	allowed := map[string]struct{}{"server_token_invalid": {}, "secrets_unreadable": {}, "config_conflict": {}, "config_migration_failed": {}}
+	allowed := map[string]struct{}{"server_token_invalid": {}, "secrets_unreadable": {}}
 	seen := make(map[string]struct{})
 	reasons := make([]string, 0, len(allowed))
 	for _, reason := range getReasons() {
@@ -843,7 +887,17 @@ func writeAPIHealthResponse(w http.ResponseWriter, r *http.Request, resp HealthR
 		writeHealthText(w, resp)
 		return
 	}
-	_ = writeIndentedJSON(w, status, resp)
+	encoded, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, "health response unavailable", http.StatusInternalServerError)
+		return
+	}
+	var output map[string]any
+	if err := json.Unmarshal(encoded, &output); err != nil {
+		http.Error(w, "health response unavailable", http.StatusInternalServerError)
+		return
+	}
+	_ = writeIndentedJSON(w, status, output)
 }
 
 func hasDegradedBlocklist(checks map[string]string) bool {
@@ -984,6 +1038,9 @@ func writeHealthText(w http.ResponseWriter, resp HealthResponse) {
 		return
 	}
 	if !write("features.tor: %s\nfeatures.i2p: %s\nfeatures.geoip: %s\nfeatures.cache.fallback: %t\n", resp.Features.Tor.Status, resp.Features.I2P.Status, resp.Features.GeoIP, resp.Features.Cache.Fallback) {
+		return
+	}
+	if resp.Features.Database != nil && !write("features.database.fallback: %t\n", resp.Features.Database.Fallback) {
 		return
 	}
 	if !write("features.multi_user: %t\nfeatures.organizations: %t\nfeatures.custom_domains: %t\nfeatures.billing: %t\nfeatures.federation: %t\nfeatures.custom_slugs: %t\nfeatures.analytics: %t\n", resp.Features.MultiUser, resp.Features.Organizations, resp.Features.CustomDomains, resp.Features.Billing, resp.Features.Federation, resp.Features.CustomSlugs, resp.Features.Analytics) {

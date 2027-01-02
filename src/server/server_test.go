@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,13 +29,19 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
+	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/logger"
 	"github.com/webappsgo/caslink/src/mode"
+	"github.com/webappsgo/caslink/src/server/handler"
+	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/routecontract"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/service/securitykey"
+	"github.com/webappsgo/caslink/src/server/store"
 	appssl "github.com/webappsgo/caslink/src/ssl"
+	appswagger "github.com/webappsgo/caslink/src/swagger"
 	xhtml "golang.org/x/net/html"
 )
 
@@ -45,6 +54,155 @@ func TestOptionalOIDCInitializationFailureDoesNotBlockServer(t *testing.T) {
 	if cfg.Server.Auth.OIDC.Enabled {
 		t.Fatal("OIDC configuration remained enabled after its handler could not initialize")
 	}
+}
+
+func TestClusterRemovalGateClearsCachedSharedSecrets(t *testing.T) {
+	cfg := config.DefaultConfig()
+	srv := &Server{config: cfg}
+	srv.setInstallationSecrets([]byte("current"), []byte("previous"), time.Now().Add(time.Hour))
+	srv.setOperatorHash([]byte("operator-hash"))
+	cfg.Server.Security.SetRuntimeEncryptionKey("cluster-key", 4)
+
+	srv.gateClusterRemoval()
+
+	current, previous, previousUntil := srv.installationSecretsSnapshot()
+	if len(current) != 0 || len(previous) != 0 || !previousUntil.IsZero() {
+		t.Fatalf("cached installation secrets remain: current=%t previous=%t previousUntil=%v", len(current) != 0, len(previous) != 0, previousUntil)
+	}
+	if got := srv.operatorHashSnapshot(); len(got) != 0 {
+		t.Fatalf("cached operator hash remains: %x", got)
+	}
+	if got := cfg.Server.Security.RuntimeEncryptionKey(); got != "" {
+		t.Fatalf("runtime cluster encryption key = %q, want empty", got)
+	}
+	if got := cfg.Server.Security.RuntimeEncryptionKeyVersion(); got != 0 {
+		t.Fatalf("runtime cluster encryption key version = %d, want 0", got)
+	}
+	if !srv.clusterRemoved.Load() {
+		t.Fatal("cluster removal gate was not activated")
+	}
+}
+
+func TestClusterHeartbeatLoopUpdatesServedHealthSnapshot(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"config", "data", "logs", "backups"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
+			t.Fatalf("create %s directory: %v", name, err)
+		}
+	}
+	configDir := filepath.Join(root, "config")
+	cfg := config.DefaultConfig()
+	cfg.Server.Address = "127.0.0.1"
+	cfg.Server.FQDN = "health-test.example"
+	cfg.Server.Mode = "development"
+	cfg.Server.Cluster.NodeID = "health-local"
+	cfg.Server.Cluster.DisplayName = "Health test node"
+	writeTestEncryptionKey(t, configDir, cfg)
+	srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", configDir, filepath.Join(root, "backups"))
+	if err != nil {
+		t.Fatalf("construct server: %v", err)
+	}
+
+	cache := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	t.Cleanup(func() { _ = cache.Close() })
+	clusterStore := store.NewTestClusterStoreFromStore(srv.store, "postgres", "redis", cache)
+	if _, err := clusterStore.ServerDB.Exec(`CREATE TABLE IF NOT EXISTS srv_nodes (
+		id TEXT PRIMARY KEY, hostname TEXT NOT NULL, ip_address TEXT NOT NULL DEFAULT '',
+		public_url TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', commit_hash TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL DEFAULT 'healthy', joined_at DATETIME NOT NULL, display_name TEXT NOT NULL DEFAULT '',
+		uptime_seconds BIGINT NOT NULL DEFAULT 0, last_heartbeat DATETIME NOT NULL,
+		system_info TEXT NOT NULL DEFAULT '{}', installation_secret_version INTEGER NOT NULL DEFAULT 0,
+		server_security_encryption_key_version INTEGER NOT NULL DEFAULT 0,
+		cookie_signing_key_version INTEGER NOT NULL DEFAULT 0,
+		csrf_token_secret_version INTEGER NOT NULL DEFAULT 0, learned_origins_version TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		t.Fatalf("create shared node registry: %v", err)
+	}
+	if _, err := clusterStore.ServerDB.Exec(`CREATE TABLE IF NOT EXISTS srv_cluster_state (
+		key TEXT NOT NULL, node_id TEXT NOT NULL DEFAULT '', value TEXT NOT NULL,
+		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (key, node_id)
+	)`); err != nil {
+		t.Fatalf("create shared cluster state: %v", err)
+	}
+	srv.store = clusterStore
+	srv.clusterService = service.NewClusterService(clusterStore)
+	srv.clusterService.SetConfigDir(configDir)
+	srv.clusterService.SetDataDir(filepath.Join(root, "data"))
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for health endpoint: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	startResult := make(chan error, 1)
+	go func() {
+		startResult <- srv.StartWithListeners(ctx, "127.0.0.1", listener.Addr().(*net.TCPAddr).Port, ServerListeners{HTTP: listener}, nil, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-startResult:
+			if err != nil {
+				t.Errorf("server shutdown: %v", err)
+			}
+		case <-time.After(35 * time.Second):
+			t.Error("server did not stop during cleanup")
+		}
+		_ = srv.Stop()
+	})
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+	endpoint := "http://" + listener.Addr().String() + cfg.Server.APIBasePath() + "/server/healthz"
+	readClusterStatus := func() (result handler.HealthResponse, status int, err error) {
+		request, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			return handler.HealthResponse{}, 0, err
+		}
+		request.Header.Set("Accept", "application/json")
+		response, err := client.Do(request)
+		if err != nil {
+			return handler.HealthResponse{}, 0, err
+		}
+		defer func() {
+			if closeErr := response.Body.Close(); closeErr != nil && err == nil {
+				err = fmt.Errorf("close cluster health response: %w", closeErr)
+			}
+		}()
+		body, err := io.ReadAll(response.Body)
+		if err != nil {
+			return handler.HealthResponse{}, response.StatusCode, err
+		}
+		var health handler.HealthResponse
+		if err := json.Unmarshal(body, &health); err != nil {
+			return handler.HealthResponse{}, response.StatusCode, fmt.Errorf("decode response body %q: %w", body, err)
+		}
+		return health, response.StatusCode, nil
+	}
+	waitForStatus := func(want string, timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			health, code, err := readClusterStatus()
+			if err == nil && code == http.StatusOK && health.Cluster.Enabled && health.Cluster.Status == want {
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		health, code, err := readClusterStatus()
+		if err != nil {
+			t.Fatalf("read final %q cluster health: %v", want, err)
+		}
+		t.Fatalf("served cluster health = enabled %t, status %q, HTTP %d; want enabled and %q", health.Cluster.Enabled, health.Cluster.Status, code, want)
+	}
+
+	waitForStatus("connected", 35*time.Second)
+	if _, err := clusterStore.ServerDB.Exec(`CREATE TRIGGER fail_health_local_heartbeat BEFORE UPDATE ON srv_nodes
+		WHEN OLD.id='health-local' AND NEW.last_heartbeat <> OLD.last_heartbeat
+		BEGIN SELECT RAISE(FAIL, 'forced heartbeat write failure'); END`); err != nil {
+		t.Fatalf("install heartbeat failure trigger: %v", err)
+	}
+	waitForStatus("disconnected", 65*time.Second)
 }
 
 func TestServerCertificateRenewalsAreSerialized(t *testing.T) {
@@ -430,7 +588,7 @@ func TestRegisterDevelopmentErrorRoute(t *testing.T) {
 	}
 }
 
-func TestMultiUserPagesAndAuthRoutesAreNotRegisteredWhenDisabled(t *testing.T) {
+func TestConfiguredAccountAndAuthRoutesRemainRegistered(t *testing.T) {
 	root := t.TempDir()
 	for _, name := range []string{"config", "data", "logs", "backups"} {
 		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
@@ -441,9 +599,9 @@ func TestMultiUserPagesAndAuthRoutesAreNotRegisteredWhenDisabled(t *testing.T) {
 	cfg.Server.FQDN = "caslink.test"
 	cfg.Server.Domains = []string{"caslink.test"}
 	cfg.Server.Mode = "development"
-	cfg.Server.Users.Enabled = false
-	cfg.Server.Orgs.Enabled = false
-	cfg.Server.Features.Billing.Enabled = false
+	cfg.Server.Orgs.Enabled = true
+	cfg.Server.Orgs.Creation.Mode = "invite"
+	cfg.Server.Features.Billing.Enabled = true
 	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", filepath.Join(root, "config"), filepath.Join(root, "backups"))
 	if err != nil {
@@ -511,8 +669,8 @@ func TestMultiUserPagesAndAuthRoutesAreNotRegisteredWhenDisabled(t *testing.T) {
 		{http.MethodPost, adminAPIBase + "/moderation/users/1/2fa/disable"},
 	} {
 		routeContext := chi.NewRouteContext()
-		if srv.router.Match(routeContext, route.method, route.path) {
-			t.Errorf("multi-user route is registered while the feature is disabled: %s %s", route.method, route.path)
+		if !srv.router.Match(routeContext, route.method, route.path) {
+			t.Errorf("configured account route is not registered: %s %s", route.method, route.path)
 		}
 	}
 	for _, route := range []struct{ method, path string }{
@@ -530,7 +688,7 @@ func TestMultiUserPagesAndAuthRoutesAreNotRegisteredWhenDisabled(t *testing.T) {
 	} {
 		routeContext := chi.NewRouteContext()
 		if !srv.router.Match(routeContext, route.method, route.path) {
-			t.Errorf("PART 36 server-admin route was not registered with optional account features disabled: %s %s", route.method, route.path)
+			t.Errorf("required account or custom-domain route was not registered: %s %s", route.method, route.path)
 		}
 	}
 }
@@ -547,10 +705,14 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 	cfg.Server.FQDN = "caslink.test"
 	cfg.Server.Domains = []string{"caslink.test"}
 	cfg.Server.Mode = "development"
-	cfg.Server.Healthz.Root.Enabled = true
+	cfg.Healthz.RootAlias = true
 	cfg.Server.Orgs.Creation.Mode = "invite"
-	cfg.Server.Users.Enabled = true
 	cfg.Server.Features.Billing.Enabled = true
+	cfg.Server.Features.Federation.Enabled = true
+	cfg.Server.Security.Allowlist = []config.AllowlistConfigEntry{
+		{CIDR: "192.0.2.0/24"},
+		{CIDR: "198.51.100.0/24"},
+	}
 	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	configDir := filepath.Join(root, "config")
 	if err := config.SetSecretConfigValues(configDir, map[string]any{
@@ -574,6 +736,115 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		t.Fatalf("construct server: %v (key remains=%t, secrets read error=%v, config entries=%v)", err, keyRemains, secretErr, entryNames)
 	}
 	t.Cleanup(func() { _ = srv.Stop() })
+	localeResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(localeResponse, httptest.NewRequest(http.MethodGet, "/locales/en.json", nil))
+	if localeResponse.Code != http.StatusNotFound {
+		t.Fatalf("locale JSON route status = %d, want %d", localeResponse.Code, http.StatusNotFound)
+	}
+	publicRequest := func(method, target string) *http.Request {
+		request := httptest.NewRequest(method, target, nil)
+		request.Host = "caslink.test"
+		return request
+	}
+	hasOIDCOperation := func(body []byte) bool {
+		var spec struct {
+			Paths map[string]json.RawMessage `json:"paths"`
+		}
+		if err := json.Unmarshal(body, &spec); err != nil {
+			t.Fatalf("decode OpenAPI response: %v", err)
+		}
+		_, exists := spec.Paths["/server/auth/oidc/{provider}"]
+		return exists
+	}
+	providerPath := "/server/auth/oidc/work"
+	if !srv.router.Match(chi.NewRouteContext(), http.MethodGet, providerPath) {
+		t.Fatal("disabled OIDC route is missing from the route superset")
+	}
+	providerResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(providerResponse, publicRequest(http.MethodGet, providerPath))
+	if providerResponse.Code != http.StatusNotFound {
+		t.Fatalf("disabled OIDC provider route status = %d, want 404", providerResponse.Code)
+	}
+	openAPIResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(openAPIResponse, publicRequest(http.MethodGet, "/api/swagger"))
+	if hasOIDCOperation(openAPIResponse.Body.Bytes()) {
+		var mounted []string
+		for _, route := range srv.routeRegistry.MountedRoutes() {
+			if strings.Contains(route.Path, "/server/auth/oidc/") {
+				mounted = append(mounted, route.Method+" "+route.Path)
+			}
+		}
+		var spec struct {
+			Paths map[string]json.RawMessage `json:"paths"`
+		}
+		_ = json.Unmarshal(openAPIResponse.Body.Bytes(), &spec)
+		var oidcPaths []string
+		for path := range spec.Paths {
+			if strings.Contains(path, "oidc") {
+				oidcPaths = append(oidcPaths, path)
+			}
+		}
+		t.Fatalf("disabled OIDC routes appeared in the served OpenAPI document: config=%v conditions=%v mounted=%v paths=%v", srv.config.Server.Auth.OIDC.Enabled, externalAuthRouteConditions(srv.config), mounted, oidcPaths)
+	}
+	srv.config.Server.Auth.OIDC.Enabled = true
+	srv.config.Server.Auth.OIDC.Providers = []config.OIDCProvider{{Name: "work", Issuer: "https://idp.example.test", ClientID: "client"}}
+	providerResponse = httptest.NewRecorder()
+	srv.router.ServeHTTP(providerResponse, publicRequest(http.MethodGet, providerPath))
+	if providerResponse.Code == http.StatusNotFound {
+		t.Fatal("enabling an OIDC provider after startup left its route unavailable")
+	}
+	openAPIResponse = httptest.NewRecorder()
+	srv.router.ServeHTTP(openAPIResponse, publicRequest(http.MethodGet, "/api/swagger"))
+	if !hasOIDCOperation(openAPIResponse.Body.Bytes()) {
+		t.Fatal("enabled OIDC route is missing from the served OpenAPI document")
+	}
+	srv.config.Server.Auth.OIDC.Enabled = false
+	providerResponse = httptest.NewRecorder()
+	srv.router.ServeHTTP(providerResponse, publicRequest(http.MethodGet, providerPath))
+	if providerResponse.Code != http.StatusNotFound {
+		t.Fatalf("disabled OIDC route after live change status = %d, want 404", providerResponse.Code)
+	}
+	openAPIResponse = httptest.NewRecorder()
+	srv.router.ServeHTTP(openAPIResponse, publicRequest(http.MethodGet, "/api/swagger"))
+	if hasOIDCOperation(openAPIResponse.Body.Bytes()) {
+		t.Fatal("disabled OIDC route remained in the served OpenAPI document")
+	}
+	srv.restoreMaintenance.Store(true)
+	maintenanceRequest := httptest.NewRequest(http.MethodGet, cfg.Server.APIBasePath()+"/server/unavailable", nil)
+	maintenanceRequest.Host = "caslink.test"
+	maintenanceRequest.Header.Set("Accept", "application/json")
+	maintenanceResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(maintenanceResponse, maintenanceRequest)
+	srv.restoreMaintenance.Store(false)
+	if maintenanceResponse.Code != http.StatusServiceUnavailable {
+		t.Fatalf("maintenance response status = %d, want %d", maintenanceResponse.Code, http.StatusServiceUnavailable)
+	}
+	if got := maintenanceResponse.Header().Get("X-Build"); got != srv.buildStamp() {
+		t.Errorf("maintenance response X-Build = %q, want %q", got, srv.buildStamp())
+	}
+	if got := maintenanceResponse.Header().Get("X-Request-Id"); got == "" {
+		t.Error("maintenance response is missing its request ID")
+	}
+	if got := maintenanceResponse.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("maintenance response X-Content-Type-Options = %q, want nosniff", got)
+	}
+	srv.clusterRemoved.Store(true)
+	removedRequest := httptest.NewRequest(http.MethodGet, cfg.Server.APIBasePath()+"/server/unavailable", nil)
+	removedResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(removedResponse, removedRequest)
+	srv.clusterRemoved.Store(false)
+	if removedResponse.Code != http.StatusServiceUnavailable {
+		t.Fatalf("removed-node response status = %d, want %d", removedResponse.Code, http.StatusServiceUnavailable)
+	}
+	if got := removedResponse.Header().Get("X-Build"); got != srv.buildStamp() {
+		t.Errorf("removed-node response X-Build = %q, want %q", got, srv.buildStamp())
+	}
+	if got := removedResponse.Header().Get("X-Request-Id"); got == "" {
+		t.Error("removed-node response is missing its request ID")
+	}
+	if got := removedResponse.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("removed-node response X-Content-Type-Options = %q, want nosniff", got)
+	}
 	for _, path := range []string{
 		"/server/" + cfg.Server.AdminPath + "/billing",
 		"/server/" + cfg.Server.AdminPath + "/moderation/orgs",
@@ -693,6 +964,16 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		for _, route := range srv.routeRegistry.MountedRoutes() {
 			mounted[route.Method+" "+route.Path] = true
 		}
+		for _, route := range []string{
+			http.MethodPost + " /users/domains/{domain}/target",
+			http.MethodPost + " /orgs/{slug}/domains/{domain}/target",
+			http.MethodPost + " /api/v1/users/domains/{domain}/target",
+			http.MethodPost + " /api/v1/orgs/{slug}/domains/{domain}/target",
+		} {
+			if mounted[route] {
+				t.Errorf("domain target route is mounted without a declared targetable resource: %s", route)
+			}
+		}
 		for _, page := range pages {
 			if !mounted[page.Method+" "+page.Path] {
 				t.Errorf("page registry contains an unmounted route: %s %s", page.Method, page.Path)
@@ -725,6 +1006,9 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		if _, exists := registered["/server/preferences/sync/import"]; exists {
 			t.Error("GET import action is incorrectly present in the global page registry")
 		}
+		if _, exists := registered["/server/preferences/tokens"]; exists {
+			t.Error("SERVER preferences must not register the API/HYBRID owner-token page")
+		}
 		if !registered["/server/preferences"].Exclude {
 			t.Error("Preferences hub must be excluded from the sitemap")
 		}
@@ -739,6 +1023,120 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		}
 	})
 
+	t.Run("help and preferences hubs match the live page registry", func(t *testing.T) {
+		pages := srv.routeRegistry.PageRegistry().Pages()
+		registeredByHub := map[string][]routecontract.PageMetadata{
+			"help":        {},
+			"preferences": {},
+		}
+		registeredPaths := make(map[string]bool)
+		for _, page := range pages {
+			registeredPaths[page.Method+" "+page.Path] = true
+			for hub := range registeredByHub {
+				prefix := "/server/" + hub + "/"
+				if page.Method == http.MethodGet && strings.HasPrefix(page.Path, prefix) && !strings.Contains(strings.TrimPrefix(page.Path, prefix), "/") {
+					registeredByHub[hub] = append(registeredByHub[hub], page)
+				}
+			}
+		}
+		for hub := range registeredByHub {
+			sort.Slice(registeredByHub[hub], func(i, j int) bool {
+				if registeredByHub[hub][i].Order == registeredByHub[hub][j].Order {
+					return registeredByHub[hub][i].Path < registeredByHub[hub][j].Path
+				}
+				return registeredByHub[hub][i].Order < registeredByHub[hub][j].Order
+			})
+		}
+
+		for hub, expectedPages := range registeredByHub {
+			hubPath := "/server/" + hub
+			hubResponse := httptest.NewRecorder()
+			srv.router.ServeHTTP(hubResponse, publicRequest(http.MethodGet, hubPath))
+			if hubResponse.Code != http.StatusOK || !strings.HasPrefix(hubResponse.Header().Get("Content-Type"), "text/html") {
+				t.Errorf("GET %s returned %d with content type %q; want HTML 200", hubPath, hubResponse.Code, hubResponse.Header().Get("Content-Type"))
+				continue
+			}
+			doc, err := xhtml.Parse(strings.NewReader(hubResponse.Body.String()))
+			if err != nil {
+				t.Errorf("parse %s response: %v", hubPath, err)
+				continue
+			}
+			var renderedLinks []string
+			var collectHubLinks func(*xhtml.Node, bool)
+			collectHubLinks = func(node *xhtml.Node, inHubList bool) {
+				if node.Type == xhtml.ElementNode {
+					inHubList = inHubList || (node.Data == "ul" && classContains(node, "hub-list"))
+					if inHubList && node.Data == "a" {
+						for _, attr := range node.Attr {
+							if attr.Key == "href" {
+								renderedLinks = append(renderedLinks, attr.Val)
+							}
+						}
+					}
+				}
+				for child := node.FirstChild; child != nil; child = child.NextSibling {
+					collectHubLinks(child, inHubList)
+				}
+			}
+			collectHubLinks(doc, false)
+			wantLinks := make([]string, 0, len(expectedPages))
+			for _, page := range expectedPages {
+				wantLinks = append(wantLinks, page.Path)
+				response := httptest.NewRecorder()
+				srv.router.ServeHTTP(response, publicRequest(http.MethodGet, page.Path))
+				if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/html") {
+					t.Errorf("registered hub page GET %s returned %d with content type %q; want HTML 200", page.Path, response.Code, response.Header().Get("Content-Type"))
+				}
+			}
+			if !reflect.DeepEqual(renderedLinks, wantLinks) {
+				t.Errorf("%s hub links = %v, want each registered direct child once in registry order: %v", hub, renderedLinks, wantLinks)
+			}
+		}
+
+		apiHelp := httptest.NewRecorder()
+		srv.router.ServeHTTP(apiHelp, publicRequest(http.MethodGet, strings.TrimRight(cfg.Server.APIBasePath(), "/")+"/server/help"))
+		if apiHelp.Code != http.StatusOK || !strings.HasPrefix(apiHelp.Header().Get("Content-Type"), "application/json") {
+			t.Errorf("GET API help returned %d with content type %q; want JSON 200", apiHelp.Code, apiHelp.Header().Get("Content-Type"))
+		} else {
+			var response struct {
+				OK   bool `json:"ok"`
+				Data struct {
+					Pages []struct {
+						Path string `json:"path"`
+					} `json:"pages"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(apiHelp.Body.Bytes(), &response); err != nil {
+				t.Errorf("decode API help response: %v", err)
+			} else {
+				var helpPaths []string
+				for _, page := range response.Data.Pages {
+					helpPaths = append(helpPaths, page.Path)
+				}
+				wantHelpPaths := make([]string, 0, len(registeredByHub["help"]))
+				for _, page := range registeredByHub["help"] {
+					wantHelpPaths = append(wantHelpPaths, page.Path)
+				}
+				if !response.OK || !reflect.DeepEqual(helpPaths, wantHelpPaths) {
+					t.Errorf("API help page paths = %v (ok=%t), want each registered help page once in registry order: %v", helpPaths, response.OK, wantHelpPaths)
+				}
+			}
+		}
+
+		declaredActions := map[string]bool{
+			http.MethodGet + " /server/preferences/sync/import": true,
+		}
+		for _, route := range srv.routeRegistry.MountedRoutes() {
+			if route.Method != http.MethodGet || (!strings.HasPrefix(route.Path, "/server/help/") && !strings.HasPrefix(route.Path, "/server/preferences/")) {
+				continue
+			}
+			key := route.Method + " " + route.Path
+			if !registeredPaths[key] && !declaredActions[key] {
+				t.Errorf("mounted hub GET route %s is neither a registered page nor a PART 16 action route", key)
+			}
+		}
+	})
+
 	for _, path := range []string{
 		"/server/about", "/server/help", "/server/contact", "/server/dpo", "/server/federation", "/server/privacy", "/server/terms",
 		"/server/security", "/server/security/policy", "/server/security/thanks", "/server/help/mcp", "/server/preferences", "/server/preferences/sync",
@@ -749,11 +1147,12 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		"/robots.txt", "/sitemap.xml",
 	} {
 		t.Run(path, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request := publicRequest(http.MethodGet, path)
 			request.Host = "caslink.test"
 			response := httptest.NewRecorder()
 			srv.router.ServeHTTP(response, request)
-			if response.Code == http.StatusNotFound || response.Code >= http.StatusInternalServerError {
+			invalidVerificationLink := path == "/server/auth/verify/test-token"
+			if (response.Code == http.StatusNotFound && !invalidVerificationLink) || response.Code >= http.StatusInternalServerError {
 				t.Fatalf("GET %s returned %d: %s", path, response.Code, response.Body.String())
 			}
 			if isConformancePage(path) && strings.HasPrefix(response.Header().Get("Content-Type"), "text/html") {
@@ -763,7 +1162,7 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 	}
 
 	t.Run("recovery submission is POST-only", func(t *testing.T) {
-		request := httptest.NewRequest(http.MethodGet, "/server/auth/recovery/use", nil)
+		request := publicRequest(http.MethodGet, "/server/auth/recovery/use")
 		response := httptest.NewRecorder()
 		srv.router.ServeHTTP(response, request)
 		if response.Code != http.StatusMethodNotAllowed {
@@ -773,14 +1172,15 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 
 	t.Run("MCP routes accept POST only", func(t *testing.T) {
 		for _, path := range []string{"/api/mcp", "/mcp", "/api/v1/server/mcp"} {
-			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request := publicRequest(http.MethodGet, path)
 			response := httptest.NewRecorder()
 			srv.router.ServeHTTP(response, request)
 			if response.Code != http.StatusMethodNotAllowed && response.Code != http.StatusNotFound {
 				t.Errorf("GET %s status = %d, want %d or %d", path, response.Code, http.StatusMethodNotAllowed, http.StatusNotFound)
 			}
 
-			request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+			request = publicRequest(http.MethodPost, path)
+			request.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
 			request.Header.Set("Content-Type", "application/json")
 			response = httptest.NewRecorder()
 			srv.router.ServeHTTP(response, request)
@@ -792,7 +1192,7 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 
 	t.Run("user and organization API collection routes omit trailing slashes", func(t *testing.T) {
 		for _, path := range []string{"/api/v1/users", "/api/v1/orgs"} {
-			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request := publicRequest(http.MethodGet, path)
 			response := httptest.NewRecorder()
 			srv.router.ServeHTTP(response, request)
 			if response.Code != http.StatusUnauthorized {
@@ -810,7 +1210,7 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		if !srv.router.Match(chi.NewRouteContext(), http.MethodGet, path) {
 			t.Fatalf("GET %s is not registered", path)
 		}
-		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request := publicRequest(http.MethodGet, path)
 		response := httptest.NewRecorder()
 		srv.router.ServeHTTP(response, request)
 		if response.Code != http.StatusUnauthorized {
@@ -833,7 +1233,8 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 				t.Errorf("%s %s is not registered", route.method, route.path)
 				continue
 			}
-			request := httptest.NewRequest(route.method, route.path, strings.NewReader(route.body))
+			request := publicRequest(route.method, route.path)
+			request.Body = io.NopCloser(strings.NewReader(route.body))
 			response := httptest.NewRecorder()
 			srv.router.ServeHTTP(response, request)
 			if response.Code != http.StatusUnauthorized {
@@ -844,7 +1245,7 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 
 	t.Run("static user pages are not shadowed by the public profile route", func(t *testing.T) {
 		for _, path := range []string{"/users/dashboard", "/users/billing", "/users/profile", "/users/consents", "/users/data/export", "/users/settings", "/users/notifications", "/users/security", "/users/domains", "/users/tokens", "/orgs/new", "/orgs/invite/accept/test-token"} {
-			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request := publicRequest(http.MethodGet, path)
 			response := httptest.NewRecorder()
 			srv.router.ServeHTTP(response, request)
 			if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/server/auth/login" {
@@ -861,7 +1262,8 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		if srv.router.Match(chi.NewRouteContext(), http.MethodPost, "/api/v1/orgs/urls/example-code/federation") {
 			t.Fatal("federation publishing is still registered under the organization API scope")
 		}
-		request := httptest.NewRequest(http.MethodPost, userPath, strings.NewReader(`{"published":true}`))
+		request := publicRequest(http.MethodPost, userPath)
+		request.Body = io.NopCloser(strings.NewReader(`{"published":true}`))
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
 		srv.router.ServeHTTP(response, request)
@@ -911,7 +1313,8 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		}
 
 		form := url.Values{"choice": {"accept"}}
-		request := httptest.NewRequest(http.MethodPost, "/server/consent", strings.NewReader(form.Encode()))
+		request := publicRequest(http.MethodPost, "/server/consent")
+		request.Body = io.NopCloser(strings.NewReader(form.Encode()))
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		response := httptest.NewRecorder()
 		srv.router.ServeHTTP(response, request)
@@ -920,7 +1323,7 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 		}
 	})
 	t.Run("privacy page exposes CSRF token for anonymous preference saves", func(t *testing.T) {
-		request := httptest.NewRequest(http.MethodGet, "/server/privacy", nil)
+		request := publicRequest(http.MethodGet, "/server/privacy")
 		response := httptest.NewRecorder()
 		srv.router.ServeHTTP(response, request)
 		if response.Code != http.StatusOK {
@@ -936,6 +1339,41 @@ func TestNewServerRegistersAndServesPublicRoutes(t *testing.T) {
 			t.Fatal("privacy page did not expose the issued CSRF token in its form")
 		}
 	})
+}
+
+func TestServerOmitsFederationRoutesWhenFeatureIsDisabled(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"config", "data", "logs", "backups"} {
+		if err := os.MkdirAll(filepath.Join(root, name), 0700); err != nil {
+			t.Fatalf("create %s directory: %v", name, err)
+		}
+	}
+	cfg := config.DefaultConfig()
+	cfg.Server.FQDN = "caslink.test"
+	cfg.Server.Domains = []string{"caslink.test"}
+	cfg.Server.Mode = "development"
+	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	configDir := filepath.Join(root, "config")
+	if err := config.SetSecretConfigValues(configDir, map[string]any{
+		"security.encryption_key":         cfg.Server.Security.EncryptionKey,
+		"security.encryption_key_version": 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", configDir, filepath.Join(root, "backups"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Stop() })
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/federation/announcements"},
+		{http.MethodPost, "/api/v1/users/urls/example/federation"},
+		{http.MethodPost, "/users/urls/example/federation"},
+	} {
+		if srv.router.Match(chi.NewRouteContext(), route.method, route.path) {
+			t.Errorf("federation route %s %s is mounted while federation is disabled", route.method, route.path)
+		}
+	}
 }
 
 func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig) {
@@ -979,7 +1417,7 @@ func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig)
 		}
 		var enabled bool
 		var found bool
-		if strings.HasPrefix(route.Condition, "server.") || route.Condition == "debug" {
+		if strings.HasPrefix(route.Condition, "server.") || strings.HasPrefix(route.Condition, "ssl.") || route.Condition == "debug" {
 			enabled, found = configConditionEnabled(cfg, route.Condition)
 		} else {
 			enabled, found = ideaCapabilityEnabled(string(ideaBytes), route.Condition), true
@@ -992,6 +1430,35 @@ func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig)
 	templateRoutes, err := routecontract.ParseTemplate(string(aiBytes), options)
 	if err != nil {
 		t.Fatalf("parse enabled AI.md route tables: %v", err)
+	}
+	projectOptions := options
+	projectOptions.EnabledOptional = nil
+	allProjectRoutes, err := routecontract.ParseIDEA(string(ideaBytes), projectOptions)
+	if err != nil {
+		t.Fatalf("parse all IDEA.md API routes: %v", err)
+	}
+	allProjectPageRoutes, err := routecontract.ParseIDEAPageRoutes(string(ideaBytes), projectOptions)
+	if err != nil {
+		t.Fatalf("parse all IDEA.md page routes: %v", err)
+	}
+	for _, route := range append(allProjectRoutes, allProjectPageRoutes...) {
+		if !route.Optional || route.Condition == "" {
+			continue
+		}
+		if _, resolved := options.EnabledOptional[route.Condition]; resolved {
+			continue
+		}
+		var enabled bool
+		if strings.HasPrefix(route.Condition, "server.") || strings.HasPrefix(route.Condition, "ssl.") || route.Condition == "debug" {
+			var found bool
+			enabled, found = configConditionEnabled(cfg, route.Condition)
+			if !found {
+				t.Fatalf("cannot resolve optional IDEA.md route condition %q against server configuration", route.Condition)
+			}
+		} else {
+			enabled = ideaCapabilityEnabled(string(ideaBytes), route.Condition)
+		}
+		options.EnabledOptional[route.Condition] = enabled
 	}
 	projectRoutes, err := routecontract.ParseIDEA(string(ideaBytes), options)
 	if err != nil {
@@ -1013,7 +1480,27 @@ func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig)
 	}); err != nil {
 		t.Fatalf("walk registered routes: %v", err)
 	}
+	for _, route := range allTemplateRoutes {
+		if !route.Optional || routecontract.ConditionForPath(route.Path) == "" {
+			continue
+		}
+		probePath := strings.ReplaceAll(route.Path, "{}", "provider-test")
+		if !srv.router.Match(chi.NewRouteContext(), route.Method, probePath) {
+			t.Errorf("conditional provider route %s is missing from the registered route superset", routeContractKey(route.Method, route.Path))
+		}
+	}
+	activeRegistered := make([]routecontract.Route, 0, len(registered))
+	for _, route := range registered {
+		condition := routecontract.ConditionForPath(route.Path)
+		if condition != "" {
+			if enabled, found := configConditionEnabled(cfg, condition); !found || !enabled {
+				continue
+			}
+		}
+		activeRegistered = append(activeRegistered, route)
+	}
 	openAPIRequest := httptest.NewRequest(http.MethodGet, "/api/swagger", nil)
+	openAPIRequest.Host = cfg.Server.Domains[0]
 	openAPIResponse := httptest.NewRecorder()
 	srv.router.ServeHTTP(openAPIResponse, openAPIRequest)
 	if openAPIResponse.Code != http.StatusOK {
@@ -1064,11 +1551,13 @@ func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig)
 		}
 	}
 	pageRegistryRoutes := srv.routeRegistry.PageRegistry().Routes()
-	if err := routecontract.Compare(contractRoutes, registered, openAPIRoutes, pageRegistryRoutes); err != nil {
+	if err := routecontract.Compare(contractRoutes, activeRegistered, openAPIRoutes, pageRegistryRoutes); err != nil {
 		t.Fatal(err)
 	}
-	assertGETHeadParity(t, srv, registered)
-	assertRoutePrefixesCovered(t, contractRoutes, registered)
+	assertGETHeadParity(t, srv, activeRegistered, contractRoutes)
+	assertAuthorizedAdminGETHeadParity(t, srv)
+	assertAuthorizedUserGETHeadParity(t, srv)
+	assertRoutePrefixesCovered(t, contractRoutes, activeRegistered)
 	for _, route := range pageRegistryRoutes {
 		if !hasEquivalentRoute(route, contractRoutes) {
 			t.Errorf("%s is a rendered page but missing from AI.md or IDEA.md", routeContractKey(route.Method, route.Path))
@@ -1081,7 +1570,7 @@ func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig)
 			continue
 		}
 		key := routeContractKey(route.Method, route.Path)
-		if !hasEquivalentRoute(route, registered) {
+		if !hasEquivalentRoute(route, activeRegistered) {
 			t.Errorf("%s is a PAGE route in AI.md or IDEA.md but missing from the router", key)
 		}
 		if _, exists := openAPIKeys[key]; exists {
@@ -1090,12 +1579,406 @@ func assertAPIRouteContract(t *testing.T, srv *Server, cfg *config.ServerConfig)
 	}
 }
 
-func assertGETHeadParity(t *testing.T, srv *Server, routes []routecontract.Route) {
+func assertAuthorizedAdminGETHeadParity(t *testing.T, srv *Server) {
 	t.Helper()
+	auth := service.NewAuthService(srv.store)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := srv.store.EnsureGeneratedAppSecrets(ctx); err != nil {
+		t.Fatalf("initialize session signing secret for authenticated GET/HEAD parity: %v", err)
+	}
+	if err := auth.CreatePrimaryAdmin(ctx, "head-parity-admin", "Correct-Horse-Battery-72!", "head-parity@example.test"); err != nil {
+		t.Fatalf("create administrator for authenticated GET/HEAD parity: %v", err)
+	}
+	admin, err := auth.GetAdminByUsername(ctx, "head-parity-admin")
+	if err != nil {
+		t.Fatalf("load administrator for authenticated GET/HEAD parity: %v", err)
+	}
+	sessionID, err := auth.CreateSession(ctx, admin.ID, false)
+	if err != nil {
+		t.Fatalf("create administrator session for authenticated GET/HEAD parity: %v", err)
+	}
+	signedSession, err := auth.SignSessionCookie(ctx, "admin", sessionID)
+	if err != nil {
+		t.Fatalf("sign administrator session for authenticated GET/HEAD parity: %v", err)
+	}
+	moderatedUser, err := auth.RegisterUser(ctx, "head-parity-mira", "head-parity-mira@example.test", "Correct-Horse-Battery-72!")
+	if err != nil {
+		t.Fatalf("create moderation user for authenticated GET/HEAD parity: %v", err)
+	}
+	const reportID = "sec_abcdef0123456789"
+	reportKey, err := appcrypto.DecodeKey(srv.config.Server.Security.RuntimeEncryptionKey())
+	if err != nil {
+		t.Fatalf("decode report encryption key for authenticated GET/HEAD parity: %v", err)
+	}
+	reportBody, err := appcrypto.EncryptGCM(reportKey, []byte(`{"summary":"valid dynamic route fixture"}`))
+	if err != nil {
+		t.Fatalf("encrypt report fixture for authenticated GET/HEAD parity: %v", err)
+	}
+	if err := srv.store.InsertSecurityReport(store.SecurityReport{
+		TrackingID: reportID, IDWindow: 1, Severity: "high", Component: "server", Status: "received",
+		BodyEncrypted: reportBody, BodyAlgorithm: "aes-256-gcm",
+	}); err != nil {
+		t.Fatalf("insert security report fixture for authenticated GET/HEAD parity: %v", err)
+	}
+
+	path := "/server/" + srv.adminPath
+	primaryHost := ""
+	if len(srv.config.Server.Domains) > 0 {
+		primaryHost = srv.config.Server.Domains[0]
+	}
+	request := func(method string) *http.Request {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = primaryHost
+		req.RemoteAddr = "198.51.100.251:1234"
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName("admin"), Value: signedSession})
+		return req
+	}
+	getResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(getResponse, request(http.MethodGet))
+	if getResponse.Code != http.StatusOK {
+		t.Fatalf("authenticated GET %s status = %d, want 200", path, getResponse.Code)
+	}
+	stateCtx, cancelState := context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := srv.store.ServerDB.ExecContext(stateCtx, `UPDATE admin_sessions SET last_active=? WHERE id=?`, time.Now().Unix()-1, sessionID); err != nil {
+		cancelState()
+		t.Fatalf("prepare administrator activity state for HEAD mutation check: %v", err)
+	}
+	cancelState()
+	afterGet := serverDatabaseState(t, srv)
+	headResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(headResponse, request(http.MethodHead))
+	afterHead := serverDatabaseState(t, srv)
+	if changedTables := serverDatabaseStateChanges(afterGet, afterHead); len(changedTables) > 0 {
+		t.Errorf("authenticated GET/HEAD %s changed persistent database tables: %s", path, strings.Join(changedTables, ", "))
+	}
+	if headResponse.Code != getResponse.Code {
+		t.Errorf("authenticated HEAD %s status = %d; GET status = %d", path, headResponse.Code, getResponse.Code)
+	}
+	for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Vary", "WWW-Authenticate"} {
+		want := getResponse.Header().Get(name)
+		if name == "Content-Length" && want == "" && getResponse.Body.Len() > 0 {
+			want = strconv.Itoa(getResponse.Body.Len())
+		}
+		if got := headResponse.Header().Get(name); got != want {
+			t.Errorf("authenticated HEAD %s %s = %q; GET = %q", path, name, got, want)
+		}
+	}
+	if headResponse.Body.Len() != 0 {
+		t.Errorf("authenticated HEAD %s returned %d body bytes", path, headResponse.Body.Len())
+	}
+	if cookies := headResponse.Header().Values("Set-Cookie"); len(cookies) != 0 {
+		t.Errorf("authenticated HEAD %s set cookies: %q", path, cookies)
+	}
+
+	for _, protectedPath := range []string{
+		path + "/head-parity-admin/profile",
+		path + "/head-parity-admin/preferences",
+		path + "/head-parity-admin/notifications",
+		path + "/head-parity-admin/profile/security",
+		path + "/moderation/users/" + strconv.FormatInt(moderatedUser.ID, 10),
+		path + "/security/reports/" + reportID,
+	} {
+		makeRequest := func(method string) *http.Request {
+			req := httptest.NewRequest(method, protectedPath, nil)
+			req.Host = primaryHost
+			req.RemoteAddr = "198.51.100.251:1234"
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookieName("admin"), Value: signedSession})
+			return req
+		}
+		get := httptest.NewRecorder()
+		srv.router.ServeHTTP(get, makeRequest(http.MethodGet))
+		if get.Code != http.StatusOK {
+			t.Errorf("authenticated GET %s status = %d, want 200", protectedPath, get.Code)
+			continue
+		}
+		beforeHead := serverDatabaseState(t, srv)
+		head := httptest.NewRecorder()
+		srv.router.ServeHTTP(head, makeRequest(http.MethodHead))
+		afterHead := serverDatabaseState(t, srv)
+		if changedTables := serverDatabaseStateChanges(beforeHead, afterHead); len(changedTables) > 0 {
+			t.Errorf("authenticated HEAD %s changed persistent database tables: %s", protectedPath, strings.Join(changedTables, ", "))
+		}
+		if head.Code != get.Code {
+			t.Errorf("authenticated HEAD %s status = %d; GET status = %d", protectedPath, head.Code, get.Code)
+		}
+		for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Vary", "WWW-Authenticate"} {
+			want := get.Header().Get(name)
+			if name == "Content-Length" && want == "" && get.Body.Len() > 0 {
+				want = strconv.Itoa(get.Body.Len())
+			}
+			if got := head.Header().Get(name); got != want {
+				t.Errorf("authenticated HEAD %s %s = %q; GET = %q", protectedPath, name, got, want)
+			}
+		}
+		if head.Body.Len() != 0 {
+			t.Errorf("authenticated HEAD %s returned %d body bytes", protectedPath, head.Body.Len())
+		}
+		if cookies := head.Header().Values("Set-Cookie"); len(cookies) != 0 {
+			t.Errorf("authenticated HEAD %s set cookies: %q", protectedPath, cookies)
+		}
+	}
+
+	seenAdminPages := map[string]struct{}{
+		path:                                         {},
+		path + "/head-parity-admin/profile":          {},
+		path + "/head-parity-admin/preferences":      {},
+		path + "/head-parity-admin/notifications":    {},
+		path + "/head-parity-admin/profile/security": {},
+	}
+	for _, route := range srv.routeRegistry.PageRegistry().Routes() {
+		if route.Method != http.MethodGet || route.Path != path && !strings.HasPrefix(route.Path, path+"/") || strings.Contains(route.Path, "{") {
+			continue
+		}
+		if _, exists := seenAdminPages[route.Path]; exists {
+			continue
+		}
+		seenAdminPages[route.Path] = struct{}{}
+		makeRequest := func(method string) *http.Request {
+			req := httptest.NewRequest(method, route.Path, nil)
+			req.Host = primaryHost
+			req.RemoteAddr = "192.0.2.2:1234"
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookieName("admin"), Value: signedSession})
+			return req
+		}
+		get := httptest.NewRecorder()
+		srv.router.ServeHTTP(get, makeRequest(http.MethodGet))
+		beforeHead := serverDatabaseState(t, srv)
+		head := httptest.NewRecorder()
+		srv.router.ServeHTTP(head, makeRequest(http.MethodHead))
+		afterHead := serverDatabaseState(t, srv)
+		if changedTables := serverDatabaseStateChanges(beforeHead, afterHead); len(changedTables) > 0 {
+			t.Errorf("authenticated HEAD %s changed persistent database tables: %s", route.Path, strings.Join(changedTables, ", "))
+		}
+		if head.Code != get.Code {
+			t.Errorf("authenticated HEAD %s status = %d; GET status = %d", route.Path, head.Code, get.Code)
+		}
+		for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Content-Disposition", "Vary", "WWW-Authenticate"} {
+			want := get.Header().Get(name)
+			if name == "Content-Length" && want == "" && get.Body.Len() > 0 {
+				want = strconv.Itoa(get.Body.Len())
+			}
+			if got := head.Header().Get(name); got != want {
+				t.Errorf("authenticated HEAD %s %s = %q; GET = %q", route.Path, name, got, want)
+			}
+		}
+		if head.Body.Len() != 0 {
+			t.Errorf("authenticated HEAD %s returned %d body bytes", route.Path, head.Body.Len())
+		}
+		if cookies := head.Header().Values("Set-Cookie"); len(cookies) != 0 {
+			t.Errorf("authenticated HEAD %s set cookies: %q", route.Path, cookies)
+		}
+	}
+
+	expiredSessionCtx, cancelExpiredSession := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelExpiredSession()
+	expiredSessionID, err := auth.CreateSession(expiredSessionCtx, admin.ID, false)
+	if err != nil {
+		t.Fatalf("create expired administrator session for HEAD parity: %v", err)
+	}
+	expiredSessionRowID, err := auth.SessionIDFromCookie(expiredSessionCtx, "admin", expiredSessionID)
+	if err != nil {
+		t.Fatalf("resolve expired administrator session for HEAD parity: %v", err)
+	}
+	expiredSession, err := auth.SignSessionCookie(expiredSessionCtx, "admin", expiredSessionID)
+	if err != nil {
+		t.Fatalf("sign expired administrator session for HEAD parity: %v", err)
+	}
+	stateCtx, cancelState = context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := srv.store.ServerDB.ExecContext(stateCtx, `UPDATE admin_sessions SET last_active=? WHERE id=?`, time.Now().Add(-48*time.Hour).Unix(), expiredSessionRowID); err != nil {
+		cancelState()
+		t.Fatalf("expire administrator session for HEAD parity: %v", err)
+	}
+	cancelState()
+	beforeExpiredHead := serverDatabaseState(t, srv)
+	expiredHeadRequest := httptest.NewRequest(http.MethodHead, path, nil)
+	expiredHeadRequest.Host = primaryHost
+	expiredHeadRequest.RemoteAddr = "198.51.100.251:1234"
+	expiredHeadRequest.AddCookie(&http.Cookie{Name: auth.SessionCookieName("admin"), Value: expiredSession})
+	expiredHeadResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(expiredHeadResponse, expiredHeadRequest)
+	afterExpiredHead := serverDatabaseState(t, srv)
+	if changedTables := serverDatabaseStateChanges(beforeExpiredHead, afterExpiredHead); len(changedTables) > 0 {
+		t.Errorf("HEAD %s with an expired session changed persistent database tables: %s", path, strings.Join(changedTables, ", "))
+	}
+	if expiredHeadResponse.Code != http.StatusSeeOther || expiredHeadResponse.Body.Len() != 0 || len(expiredHeadResponse.Header().Values("Set-Cookie")) != 0 {
+		t.Errorf("expired-session HEAD response = status %d, body %d bytes, cookies %q; want 303, no body, no cookies", expiredHeadResponse.Code, expiredHeadResponse.Body.Len(), expiredHeadResponse.Header().Values("Set-Cookie"))
+	}
+}
+
+func assertAuthorizedUserGETHeadParity(t *testing.T, srv *Server) {
+	t.Helper()
+	auth := service.NewAuthService(srv.store)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := srv.store.EnsureGeneratedAppSecrets(ctx); err != nil {
+		t.Fatalf("initialize session signing secret for user GET/HEAD parity: %v", err)
+	}
+	user, err := auth.RegisterUser(ctx, "head-parity-user", "head-parity-user@example.test", "Correct-Horse-Battery-72!")
+	if err != nil {
+		t.Fatalf("create user for authenticated GET/HEAD parity: %v", err)
+	}
+	managedURL, err := service.NewURLService(srv.store).CreateURLForUser(ctx, user.ID, &model.CreateURLRequest{LongURL: "https://example.test/head-parity"})
+	if err != nil {
+		t.Fatalf("create managed URL for authenticated GET/HEAD parity: %v", err)
+	}
+	organization, err := service.NewOrgService(srv.store).CreateOrganization(ctx, user.ID, "Head Parity Organization", "head-parity-org")
+	if err != nil {
+		t.Fatalf("create organization for authenticated GET/HEAD parity: %v", err)
+	}
+	apiToken, err := service.NewTokenService(srv.store).CreateToken(ctx, user.ID, "user", "head-parity", []string{"global"}, nil)
+	if err != nil {
+		t.Fatalf("create user API token for authenticated GET/HEAD parity: %v", err)
+	}
+	sessionID, err := auth.CreateUserSession(ctx, user.ID, false)
+	if err != nil {
+		t.Fatalf("create user session for authenticated GET/HEAD parity: %v", err)
+	}
+	signedSession, err := auth.SignSessionCookie(ctx, "user", sessionID)
+	if err != nil {
+		t.Fatalf("sign user session for authenticated GET/HEAD parity: %v", err)
+	}
+	path := "/users/settings"
+	request := func(method string) *http.Request {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = srv.config.Server.Domains[0]
+		req.RemoteAddr = "198.51.100.250:1234"
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName("user"), Value: signedSession})
+		return req
+	}
+	getResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(getResponse, request(http.MethodGet))
+	if getResponse.Code != http.StatusOK {
+		t.Fatalf("authenticated GET %s status = %d, want 200", path, getResponse.Code)
+	}
+	stateCtx, cancelState := context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := srv.store.UsersDB.ExecContext(stateCtx, `UPDATE user_sessions SET last_active=? WHERE id=?`, time.Now().Unix()-1, sessionID); err != nil {
+		cancelState()
+		t.Fatalf("prepare user activity state for HEAD mutation check: %v", err)
+	}
+	cancelState()
+	beforeHead := serverDatabaseState(t, srv)
+	headResponse := httptest.NewRecorder()
+	srv.router.ServeHTTP(headResponse, request(http.MethodHead))
+	afterHead := serverDatabaseState(t, srv)
+	if changedTables := serverDatabaseStateChanges(beforeHead, afterHead); len(changedTables) > 0 {
+		t.Errorf("authenticated GET/HEAD %s changed persistent database tables: %s", path, strings.Join(changedTables, ", "))
+	}
+	if headResponse.Code != getResponse.Code {
+		t.Errorf("authenticated HEAD %s status = %d; GET status = %d", path, headResponse.Code, getResponse.Code)
+	}
+	for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Vary", "WWW-Authenticate"} {
+		want := getResponse.Header().Get(name)
+		if name == "Content-Length" && want == "" && getResponse.Body.Len() > 0 {
+			want = strconv.Itoa(getResponse.Body.Len())
+		}
+		if got := headResponse.Header().Get(name); got != want {
+			t.Errorf("authenticated HEAD %s %s = %q; GET = %q", path, name, got, want)
+		}
+	}
+	if headResponse.Body.Len() != 0 {
+		t.Errorf("authenticated HEAD %s returned %d body bytes", path, headResponse.Body.Len())
+	}
+	if cookies := headResponse.Header().Values("Set-Cookie"); len(cookies) != 0 {
+		t.Errorf("authenticated HEAD %s set cookies: %q", path, cookies)
+	}
+
+	// Public profile and organization reads do not consume an optional Bearer token.
+	userAndOrgPaths := []struct {
+		path            string
+		expectsTokenUse bool
+	}{
+		{path: "/users/" + user.Username},
+		{path: "/users/urls/" + managedURL.ShortCode},
+		{path: srv.config.Server.APIBasePath() + "/users/settings", expectsTokenUse: true},
+		{path: srv.config.Server.APIBasePath() + "/users/" + user.Username},
+		{path: "/orgs/" + organization.Slug},
+		{path: srv.config.Server.APIBasePath() + "/orgs/" + organization.Slug},
+		{path: srv.config.Server.APIBasePath() + "/orgs/" + organization.Slug + "/members"},
+		{path: "/orgs/" + organization.Slug + "/settings"},
+		{path: "/orgs/" + organization.Slug + "/tokens"},
+		{path: "/orgs/" + organization.Slug + "/members"},
+		{path: "/orgs/" + organization.Slug + "/members/invite"},
+		{path: "/orgs/" + organization.Slug + "/security"},
+		{path: "/orgs/" + organization.Slug + "/security/sessions"},
+		{path: "/orgs/" + organization.Slug + "/security/audit"},
+	}
+	for _, targetRoute := range userAndOrgPaths {
+		target := targetRoute.path
+		makeUserRequest := func(method string) *http.Request {
+			req := httptest.NewRequest(method, target, nil)
+			req.Host = srv.config.Server.Domains[0]
+			req.RemoteAddr = "198.51.100.249:1234"
+			if strings.HasPrefix(target, srv.config.Server.APIBasePath()+"/") {
+				req.Header.Set("Authorization", "Bearer "+apiToken)
+			} else {
+				req.AddCookie(&http.Cookie{Name: auth.SessionCookieName("user"), Value: signedSession})
+			}
+			return req
+		}
+		get := httptest.NewRecorder()
+		if targetRoute.expectsTokenUse {
+			if _, err := srv.store.UsersDB.ExecContext(ctx, `UPDATE tokens SET last_used_at=NULL WHERE name='head-parity' AND owner_id=?`, user.ID); err != nil {
+				t.Fatalf("reset API token activity before GET %s: %v", target, err)
+			}
+		}
+		srv.router.ServeHTTP(get, makeUserRequest(http.MethodGet))
+		if get.Code != http.StatusOK {
+			matched := srv.router.Find(chi.NewRouteContext(), http.MethodGet, target)
+			t.Fatalf("GET %s status = %d, matched route %q, body=%s", target, get.Code, matched, get.Body.String())
+		}
+		if targetRoute.expectsTokenUse {
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				var lastUsed sql.NullTime
+				if err := srv.store.UsersDB.QueryRowContext(ctx, `SELECT last_used_at FROM tokens WHERE name='head-parity' AND owner_id=?`, user.ID).Scan(&lastUsed); err != nil {
+					t.Fatalf("read API token activity after GET %s: %v", target, err)
+				}
+				if lastUsed.Valid {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			var lastUsed sql.NullTime
+			if err := srv.store.UsersDB.QueryRowContext(ctx, `SELECT last_used_at FROM tokens WHERE name='head-parity' AND owner_id=?`, user.ID).Scan(&lastUsed); err != nil || !lastUsed.Valid {
+				t.Fatalf("API token activity was not recorded after GET %s: %v", target, err)
+			}
+		}
+		beforeHead := serverDatabaseState(t, srv)
+		head := httptest.NewRecorder()
+		srv.router.ServeHTTP(head, makeUserRequest(http.MethodHead))
+		afterHead := serverDatabaseState(t, srv)
+		if changedTables := serverDatabaseStateChanges(beforeHead, afterHead); len(changedTables) > 0 {
+			t.Errorf("HEAD %s changed persistent database tables: %s", target, strings.Join(changedTables, ", "))
+		}
+		if head.Code != get.Code {
+			t.Errorf("HEAD %s status = %d; GET status = %d", target, head.Code, get.Code)
+		}
+		for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Vary", "WWW-Authenticate"} {
+			want := get.Header().Get(name)
+			if name == "Content-Length" && want == "" && get.Body.Len() > 0 {
+				want = strconv.Itoa(get.Body.Len())
+			}
+			if got := head.Header().Get(name); got != want {
+				t.Errorf("HEAD %s %s = %q; GET = %q", target, name, got, want)
+			}
+		}
+		if head.Body.Len() != 0 || len(head.Header().Values("Set-Cookie")) != 0 {
+			t.Errorf("HEAD %s returned %d body bytes and Set-Cookie %q", target, head.Body.Len(), head.Header().Values("Set-Cookie"))
+		}
+	}
+}
+
+func assertGETHeadParity(t *testing.T, srv *Server, routes, contract []routecontract.Route) {
+	t.Helper()
+	primaryHost := ""
+	if len(srv.config.Server.Domains) > 0 {
+		primaryHost = srv.config.Server.Domains[0]
+	}
 	seen := make(map[string]struct{})
 	headers := []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Content-Disposition", "Vary", "WWW-Authenticate"}
 	for routeIndex, route := range routes {
-		if route.Method != http.MethodGet || route.Prefix || strings.HasSuffix(strings.ToLower(route.Path), "/ws") {
+		if route.Method != http.MethodGet || route.Prefix || isDeclaredWebSocketUpgrade(route, contract) {
 			continue
 		}
 		path := regexp.MustCompile(`\{[^}]+\}`).ReplaceAllString(route.Path, "head-test")
@@ -1110,22 +1993,34 @@ func assertGETHeadParity(t *testing.T, srv *Server, routes []routecontract.Route
 
 		remoteAddr := "198.51." + strconv.Itoa(100+routeIndex/254) + "." + strconv.Itoa(routeIndex%254+1) + ":1234"
 		getRequest := httptest.NewRequest(http.MethodGet, path, nil)
+		getRequest.Host = primaryHost
 		getRequest.RemoteAddr = remoteAddr
+		beforeGet := serverDatabaseState(t, srv)
 		getResponse := httptest.NewRecorder()
 		srv.router.ServeHTTP(getResponse, getRequest)
 		afterGet := serverDatabaseState(t, srv)
+		// The AI.md contact GET row requires a new stored challenge; the conflict is logged in TODO.SERVER.md.
+		contactChallengeGET := path == srv.config.Server.APIBasePath()+"/server/contact"
+		if changedTables := serverDatabaseStateChanges(beforeGet, afterGet); len(changedTables) > 0 && !contactChallengeGET {
+			t.Errorf("GET %s changed persistent database tables: %s", path, strings.Join(changedTables, ", "))
+		}
 		headRequest := httptest.NewRequest(http.MethodHead, path, nil)
+		headRequest.Host = primaryHost
 		headRequest.RemoteAddr = remoteAddr
 		headResponse := httptest.NewRecorder()
 		srv.router.ServeHTTP(headResponse, headRequest)
 		afterHead := serverDatabaseState(t, srv)
-		if afterGet != afterHead {
-			t.Errorf("GET/HEAD %s changed persistent server database state", path)
+		if changedTables := serverDatabaseStateChanges(afterGet, afterHead); len(changedTables) > 0 {
+			t.Errorf("GET/HEAD %s changed persistent database tables: %s", path, strings.Join(changedTables, ", "))
 		}
 		if headResponse.Code != getResponse.Code {
 			t.Errorf("HEAD %s status = %d; GET status = %d", path, headResponse.Code, getResponse.Code)
 		}
 		for _, name := range headers {
+			// Contact responses include a newly generated CAPTCHA, so independent Content-Length values can differ.
+			if name == "Content-Length" && path == srv.config.Server.APIBasePath()+"/server/contact" {
+				continue
+			}
 			want := getResponse.Header().Get(name)
 			if name == "Content-Length" && want == "" && getResponse.Body.Len() > 0 {
 				want = strconv.Itoa(getResponse.Body.Len())
@@ -1141,6 +2036,59 @@ func assertGETHeadParity(t *testing.T, srv *Server, routes []routecontract.Route
 			t.Errorf("HEAD %s set cookies: %q", path, cookies)
 		}
 	}
+	consent := url.PathEscape(`{"essential":true,"preferences":true,"analytics":false,"timestamp":` + strconv.FormatInt(time.Now().Unix(), 10) + `}`)
+	for _, target := range []string{
+		"/server/about?lang=fr",
+		"/server/preferences/sync/import?theme=dark&lang=fr",
+		srv.config.Server.APIBasePath() + "/server/preferences/sync/import?theme=dark&lang=fr",
+	} {
+		makeRequest := func(method string) *http.Request {
+			request := httptest.NewRequest(method, target, nil)
+			request.Host = primaryHost
+			request.RemoteAddr = "198.51.100.252:1234"
+			request.AddCookie(&http.Cookie{Name: "cookie_consent", Value: consent})
+			return request
+		}
+		get := httptest.NewRecorder()
+		srv.router.ServeHTTP(get, makeRequest(http.MethodGet))
+		beforeHead := serverDatabaseState(t, srv)
+		head := httptest.NewRecorder()
+		srv.router.ServeHTTP(head, makeRequest(http.MethodHead))
+		after := serverDatabaseState(t, srv)
+		if head.Code != get.Code {
+			t.Errorf("HEAD %s status = %d; GET status = %d", target, head.Code, get.Code)
+		}
+		for _, name := range []string{"Content-Type", "Content-Length", "Cache-Control", "ETag", "Last-Modified", "Location", "Vary", "WWW-Authenticate"} {
+			want := get.Header().Get(name)
+			if name == "Content-Length" && want == "" && get.Body.Len() > 0 {
+				want = strconv.Itoa(get.Body.Len())
+			}
+			if got := head.Header().Get(name); got != want {
+				t.Errorf("HEAD %s %s = %q; GET = %q", target, name, got, want)
+			}
+		}
+		if head.Body.Len() != 0 || len(head.Header().Values("Set-Cookie")) != 0 {
+			t.Errorf("HEAD %s returned %d body bytes and Set-Cookie %q; want no body or cookie changes", target, head.Body.Len(), head.Header().Values("Set-Cookie"))
+		}
+		if changedTables := serverDatabaseStateChanges(beforeHead, after); len(changedTables) > 0 {
+			t.Errorf("HEAD %s changed persistent database tables: %s", target, strings.Join(changedTables, ", "))
+		}
+		if target == "/server/about?lang=fr" && !hasResponseCookie(get, "lang") {
+			t.Error("GET ?lang=fr with preference consent did not set the language cookie")
+		}
+		if strings.Contains(target, "/preferences/sync/import?") && (!hasResponseCookie(get, "theme") || !hasResponseCookie(get, "lang")) {
+			t.Errorf("GET %s did not set imported preference cookies", target)
+		}
+	}
+}
+
+func hasResponseCookie(response *httptest.ResponseRecorder, name string) bool {
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func serverDatabaseState(t *testing.T, srv *Server) string {
@@ -1149,12 +2097,14 @@ func serverDatabaseState(t *testing.T, srv *Server) string {
 	for _, database := range []struct {
 		name string
 		db   interface {
-			Query(string, ...any) (*sql.Rows, error)
-			QueryRow(string, ...any) *sql.Row
+			QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+			QueryRowContext(context.Context, string, ...any) *sql.Row
 		}
 	}{{name: "server", db: srv.store.ServerDB}, {name: "users", db: srv.store.UsersDB}} {
-		rows, err := database.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rows, err := database.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 		if err != nil {
+			cancel()
 			t.Fatalf("list %s database tables: %v", database.name, err)
 		}
 		for rows.Next() {
@@ -1163,22 +2113,103 @@ func serverDatabaseState(t *testing.T, srv *Server) string {
 				if closeErr := rows.Close(); closeErr != nil {
 					t.Errorf("close %s database table list after scan error: %v", database.name, closeErr)
 				}
+				cancel()
 				t.Fatalf("scan %s database table: %v", database.name, err)
 			}
+			// HEAD may update security rate accounting, which AI.md explicitly permits.
+			if database.name == "server" && table == "rate_limits" {
+				continue
+			}
 			quoted := `"` + strings.ReplaceAll(table, `"`, `""`) + `"`
-			var count int64
-			if err := database.db.QueryRow(`SELECT COUNT(*) FROM ` + quoted).Scan(&count); err != nil {
+			columnRows, err := database.db.QueryContext(ctx, `PRAGMA table_info(`+quoted+`)`)
+			if err != nil {
 				if closeErr := rows.Close(); closeErr != nil {
 					t.Errorf("close %s database table list after count error: %v", database.name, closeErr)
 				}
-				t.Fatalf("count %s database table %q: %v", database.name, table, err)
+				cancel()
+				t.Fatalf("inspect %s database table %q: %v", database.name, table, err)
 			}
-			state.WriteString(database.name)
-			state.WriteByte('/')
-			state.WriteString(table)
-			state.WriteByte(':')
-			state.WriteString(strconv.FormatInt(count, 10))
+			var columns []string
+			for columnRows.Next() {
+				var cid int
+				var column, dataType string
+				var notNull, primaryKey int
+				var defaultValue any
+				if err := columnRows.Scan(&cid, &column, &dataType, &notNull, &defaultValue, &primaryKey); err != nil {
+					_ = columnRows.Close()
+					_ = rows.Close()
+					cancel()
+					t.Fatalf("read %s database table %q columns: %v", database.name, table, err)
+				}
+				columns = append(columns, `"`+strings.ReplaceAll(column, `"`, `""`)+`"`)
+			}
+			if err := columnRows.Err(); err != nil {
+				_ = columnRows.Close()
+				_ = rows.Close()
+				cancel()
+				t.Fatalf("iterate %s database table %q columns: %v", database.name, table, err)
+			}
+			if err := columnRows.Close(); err != nil {
+				_ = rows.Close()
+				cancel()
+				t.Fatalf("close %s database table %q columns: %v", database.name, table, err)
+			}
+			if len(columns) == 0 {
+				continue
+			}
+			query := `SELECT * FROM ` + quoted + ` ORDER BY ` + strings.Join(columns, `, `)
+			dataRows, err := database.db.QueryContext(ctx, query)
+			if err != nil {
+				_ = rows.Close()
+				cancel()
+				t.Fatalf("read %s database table %q rows: %v", database.name, table, err)
+			}
+			values := make([]any, len(columns))
+			pointers := make([]any, len(values))
+			for i := range values {
+				pointers[i] = &values[i]
+			}
+			tableKey := database.name + "/" + table
+			encodedColumns, err := json.Marshal(columns)
+			if err != nil {
+				_ = rows.Close()
+				cancel()
+				t.Fatalf("encode %s database table %q columns: %v", database.name, table, err)
+			}
+			state.WriteString(tableKey)
+			state.WriteString(":schema=")
+			state.Write(encodedColumns)
 			state.WriteByte('\n')
+			for dataRows.Next() {
+				if err := dataRows.Scan(pointers...); err != nil {
+					_ = dataRows.Close()
+					_ = rows.Close()
+					cancel()
+					t.Fatalf("scan %s database table %q row: %v", database.name, table, err)
+				}
+				encoded, err := json.Marshal(values)
+				if err != nil {
+					_ = dataRows.Close()
+					_ = rows.Close()
+					cancel()
+					t.Fatalf("encode %s database table %q row: %v", database.name, table, err)
+				}
+				state.WriteString(tableKey)
+				state.WriteByte(':')
+				state.Write(encoded)
+				state.WriteByte('\n')
+			}
+			if err := dataRows.Err(); err != nil {
+				_ = dataRows.Close()
+				_ = rows.Close()
+				cancel()
+				t.Fatalf("iterate %s database table %q rows: %v", database.name, table, err)
+			}
+			if err := dataRows.Close(); err != nil {
+				_ = rows.Close()
+				cancel()
+				t.Fatalf("close %s database table %q rows: %v", database.name, table, err)
+			}
 		}
 		if err := rows.Err(); err != nil {
 			if closeErr := rows.Close(); closeErr != nil {
@@ -1187,10 +2218,43 @@ func serverDatabaseState(t *testing.T, srv *Server) string {
 			t.Fatalf("iterate %s database tables: %v", database.name, err)
 		}
 		if err := rows.Close(); err != nil {
+			cancel()
 			t.Fatalf("close %s database table list: %v", database.name, err)
 		}
+		cancel()
 	}
 	return state.String()
+}
+
+func serverDatabaseStateChanges(before, after string) []string {
+	collect := func(state string) map[string][]string {
+		result := make(map[string][]string)
+		for _, line := range strings.Split(state, "\n") {
+			separator := strings.IndexByte(line, ':')
+			if separator < 0 {
+				continue
+			}
+			key := line[:separator]
+			result[key] = append(result[key], line)
+		}
+		return result
+	}
+	left, right := collect(before), collect(after)
+	keys := make(map[string]struct{}, len(left)+len(right))
+	for key := range left {
+		keys[key] = struct{}{}
+	}
+	for key := range right {
+		keys[key] = struct{}{}
+	}
+	changed := make([]string, 0)
+	for key := range keys {
+		if strings.Join(left[key], "\n") != strings.Join(right[key], "\n") {
+			changed = append(changed, key)
+		}
+	}
+	sort.Strings(changed)
+	return changed
 }
 
 func assertRoutePrefixesCovered(t *testing.T, contract, registered []routecontract.Route) {
@@ -1207,7 +2271,7 @@ func assertRoutePrefixesCovered(t *testing.T, contract, registered []routecontra
 			if mounted.Prefix || mounted.Path != root && !strings.HasPrefix(mounted.Path, base) {
 				continue
 			}
-			if mounted.Method == http.MethodHead && strings.HasSuffix(strings.ToLower(mounted.Path), "/ws") {
+			if isDeclaredWebSocketUpgradeHead(mounted, contract) {
 				continue
 			}
 			found = true
@@ -1225,6 +2289,22 @@ func assertRoutePrefixesCovered(t *testing.T, contract, registered []routecontra
 	}
 }
 
+func isDeclaredWebSocketUpgradeHead(route routecontract.Route, contract []routecontract.Route) bool {
+	return route.Method == http.MethodHead && isDeclaredWebSocketUpgrade(route, contract)
+}
+
+func isDeclaredWebSocketUpgrade(route routecontract.Route, contract []routecontract.Route) bool {
+	if route.Method != http.MethodGet && route.Method != http.MethodHead {
+		return false
+	}
+	for _, declared := range contract {
+		if declared.Method == http.MethodGet && declared.WebSocketUpgrade && (routecontract.RoutePathMatches(declared.Path, route.Path) || routecontract.RoutePathMatches(route.Path, declared.Path)) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasEquivalentRoute(route routecontract.Route, candidates []routecontract.Route) bool {
 	for _, candidate := range candidates {
 		if strings.EqualFold(route.Method, candidate.Method) && (routecontract.RoutePathMatches(candidate.Path, route.Path) || routecontract.RoutePathMatches(route.Path, candidate.Path)) {
@@ -1234,15 +2314,46 @@ func hasEquivalentRoute(route routecontract.Route, candidates []routecontract.Ro
 	return false
 }
 
+func TestExternalAuthRouteConditionsFollowEnabledProviderFamilies(t *testing.T) {
+	cfg := config.DefaultConfig()
+	conditions := externalAuthRouteConditions(cfg)
+	for _, condition := range []string{
+		"OIDC provider {provider} enabled",
+		"LDAP provider {provider} enabled",
+		"at least one LDAP provider enabled",
+		"SAML provider {provider} enabled",
+		"at least one SAML provider enabled",
+		"any OIDC, LDAP, or SAML provider enabled",
+	} {
+		if conditions[condition] {
+			t.Errorf("condition %q = true with no configured providers", condition)
+		}
+	}
+
+	cfg.Server.Auth.OIDC.Enabled = true
+	cfg.Server.Auth.OIDC.Providers = []config.OIDCProvider{{Name: "work"}}
+	conditions = externalAuthRouteConditions(cfg)
+	if !conditions["OIDC provider {provider} enabled"] || !conditions["any OIDC, LDAP, or SAML provider enabled"] {
+		t.Fatalf("enabled OIDC provider did not enable its route conditions: %v", conditions)
+	}
+	if conditions["at least one LDAP provider enabled"] || conditions["at least one SAML provider enabled"] {
+		t.Fatalf("OIDC-only configuration enabled another provider family: %v", conditions)
+	}
+}
+
 func configConditionEnabled(cfg *config.ServerConfig, condition string) (bool, bool) {
 	if condition == "debug" {
 		return cfg.CLI.Debug, true
 	}
-	if condition == "server.auth.external.enabled" {
-		return cfg.Server.Auth.OIDC.Enabled || cfg.Server.Auth.LDAP.Enabled || cfg.Server.Auth.SAML.Enabled, true
+	if enabled, ok := externalAuthRouteConditions(cfg)[condition]; ok {
+		return enabled, true
 	}
 	value := reflect.ValueOf(cfg)
 	parts := strings.Split(condition, ".")
+	if len(parts) > 2 && strings.Join(parts[:2], ".") == "server.features" {
+		value = reflect.ValueOf(cfg.Server.Features)
+		parts = parts[2:]
+	}
 	for _, part := range parts {
 		for value.Kind() == reflect.Pointer {
 			if value.IsNil() {
@@ -1313,6 +2424,132 @@ func TestRouteContractKeysDoNotTreatDynamicRoutesAsStaticRoutes(t *testing.T) {
 	keys := routeContractKeys([]routecontract.Route{{Method: http.MethodGet, Path: "/api/v1/users/{username}"}})
 	if _, exists := keys[routeContractKey(http.MethodGet, "/api/v1/users/consents")]; exists {
 		t.Fatal("dynamic user route must not satisfy the static consents route")
+	}
+}
+
+func TestAIResponseContractsReachOpenAPIFromRegisteredRoutes(t *testing.T) {
+	const apiBasePath = "/api/v1"
+	const adminPath = "admin"
+	registry := routecontract.NewRegistry(routecontract.Options{APIVersion: "v1", AdminPath: adminPath}, nil)
+	router := routecontract.WrapRouter(chi.NewRouter(), registry)
+	for _, path := range []string{
+		"/api/autodiscover", apiBasePath, "/api/healthz",
+		apiBasePath + "/server/healthz", apiBasePath + "/server/healthz.txt",
+		apiBasePath + "/server/" + adminPath + "/setup",
+		apiBasePath + "/server/" + adminPath + "/nodes",
+		apiBasePath + "/server/" + adminPath + "/nodes/{node}",
+		apiBasePath + "/server/" + adminPath + "/nodes/settings",
+		apiBasePath + "/server/" + adminPath + "/moderation/orgs",
+		apiBasePath + "/server/" + adminPath + "/moderation/orgs/{slug}",
+		apiBasePath + "/server/" + adminPath + "/moderation/orgs/invites",
+		apiBasePath + "/server/" + adminPath + "/admins/invites",
+		apiBasePath + "/server/" + adminPath + "/users/invites",
+		apiBasePath + "/server/" + adminPath + "/users/invites/{id}",
+		apiBasePath + "/server/auth/invite/user/{token}",
+	} {
+		router.Get(path, func(http.ResponseWriter, *http.Request) {})
+	}
+	router.Post(apiBasePath+"/server/"+adminPath+"/admins/{username}/disable", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/admins/{username}/enable", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/moderation/users/{id}/disable", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/moderation/users/{id}/enable", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/security/blocked-ips/bulk", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/nodes/tokens", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/nodes/leave", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/moderation/orgs", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/moderation/orgs/{slug}/disable", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/moderation/orgs/{slug}/enable", func(http.ResponseWriter, *http.Request) {})
+	router.Delete(apiBasePath+"/server/"+adminPath+"/moderation/orgs/{slug}", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/moderation/orgs/invites", func(http.ResponseWriter, *http.Request) {})
+	router.Delete(apiBasePath+"/server/"+adminPath+"/moderation/orgs/invites/{invite_id}", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/admins/invite", func(http.ResponseWriter, *http.Request) {})
+	router.Delete(apiBasePath+"/server/"+adminPath+"/admins/invites/{id}", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/"+adminPath+"/users/invites", func(http.ResponseWriter, *http.Request) {})
+	router.Delete(apiBasePath+"/server/"+adminPath+"/users/invites/{id}", func(http.ResponseWriter, *http.Request) {})
+	router.Get(apiBasePath+"/server/auth/invite/server/{token}", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/auth/invite/server/{token}", func(http.ResponseWriter, *http.Request) {})
+	router.Post(apiBasePath+"/server/auth/invite/user/{token}", func(http.ResponseWriter, *http.Request) {})
+	if err := registerAIResponseContracts(registry, apiBasePath, adminPath, true, "invite"); err != nil {
+		t.Fatalf("register AI response contracts: %v", err)
+	}
+
+	operations := appswagger.OpenAPIOperations(router, apiBasePath, adminPath)
+	spec := map[string]interface{}{"paths": map[string]interface{}{}}
+	appswagger.AddOperations(spec, operations)
+	paths := spec["paths"].(map[string]interface{})
+	for _, route := range registry.AllRoutes() {
+		if route.Class == routecontract.API && route.Method != http.MethodHead && route.Response == nil {
+			t.Errorf("registered %s %s has no AI response contract", route.Method, route.Path)
+		}
+	}
+	for _, check := range []struct {
+		path           string
+		method         string
+		status         int
+		properties     []string
+		dataProperties []string
+		itemProperties []string
+	}{
+		{path: "/api/autodiscover", method: "get", status: http.StatusOK, dataProperties: []string{"name", "version", "api", "urls", "cli_versions", "cli_min_version"}},
+		{path: "/api/v1", method: "get", status: http.StatusOK, dataProperties: []string{"name", "version", "api", "urls", "cli_versions", "cli_min_version"}},
+		{path: "/api/healthz", method: "get", status: http.StatusOK, properties: []string{"project", "status", "version", "checks"}},
+		{path: "/server/healthz", method: "get", status: http.StatusOK, properties: []string{"project", "status", "version", "checks"}},
+		{path: "/server/healthz.txt", method: "get", status: http.StatusOK, properties: []string{"project", "status", "version", "checks"}},
+		{path: "/server/auth/invite/server/{token}", method: "get", status: http.StatusOK, properties: []string{"valid", "expires_at"}},
+		{path: "/server/auth/invite/server/{token}", method: "post", status: http.StatusCreated, properties: []string{"admin", "status"}},
+	} {
+		pathItem, ok := paths[check.path].(map[string]interface{})
+		if !ok {
+			t.Fatalf("OpenAPI path %q missing", check.path)
+		}
+		operation, ok := pathItem[check.method].(map[string]interface{})
+		if !ok {
+			t.Fatalf("OpenAPI %s %q missing", strings.ToUpper(check.method), check.path)
+		}
+		responses, ok := operation["responses"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("OpenAPI %s %q has no response contract", strings.ToUpper(check.method), check.path)
+		}
+		response, ok := responses[strconv.Itoa(check.status)].(map[string]interface{})
+		if !ok {
+			t.Fatalf("OpenAPI %s %q missing status %d response: %#v", strings.ToUpper(check.method), check.path, check.status, responses)
+		}
+		content := response["content"].(map[string]interface{})
+		media := content["application/json"].(map[string]interface{})
+		schema := media["schema"].(map[string]interface{})
+		properties, _ := schema["properties"].(map[string]interface{})
+		if len(check.dataProperties) > 0 {
+			data, ok := properties["data"].(map[string]interface{})
+			if !ok {
+				t.Fatalf("OpenAPI response %q has no data object: %#v", check.path, schema)
+			}
+			properties, _ = data["properties"].(map[string]interface{})
+			for _, property := range check.dataProperties {
+				if _, ok := properties[property]; !ok {
+					t.Errorf("OpenAPI response %q data missing property %q: %#v", check.path, property, properties)
+				}
+			}
+		}
+		if len(check.itemProperties) > 0 {
+			items, ok := schema["items"].(map[string]interface{})
+			if !ok {
+				items, ok = properties["items"].(map[string]interface{})
+				if !ok {
+					t.Fatalf("OpenAPI response %q has no items array schema: %#v", check.path, schema)
+				}
+			}
+			properties, _ = items["properties"].(map[string]interface{})
+			for _, property := range check.itemProperties {
+				if _, ok := properties[property]; !ok {
+					t.Errorf("OpenAPI response %q items missing property %q: %#v", check.path, property, properties)
+				}
+			}
+		}
+		for _, property := range check.properties {
+			if _, ok := properties[property]; !ok {
+				t.Errorf("OpenAPI response %q missing property %q: %#v", check.path, property, properties)
+			}
+		}
 	}
 }
 
@@ -1727,7 +2964,7 @@ func TestServerBaseURLIncludesConfiguredPrefix(t *testing.T) {
 }
 
 // TestServerRobotsTxtDefaultAdminPath verifies the default "administration" segment
-// is disallowed when Server.Admin.Path is unset.
+// is disallowed when Server.AdminPath is unset.
 func TestServerRobotsTxtDefaultAdminPath(t *testing.T) {
 	cfg := &config.ServerConfig{}
 	cfg.Server.Domains = []string{"caslink.casapps.us"}
@@ -2078,13 +3315,14 @@ func TestUnreadableSecretsFailClosedWithoutMutationAndRecoverOnRestart(t *testin
 	configDir := filepath.Join(root, "config")
 	secretsPath := filepath.Join(configDir, "secrets.yml")
 	privateValue := "adm_" + strings.Repeat("X", 32)
-	malformed := []byte("server:\n  token: [" + privateValue + "\n")
+	malformed := []byte("server:\n  operator_token: [" + privateValue + "\n")
 	if err := os.WriteFile(secretsPath, malformed, 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg := config.DefaultConfig()
+	cfg.Server.Domains = []string{"caslink.test"}
 	cfg.Server.Security.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-	cfg.Server.Contact.Admin.Webhooks = map[string]string{"discord": "https://example.test/webhook"}
+	cfg.Server.Contact.Admin.WebhooksDiscord = "https://example.test/webhook"
 	newServer := func() *Server {
 		t.Helper()
 		srv, err := New(cfg, mode.Development, filepath.Join(root, "data"), filepath.Join(root, "logs"), "", (*logger.Logger)(nil), "test", "test-commit", "test-date", "", configDir, filepath.Join(root, "backups"))
@@ -2110,6 +3348,8 @@ func TestUnreadableSecretsFailClosedWithoutMutationAndRecoverOnRestart(t *testin
 	}
 	health := httptest.NewRecorder()
 	healthRequest := httptest.NewRequest(http.MethodGet, "/server/healthz", nil)
+	healthRequest.Host = "127.0.0.1"
+	healthRequest.RemoteAddr = "127.0.0.1:12345"
 	healthRequest.Header.Set("Accept", "application/json")
 	srv.router.ServeHTTP(health, healthRequest)
 	var healthBody struct {
@@ -2124,6 +3364,8 @@ func TestUnreadableSecretsFailClosedWithoutMutationAndRecoverOnRestart(t *testin
 	}
 	operator := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/server/"+srv.adminPath+"/status", nil)
+	request.Host = "127.0.0.1"
+	request.RemoteAddr = "127.0.0.1:12345"
 	request.Header.Set("Authorization", "Bearer adm_"+strings.Repeat("A", 32))
 	srv.router.ServeHTTP(operator, request)
 	if operator.Code != http.StatusUnauthorized {
@@ -2141,7 +3383,7 @@ func TestUnreadableSecretsFailClosedWithoutMutationAndRecoverOnRestart(t *testin
 	firstServer = nil
 
 	token := "adm_" + strings.Repeat("B", 32)
-	repaired := []byte("server:\n  token: " + token + "\n")
+	repaired := []byte("server:\n  operator_token: " + token + "\n")
 	if err := os.WriteFile(secretsPath, repaired, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -2149,6 +3391,8 @@ func TestUnreadableSecretsFailClosedWithoutMutationAndRecoverOnRestart(t *testin
 	t.Cleanup(func() { _ = srv.Stop() })
 	operator = httptest.NewRecorder()
 	request = httptest.NewRequest(http.MethodGet, "/api/v1/server/"+srv.adminPath+"/status", nil)
+	request.Host = "127.0.0.1"
+	request.RemoteAddr = "127.0.0.1:12345"
 	request.Header.Set("Authorization", "Bearer "+token)
 	srv.router.ServeHTTP(operator, request)
 	if operator.Code != http.StatusOK {

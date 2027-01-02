@@ -9,20 +9,26 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/webappsgo/caslink/src/backup"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/paths"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 	"golang.org/x/term"
 )
 
 // runOfflineBackup delegates to backup.RunBackup.
-func runOfflineBackup(configDir, dataDir, backupDir, explicitDst string, opts backup.Options) error {
+func runOfflineBackup(configDir, dataDir, cacheDir, backupDir, explicitDst string, opts backup.Options) error {
 	cfg, err := config.LoadServerConfigFromDir(configDir)
 	if err != nil {
 		return fmt.Errorf("load configuration for backup: %w", err)
+	}
+	opts.TempDir, err = paths.EnsureDirectory(filepath.Join(cacheDir, "tmp"))
+	if err != nil {
+		return fmt.Errorf("prepare application temporary directory: %w", err)
 	}
 	db, err := store.OpenStoreWithRuntimeConfig(cfg.Server.Database, cfg.Server.Cache, configDir, dataDir, backupDir)
 	if err != nil {

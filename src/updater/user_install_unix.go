@@ -5,10 +5,106 @@ package updater
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+// CurrentUpdateUserID returns the effective identity used by per-user updates.
+func CurrentUpdateUserID() uint32 { return uint32(os.Geteuid()) }
+
+// WriteUpdateAttemptMarker creates the one-shot service handoff owned by the
+// identity that must consume it before privilege drop.
+func WriteUpdateAttemptMarker(dataDir, version string, ownerUID uint32) error {
+	path, err := WindowsAttemptMarkerPath(dataDir, version)
+	if err != nil {
+		return err
+	}
+	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open update marker directory without following symlinks: %w", err)
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+	fd, err := unix.Openat(dirFD, filepath.Base(path), unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return fmt.Errorf("create update attempt marker: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), filepath.Base(path))
+	if err := unix.Fchown(fd, int(ownerUID), -1); err != nil {
+		_ = file.Close()
+		_ = unix.Unlinkat(dirFD, filepath.Base(path), 0)
+		return fmt.Errorf("assign update attempt marker owner: %w", err)
+	}
+	if _, err := file.WriteString(version + "\n"); err != nil {
+		_ = file.Close()
+		_ = unix.Unlinkat(dirFD, filepath.Base(path), 0)
+		return fmt.Errorf("write update attempt marker: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = unix.Unlinkat(dirFD, filepath.Base(path), 0)
+		return fmt.Errorf("sync update attempt marker: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = unix.Unlinkat(dirFD, filepath.Base(path), 0)
+		return fmt.Errorf("close update attempt marker: %w", err)
+	}
+	return nil
+}
+
+// ConsumeUpdateAttemptMarker atomically claims the service handoff for one
+// start; a consumed marker cannot be replayed.
+func ConsumeUpdateAttemptMarker(dataDir, version string, expectedUID uint32) (bool, error) {
+	path, err := WindowsAttemptMarkerPath(dataDir, version)
+	if err != nil {
+		return false, err
+	}
+	file, err := openStagedFile(filepath.Dir(path), filepath.Base(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := validateStagedFileOwner(file, expectedUID); err != nil {
+		_ = file.Close()
+		return false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 65))
+	closeErr := file.Close()
+	if err != nil {
+		return false, err
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+	if strings.TrimSpace(string(data)) != version {
+		return false, errors.New("update attempt marker does not match pending version")
+	}
+	consumed := filepath.Base(path) + ".consumed"
+	consumedPath := filepath.Join(filepath.Dir(path), consumed)
+	if _, err := os.Lstat(consumedPath); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, fmt.Errorf("open update marker directory: %w", err)
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+	if err := unix.Renameat(dirFD, filepath.Base(path), dirFD, consumed); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+		return false, fmt.Errorf("consume update attempt marker: %w", err)
+	}
+	return true, nil
+}
 
 // WriteWindowsUpdateAttemptMarker is unused on Unix platforms.
 func WriteWindowsUpdateAttemptMarker(_, _, _ string) error {

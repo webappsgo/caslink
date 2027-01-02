@@ -1,0 +1,15 @@
+Subject: Database Recovered - {app_name}
+---
+DATABASE RECOVERED
+
+From: {app_name} ({fqdn})
+Time: {timestamp}
+
+The remote database is reachable and the local mirror has completed synchronization.
+Outage duration: {outage_duration}
+Replayed writes: {replayed_writes}
+Conflicts kept on the remote: {conflicts}
+
+--
+{app_name}
+{app_url}

@@ -690,6 +690,6 @@ func (testBillingProvider) CreateCheckout(_ context.Context, _ BillingCheckoutRe
 func (testBillingProvider) Refund(context.Context, BillingRefundRequest, map[string]string, bool) error {
 	return nil
 }
-func (testBillingProvider) ValidateWebhook(_ []byte, _ httpHeader) (BillingWebhook, error) {
+func (testBillingProvider) ValidateWebhook(_ context.Context, _ []byte, _ httpHeader) (BillingWebhook, error) {
 	return BillingWebhook{EventID: "event", EventType: "payment.succeeded", Payload: json.RawMessage(`{}`)}, nil
 }

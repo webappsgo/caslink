@@ -1,5 +1,5 @@
 {{define "content"}}
-<header class="page-header"><nav class="breadcrumb" aria-label="{{t .Lang "nav.breadcrumb"}}"><a href="{{path .BasePath "/"}}">{{t .Lang "admin.dashboard.title"}}</a></nav><h1 class="page-title">{{tf .Lang "admin.user_list.title" "count" (count .Lang .Total)}}</h1></header>
+<header class="page-header">{{template "partial/admin/breadcrumb" .}}<h1 class="page-title">{{tf .Lang "admin.user_list.title" "count" (count .Lang .Total)}}</h1></header>
 <section class="section-card" aria-labelledby="create-user-title">
   <h2 id="create-user-title">{{t .Lang "admin.user_list.create_user"}}</h2>
   {{if .CreateError}}<div class="alert alert-error" role="alert">{{.CreateError}}</div>{{end}}
@@ -10,6 +10,19 @@
     <div class="form-group"><label for="create-email">{{t .Lang "admin.user_list.email"}}</label><input class="input" id="create-email" name="email" type="email" required autocomplete="email" value="{{.CreateEmail}}"></div>
     <div class="form-group"><label for="create-role">{{t .Lang "admin.user_detail.role"}}</label><select class="input" id="create-role" name="role"><option value="user" {{if or (eq .CreateRole "") (eq .CreateRole "user")}}selected{{end}}>{{t .Lang "admin.user_list.role_user"}}</option>{{if .AllowAdmin}}<option value="admin" {{if eq .CreateRole "admin"}}selected{{end}}>{{t .Lang "admin.user_list.role_admin"}}</option>{{end}}{{if .AllowModerator}}<option value="moderator" {{if eq .CreateRole "moderator"}}selected{{end}}>{{t .Lang "admin.user_list.role_moderator"}}</option>{{end}}</select></div>
     <button class="btn btn-primary" type="submit">{{t .Lang "common.create"}}</button>
+  </form>
+</section>
+<section class="section-card" aria-labelledby="reserved-usernames-title">
+  <h2 id="reserved-usernames-title">{{t .Lang "admin.user_list.reserved_names_title"}}</h2>
+  {{if .SettingsSaved}}<p class="alert alert-success" role="status" aria-live="polite">{{t .Lang "admin_config.ui.settings_saved"}}</p>{{end}}
+  {{if .SettingsError}}<div class="alert alert-error" role="alert">{{.SettingsError}}</div>{{end}}
+  <p>{{t .Lang "admin.user_list.reserved_names_help"}}</p>
+  <p>{{t .Lang "admin_config.ui.source"}}: <code translate="no">{{.ReservedSource}}</code></p>
+  <form method="post" action="{{path .BasePath "/users"}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+    <input type="hidden" name="action" value="save_reserved_names">
+    <div class="form-group"><label for="reserved-usernames">{{t .Lang "admin.user_list.reserved_names_label"}}</label><textarea class="input" id="reserved-usernames" name="reserved_names" rows="8" spellcheck="false">{{.ReservedNames}}</textarea></div>
+    <button class="btn btn-primary" type="submit">{{t .Lang "common.save"}}</button>
   </form>
 </section>
 <section class="section-card" aria-labelledby="user-directory-title">

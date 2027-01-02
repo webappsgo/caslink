@@ -2,37 +2,33 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
-	"net"
-	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
+	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/logger"
 	appmetrics "github.com/webappsgo/caslink/src/metrics"
 	sqlitedriver "modernc.org/sqlite"
 )
 
-// queryTimeout is the per-statement deadline applied to all schema DDL operations.
-const queryTimeout = 30 * time.Second
+// queryTimeout bounds each schema statement and its transaction.
+const queryTimeout = 5 * time.Minute
+
+func schemaOperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, queryTimeout)
+}
 
 // Store represents the dual database system
 type Store struct {
@@ -43,6 +39,7 @@ type Store struct {
 	serverWriteDB         *sql.DB
 	usersWriteDB          *sql.DB
 	driver                string // normalised driver name: sqlite, postgres, mysql, sqlserver
+	clusterDatabase       bool
 	Cache                 redis.UniversalClient
 	cacheFallback         *int32
 	auditLogger           *logger.Logger
@@ -53,12 +50,23 @@ type Store struct {
 	serverLockDB          *sql.DB
 	serverDatabasePath    string
 	usersDatabasePath     string
-	premigrationBackupDir string
 	schemaPhase           int
 	mfaKeyMu              sync.RWMutex
 	mfaEncryptionKey      []byte
 	rotationHealth        *rotationHealthState
 	replication           *ReplicationService
+	mirror                *sqliteMirror
+	mirrorMaxAge          time.Duration
+	mirrorActive          atomic.Bool
+	degraded              atomic.Bool
+	degradedAuditRecorded atomic.Bool
+	degradedSince         atomic.Int64
+	degradedCallbackOnce  atomic.Bool
+	degradedCallbackMu    sync.RWMutex
+	degradedCallback      func(context.Context, error)
+	mirrorOutageNanos     atomic.Int64
+	mirrorReplayCount     atomic.Int64
+	mirrorConflictCount   atomic.Int64
 }
 
 type rotationHealthState struct {
@@ -93,7 +101,13 @@ func (s *Store) SetSecretRotationHealthCheck(check func(context.Context) error) 
 }
 
 func (s *Store) checkSecretRotationHealth(ctx context.Context) error {
-	if s == nil || !s.ClusterEnabled() {
+	if s == nil {
+		return nil
+	}
+	if s.Degraded() {
+		return errors.New("secret rotation is unavailable while the remote database is degraded")
+	}
+	if !s.ClusterEnabled() {
 		return nil
 	}
 	state := s.rotationHealthState()
@@ -133,6 +147,37 @@ func (s *Store) CacheFallback() bool {
 // SetAuditLogger binds the authoritative append-only audit file to this store.
 func (s *Store) SetAuditLogger(appLogger *logger.Logger) {
 	s.auditLogger = appLogger
+	if s.Degraded() {
+		s.recordMirrorDegradedAudit()
+	}
+}
+
+// SetDatabaseDegradedHandler installs the one-shot alert callback for a
+// transition to local mirror operation.
+func (s *Store) SetDatabaseDegradedHandler(handler func(context.Context, error)) {
+	if s == nil {
+		return
+	}
+	s.degradedCallbackMu.Lock()
+	s.degradedCallback = handler
+	s.degradedCallbackMu.Unlock()
+	if s.Degraded() {
+		s.dispatchDatabaseDegraded(errors.New(databaseDegradedErrorMessage))
+	}
+}
+
+func (s *Store) dispatchDatabaseDegraded(err error) {
+	if s == nil || !s.degradedCallbackOnce.CompareAndSwap(false, true) {
+		return
+	}
+	s.degradedCallbackMu.RLock()
+	handler := s.degradedCallback
+	s.degradedCallbackMu.RUnlock()
+	if handler == nil {
+		s.degradedCallbackOnce.Store(false)
+		return
+	}
+	go handler(context.Background(), err)
 }
 
 // AuditLogger returns the authoritative audit writer used by the store's audit services.
@@ -182,27 +227,61 @@ type DatabaseAccess interface {
 
 func (d *DBAccess) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
 	var result sql.Result
-	err := d.store.Write(ctx, d.role, func(tx *sql.Tx) error { var err error; result, err = tx.ExecContext(ctx, q, args...); return err })
+	err := d.store.WriteWithTimeout(ctx, d.role, 10*time.Second, func(tx *sql.Tx) error { var err error; result, err = tx.ExecContext(ctx, q, args...); return err })
 	return result, err
 }
 func (d *DBAccess) Exec(q string, args ...any) (sql.Result, error) {
 	return d.ExecContext(context.Background(), q, args...)
 }
+
+func (d *DBAccess) ExecContextWithTimeout(ctx context.Context, timeout time.Duration, q string, args ...any) (sql.Result, error) {
+	var result sql.Result
+	err := d.store.WriteWithTimeout(ctx, d.role, timeout, func(tx *sql.Tx) error {
+		var err error
+		result, err = tx.ExecContext(ctx, q, args...)
+		return err
+	})
+	return result, err
+}
+
+func (d *DBAccess) ExecSchemaContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	var result sql.Result
+	err := d.store.WriteSchema(ctx, d.role, func(tx *sql.Tx) error {
+		var err error
+		result, err = tx.ExecContext(ctx, q, args...)
+		return err
+	})
+	return result, err
+}
 func (d *DBAccess) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return d.store.reader(d.role).QueryContext(ctx, q, args...)
+	if db := d.store.readMirrorIfFresh(ctx, d.role, q); db != nil {
+		return db.QueryContext(ctx, q, args...)
+	}
+	rows, err := d.store.reader(d.role).QueryContext(ctx, q, args...)
+	if err != nil && isRemoteConnectionError(err) && d.store.mirrorActive.Load() {
+		d.store.enterDegraded(err)
+		if db := d.store.readMirrorIfFresh(ctx, d.role, q); db != nil {
+			return db.QueryContext(ctx, q, args...)
+		}
+	}
+	return rows, err
 }
 func (d *DBAccess) Query(q string, args ...any) (*sql.Rows, error) {
 	return d.QueryContext(context.Background(), q, args...)
 }
 func (d *DBAccess) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
-	return d.store.reader(d.role).QueryRowContext(ctx, q, args...)
+	return d.store.queryRowContext(ctx, d.role, q, args...)
 }
 func (d *DBAccess) QueryRow(q string, args ...any) *sql.Row {
 	return d.QueryRowContext(context.Background(), q, args...)
 }
-func (d *DBAccess) Ping() error { return d.store.writer(d.role).Ping() }
+func (d *DBAccess) Ping() error { return d.PingContext(context.Background()) }
 func (d *DBAccess) PingContext(ctx context.Context) error {
-	return d.store.writer(d.role).PingContext(ctx)
+	err := d.store.writer(d.role).PingContext(ctx)
+	if err != nil && isRemoteConnectionError(err) && d.store.mirrorActive.Load() {
+		d.store.enterDegraded(err)
+	}
+	return err
 }
 func (d *DBAccess) Stats() sql.DBStats {
 	writeStats := d.store.writer(d.role).Stats()
@@ -285,7 +364,7 @@ func (s *Store) Read(ctx context.Context, role DBRole, fn func(ReadQuerier) erro
 	if db == nil {
 		return fmt.Errorf("database role %q is unavailable", role)
 	}
-	return fn(db)
+	return fn(mirrorReadQuerier{store: s, role: role})
 }
 
 func (s *Store) ReadServer(ctx context.Context, fn func(ReadQuerier) error) error {
@@ -298,11 +377,30 @@ func (s *Store) ReadUsers(ctx context.Context, fn func(ReadQuerier) error) error
 
 // Write runs fn in one immediate write transaction and retries SQLite busy errors.
 func (s *Store) Write(ctx context.Context, role DBRole, fn func(*sql.Tx) error) error {
-	return s.WriteWithOptions(ctx, role, 10*time.Second, nil, fn)
+	return s.WriteWithOptions(ctx, role, s.defaultWriteTimeout(), nil, fn)
+}
+
+func (s *Store) defaultWriteTimeout() time.Duration {
+	timeout := 10 * time.Second
+	if s != nil && !s.Degraded() {
+		switch s.driver {
+		case "postgres", "postgresql", "mysql", "mariadb", "sqlserver", "libsql", "turso":
+			timeout = 30 * time.Second
+		}
+	}
+	return timeout
 }
 
 func (s *Store) WriteWithTimeout(ctx context.Context, role DBRole, timeout time.Duration, fn func(*sql.Tx) error) error {
 	return s.WriteWithOptions(ctx, role, timeout, nil, fn)
+}
+
+func (s *Store) WriteSchema(ctx context.Context, role DBRole, fn func(*sql.Tx) error) error {
+	return s.WriteWithTimeout(ctx, role, s.schemaWriteTimeout(), fn)
+}
+
+func (s *Store) schemaWriteTimeout() time.Duration {
+	return queryTimeout
 }
 
 func (s *Store) WriteWithOptions(ctx context.Context, role DBRole, timeout time.Duration, opts *sql.TxOptions, fn func(*sql.Tx) error) error {
@@ -310,8 +408,16 @@ func (s *Store) WriteWithOptions(ctx context.Context, role DBRole, timeout time.
 	if db == nil {
 		return fmt.Errorf("database role %q is unavailable", role)
 	}
+	observer := s.metricsFor(role)
+	writeSnapshot := observer.writeSnapshot()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if s.Degraded() {
+		if s.mirror == nil {
+			return errors.New("remote database is degraded and no SQLite mirror is available")
+		}
+		return s.mirror.writeDegraded(ctx, role, opts, observer, writeSnapshot, fn)
+	}
 	var err error
 	for attempt := 0; attempt < 5; attempt++ {
 		waitStarted := time.Now()
@@ -348,7 +454,37 @@ func (s *Store) WriteWithOptions(ctx context.Context, role DBRole, timeout time.
 			attempt = 5
 		}
 	}
+	if err != nil && s.mirrorActive.Load() && isRemoteConnectionError(err) {
+		s.enterDegraded(err)
+		return s.mirror.writeDegraded(ctx, role, opts, observer, writeSnapshot, fn)
+	}
+	if err == nil && s.mirror != nil && observer != nil {
+		for _, table := range observer.writtenSince(writeSnapshot) {
+			s.refreshMirrorAfterWrite(ctx, role, "UPDATE "+table)
+		}
+	}
 	return err
+}
+
+// WriteWithRowEvents commits the primary write and its complete row-change
+// batch atomically when Mixed Mode replicas are enabled.
+func (s *Store) WriteWithRowEvents(ctx context.Context, role DBRole, fn func(*sql.Tx) ([]RowEvent, error)) error {
+	if fn == nil {
+		return errors.New("replicated write callback is required")
+	}
+	return s.Write(ctx, role, func(tx *sql.Tx) error {
+		changes, err := fn(tx)
+		if err != nil {
+			return err
+		}
+		if s.replication == nil || len(s.replication.targets) == 0 || len(changes) == 0 {
+			return nil
+		}
+		if _, err := s.AppendRowEventBatch(ctx, tx, s.replication.schemaVersion, changes); err != nil {
+			return fmt.Errorf("append primary row events: %w", err)
+		}
+		return nil
+	})
 }
 
 func (s *Store) WriteServer(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -414,237 +550,11 @@ func (s *Store) SetMetrics(metrics *appmetrics.Metrics) {
 }
 
 var createIndexStatementPattern = regexp.MustCompile(`(?i)^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-z_][a-z0-9_]*)\s+ON\s+([a-z_][a-z0-9_]*)`)
+var createIndexColumnListPattern = regexp.MustCompile(`(?is)^(\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[a-z_][a-z0-9_]*\s+ON\s+[a-z_][a-z0-9_]*\s*\()([^)]*)(\).*)$`)
+var indexColumnNamePattern = regexp.MustCompile(`(?i)^\s*([a-z_][a-z0-9_]*)(.*)$`)
 var addColumnStatementPattern = regexp.MustCompile(`(?i)^\s*ALTER\s+TABLE\s+([a-z_][a-z0-9_]*)\s+ADD\s+COLUMN\s+([a-z_][a-z0-9_]*)\b`)
 var schemaIdentifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-var premigrationTablePattern = regexp.MustCompile(`^([a-z_][a-z0-9_]*)_premigration_([0-9]{8}T[0-9]{6}Z)$`)
-var premigrationFilePattern = regexp.MustCompile(`^([a-zA-Z0-9._-]+)\.([0-9]{8}T[0-9]{6}Z)\.db$`)
 
-const premigrationRetention = 7 * 24 * time.Hour
-
-func premigrationStamp(now time.Time) string {
-	return now.UTC().Format("20060102T150405Z")
-}
-
-func sqlStringLiteral(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
-}
-
-func uniquePremigrationStamp(ctx context.Context, exists func(string) (bool, error)) (string, error) {
-	for {
-		stamp := premigrationStamp(time.Now())
-		found, err := exists(stamp)
-		if err != nil || !found {
-			return stamp, err
-		}
-		nextSecond := time.Now().UTC().Truncate(time.Second).Add(time.Second)
-		timer := time.NewTimer(time.Until(nextSecond))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return "", ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func tableRowCount(ctx context.Context, db *sql.DB, table string) (int64, error) {
-	if !schemaIdentifierPattern.MatchString(table) {
-		return 0, fmt.Errorf("invalid table name %q", table)
-	}
-	var count int64
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil {
-		return 0, err
-	}
-	return count, nil
-}
-
-func (s *Store) takePremigrationSnapshot(ctx context.Context, db *sql.DB, role DBRole, table string) error {
-	if !schemaIdentifierPattern.MatchString(table) {
-		return fmt.Errorf("invalid table name %q", table)
-	}
-	if s.driver == "libsql" || s.driver == "turso" {
-		return s.takeLibSQLPremigrationSnapshot(ctx, db, table)
-	}
-	if s.driver != "" && s.driver != "sqlite" && s.driver != "sqlite2" && s.driver != "sqlite3" {
-		return nil
-	}
-	if strings.TrimSpace(s.premigrationBackupDir) == "" {
-		return errors.New("pre-migration backup directory is not configured")
-	}
-	fileName := string(role) + ".db"
-	if role == ServerRole && s.serverDatabasePath != "" {
-		fileName = filepath.Base(s.serverDatabasePath)
-	}
-	if role == UsersRole && s.usersDatabasePath != "" {
-		fileName = filepath.Base(s.usersDatabasePath)
-	}
-	premigrationDir := filepath.Join(s.premigrationBackupDir, "premigration")
-	if err := os.MkdirAll(premigrationDir, 0o700); err != nil {
-		return fmt.Errorf("create pre-migration snapshot directory: %w", err)
-	}
-	if err := os.Chmod(premigrationDir, 0o700); err != nil {
-		return fmt.Errorf("set pre-migration snapshot directory mode: %w", err)
-	}
-	stamp, err := uniquePremigrationStamp(ctx, func(candidate string) (bool, error) {
-		_, err := os.Lstat(filepath.Join(premigrationDir, fileName+"."+candidate+".db"))
-		if err == nil {
-			return true, nil
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspect pre-migration snapshot path: %w", err)
-	})
-	if err != nil {
-		return fmt.Errorf("select pre-migration snapshot timestamp: %w", err)
-	}
-	snapshotPath := filepath.Join(premigrationDir, fileName+"."+stamp+".db")
-	expectedRows, err := tableRowCount(ctx, db, table)
-	if err != nil {
-		return fmt.Errorf("count %s before snapshot: %w", table, err)
-	}
-	if _, err := db.ExecContext(ctx, `VACUUM INTO `+sqlStringLiteral(snapshotPath)); err != nil {
-		return fmt.Errorf("create %s pre-migration snapshot: %w", table, err)
-	}
-	if err := os.Chmod(snapshotPath, 0o600); err != nil {
-		return fmt.Errorf("set %s pre-migration snapshot mode: %w", table, err)
-	}
-	snapshotDB, err := openSQLite(snapshotPath)
-	if err != nil {
-		return fmt.Errorf("open %s pre-migration snapshot for verification: %w", table, err)
-	}
-	defer func() { _ = snapshotDB.Close() }()
-	var integrity string
-	if err := snapshotDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil {
-		return fmt.Errorf("check %s pre-migration snapshot integrity: %w", table, err)
-	}
-	if integrity != "ok" {
-		return fmt.Errorf("check %s pre-migration snapshot integrity: %s", table, integrity)
-	}
-	actualRows, err := tableRowCount(ctx, snapshotDB, table)
-	if err != nil {
-		return fmt.Errorf("count %s in pre-migration snapshot: %w", table, err)
-	}
-	if actualRows != expectedRows {
-		return fmt.Errorf("verify %s pre-migration snapshot row count: copied %d of %d rows", table, actualRows, expectedRows)
-	}
-	return nil
-}
-
-func (s *Store) takeLibSQLPremigrationSnapshot(ctx context.Context, db *sql.DB, table string) error {
-	if !schemaIdentifierPattern.MatchString(table) {
-		return fmt.Errorf("invalid table name %q", table)
-	}
-	expectedRows, err := tableRowCount(ctx, db, table)
-	if err != nil {
-		return fmt.Errorf("count %s before snapshot: %w", table, err)
-	}
-	stamp, err := uniquePremigrationStamp(ctx, func(candidate string) (bool, error) {
-		var count int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table+"_premigration_"+candidate).Scan(&count); err != nil {
-			return false, fmt.Errorf("check libSQL snapshot name: %w", err)
-		}
-		return count > 0, nil
-	})
-	if err != nil {
-		return fmt.Errorf("select libSQL pre-migration snapshot timestamp: %w", err)
-	}
-	snapshotTable := table + "_premigration_" + stamp
-	if _, err := db.ExecContext(ctx, `CREATE TABLE `+snapshotTable+` AS SELECT * FROM `+table); err != nil {
-		return fmt.Errorf("create %s pre-migration snapshot: %w", table, err)
-	}
-	actualRows, err := tableRowCount(ctx, db, snapshotTable)
-	if err != nil {
-		return fmt.Errorf("count %s pre-migration snapshot: %w", table, err)
-	}
-	if actualRows != expectedRows {
-		return fmt.Errorf("verify %s pre-migration snapshot row count: copied %d of %d rows", table, actualRows, expectedRows)
-	}
-	return nil
-}
-
-// CleanupPremigrationSnapshots removes snapshots older than seven days from local and libSQL stores.
-func (s *Store) CleanupPremigrationSnapshots(ctx context.Context, now time.Time) (int, error) {
-	if s == nil {
-		return 0, nil
-	}
-	cutoff := now.UTC().Add(-premigrationRetention)
-	removed := 0
-	if s.driver == "libsql" || s.driver == "turso" {
-		for _, db := range []*sql.DB{s.serverWriteDB, s.usersWriteDB} {
-			if db == nil {
-				continue
-			}
-			rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
-			if err != nil {
-				return removed, fmt.Errorf("list libSQL pre-migration snapshots: %w", err)
-			}
-			var tables []string
-			for rows.Next() {
-				var name string
-				if err := rows.Scan(&name); err != nil {
-					_ = rows.Close()
-					return removed, fmt.Errorf("read libSQL table name: %w", err)
-				}
-				match := premigrationTablePattern.FindStringSubmatch(name)
-				if len(match) != 3 {
-					continue
-				}
-				createdAt, err := time.Parse("20060102T150405Z", match[2])
-				if err != nil || !createdAt.Before(cutoff) {
-					continue
-				}
-				tables = append(tables, name)
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return removed, fmt.Errorf("iterate libSQL table names: %w", err)
-			}
-			if err := rows.Close(); err != nil {
-				return removed, fmt.Errorf("close libSQL table list: %w", err)
-			}
-			for _, table := range tables {
-				if _, err := db.ExecContext(ctx, `DROP TABLE `+table); err != nil {
-					return removed, fmt.Errorf("drop expired libSQL pre-migration snapshot %s: %w", table, err)
-				}
-				removed++
-			}
-		}
-		return removed, nil
-	}
-	if strings.TrimSpace(s.premigrationBackupDir) == "" {
-		return 0, nil
-	}
-	premigrationDir := filepath.Join(s.premigrationBackupDir, "premigration")
-	entries, err := os.ReadDir(premigrationDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("list pre-migration snapshots: %w", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		match := premigrationFilePattern.FindStringSubmatch(entry.Name())
-		if len(match) != 3 {
-			continue
-		}
-		createdAt, err := time.Parse("20060102T150405Z", match[2])
-		if err != nil || !createdAt.Before(cutoff) {
-			continue
-		}
-		if err := os.Remove(filepath.Join(premigrationDir, entry.Name())); err != nil {
-			return removed, fmt.Errorf("remove expired pre-migration snapshot %s: %w", entry.Name(), err)
-		}
-		removed++
-	}
-	return removed, nil
-}
-
-// execSchemaStatement makes MySQL's CREATE INDEX operation idempotent, since
-// that dialect does not support CREATE INDEX IF NOT EXISTS.
 func (s *Store) execSchemaStatement(ctx context.Context, db *sql.DB, query string) (sql.Result, error) {
 	if s.schemaPhase != 0 && schemaStatementPhase(query) != s.schemaPhase {
 		return nil, nil
@@ -664,8 +574,8 @@ func (s *Store) execSchemaStatement(ctx context.Context, db *sql.DB, query strin
 			if !ok {
 				return nil, fmt.Errorf("MySQL schema driver does not support role prefixes")
 			}
-			name := driver.prefix + match[1]
-			table := driver.prefix + match[2]
+			name := qualifyRoleObject(match[1], driver.prefix)
+			table := qualifyRoleObject(match[2], driver.prefix)
 			var count int
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`, table, name).Scan(&count); err != nil {
 				return nil, err
@@ -673,6 +583,11 @@ func (s *Store) execSchemaStatement(ctx context.Context, db *sql.DB, query strin
 			if count > 0 {
 				return nil, nil
 			}
+			adaptedQuery, adaptErr := s.adaptMySQLTextIndexPrefixes(ctx, db, query, table)
+			if adaptErr != nil {
+				return nil, fmt.Errorf("inspect MySQL index column types: %w", adaptErr)
+			}
+			query = adaptedQuery
 		}
 	}
 	role := UsersRole
@@ -680,12 +595,43 @@ func (s *Store) execSchemaStatement(ctx context.Context, db *sql.DB, query strin
 		role = ServerRole
 	}
 	var result sql.Result
-	err := s.Write(ctx, role, func(tx *sql.Tx) error {
+	err := s.WriteSchema(ctx, role, func(tx *sql.Tx) error {
 		var err error
 		result, err = tx.ExecContext(ctx, query)
 		return err
 	})
 	return result, err
+}
+
+func (s *Store) adaptMySQLTextIndexPrefixes(ctx context.Context, db *sql.DB, query, table string) (string, error) {
+	driver, ok := db.Driver().(rebindingDriver)
+	if !ok {
+		return "", fmt.Errorf("MySQL schema driver does not support role prefixes")
+	}
+	match := createIndexColumnListPattern.FindStringSubmatch(query)
+	if len(match) != 4 {
+		return query, nil
+	}
+	columns := splitSQLCSV(match[2])
+	for idx, expression := range columns {
+		column := indexColumnNamePattern.FindStringSubmatch(expression)
+		if len(column) != 3 || strings.Contains(column[2], "(") {
+			continue
+		}
+		var dataType string
+		err := db.QueryRowContext(ctx, `SELECT data_type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?`, qualifyRoleObject(table, driver.prefix), column[1]).Scan(&dataType)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		switch strings.ToLower(dataType) {
+		case "tinytext", "text", "mediumtext", "longtext", "tinyblob", "blob", "mediumblob", "longblob":
+			columns[idx] = column[1] + "(191)" + column[2]
+		}
+	}
+	return match[1] + strings.Join(columns, ",") + match[3], nil
 }
 
 func schemaStatementPhase(query string) int {
@@ -891,6 +837,10 @@ func NewTestClusterStoreFromStore(base *Store, driver, cacheType string, cache r
 // Close closes both databases
 func (s *Store) Close() error {
 	var err1, err2 error
+	if s.mirror != nil {
+		err1 = errors.Join(err1, s.mirror.Close())
+		s.mirror = nil
+	}
 	if s.replication != nil {
 		if err := s.replication.Close(); err != nil {
 			err1 = err
@@ -898,12 +848,18 @@ func (s *Store) Close() error {
 	}
 
 	if s.serverReadDB != nil && s.serverWriteDB != nil {
-		if _, err := s.serverWriteDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		checkpointCtx, checkpointCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := s.serverWriteDB.ExecContext(checkpointCtx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		checkpointCancel()
+		if err != nil {
 			err1 = err
 		}
 	}
 	if s.usersReadDB != nil && s.usersWriteDB != nil {
-		if _, err := s.usersWriteDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil && err2 == nil {
+		checkpointCtx, checkpointCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := s.usersWriteDB.ExecContext(checkpointCtx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		checkpointCancel()
+		if err != nil && err2 == nil {
 			err2 = err
 		}
 	}
@@ -980,6 +936,23 @@ func (s *Store) DriverName() string {
 	return s.driver
 }
 
+// SecurityAllowlistTable returns the physical server-list table for this database mode.
+func (s *Store) SecurityAllowlistTable() string {
+	if s != nil && s.usesRemoteClusterDatabase() {
+		return "srv_security_allowlist"
+	}
+	return "security_allowlist"
+}
+
+func securityAllowlistSchema(table string) string {
+	return `CREATE TABLE IF NOT EXISTS ` + table + ` (
+		cidr VARCHAR(64) PRIMARY KEY,
+		description TEXT NOT NULL,
+		added_at VARCHAR(40) NOT NULL,
+		added_by VARCHAR(255) NOT NULL
+	)`
+}
+
 // CacheType returns the configured cache backend name.
 func (s *Store) CacheType() string {
 	if s == nil {
@@ -997,6 +970,12 @@ func (s *Store) UsesSeparateSQLiteDatabases() bool {
 // InitSchema initializes database schemas using CREATE TABLE IF NOT EXISTS
 func (s *Store) InitSchema() error {
 	defer func() { s.schemaPhase = 0 }()
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	existingState, err := inspectResetSQLDatabase(ctx, s.serverWriteDB, s.driver, s.driver != "sqlite" && s.driver != "sqlite2" && s.driver != "sqlite3")
+	cancel()
+	if err != nil {
+		return fmt.Errorf("inspect database before schema initialization: %w", err)
+	}
 	for phase := 1; phase <= 4; phase++ {
 		s.schemaPhase = phase
 		if err := s.initServerSchema(); err != nil {
@@ -1005,182 +984,64 @@ func (s *Store) InitSchema() error {
 		if err := s.initUsersSchema(); err != nil {
 			return fmt.Errorf("users.db schema phase %d failed: %w", phase, err)
 		}
-		if phase == 2 && s.usesRemoteClusterDatabase() {
-			ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			err := s.EnsureColumn(ctx, s.serverWriteDB, "srv_cluster_join_tokens", "hostname", "TEXT NOT NULL DEFAULT ''")
-			cancel()
-			if err != nil {
-				return fmt.Errorf("failed to add srv_cluster_join_tokens.hostname: %w", err)
-			}
-			ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-			err = s.EnsureColumn(ctx, s.serverWriteDB, "srv_nodes", "uptime_seconds", "BIGINT NOT NULL DEFAULT 0")
-			cancel()
-			if err != nil {
-				return fmt.Errorf("failed to add srv_nodes.uptime_seconds: %w", err)
-			}
-			ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-			err = s.EnsureColumn(ctx, s.serverWriteDB, "srv_cluster_join_tokens", "created_on", "TEXT NOT NULL DEFAULT ''")
-			cancel()
-			if err != nil {
-				return fmt.Errorf("failed to add srv_cluster_join_tokens.created_on: %w", err)
-			}
+	}
+	if !existingState.HasApplicationTables {
+		if err := s.RecordSpecVersion(config.RecordedSpecVersion()); err != nil {
+			return fmt.Errorf("record server spec version: %w", err)
 		}
-		if phase == 2 {
-			ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			err := s.EnsureColumn(ctx, s.UsersDB, "invites", "username", "TEXT NOT NULL DEFAULT ''")
-			cancel()
-			if err != nil {
-				return fmt.Errorf("failed to add invites.username: %w", err)
-			}
-		}
-		if phase == 3 {
-			if err := s.migrateSessionPasswordRestrictions(context.Background()); err != nil {
-				return fmt.Errorf("password restriction migration failed: %w", err)
-			}
-			if err := s.migrateAuditLogToServer(context.Background()); err != nil {
-				return fmt.Errorf("audit log storage migration failed: %w", err)
-			}
-			if err := s.migrateAuditMirrorSchema(context.Background()); err != nil {
-				return fmt.Errorf("audit log schema migration failed: %w", err)
-			}
-			if err := s.migrateOwnedURLTables(context.Background()); err != nil {
-				return fmt.Errorf("user-owned URL storage migration failed: %w", err)
-			}
-			if err := s.migrateLegacyOrgTokens(context.Background()); err != nil {
-				return fmt.Errorf("organization token migration failed: %w", err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			_, err := s.UsersDB.ExecContext(ctx, `UPDATE invites SET max_uses = 1 WHERE kind IN (?, ?, ?) AND max_uses != 1`, "user_registration", "org_membership", "org_creation")
-			cancel()
-			if err != nil {
-				return fmt.Errorf("failed to enforce single-use account invites: %w", err)
-			}
-			ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-			_, err = s.UsersDB.ExecContext(ctx, `UPDATE invites SET revoked = 1 WHERE kind = ? AND username = '' AND revoked = 0`, "user_registration")
-			cancel()
-			if err != nil {
-				return fmt.Errorf("failed to revoke unbound user invites: %w", err)
-			}
-		}
+	}
+	if err := s.runMigrations(); err != nil {
+		return fmt.Errorf("run schema steps: %w", err)
 	}
 	return nil
 }
 
-func (s *Store) migrateSessionPasswordRestrictions(ctx context.Context) error {
-	for _, migration := range []struct {
-		sessionDB    *sql.DB
-		accountDB    *sql.DB
-		sessionTable string
-		accountTable string
-		accountKey   string
-	}{
-		{s.serverWriteDB, s.usersWriteDB, "admin_sessions", "admins", "admin_id"},
-		{s.usersWriteDB, s.usersWriteDB, "user_sessions", "users", "user_id"},
-	} {
-		exists, err := s.schemaColumnExists(ctx, migration.sessionDB, migration.sessionTable, "must_change_password")
-		if err != nil {
-			return err
-		}
-		if !exists {
-			continue
-		}
-		rows, err := migration.sessionDB.QueryContext(ctx, `SELECT DISTINCT `+migration.accountKey+` FROM `+migration.sessionTable+` WHERE must_change_password=1`)
-		if err != nil {
-			return fmt.Errorf("read legacy %s password restrictions: %w", migration.sessionTable, err)
-		}
-		var accountIDs []int64
-		for rows.Next() {
-			var accountID int64
-			if err := rows.Scan(&accountID); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan legacy %s password restriction: %w", migration.sessionTable, err)
-			}
-			accountIDs = append(accountIDs, accountID)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("close legacy %s password restrictions: %w", migration.sessionTable, err)
-		}
-		for _, accountID := range accountIDs {
-			if _, err := migration.accountDB.ExecContext(ctx, `UPDATE `+migration.accountTable+` SET must_change_password=1 WHERE id=?`, accountID); err != nil {
-				return fmt.Errorf("migrate legacy %s password restrictions: %w", migration.sessionTable, err)
-			}
-		}
-		if _, err := migration.sessionDB.ExecContext(ctx, `UPDATE `+migration.sessionTable+` SET must_change_password=0`); err != nil {
-			return fmt.Errorf("clear legacy %s password restrictions: %w", migration.sessionTable, err)
+func (s *Store) RecordSpecVersion(version string) error {
+	if len(version) != 12 {
+		return errors.New("spec version must contain 12 digits")
+	}
+	for _, digit := range version {
+		if digit < '0' || digit > '9' {
+			return errors.New("spec version must contain 12 digits")
 		}
 	}
-	for _, table := range []string{"admins", "users"} {
-		exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, table, "password_temporary")
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	return s.WriteServer(ctx, func(tx *sql.Tx) error {
+		var existing string
+		err := tx.QueryRowContext(ctx, `SELECT value FROM server_state WHERE key='server.spec_version'`).Scan(&existing)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("read server spec version: %w", err)
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		var result sql.Result
+		switch strings.ToLower(strings.TrimSpace(s.driver)) {
+		case "mysql", "mariadb":
+			result, err = tx.ExecContext(ctx, `INSERT IGNORE INTO server_state(key,value,updated_at) VALUES('server.spec_version',?,?)`, version, now)
+		case "sqlserver", "mssql":
+			result, err = tx.ExecContext(ctx, `INSERT INTO server_state(key,value,updated_at) SELECT 'server.spec_version',?,? WHERE NOT EXISTS (SELECT 1 FROM server_state WITH (UPDLOCK,HOLDLOCK) WHERE key='server.spec_version')`, version, now)
+		default:
+			result, err = tx.ExecContext(ctx, `INSERT INTO server_state(key,value,updated_at) VALUES('server.spec_version',?,?) ON CONFLICT(key) DO NOTHING`, version, now)
+		}
 		if err != nil {
-			return fmt.Errorf("inspect legacy %s password flag: %w", table, err)
+			return fmt.Errorf("write server spec version: %w", err)
 		}
-		if exists {
-			if _, err := s.usersWriteDB.ExecContext(ctx, `UPDATE `+table+` SET must_change_password=1 WHERE password_temporary=1`); err != nil {
-				return fmt.Errorf("migrate legacy %s password flag: %w", table, err)
-			}
+		if _, err := result.RowsAffected(); err != nil {
+			return fmt.Errorf("confirm server spec version write: %w", err)
 		}
-		rows, err := s.usersWriteDB.QueryContext(ctx, `SELECT id,password_changed_at FROM `+table+` WHERE password_changed_at IS NOT NULL`)
-		if err != nil {
-			return fmt.Errorf("read %s password timestamps: %w", table, err)
-		}
-		type timestampRow struct {
-			id    int64
-			value any
-		}
-		var timestamps []timestampRow
-		for rows.Next() {
-			var row timestampRow
-			if err := rows.Scan(&row.id, &row.value); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan %s password timestamp: %w", table, err)
-			}
-			timestamps = append(timestamps, row)
-		}
-		if err := rows.Close(); err != nil {
-			return fmt.Errorf("close %s password timestamps: %w", table, err)
-		}
-		for _, row := range timestamps {
-			var unix int64
-			switch value := row.value.(type) {
-			case int64:
-				unix = value
-			case int:
-				unix = int64(value)
-			case time.Time:
-				unix = value.UTC().Unix()
-			case []byte:
-				unix, err = parseLegacyPasswordTimestamp(string(value))
-			case string:
-				unix, err = parseLegacyPasswordTimestamp(value)
-			default:
-				err = fmt.Errorf("unsupported timestamp type %T", row.value)
-			}
-			if err != nil {
-				return fmt.Errorf("convert %s password timestamp for account %d: %w", table, row.id, err)
-			}
-			if _, err := s.usersWriteDB.ExecContext(ctx, `UPDATE `+table+` SET password_changed_at=? WHERE id=?`, unix, row.id); err != nil {
-				return fmt.Errorf("save %s password timestamp for account %d: %w", table, row.id, err)
-			}
-		}
-	}
-	return nil
-}
-
-func parseLegacyPasswordTimestamp(value string) (int64, error) {
-	if parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64); err == nil {
-		return parsed, nil
-	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00", "2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
-		if parsed, err := time.Parse(layout, strings.TrimSpace(value)); err == nil {
-			return parsed.UTC().Unix(), nil
-		}
-	}
-	return 0, fmt.Errorf("unrecognized legacy timestamp")
+		return nil
+	})
 }
 
 func (s *Store) usesRemoteClusterDatabase() bool {
 	if s == nil {
 		return false
+	}
+	if s.clusterDatabase {
+		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(s.driver)) {
 	case "postgres", "postgresql", "mysql", "mariadb", "sqlserver", "mssql":
@@ -1190,235 +1051,6 @@ func (s *Store) usesRemoteClusterDatabase() bool {
 	}
 }
 
-func (s *Store) migrateAuditLogToServer(ctx context.Context) error {
-	if s.serverWriteDB == nil || s.usersWriteDB == nil || s.serverWriteDB == s.usersWriteDB {
-		return nil
-	}
-	hasAction, err := s.schemaColumnExists(ctx, s.writer(UsersRole), "audit_log", "action")
-	if err != nil || !hasAction {
-		return err
-	}
-	hasSource, err := s.schemaColumnExists(ctx, s.writer(UsersRole), "audit_log", "source")
-	if err != nil {
-		return err
-	}
-	sourceColumn := "'api'"
-	if hasSource {
-		sourceColumn = "source"
-	}
-	rows, err := s.UsersDB.QueryContext(ctx, `SELECT id, user_id, user_type, action, resource, details, ip_address, user_agent, created_at, `+sourceColumn+` FROM audit_log ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("read legacy users.db audit rows: %w", err)
-	}
-	for rows.Next() {
-		var id int64
-		var userID sql.NullInt64
-		var userType, action, resource, details, ipAddress, userAgent, source sql.NullString
-		var createdAt any
-		if err := rows.Scan(&id, &userID, &userType, &action, &resource, &details, &ipAddress, &userAgent, &createdAt, &source); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan legacy users.db audit row: %w", err)
-		}
-		var existing int
-		err := s.ServerDB.QueryRowContext(ctx, `SELECT 1 FROM audit_log WHERE id=?`, id).Scan(&existing)
-		if err != nil && err != sql.ErrNoRows {
-			_ = rows.Close()
-			return fmt.Errorf("check migrated audit row %d: %w", id, err)
-		}
-		if err == sql.ErrNoRows {
-			timestamp := auditTimestamp(createdAt)
-			actorType, actorID := auditActor(userID, userType)
-			targetType, targetID := auditTarget(nullableStringValue(resource))
-			payload := auditDetails(nullableStringValue(details), nullableStringValue(userAgent), source.String)
-			if _, err := s.ServerDB.ExecContext(ctx,
-				`INSERT INTO audit_log (id, timestamp, level, category, action, actor_type, actor_id, actor_ip, target_type, target_id, details, success) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, timestamp, "info", auditCategory(action.String), action.String, actorType, actorID, nullableStringValue(ipAddress), targetType, targetID, payload, auditSuccess(action.String),
-			); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("copy legacy audit row %d: %w", id, err)
-			}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate legacy users.db audit rows: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close legacy audit rows: %w", err)
-	}
-	if _, err := s.UsersDB.ExecContext(ctx, `DROP TABLE IF EXISTS audit_log`); err != nil {
-		return fmt.Errorf("drop legacy users.db audit table: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) migrateAuditMirrorSchema(ctx context.Context) error {
-	if s.serverWriteDB == nil || s.driver != "sqlite" {
-		return nil
-	}
-	legacy, err := s.schemaColumnExists(ctx, s.serverWriteDB, "audit_log", "user_id")
-	if err != nil || !legacy {
-		return err
-	}
-	if err := s.takePremigrationSnapshot(ctx, s.serverWriteDB, ServerRole, "audit_log"); err != nil {
-		return fmt.Errorf("snapshot audit_log before schema rebuild: %w", err)
-	}
-	rows, err := s.serverWriteDB.QueryContext(ctx, `SELECT id, user_id, user_type, action, resource, details, ip_address, user_agent, created_at, source FROM audit_log ORDER BY id`)
-	if err != nil {
-		return fmt.Errorf("read legacy server audit rows: %w", err)
-	}
-	type row struct {
-		id                                                     int64
-		userID                                                 sql.NullInt64
-		userType, action, resource, details, ip, agent, source sql.NullString
-		createdAt                                              any
-	}
-	var records []row
-	for rows.Next() {
-		var item row
-		if err := rows.Scan(&item.id, &item.userID, &item.userType, &item.action, &item.resource, &item.details, &item.ip, &item.agent, &item.createdAt, &item.source); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan legacy server audit row: %w", err)
-		}
-		records = append(records, item)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate legacy server audit rows: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	tx, err := s.serverWriteDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin audit schema migration: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE audit_log_v2 (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		timestamp INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-		level TEXT NOT NULL DEFAULT 'info',
-		category TEXT NOT NULL,
-		action TEXT NOT NULL,
-		actor_type TEXT,
-		actor_id TEXT,
-		actor_ip TEXT,
-		target_type TEXT,
-		target_id TEXT,
-		details TEXT,
-		success INTEGER NOT NULL DEFAULT 1
-	)`); err != nil {
-		return fmt.Errorf("create canonical audit table: %w", err)
-	}
-	for _, item := range records {
-		actorType, actorID := auditActor(item.userID, item.userType)
-		targetType, targetID := auditTarget(nullableStringValue(item.resource))
-		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_log_v2 (id,timestamp,level,category,action,actor_type,actor_id,actor_ip,target_type,target_id,details,success) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			item.id, auditTimestamp(item.createdAt), "info", auditCategory(item.action.String), item.action.String, actorType, actorID,
-			nullableStringValue(item.ip), targetType, targetID, auditDetails(nullableStringValue(item.details), nullableStringValue(item.agent), item.source.String), auditSuccess(item.action.String)); err != nil {
-			return fmt.Errorf("copy audit row %d into canonical table: %w", item.id, err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `DROP TABLE audit_log`); err != nil {
-		return fmt.Errorf("drop legacy audit table: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE audit_log_v2 RENAME TO audit_log`); err != nil {
-		return fmt.Errorf("rename canonical audit table: %w", err)
-	}
-	if s.schemaPhase == 0 {
-		for _, query := range []string{
-			`CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp)`,
-			`CREATE INDEX IF NOT EXISTS idx_audit_category ON audit_log(category)`,
-			`CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor_type, actor_id)`,
-		} {
-			if _, err := tx.ExecContext(ctx, query); err != nil {
-				return fmt.Errorf("create canonical audit index: %w", err)
-			}
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit audit schema migration: %w", err)
-	}
-	return nil
-}
-
-func auditTimestamp(value any) int64 {
-	switch timestamp := value.(type) {
-	case time.Time:
-		return timestamp.UTC().Unix()
-	case int64:
-		return timestamp
-	case string:
-		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05Z07:00"} {
-			if parsed, err := time.Parse(layout, timestamp); err == nil {
-				return parsed.UTC().Unix()
-			}
-		}
-	}
-	return time.Now().UTC().Unix()
-}
-
-func auditActor(userID sql.NullInt64, userType sql.NullString) (string, string) {
-	typeName := strings.ToLower(strings.TrimSpace(userType.String))
-	if typeName == "" {
-		typeName = "anonymous"
-	}
-	id := ""
-	if userID.Valid {
-		id = fmt.Sprint(userID.Int64)
-	}
-	return typeName, id
-}
-
-func auditTarget(resource any) (string, string) {
-	value, _ := resource.(string)
-	if kind, id, ok := strings.Cut(value, ":"); ok {
-		return kind, id
-	}
-	if value == "" {
-		return "", ""
-	}
-	return "resource", value
-}
-
-func auditDetails(details, userAgent any, source string) string {
-	value := make(map[string]any)
-	if message, ok := details.(string); ok && message != "" {
-		value["message"] = message
-	}
-	if agent, ok := userAgent.(string); ok && agent != "" {
-		value["user_agent"] = agent
-	}
-	if source != "" {
-		value["source"] = source
-	}
-	encoded, _ := json.Marshal(value)
-	return string(encoded)
-}
-
-func auditCategory(action string) string {
-	category, _, _ := strings.Cut(action, ".")
-	if category == "" {
-		return "system"
-	}
-	return category
-}
-
-func auditSuccess(action string) int {
-	if strings.Contains(strings.ToLower(action), "fail") || strings.Contains(strings.ToLower(action), "reject") {
-		return 0
-	}
-	return 1
-}
-
-func nullableStringValue(value sql.NullString) any {
-	if !value.Valid {
-		return nil
-	}
-	return value.String
-}
-
-// initServerSchema initializes server.db tables
 func (s *Store) initServerSchema() error {
 	queries := []string{
 		// Uploads (logos, favicons)
@@ -1456,6 +1088,7 @@ func (s *Store) initServerSchema() error {
 	}
 	if s.usesRemoteClusterDatabase() {
 		queries = append(queries,
+			securityAllowlistSchema("srv_security_allowlist"),
 			`CREATE TABLE IF NOT EXISTS srv_cluster_join_tokens (
 				id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
 				hostname TEXT NOT NULL DEFAULT '', label TEXT, created_by TEXT,
@@ -1481,7 +1114,21 @@ func (s *Store) initServerSchema() error {
 				value TEXT NOT NULL, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				PRIMARY KEY (key, node_id)
 			)`,
+			`CREATE TABLE IF NOT EXISTS replication_sequence (
+				id INTEGER PRIMARY KEY, seq BIGINT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS outbox (
+				seq BIGINT NOT NULL, idx INTEGER NOT NULL, event TEXT NOT NULL,
+				created_at VARCHAR(40) NOT NULL, PRIMARY KEY(seq,idx)
+			)`,
+			`CREATE TABLE IF NOT EXISTS replica_acks (
+				node_id VARCHAR(255) NOT NULL, replica VARCHAR(255) NOT NULL,
+				acked_seq BIGINT, updated_at VARCHAR(40) NOT NULL,
+				PRIMARY KEY(node_id,replica)
+			)`,
 		)
+	} else {
+		queries = append(queries, securityAllowlistSchema("security_allowlist"))
 	}
 
 	for _, query := range queries {
@@ -1489,7 +1136,7 @@ func (s *Store) initServerSchema() error {
 		_, err := s.execSchemaStatement(ctx, s.serverWriteDB, query)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("failed to create table: %w", err)
+			return fmt.Errorf("failed to execute schema statement %q: %w", query, err)
 		}
 	}
 	// server.db: config KV store (spec PART 5/6)
@@ -1511,17 +1158,6 @@ func (s *Store) initServerSchema() error {
 			version    BIGINT NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
 		)`,
-		`CREATE TABLE IF NOT EXISTS replication_sequence (
-			id INTEGER PRIMARY KEY, seq BIGINT NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS replication_outbox (
-			seq BIGINT NOT NULL, idx INTEGER NOT NULL, event_json TEXT NOT NULL,
-			PRIMARY KEY(seq,idx)
-		)`,
-		`CREATE TABLE IF NOT EXISTS replication_ack (
-		replica_name TEXT NOT NULL, seq BIGINT NOT NULL, idx INTEGER NOT NULL,
-		acked_at TEXT NOT NULL, PRIMARY KEY(replica_name,seq,idx)
-		)`,
 		`CREATE TABLE IF NOT EXISTS replication_applied (
 			id INTEGER PRIMARY KEY, seq BIGINT NOT NULL
 		)`,
@@ -1535,6 +1171,7 @@ func (s *Store) initServerSchema() error {
 		// Admin sessions belong in server.db (spec lines 11984-11992)
 		`CREATE TABLE IF NOT EXISTS admin_sessions (
 			id          TEXT PRIMARY KEY,
+			token_hash  TEXT NOT NULL UNIQUE,
 			admin_id    INTEGER NOT NULL,
 			ip_address  TEXT NOT NULL DEFAULT '',
 			user_agent  TEXT,
@@ -1545,8 +1182,7 @@ func (s *Store) initServerSchema() error {
 			source TEXT NOT NULL DEFAULT 'local',
 			idp_sid TEXT,
 			idp_sub TEXT,
-			idp_id_token TEXT,
-			auth_method TEXT NOT NULL DEFAULT 'password' CHECK (auth_method IN ('password', 'server_token')),
+			auth_method TEXT NOT NULL DEFAULT 'password' CHECK (auth_method IN ('password', 'server_token', 'passkey')),
 			saml_name_id TEXT NOT NULL DEFAULT '',
 			saml_session_index TEXT NOT NULL DEFAULT ''
 		)`,
@@ -1595,7 +1231,8 @@ func (s *Store) initServerSchema() error {
 			created_at   INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
 			completed_at INTEGER
 		)`,
-		`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS server_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS app_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS app_secret_revocations (name TEXT NOT NULL, version INTEGER NOT NULL, node_id TEXT NOT NULL, revoked_at TEXT NOT NULL, PRIMARY KEY(name,version,node_id))`,
 		`CREATE TABLE IF NOT EXISTS security_reports (
 			tracking_id TEXT PRIMARY KEY, id_window BIGINT NOT NULL, severity TEXT NOT NULL,
@@ -1645,7 +1282,7 @@ func (s *Store) initServerSchema() error {
 			services_saved INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS compliance_breach_events (
-			id TEXT PRIMARY KEY, breach_id TEXT NOT NULL REFERENCES compliance_breaches(id),
+			id TEXT PRIMARY KEY, breach_id TEXT NOT NULL REFERENCES compliance_breaches(id) ON DELETE NO ACTION,
 			event TEXT NOT NULL, old_status TEXT NOT NULL DEFAULT '', new_status TEXT NOT NULL DEFAULT '',
 			details TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL, created_at TEXT NOT NULL
 		)`,
@@ -1655,7 +1292,7 @@ func (s *Store) initServerSchema() error {
 			snapshot TEXT NOT NULL, created_at TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS breach_notifications (
-			breach_id TEXT NOT NULL REFERENCES compliance_breaches(id), user_id INTEGER NOT NULL,
+			breach_id TEXT NOT NULL REFERENCES compliance_breaches(id) ON DELETE NO ACTION, user_id INTEGER NOT NULL,
 			status TEXT NOT NULL, queued_at TEXT NOT NULL, sent_at TEXT, error TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY(breach_id,user_id)
 		)`,
@@ -1665,14 +1302,10 @@ func (s *Store) initServerSchema() error {
 		_, err := s.execSchemaStatement(ctx, s.serverWriteDB, query)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("failed to create server config table: %w", err)
+			return fmt.Errorf("failed to execute server config schema statement %q: %w", query, err)
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-	if err := s.EnsureColumn(ctx, s.serverWriteDB, "config", "revision", "BIGINT NOT NULL DEFAULT 1"); err != nil {
-		cancel()
-		return fmt.Errorf("failed to add config.revision: %w", err)
-	}
 	_, err := s.execSchemaStatement(ctx, s.serverWriteDB, `INSERT INTO config_meta (id,version) VALUES (1,0) ON CONFLICT(id) DO NOTHING`)
 	cancel()
 	if err != nil {
@@ -1684,91 +1317,14 @@ func (s *Store) initServerSchema() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize shared config version: %w", err)
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-	_, err = s.execSchemaStatement(ctx, s.serverWriteDB, `INSERT INTO replication_sequence(id,seq) VALUES(1,0) ON CONFLICT(id) DO NOTHING`)
-	cancel()
-	if err != nil {
-		return fmt.Errorf("failed to initialize primary replication sequence: %w", err)
-	}
-	ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-	_, migrationErr := s.execSchemaStatement(ctx, s.serverWriteDB, `ALTER TABLE app_secrets ADD COLUMN version INTEGER NOT NULL DEFAULT 1`)
-	cancel()
-	if migrationErr != nil {
-		return fmt.Errorf("failed to add app_secrets.version: %w", migrationErr)
-	}
-	ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-	migrationErr = s.EnsureColumn(ctx, s.serverWriteDB, "app_secrets", "updated_at", "TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP")
-	cancel()
-	if migrationErr != nil {
-		return fmt.Errorf("failed to add app_secrets.updated_at: %w", migrationErr)
-	}
-	for _, column := range []struct{ name, declaration string }{
-		{"auth_source", "TEXT NOT NULL DEFAULT ''"},
-		{"source", "TEXT NOT NULL DEFAULT 'local'"},
-		{"idp_sid", "TEXT"},
-		{"idp_sub", "TEXT"},
-		{"idp_id_token", "TEXT"},
-		{"auth_method", "TEXT NOT NULL DEFAULT 'password'"},
-		{"saml_name_id", "TEXT NOT NULL DEFAULT ''"},
-		{"saml_session_index", "TEXT NOT NULL DEFAULT ''"},
-	} {
+	if s.usesRemoteClusterDatabase() {
 		ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-		migrationErr = s.EnsureColumn(ctx, s.serverWriteDB, "admin_sessions", column.name, column.declaration)
+		_, err = s.execSchemaStatement(ctx, s.serverWriteDB, `INSERT INTO replication_sequence(id,seq) VALUES(1,0) ON CONFLICT(id) DO NOTHING`)
 		cancel()
-		if migrationErr != nil {
-			return fmt.Errorf("failed to add admin_sessions.%s: %w", column.name, migrationErr)
+		if err != nil {
+			return fmt.Errorf("failed to initialize primary replication sequence: %w", err)
 		}
 	}
-	if _, migrationErr = s.execSchemaStatement(context.Background(), s.serverWriteDB, `UPDATE admin_sessions SET source=auth_source WHERE auth_source<>'' AND source='local'`); migrationErr != nil {
-		return fmt.Errorf("failed to migrate admin session source: %w", migrationErr)
-	}
-	if _, migrationErr = s.execSchemaStatement(context.Background(), s.serverWriteDB, `CREATE INDEX IF NOT EXISTS idx_admin_sessions_idp ON admin_sessions(source,idp_sid,idp_sub)`); migrationErr != nil {
-		return fmt.Errorf("failed to create admin session identity index: %w", migrationErr)
-	}
-	ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-	migrationErr = s.EnsureColumn(ctx, s.serverWriteDB, "security_reports", "cve_id", "TEXT")
-	cancel()
-	if migrationErr != nil {
-		return fmt.Errorf("failed to add security_reports.cve_id: %w", migrationErr)
-	}
-	ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-	migrationErr = s.EnsureColumn(ctx, s.serverWriteDB, "rate_limits", "prev_count", "INTEGER NOT NULL DEFAULT 0")
-	cancel()
-	if migrationErr != nil {
-		return fmt.Errorf("failed to add rate_limits.prev_count: %w", migrationErr)
-	}
-	for _, column := range []struct{ name, definition string }{
-		{"compliance", "TEXT NOT NULL DEFAULT '[]'"},
-		{"notify_deadline", "TEXT NOT NULL DEFAULT ''"},
-		{"root_cause", "TEXT NOT NULL DEFAULT ''"},
-		{"remediation", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-		migrationErr = s.EnsureColumn(ctx, s.serverWriteDB, "compliance_breaches", column.name, column.definition)
-		cancel()
-		if migrationErr != nil {
-			return fmt.Errorf("failed to add compliance_breaches.%s: %w", column.name, migrationErr)
-		}
-	}
-	for _, column := range []struct{ name, definition string }{
-		{"visible", "BOOLEAN NOT NULL DEFAULT 1"},
-		{"handle", "TEXT NOT NULL DEFAULT ''"},
-		{"credit_pref", "TEXT NOT NULL DEFAULT ''"},
-	} {
-		ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-		migrationErr = s.EnsureColumn(ctx, s.serverWriteDB, "security_thanks", column.name, column.definition)
-		cancel()
-		if migrationErr != nil {
-			return fmt.Errorf("failed to add security_thanks.%s: %w", column.name, migrationErr)
-		}
-	}
-	ctx, cancel = context.WithTimeout(context.Background(), queryTimeout)
-	_, migrationErr = s.execSchemaStatement(ctx, s.serverWriteDB, `UPDATE security_thanks SET credit_pref=CASE WHEN credit LIKE 'Anonymous Researcher #%' THEN 'anon' WHEN handle<>'' THEN 'handle' ELSE 'name' END WHERE credit_pref=''`)
-	cancel()
-	if migrationErr != nil {
-		return fmt.Errorf("failed to migrate security_thanks credit preferences: %w", migrationErr)
-	}
-
 	// Idempotent schema updates — safe to run on every startup.
 	serverUpdates := []string{
 		`CREATE INDEX IF NOT EXISTS idx_admin_sessions_admin ON admin_sessions(admin_id)`,
@@ -1785,31 +1341,6 @@ func (s *Store) initServerSchema() error {
 		cancel()
 		if err != nil {
 			return fmt.Errorf("failed to apply schema update: %w", err)
-		}
-	}
-	schemeCtx, schemeCancel := context.WithTimeout(context.Background(), queryTimeout)
-	schemeErr := s.EnsureColumn(schemeCtx, s.serverWriteDB, "learned_origins", "scheme", "TEXT NOT NULL DEFAULT 'https' CHECK (scheme IN ('http','https'))")
-	schemeCancel()
-	if schemeErr != nil {
-		return fmt.Errorf("failed to add learned_origins.scheme: %w", schemeErr)
-	}
-	auditColumns := []struct{ name, definition string }{
-		{"timestamp", "INTEGER NOT NULL DEFAULT 0"}, {"level", "TEXT NOT NULL DEFAULT 'info'"},
-		{"category", "TEXT NOT NULL DEFAULT 'server'"}, {"actor_type", "TEXT"}, {"actor_id", "TEXT"},
-		{"actor_ip", "TEXT"}, {"target_type", "TEXT"}, {"target_id", "TEXT"}, {"success", "INTEGER NOT NULL DEFAULT 1"},
-	}
-	for _, column := range auditColumns {
-		exists, err := s.schemaColumnExists(context.Background(), s.serverWriteDB, "audit_log", column.name)
-		if err != nil {
-			return fmt.Errorf("inspect audit_log.%s: %w", column.name, err)
-		}
-		if !exists {
-			ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			err = s.EnsureColumn(ctx, s.ServerDB, "audit_log", column.name, column.definition)
-			cancel()
-			if err != nil {
-				return fmt.Errorf("add audit_log.%s: %w", column.name, err)
-			}
 		}
 	}
 	for _, query := range []string{
@@ -1850,6 +1381,52 @@ func (s *Store) polymorphicAccountIDDDLType(ctx context.Context) (string, error)
 	return "INTEGER", nil
 }
 
+func (s *Store) schemaColumnType(ctx context.Context, db *sql.DB, table, column string) (string, error) {
+	prefix := ""
+	if driver, ok := db.Driver().(rebindingDriver); ok {
+		prefix = driver.prefix
+	} else if s.driver == "libsql" || s.driver == "turso" {
+		if db == s.usersWriteDB {
+			prefix = "usr_"
+		}
+	}
+	table = prefix + table
+	switch s.driver {
+	case "sqlite", "sqlite2", "sqlite3", "libsql", "turso", "":
+		rows, err := db.QueryContext(ctx, `PRAGMA table_info("`+strings.ReplaceAll(table, `"`, `""`)+`")`)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var cid, notNull, primary int
+			var name, kind string
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primary); err != nil {
+				return "", err
+			}
+			if strings.EqualFold(name, column) {
+				return kind, nil
+			}
+		}
+		return "", rows.Err()
+	case "postgres", "postgresql":
+		var kind string
+		err := db.QueryRowContext(ctx, `SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? AND column_name=?`, table, column).Scan(&kind)
+		return kind, err
+	case "mysql", "mariadb":
+		var kind string
+		err := db.QueryRowContext(ctx, `SELECT data_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?`, table, column).Scan(&kind)
+		return kind, err
+	case "sqlserver", "mssql":
+		var kind string
+		err := db.QueryRowContext(ctx, `SELECT TYPE_NAME(system_type_id) FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?`, table, column).Scan(&kind)
+		return kind, err
+	default:
+		return "", fmt.Errorf("unsupported database driver %q", s.driver)
+	}
+}
+
 // initUsersSchema initializes users.db tables
 func (s *Store) initUsersSchema() error {
 	queries := []string{
@@ -1858,13 +1435,21 @@ func (s *Store) initUsersSchema() error {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			username TEXT NOT NULL UNIQUE,
 			email TEXT NOT NULL UNIQUE,
+			email_verified BOOLEAN NOT NULL DEFAULT 1,
+			notification_email TEXT,
+			notification_email_verified BOOLEAN NOT NULL DEFAULT 0,
 			password_hash TEXT NOT NULL,
 			password_changed_at INTEGER,
 			must_change_password INTEGER NOT NULL DEFAULT 0,
+			account_status TEXT NOT NULL DEFAULT 'active',
 			is_primary BOOLEAN DEFAULT 0,
 			disabled BOOLEAN NOT NULL DEFAULT 0,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			last_login DATETIME
+			last_login DATETIME,
+			source TEXT NOT NULL DEFAULT 'local',
+			external_id TEXT,
+			groups TEXT,
+			last_sync INTEGER
 		)`,
 		`CREATE TABLE IF NOT EXISTS replication_applied (
 			id INTEGER PRIMARY KEY, seq BIGINT NOT NULL
@@ -1873,7 +1458,7 @@ func (s *Store) initUsersSchema() error {
 			admin_id INTEGER PRIMARY KEY,
 			public_key TEXT NOT NULL,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY(admin_id) REFERENCES admins(id) ON DELETE CASCADE
+			FOREIGN KEY(admin_id) REFERENCES admins(id) ON DELETE NO ACTION
 		)`,
 
 		`CREATE TABLE IF NOT EXISTS server_roles (
@@ -1891,9 +1476,13 @@ func (s *Store) initUsersSchema() error {
 			username TEXT NOT NULL UNIQUE,
 			email TEXT NOT NULL UNIQUE,
 			password_hash TEXT NOT NULL,
-			role_id TEXT REFERENCES server_roles(id),
+			display_name TEXT,
+			bio TEXT,
+			role_id TEXT REFERENCES server_roles(id) ON DELETE NO ACTION,
 			password_changed_at INTEGER,
 			must_change_password INTEGER NOT NULL DEFAULT 0,
+			account_status TEXT NOT NULL DEFAULT 'active',
+			enabled BOOLEAN NOT NULL DEFAULT 1,
 			email_verified BOOLEAN DEFAULT 0,
 			email_pending TEXT,
 			notification_email TEXT,
@@ -1910,11 +1499,16 @@ func (s *Store) initUsersSchema() error {
 			website TEXT NOT NULL DEFAULT '',
 			avatar_type TEXT NOT NULL DEFAULT 'gravatar',
 			avatar_url TEXT,
+			avatar_paths TEXT NOT NULL DEFAULT '[]',
 			org_visibility INTEGER NOT NULL DEFAULT 1,
 			show_email INTEGER NOT NULL DEFAULT 0,
 			show_activity INTEGER NOT NULL DEFAULT 1,
 			show_orgs INTEGER NOT NULL DEFAULT 1,
 			searchable INTEGER NOT NULL DEFAULT 1,
+			source TEXT NOT NULL DEFAULT 'local',
+			external_id TEXT,
+			groups TEXT,
+			last_sync INTEGER,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			last_login DATETIME
 		)`,
@@ -1957,7 +1551,7 @@ func (s *Store) initUsersSchema() error {
 			device TEXT,
 			is_bot BOOLEAN DEFAULT 0,
 			clicked_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY (url_id) REFERENCES urls(id) ON DELETE CASCADE
+			FOREIGN KEY (url_id) REFERENCES urls(id) ON DELETE NO ACTION
 		)`,
 		`CREATE TABLE IF NOT EXISTS click_daily_stats (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1966,7 +1560,7 @@ func (s *Store) initUsersSchema() error {
 			clicks INTEGER DEFAULT 0,
 			unique_ips INTEGER DEFAULT 0,
 			UNIQUE(url_id,date),
-			FOREIGN KEY (url_id) REFERENCES urls(id) ON DELETE CASCADE
+			FOREIGN KEY (url_id) REFERENCES urls(id) ON DELETE NO ACTION
 		)`,
 		`CREATE TABLE IF NOT EXISTS qr_codes (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1976,17 +1570,18 @@ func (s *Store) initUsersSchema() error {
 			style TEXT,
 			data BLOB NOT NULL,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY (url_id) REFERENCES urls(id) ON DELETE CASCADE
+			FOREIGN KEY (url_id) REFERENCES urls(id) ON DELETE NO ACTION
 		)`,
-		`CREATE TABLE IF NOT EXISTS schema_migrations (
-			id TEXT PRIMARY KEY,
-			applied_at DATETIME NOT NULL
+		`CREATE TABLE IF NOT EXISTS admin_preferences (
+			admin_id INTEGER PRIMARY KEY,
+			preferences_json TEXT NOT NULL,
+			updated_at DATETIME NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_preferences (
 			user_id INTEGER PRIMARY KEY,
 			preferences TEXT NOT NULL DEFAULT '{}',
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+			FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE NO ACTION
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_consents (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1996,7 +1591,7 @@ func (s *Store) initUsersSchema() error {
 			policy_version TEXT NOT NULL,
 			source TEXT NOT NULL,
 			created_at DATETIME NOT NULL,
-			FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+			FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE NO ACTION
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_user_consents_owner_created ON user_consents(user_id, created_at, id)`,
 		`CREATE TABLE IF NOT EXISTS privacy_requests (
@@ -2036,38 +1631,11 @@ func (s *Store) initUsersSchema() error {
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		)`,
-		`CREATE TABLE IF NOT EXISTS privacy_schema_migrations (
-			source_table TEXT PRIMARY KEY,
-			completed_at INTEGER NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS user_data_requests (
-			id TEXT PRIMARY KEY,
-			subject_id TEXT NOT NULL,
-			user_id INTEGER,
-			kind TEXT NOT NULL CHECK(kind IN ('export','deletion')),
-			status TEXT NOT NULL CHECK(status IN ('queued','processing','ready','failed','expired','completed','cancelled')),
-			created_at TEXT NOT NULL,
-			updated_at TEXT NOT NULL,
-			cooling_until TEXT,
-			terminal_at TEXT,
-			expires_at TEXT,
-			file_path TEXT,
-			export_size INTEGER NOT NULL DEFAULT 0,
-			error_code TEXT NOT NULL DEFAULT '',
-			retry_count INTEGER NOT NULL DEFAULT 0,
-			retry_after TEXT,
-			status_capability_hash TEXT NOT NULL DEFAULT '',
-			status_capability_expires_at TEXT,
-			status_capability_consumed_at TEXT,
-			deletion_source TEXT NOT NULL DEFAULT 'self'
-		)`,
 		`CREATE TABLE IF NOT EXISTS privacy_subjects (
 			subject_ref TEXT PRIMARY KEY,
 			user_id INTEGER NOT NULL UNIQUE,
 			created_at INTEGER NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_user_data_requests_active ON user_data_requests(user_id,kind,status)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_data_requests_one_active ON user_data_requests(user_id,kind) WHERE status IN ('queued','processing')`,
 		`CREATE TABLE IF NOT EXISTS user_reauthentication_proofs (
 			user_id INTEGER NOT NULL,
 			credential_fingerprint TEXT NOT NULL,
@@ -2075,20 +1643,6 @@ func (s *Store) initUsersSchema() error {
 			expires_at TEXT NOT NULL,
 			created_at TEXT NOT NULL,
 			PRIMARY KEY(user_id,credential_fingerprint)
-		)`,
-
-		// Sessions — ip_address, user_agent, last_activity required by the
-		// active-sessions UI (spec PART 23 security/sessions page).
-		`CREATE TABLE IF NOT EXISTS sessions (
-			id TEXT PRIMARY KEY,
-			user_id INTEGER NOT NULL,
-			user_type TEXT NOT NULL,
-			data TEXT,
-			ip_address TEXT,
-			user_agent TEXT,
-			last_activity DATETIME DEFAULT CURRENT_TIMESTAMP,
-			expires_at DATETIME NOT NULL,
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
 
 		// Unified API tokens table per AI.md PART 11.
@@ -2114,20 +1668,6 @@ func (s *Store) initUsersSchema() error {
 			token_hash TEXT PRIMARY KEY,
 			token_prefix TEXT NOT NULL DEFAULT '',
 			revoked_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-		)`,
-
-		// api_tokens kept for backward compatibility — no longer written by token service.
-		`CREATE TABLE IF NOT EXISTS api_tokens (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			user_id INTEGER NOT NULL,
-			user_type TEXT NOT NULL,
-			token_hash TEXT NOT NULL UNIQUE,
-			token_prefix TEXT,
-			name TEXT,
-			permissions TEXT,
-			last_used DATETIME,
-			expires_at DATETIME,
-			created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 		)`,
 
 		// Server configuration (key-value store)
@@ -2171,7 +1711,7 @@ func (s *Store) initUsersSchema() error {
 			deleted_at DATETIME,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+			FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE NO ACTION
 		)`,
 		`CREATE TABLE IF NOT EXISTS org_preferences (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2190,7 +1730,7 @@ func (s *Store) initUsersSchema() error {
 			use_owner_email BOOLEAN NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
+			FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE NO ACTION
 		)`,
 
 		// Organization members
@@ -2201,8 +1741,8 @@ func (s *Store) initUsersSchema() error {
 			role TEXT NOT NULL DEFAULT 'member',
 			joined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			UNIQUE(org_id, user_id),
-			FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE,
-			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+			FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE NO ACTION,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE NO ACTION
 		)`,
 
 		// Custom domains (PART 36)
@@ -2210,9 +1750,14 @@ func (s *Store) initUsersSchema() error {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			owner_type TEXT NOT NULL,
 			owner_id INTEGER NOT NULL,
+			target_type TEXT NOT NULL DEFAULT '',
+			target_id TEXT,
 			domain TEXT NOT NULL UNIQUE,
 			is_apex BOOLEAN DEFAULT 0,
 			is_wildcard BOOLEAN DEFAULT 0,
+			web_enabled BOOLEAN NOT NULL DEFAULT 1,
+			cover_subdomains BOOLEAN NOT NULL DEFAULT 1,
+			parent_id INTEGER,
 			verification_status TEXT NOT NULL DEFAULT 'pending',
 			verification_token TEXT NOT NULL DEFAULT '',
 			verified_at DATETIME,
@@ -2238,13 +1783,14 @@ func (s *Store) initUsersSchema() error {
 		// Custom domain audit log
 		`CREATE TABLE IF NOT EXISTS custom_domain_audit (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			domain_id INTEGER NOT NULL,
+			domain_id INTEGER,
+			domain_name TEXT NOT NULL DEFAULT '',
 			action TEXT NOT NULL,
 			actor_type TEXT NOT NULL,
 			actor_id INTEGER,
 			details TEXT,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-			FOREIGN KEY (domain_id) REFERENCES custom_domains(id) ON DELETE CASCADE
+			FOREIGN KEY (domain_id) REFERENCES custom_domains(id) ON DELETE NO ACTION
 		)`,
 
 		// Password reset tokens per PART 23
@@ -2260,7 +1806,7 @@ func (s *Store) initUsersSchema() error {
 
 		// Invites — shared single-use tokens for admin-registration invites
 		// (PART 17), user-registration invites (PART 34), and org-membership
-		// invites (PART 35). SHA-256 hashed at rest, 7-day default expiry.
+		// invites (PART 35). SHA-256 hashed at rest; admin invites may not expire.
 		// User and organization invites are always single-use. Only generic
 		// Server Admin invites may raise max_uses or set it to 0 (unlimited).
 		// Consumption is atomic through use_count.
@@ -2275,13 +1821,21 @@ func (s *Store) initUsersSchema() error {
 			label TEXT NOT NULL DEFAULT '',
 			created_by INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
-			expires_at INTEGER NOT NULL,
+			expires_at INTEGER,
 			max_uses INTEGER NOT NULL DEFAULT 1,
 			use_count INTEGER NOT NULL DEFAULT 0,
 			revoked INTEGER NOT NULL DEFAULT 0,
 			used_at INTEGER,
 			used_by INTEGER,
-			FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
+			FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE NO ACTION
+		)`,
+		`CREATE TABLE IF NOT EXISTS delivery_views (
+			id_hash TEXT PRIMARY KEY,
+			owner_type TEXT NOT NULL,
+			owner_id INTEGER NOT NULL,
+			value_enc TEXT NOT NULL,
+			page_path TEXT NOT NULL,
+			expires_at INTEGER NOT NULL
 		)`,
 
 		// Email verification tokens per PART 23
@@ -2391,6 +1945,7 @@ func (s *Store) initUsersSchema() error {
 		// User sessions (spec lines 12355-12366) — regular user sessions in users.db
 		`CREATE TABLE IF NOT EXISTS user_sessions (
 			id          TEXT PRIMARY KEY,
+			token_hash  TEXT NOT NULL UNIQUE,
 			user_id     INTEGER NOT NULL,
 			ip_address  TEXT NOT NULL DEFAULT '',
 			user_agent  TEXT,
@@ -2401,7 +1956,6 @@ func (s *Store) initUsersSchema() error {
 			source TEXT NOT NULL DEFAULT 'local',
 			idp_sid TEXT,
 			idp_sub TEXT,
-			idp_id_token TEXT,
 			saml_name_id TEXT NOT NULL DEFAULT '',
 			saml_session_index TEXT NOT NULL DEFAULT ''
 		)`,
@@ -2417,6 +1971,34 @@ func (s *Store) initUsersSchema() error {
 			link TEXT NOT NULL DEFAULT '',
 			is_read BOOLEAN NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_activity (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL,
+			event_type TEXT NOT NULL,
+			result TEXT NOT NULL,
+			created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_activity_user ON user_activity(user_id,event_type,created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS user_api_daily_counts (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			day TEXT NOT NULL,
+			requests INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(user_id,day)
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_activity (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL,
+			event_type TEXT NOT NULL,
+			result TEXT NOT NULL,
+			created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_activity_user ON user_activity(user_id,event_type,created_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS user_api_daily_counts (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			day TEXT NOT NULL,
+			requests INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(user_id,day)
 		)`,
 		`CREATE TABLE IF NOT EXISTS admin_notifications (
 			id TEXT PRIMARY KEY,
@@ -2447,7 +2029,7 @@ func (s *Store) initUsersSchema() error {
 		_, err := s.execSchemaStatement(ctx, s.usersWriteDB, query)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("failed to create table: %w", err)
+			return fmt.Errorf("failed to execute users schema statement %q: %w", query, err)
 		}
 	}
 
@@ -2464,10 +2046,6 @@ func (s *Store) initUsersSchema() error {
 		// tokens table indexes (AI.md PART 11)
 		`CREATE INDEX IF NOT EXISTS idx_tokens_hash ON tokens(token_hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_tokens_owner ON tokens(owner_type, owner_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_api_tokens_user_id ON api_tokens(user_id)`,
-		`CREATE INDEX IF NOT EXISTS idx_api_tokens_token_hash ON api_tokens(token_hash)`,
 		`CREATE INDEX IF NOT EXISTS idx_custom_domains_domain ON custom_domains(domain)`,
 		`CREATE INDEX IF NOT EXISTS idx_custom_domains_owner ON custom_domains(owner_type, owner_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_custom_domains_status ON custom_domains(status)`,
@@ -2516,7 +2094,6 @@ func (s *Store) initUsersSchema() error {
 			source TEXT NOT NULL DEFAULT 'local',
 			idp_sid TEXT,
 			idp_sub TEXT,
-			idp_id_token TEXT,
 			created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now')),
 			expires_at INTEGER NOT NULL
 		)`,
@@ -2582,171 +2159,15 @@ func (s *Store) initUsersSchema() error {
 		}
 	}
 
-	// Column additions — SQLite has no IF NOT EXISTS for ADD COLUMN.
-	// These are silently ignored when the column already exists (duplicate column error).
-	addColumnQueries := []string{
-		`ALTER TABLE admins ADD COLUMN password_changed_at INTEGER`,
-		`ALTER TABLE admins ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE admins ADD COLUMN disabled BOOLEAN NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN password_changed_at INTEGER`,
-		`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN deleted_at DATETIME`,
-		`ALTER TABLE users ADD COLUMN purge_after DATETIME`,
-		`ALTER TABLE user_sessions ADD COLUMN auth_source TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE user_sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'local'`,
-		`ALTER TABLE user_sessions ADD COLUMN idp_sid TEXT`,
-		`ALTER TABLE user_sessions ADD COLUMN idp_sub TEXT`,
-		`ALTER TABLE user_sessions ADD COLUMN idp_id_token TEXT`,
-		`ALTER TABLE user_sessions ADD COLUMN saml_name_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE user_sessions ADD COLUMN saml_session_index TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE partial_sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'local'`,
-		`ALTER TABLE partial_sessions ADD COLUMN idp_sid TEXT`,
-		`ALTER TABLE partial_sessions ADD COLUMN idp_sub TEXT`,
-		`ALTER TABLE partial_sessions ADD COLUMN idp_id_token TEXT`,
-		`ALTER TABLE users ADD COLUMN role_id TEXT REFERENCES server_roles(id)`,
-		`ALTER TABLE privacy_subjects ADD COLUMN subject_ref TEXT`,
-		`ALTER TABLE api_tokens ADD COLUMN token_prefix TEXT`,
-		`ALTER TABLE tokens ADD COLUMN saml_source TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE tokens ADD COLUMN saml_name_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE tokens ADD COLUMN saml_session_index TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE invites ADD COLUMN label TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN display_name TEXT`,
-		`ALTER TABLE users ADD COLUMN avatar_type TEXT NOT NULL DEFAULT 'gravatar'`,
-		`ALTER TABLE users ADD COLUMN avatar_url TEXT`,
-		`ALTER TABLE users ADD COLUMN bio TEXT`,
-		`ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN location TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN website TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE users ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'`,
-		`ALTER TABLE users ADD COLUMN show_email INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN show_activity INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE users ADD COLUMN show_orgs INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE users ADD COLUMN searchable INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE users ADD COLUMN email_pending TEXT`,
-		`ALTER TABLE users ADD COLUMN notification_email TEXT`,
-		`ALTER TABLE users ADD COLUMN notification_email_verified BOOLEAN NOT NULL DEFAULT 0`,
-		`ALTER TABLE users ADD COLUMN notification_email_pending TEXT`,
-		`ALTER TABLE users ADD COLUMN use_account_email BOOLEAN NOT NULL DEFAULT 0`,
-		`ALTER TABLE email_verifications ADD COLUMN purpose TEXT NOT NULL DEFAULT 'registration'`,
-		`ALTER TABLE custom_domains ADD COLUMN verification_token TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE organizations ADD COLUMN description TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE organizations ADD COLUMN website TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE organizations ADD COLUMN location TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE organizations ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'`,
-		`ALTER TABLE organizations ADD COLUMN avatar_type TEXT NOT NULL DEFAULT 'gravatar'`,
-		`ALTER TABLE organizations ADD COLUMN avatar_url TEXT`,
-		`ALTER TABLE organizations ADD COLUMN org_email TEXT`,
-		`ALTER TABLE organizations ADD COLUMN org_email_verified BOOLEAN NOT NULL DEFAULT 0`,
-		`ALTER TABLE organizations ADD COLUMN org_email_pending TEXT`,
-		`ALTER TABLE organizations ADD COLUMN org_email_token_hash TEXT`,
-		`ALTER TABLE organizations ADD COLUMN org_email_token_expires_at TEXT`,
-		`ALTER TABLE organizations ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
-		`ALTER TABLE organizations ADD COLUMN disabled_at DATETIME`,
-		`ALTER TABLE organizations ADD COLUMN disabled_by INTEGER`,
-		`ALTER TABLE organizations ADD COLUMN deleted_at DATETIME`,
-		`ALTER TABLE org_audit_log ADD COLUMN slug_snapshot TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE org_preferences ADD COLUMN notify_role_change BOOLEAN NOT NULL DEFAULT 1`,
-		`ALTER TABLE org_preferences ADD COLUMN notify_token_activity BOOLEAN NOT NULL DEFAULT 1`,
-		`ALTER TABLE org_preferences ADD COLUMN notify_activity_summary BOOLEAN NOT NULL DEFAULT 0`,
-		`ALTER TABLE org_preferences ADD COLUMN notify_billing BOOLEAN NOT NULL DEFAULT 1`,
-		`ALTER TABLE org_preferences ADD COLUMN use_owner_email BOOLEAN NOT NULL DEFAULT 0`,
-		// External identity provenance per AI.md PART 34: auth_source is
-		// 'local' | 'oidc:{provider}' | 'ldap:{provider}' | 'saml:{provider}'.
-		`ALTER TABLE admins ADD COLUMN external_id TEXT`,
-		`ALTER TABLE admins ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'`,
-		`ALTER TABLE admins ADD COLUMN external_synced_at DATETIME`,
-		`ALTER TABLE admins ADD COLUMN groups TEXT NOT NULL DEFAULT '[]'`,
-		`ALTER TABLE users ADD COLUMN external_id TEXT`,
-		`ALTER TABLE users ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'local'`,
-		`ALTER TABLE users ADD COLUMN external_synced_at DATETIME`,
-		`ALTER TABLE users ADD COLUMN groups TEXT NOT NULL DEFAULT '[]'`,
-		`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
-		`ALTER TABLE users ADD COLUMN org_visibility INTEGER NOT NULL DEFAULT 1`,
-		`ALTER TABLE user_data_requests ADD COLUMN status_capability_hash TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE user_data_requests ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE user_data_requests ADD COLUMN retry_after TEXT`,
-		`ALTER TABLE user_data_requests ADD COLUMN status_capability_expires_at TEXT`,
-		`ALTER TABLE user_data_requests ADD COLUMN status_capability_consumed_at TEXT`,
-		`ALTER TABLE user_data_requests ADD COLUMN deletion_source TEXT NOT NULL DEFAULT 'self'`,
-	}
-	for _, q := range addColumnQueries {
-		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-		_, err := s.execSchemaStatement(ctx, s.usersWriteDB, q)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("failed to apply user schema migration: %w", err)
-		}
-	}
-	for _, column := range []struct{ name, definition string }{
-		{"target_kind", "TEXT NOT NULL DEFAULT ''"},
-		{"target", "TEXT NOT NULL DEFAULT ''"},
-		{"reference_enc", "TEXT NOT NULL DEFAULT ''"},
-		{"next_attempt_at", "INTEGER NOT NULL DEFAULT 0"},
-		{"last_error_code", "TEXT"},
-	} {
-		if err := s.EnsureColumn(context.Background(), s.UsersDB, "privacy_cleanup_outbox", column.name, column.definition); err != nil {
-			return fmt.Errorf("add canonical privacy cleanup outbox column %s: %w", column.name, err)
-		}
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `CREATE INDEX IF NOT EXISTS idx_privacy_cleanup_outbox_due ON privacy_cleanup_outbox(next_attempt_at)`); err != nil {
-		return fmt.Errorf("create privacy cleanup due index: %w", err)
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `CREATE INDEX IF NOT EXISTS idx_privacy_cleanup_outbox_request ON privacy_cleanup_outbox(request_id)`); err != nil {
-		return fmt.Errorf("create privacy cleanup request index: %w", err)
-	}
-	if err := s.EnsureColumn(context.Background(), s.UsersDB, "totp_secrets", "state", `TEXT NOT NULL DEFAULT 'pending_setup'`); err != nil {
-		return fmt.Errorf("add canonical TOTP state: %w", err)
-	}
-	if err := s.EnsureColumn(context.Background(), s.UsersDB, "totp_secrets", "pending_expires_at", "INTEGER"); err != nil {
-		return fmt.Errorf("add canonical TOTP expiry: %w", err)
-	}
-	if s.schemaPhase == 0 || s.schemaPhase == 3 {
-		if err := s.migrateLegacyTOTPState(context.Background()); err != nil {
-			return fmt.Errorf("migrate TOTP state: %w", err)
-		}
-		if err := s.migrateLegacyRecoveryKeys(context.Background()); err != nil {
-			return fmt.Errorf("migrate legacy recovery keys: %w", err)
-		}
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `CREATE INDEX IF NOT EXISTS idx_recovery_keys_user ON recovery_keys(user_type,user_id,set_id)`); err != nil {
-		return fmt.Errorf("create canonical recovery-key index: %w", err)
-	}
-	if s.schemaPhase == 0 || s.schemaPhase == 3 {
-		if err := s.migrateLegacyTOTPRecoveryKeys(context.Background()); err != nil {
-			return fmt.Errorf("migrate legacy TOTP recovery keys: %w", err)
-		}
-		if err := s.migratePrivacySubjects(context.Background()); err != nil {
-			return fmt.Errorf("migrate privacy subject references: %w", err)
-		}
-		if err := s.migrateLegacyUserDataRequests(context.Background()); err != nil {
-			return fmt.Errorf("migrate legacy user data requests: %w", err)
-		}
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `CREATE UNIQUE INDEX IF NOT EXISTS idx_privacy_subjects_ref ON privacy_subjects(subject_ref)`); err != nil {
-		return fmt.Errorf("index privacy subject references: %w", err)
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `UPDATE user_sessions SET source=auth_source WHERE auth_source<>'' AND source='local'`); err != nil {
-		return fmt.Errorf("failed to migrate user session source: %w", err)
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `CREATE INDEX IF NOT EXISTS idx_user_sessions_idp ON user_sessions(source,idp_sid,idp_sub)`); err != nil {
-		return fmt.Errorf("failed to create user session identity index: %w", err)
-	}
-	if err := s.EnsureColumn(context.Background(), s.UsersDB, "security_ip_blocks", "released_at", "INTEGER"); err != nil {
-		return fmt.Errorf("failed to add security IP block release history: %w", err)
-	}
-	if err := s.EnsureColumn(context.Background(), s.UsersDB, "tokens", "token_last4", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return fmt.Errorf("failed to add token display suffix: %w", err)
-	}
-	if err := s.EnsureColumn(context.Background(), s.UsersDB, "partial_sessions", "auth_method", "TEXT NOT NULL DEFAULT 'password'"); err != nil {
-		return fmt.Errorf("failed to add partial session authentication method: %w", err)
-	}
-	if _, err := s.execSchemaStatement(context.Background(), s.usersWriteDB, `CREATE INDEX IF NOT EXISTS idx_security_ip_blocks_released_expiry ON security_ip_blocks(released_at,expires_at)`); err != nil {
-		return fmt.Errorf("failed to index security IP block history: %w", err)
-	}
-
 	for _, query := range []string{
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_external_identity ON admins(auth_source, external_id)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_external_identity ON users(auth_source, external_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_privacy_cleanup_outbox_due ON privacy_cleanup_outbox(next_attempt_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_privacy_cleanup_outbox_request ON privacy_cleanup_outbox(request_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_recovery_keys_user ON recovery_keys(user_type,user_id,set_id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_privacy_subjects_ref ON privacy_subjects(subject_ref)`,
+		`CREATE INDEX IF NOT EXISTS idx_user_sessions_idp ON user_sessions(source,idp_sid,idp_sub)`,
+		`CREATE INDEX IF NOT EXISTS idx_security_ip_blocks_released_expiry ON security_ip_blocks(released_at,expires_at)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_source_external ON admins(source, external_id) WHERE external_id IS NOT NULL`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_source_external ON users(source, external_id) WHERE external_id IS NOT NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_users_org_visibility ON users(visibility, org_visibility)`,
 		`CREATE INDEX IF NOT EXISTS idx_users_role_id ON users(role_id)`,
 	} {
@@ -2754,265 +2175,10 @@ func (s *Store) initUsersSchema() error {
 		_, err := s.execSchemaStatement(ctx, s.usersWriteDB, query)
 		cancel()
 		if err != nil {
-			return fmt.Errorf("failed to create external identity index: %w", err)
+			return fmt.Errorf("failed to create user schema index: %w", err)
 		}
 	}
-	if s.schemaPhase == 0 || s.schemaPhase == 3 {
-		for _, source := range []struct{ table, userType string }{{"admins", "admin"}, {"users", "user"}} {
-			if err := s.migrateLegacyTOTPColumns(source.table, source.userType); err != nil {
-				slog.Error("TOTP schema migration failed; legacy values will be retried at next start", "source_table", source.table, "error", err)
-			}
-		}
-	}
-
 	return nil
-}
-
-func (s *Store) migratePrivacySubjects(ctx context.Context) error {
-	return s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT user_id FROM privacy_subjects WHERE subject_ref IS NULL OR subject_ref=''`)
-		if err != nil {
-			return fmt.Errorf("read privacy subject mappings: %w", err)
-		}
-		userIDs := make([]int64, 0)
-		for rows.Next() {
-			var userID int64
-			if err := rows.Scan(&userID); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan privacy subject mapping: %w", err)
-			}
-			userIDs = append(userIDs, userID)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("read privacy subject mappings: %w", err)
-		}
-		for _, userID := range userIDs {
-			subjectRef := uuid.NewString()
-			if _, err := tx.ExecContext(ctx, `UPDATE privacy_subjects SET subject_ref=? WHERE user_id=? AND (subject_ref IS NULL OR subject_ref='')`, subjectRef, userID); err != nil {
-				return fmt.Errorf("fill privacy subject reference: %w", err)
-			}
-		}
-		return nil
-	})
-}
-
-type legacyUserDataRequest struct {
-	id                       string
-	subjectID                string
-	userID                   sql.NullInt64
-	kind                     string
-	status                   string
-	createdAt                string
-	updatedAt                string
-	coolingUntil             sql.NullString
-	terminalAt               sql.NullString
-	expiresAt                sql.NullString
-	filePath                 sql.NullString
-	exportSize               int64
-	errorCode                string
-	retryCount               int64
-	retryAfter               sql.NullString
-	statusCapabilityHash     sql.NullString
-	statusCapabilityExpires  sql.NullString
-	statusCapabilityConsumed sql.NullString
-	deletionSource           string
-}
-
-func (s *Store) migrateLegacyUserDataRequests(ctx context.Context) error {
-	columns := []string{
-		"id", "subject_id", "user_id", "kind", "status", "created_at", "updated_at",
-		"cooling_until", "terminal_at", "expires_at", "file_path", "export_size", "error_code",
-		"retry_count", "retry_after", "status_capability_hash", "status_capability_expires_at",
-		"status_capability_consumed_at", "deletion_source",
-	}
-	for _, column := range columns {
-		exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, "user_data_requests", column)
-		if err != nil {
-			return fmt.Errorf("inspect legacy user data request column %s: %w", column, err)
-		}
-		if !exists {
-			slog.Error("legacy privacy request migration cannot proceed", "source_table", "user_data_requests", "missing_column", column)
-			return fmt.Errorf("legacy user_data_requests is missing required column %s", column)
-		}
-	}
-	var migrated bool
-	if err := s.usersWriteDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM privacy_schema_migrations WHERE source_table='user_data_requests')`).Scan(&migrated); err != nil {
-		return fmt.Errorf("check legacy privacy request migration: %w", err)
-	}
-	if migrated {
-		return nil
-	}
-	return s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id,subject_id,user_id,kind,status,created_at,updated_at,cooling_until,terminal_at,expires_at,file_path,export_size,error_code,retry_count,retry_after,status_capability_hash,status_capability_expires_at,status_capability_consumed_at,deletion_source FROM user_data_requests ORDER BY created_at,id`)
-		if err != nil {
-			return fmt.Errorf("read legacy privacy request history: %w", err)
-		}
-		legacy := make([]legacyUserDataRequest, 0)
-		for rows.Next() {
-			var request legacyUserDataRequest
-			if err := rows.Scan(&request.id, &request.subjectID, &request.userID, &request.kind, &request.status, &request.createdAt, &request.updatedAt, &request.coolingUntil, &request.terminalAt, &request.expiresAt, &request.filePath, &request.exportSize, &request.errorCode, &request.retryCount, &request.retryAfter, &request.statusCapabilityHash, &request.statusCapabilityExpires, &request.statusCapabilityConsumed, &request.deletionSource); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan legacy privacy request: %w", err)
-			}
-			legacy = append(legacy, request)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("read legacy privacy request history: %w", err)
-		}
-		subjectByUser := make(map[int64]string)
-		for _, request := range legacy {
-			if request.id == "" || request.subjectID == "" || (request.kind != "export" && request.kind != "deletion") {
-				slog.Error("legacy privacy request history contains an unmappable row", "source_table", "user_data_requests", "request_id", request.id)
-				return fmt.Errorf("legacy privacy request %q has an unmappable identity or kind", request.id)
-			}
-			kind := request.kind
-			if kind == "deletion" {
-				kind = "delete"
-			}
-			status := request.status
-			if status == "completed" && (kind != "delete" || request.userID.Valid) {
-				status = "failed"
-				request.errorCode = "legacy_unverified_completion"
-			}
-			if !legacyPrivacyStatus(status) {
-				slog.Error("legacy privacy request history contains an unmappable state", "source_table", "user_data_requests", "request_id", request.id, "status", status)
-				return fmt.Errorf("legacy privacy request %q has unmappable status %q", request.id, status)
-			}
-			createdAt, err := parseLegacyPrivacyTime(request.createdAt)
-			if err != nil {
-				return fmt.Errorf("legacy privacy request %q has invalid created_at: %w", request.id, err)
-			}
-			updatedAt, err := parseLegacyPrivacyTime(request.updatedAt)
-			if err != nil {
-				return fmt.Errorf("legacy privacy request %q has invalid updated_at: %w", request.id, err)
-			}
-			subjectRef := ""
-			if request.userID.Valid {
-				subjectRef = subjectByUser[request.userID.Int64]
-				if subjectRef == "" {
-					err := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_subjects WHERE user_id=?`, request.userID.Int64).Scan(&subjectRef)
-					if errors.Is(err, sql.ErrNoRows) {
-						subjectRef = uuid.NewString()
-						if _, err := tx.ExecContext(ctx, `INSERT INTO privacy_subjects(subject_ref,user_id,created_at) VALUES(?,?,?)`, subjectRef, request.userID.Int64, createdAt); err != nil {
-							return fmt.Errorf("create migrated privacy subject mapping: %w", err)
-						}
-					} else if err != nil {
-						return fmt.Errorf("read migrated privacy subject mapping: %w", err)
-					}
-					subjectByUser[request.userID.Int64] = subjectRef
-				}
-			} else {
-				// The legacy per-request subject identifier is never promoted into the canonical schema.
-				subjectRef = uuid.NewString()
-			}
-			runAfter := updatedAt
-			for _, candidate := range []sql.NullString{request.retryAfter, request.coolingUntil} {
-				if candidate.Valid && candidate.String != "" {
-					runAfter, err = parseLegacyPrivacyTime(candidate.String)
-					if err != nil {
-						return fmt.Errorf("legacy privacy request %q has invalid retry/cooling time: %w", request.id, err)
-					}
-					break
-				}
-			}
-			if status == "ready" && request.expiresAt.Valid && request.expiresAt.String != "" {
-				runAfter, err = parseLegacyPrivacyTime(request.expiresAt.String)
-				if err != nil {
-					return fmt.Errorf("legacy privacy request %q has invalid export expiry: %w", request.id, err)
-				}
-			}
-			var finishedAt any
-			if request.terminalAt.Valid && request.terminalAt.String != "" {
-				value, err := parseLegacyPrivacyTime(request.terminalAt.String)
-				if err != nil {
-					return fmt.Errorf("legacy privacy request %q has invalid terminal time: %w", request.id, err)
-				}
-				finishedAt = value
-			} else if status != "queued" && status != "processing" {
-				finishedAt = updatedAt
-			}
-			activeKey := subjectRef + ":" + kind + ":" + request.id
-			if status == "queued" || status == "processing" {
-				activeKey = subjectRef + ":" + kind
-			}
-			var claimedAt any
-			var claimedBy any
-			if status == "processing" {
-				claimedAt = updatedAt
-				claimedBy = "legacy-migration"
-			}
-			var statusHash, capabilityExpiry, capabilityUsed any
-			if request.statusCapabilityHash.Valid && request.statusCapabilityHash.String != "" {
-				statusHash = request.statusCapabilityHash.String
-			}
-			if request.statusCapabilityExpires.Valid && request.statusCapabilityExpires.String != "" {
-				value, err := parseLegacyPrivacyTime(request.statusCapabilityExpires.String)
-				if err != nil {
-					return fmt.Errorf("legacy privacy request %q has invalid capability expiry: %w", request.id, err)
-				}
-				capabilityExpiry = value
-			} else if statusHash != nil && finishedAt != nil {
-				capabilityExpiry = finishedAt.(int64) + int64((30*24*time.Hour)/time.Second)
-			}
-			if request.statusCapabilityConsumed.Valid && request.statusCapabilityConsumed.String != "" {
-				value, err := parseLegacyPrivacyTime(request.statusCapabilityConsumed.String)
-				if err != nil {
-					return fmt.Errorf("legacy privacy request %q has invalid capability use time: %w", request.id, err)
-				}
-				capabilityUsed = value
-			}
-			var filePath any
-			if request.filePath.Valid && request.filePath.String != "" {
-				filePath = request.filePath.String
-			}
-			var userID any
-			if request.userID.Valid {
-				userID = request.userID.Int64
-			}
-			var existingSubject string
-			existingErr := tx.QueryRowContext(ctx, `SELECT subject_ref FROM privacy_requests WHERE id=?`, request.id).Scan(&existingSubject)
-			if existingErr == nil {
-				if existingSubject != subjectRef {
-					return fmt.Errorf("legacy privacy request %q conflicts with existing canonical history", request.id)
-				}
-				continue
-			}
-			if !errors.Is(existingErr, sql.ErrNoRows) {
-				return fmt.Errorf("check canonical privacy request %q: %w", request.id, existingErr)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO privacy_requests(id,kind,user_id,subject_ref,status,active_key,attempts,claimed_at,claimed_by,error_code,file_path,file_size,run_after,status_hash,status_expires_at,status_used_at,created_at,updated_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, request.id, kind, userID, subjectRef, status, activeKey, request.retryCount, claimedAt, claimedBy, nullableLegacyText(request.errorCode), filePath, request.exportSize, runAfter, statusHash, capabilityExpiry, capabilityUsed, createdAt, updatedAt, finishedAt); err != nil {
-				return fmt.Errorf("copy legacy privacy request %q: %w", request.id, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO privacy_schema_migrations(source_table,completed_at) VALUES('user_data_requests',?) ON CONFLICT(source_table) DO NOTHING`, time.Now().UTC().Unix()); err != nil {
-			return fmt.Errorf("record legacy privacy request migration: %w", err)
-		}
-		return nil
-	})
-}
-
-func legacyPrivacyStatus(status string) bool {
-	switch status {
-	case "queued", "processing", "ready", "failed", "expired", "completed", "cancelled":
-		return true
-	default:
-		return false
-	}
-}
-
-func parseLegacyPrivacyTime(value string) (int64, error) {
-	parsed, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil {
-		return 0, err
-	}
-	return parsed.UTC().Unix(), nil
-}
-
-func nullableLegacyText(value string) any {
-	if value == "" {
-		return nil
-	}
-	return value
 }
 
 func (s *Store) SetMFAEncryptionKey(key []byte) error {
@@ -3022,982 +2188,5 @@ func (s *Store) SetMFAEncryptionKey(key []byte) error {
 	s.mfaKeyMu.Lock()
 	s.mfaEncryptionKey = append(s.mfaEncryptionKey[:0], key...)
 	s.mfaKeyMu.Unlock()
-	for _, source := range []struct{ table, userType string }{{"admins", "admin"}, {"users", "user"}} {
-		if err := s.migrateLegacyTOTPColumns(source.table, source.userType); err != nil {
-			return fmt.Errorf("migrate %s MFA data: %w", source.table, err)
-		}
-	}
-	return nil
-}
-
-func (s *Store) encryptionKeySnapshot() []byte {
-	s.mfaKeyMu.RLock()
-	defer s.mfaKeyMu.RUnlock()
-	return append([]byte(nil), s.mfaEncryptionKey...)
-}
-
-func (s *Store) migrateLegacyTOTPState(ctx context.Context) error {
-	enabledColumn, err := s.schemaColumnExists(ctx, s.usersWriteDB, "totp_secrets", "enabled")
-	if err != nil || !enabledColumn {
-		return err
-	}
-	keyVersionColumn, err := s.schemaColumnExists(ctx, s.usersWriteDB, "totp_secrets", "key_version")
-	if err != nil {
-		return err
-	}
-	return s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		activePredicate := "enabled<>0"
-		inactivePredicate := "enabled=0"
-		if s.driver == "postgres" || s.driver == "postgresql" {
-			activePredicate = "enabled IS TRUE"
-			inactivePredicate = "enabled IS FALSE"
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET state='active',pending_expires_at=NULL WHERE `+activePredicate); err != nil {
-			return fmt.Errorf("mark enabled TOTP credentials active: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET state='pending_setup',pending_expires_at=COALESCE(pending_expires_at,created_at+900) WHERE `+inactivePredicate+` AND secret<>'' AND state='pending_setup'`); err != nil {
-			return fmt.Errorf("mark unfinished TOTP credentials pending: %w", err)
-		}
-		if keyVersionColumn {
-			concat := `'enc:v1:'||secret`
-			switch s.driver {
-			case "mysql", "mariadb":
-				concat = `CONCAT('enc:v1:',secret)`
-			case "sqlserver", "mssql":
-				concat = `'enc:v1:'+secret`
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE totp_secrets SET secret=`+concat+` WHERE key_version>0 AND secret NOT LIKE 'enc:v1:%'`); err != nil {
-				return fmt.Errorf("prefix legacy encrypted TOTP values: %w", err)
-			}
-		}
-		return nil
-	})
-}
-
-func (s *Store) migrationApplied(ctx context.Context, id string) (bool, error) {
-	var applied bool
-	err := s.usersWriteDB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE id=?)`, id).Scan(&applied)
-	return applied, err
-}
-
-func (s *Store) renameUsersTable(ctx context.Context, tx *sql.Tx, from, to string) error {
-	if !schemaIdentifierPattern.MatchString(from) || !schemaIdentifierPattern.MatchString(to) {
-		return errors.New("MFA migration table names must be simple identifiers")
-	}
-	switch s.driver {
-	case "mysql", "mariadb":
-		_, err := tx.ExecContext(ctx, `RENAME TABLE `+s.usersTableName(from)+` TO `+s.usersTableName(to))
-		return err
-	case "sqlserver", "mssql":
-		_, err := tx.ExecContext(ctx, `EXEC sp_rename ?, ?`, s.usersTableName(from), s.usersTableName(to))
-		return err
-	default:
-		_, err := tx.ExecContext(ctx, `ALTER TABLE `+s.usersTableName(from)+` RENAME TO `+s.usersTableName(to))
-		return err
-	}
-}
-
-func (s *Store) usersTableName(table string) string {
-	prefix := ""
-	if driver, ok := s.usersWriteDB.Driver().(rebindingDriver); ok {
-		prefix = driver.prefix
-	} else if s.driver == "libsql" || s.driver == "turso" {
-		prefix = "usr_"
-	}
-	return prefix + table
-}
-
-func recoveryKeysCanonicalDDL(table string) string {
-	return `CREATE TABLE IF NOT EXISTS ` + table + ` (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_type TEXT NOT NULL,
-		user_id INTEGER NOT NULL,
-		set_id TEXT NOT NULL,
-		key_hash TEXT NOT NULL UNIQUE,
-		state TEXT NOT NULL DEFAULT 'pending_ack' CHECK (state IN ('pending_ack','active')),
-		used_at INTEGER,
-		created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
-	)`
-}
-
-func (s *Store) migrateLegacyRecoveryKeys(ctx context.Context) error {
-	const marker = "mfa:recovery_keys:v1"
-	canonical, err := s.schemaColumnExists(ctx, s.usersWriteDB, "recovery_keys", "user_type")
-	if err != nil {
-		return err
-	}
-	stage, err := s.schemaColumnExists(ctx, s.usersWriteDB, "mfa_recovery_keys_new", "user_type")
-	if err != nil {
-		return err
-	}
-	legacyArchived, err := s.schemaColumnExists(ctx, s.usersWriteDB, "legacy_mfa_recovery_keys", "id")
-	if err != nil {
-		return err
-	}
-	applied, err := s.migrationApplied(ctx, marker)
-	if err != nil {
-		return err
-	}
-	if applied {
-		if stage {
-			if canonical {
-				return errors.New("MFA recovery migration marker conflicts with an existing canonical table")
-			}
-			return s.finalizeRecoveryKeysSwap(ctx, legacyArchived)
-		}
-		return nil
-	}
-	if canonical {
-		setID, err := s.schemaColumnExists(ctx, s.usersWriteDB, "recovery_keys", "set_id")
-		if err != nil {
-			return err
-		}
-		state, err := s.schemaColumnExists(ctx, s.usersWriteDB, "recovery_keys", "state")
-		if err != nil {
-			return err
-		}
-		if setID && state {
-			return nil
-		}
-	}
-	legacyColumns := []string{"id", "user_id", "key_hash", "used", "used_at", "created_at"}
-	for _, column := range legacyColumns {
-		exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, "recovery_keys", column)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			slog.Error("legacy recovery-key table has an unknown schema; preserving it without migration", "source_table", "recovery_keys", "missing_column", column)
-			return fmt.Errorf("legacy recovery-key table is missing required column %s", column)
-		}
-	}
-	if err := s.takePremigrationSnapshot(ctx, s.usersWriteDB, UsersRole, "recovery_keys"); err != nil {
-		return fmt.Errorf("snapshot recovery_keys before schema rebuild: %w", err)
-	}
-	if err := s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, recoveryKeysCanonicalDDL("mfa_recovery_keys_new"))
-		return err
-	}); err != nil {
-		return fmt.Errorf("create staged canonical recovery-key table: %w", err)
-	}
-	if legacyArchived {
-		return errors.New("legacy recovery-key archive already exists without a migration marker")
-	}
-	err = s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT id,user_id,key_hash,used,used_at,created_at FROM recovery_keys`)
-		if err != nil {
-			return fmt.Errorf("read legacy recovery keys: %w", err)
-		}
-		type legacyRecoveryKey struct {
-			id, userID, keyHash, usedAt, createdAt sql.NullString
-			used                                   sql.NullBool
-		}
-		keys := make([]legacyRecoveryKey, 0)
-		for rows.Next() {
-			var key legacyRecoveryKey
-			if err := rows.Scan(&key.id, &key.userID, &key.keyHash, &key.used, &key.usedAt, &key.createdAt); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan legacy recovery key: %w", err)
-			}
-			keys = append(keys, key)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("iterate legacy recovery keys: %w", err)
-		}
-		for _, key := range keys {
-			userID := strings.TrimSpace(key.userID.String)
-			if userID == "" {
-				return fmt.Errorf("legacy recovery key %q has an empty account ID", key.id.String)
-			}
-			var accountExists int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id=?`, userID).Scan(&accountExists); err != nil {
-				return fmt.Errorf("check owner of legacy recovery key %q: %w", key.id.String, err)
-			}
-			if accountExists != 1 {
-				return fmt.Errorf("legacy recovery key %q references a missing account", key.id.String)
-			}
-			digest, err := hex.DecodeString(strings.TrimSpace(key.keyHash.String))
-			if err != nil || len(digest) != sha256.Size {
-				continue
-			}
-			createdAt, err := parseLegacyMFATimestamp(key.createdAt.String)
-			if err != nil {
-				return fmt.Errorf("legacy recovery key %q has an invalid creation time: %w", key.id.String, err)
-			}
-			usedAt, err := parseLegacyMFATimestamp(key.usedAt.String)
-			if err != nil {
-				return fmt.Errorf("legacy recovery key %q has an invalid used time: %w", key.id.String, err)
-			}
-			if key.used.Bool && usedAt == 0 {
-				usedAt = createdAt
-				if usedAt == 0 {
-					usedAt = time.Now().UTC().Unix()
-				}
-			}
-			setID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("caslink:legacy-recovery:user:"+userID)).String()
-			if _, err := tx.ExecContext(ctx, `INSERT INTO mfa_recovery_keys_new(user_type,user_id,set_id,key_hash,state,used_at,created_at) VALUES('user',?,?,?,'active',?,?)`, userID, setID, strings.ToLower(key.keyHash.String), nullableUnix(usedAt), createdAt); err != nil {
-				return fmt.Errorf("copy legacy recovery key %q: %w", key.id.String, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(id,applied_at) VALUES(?,?)`, marker, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("mark recovery-key migration: %w", err)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return s.finalizeRecoveryKeysSwap(ctx, legacyArchived)
-}
-
-func nullableUnix(value int64) any {
-	if value == 0 {
-		return nil
-	}
-	return value
-}
-
-func (s *Store) migrateLegacyTOTPRecoveryKeys(ctx context.Context) error {
-	const marker = "mfa:totp_backup_codes:v1"
-	applied, err := s.migrationApplied(ctx, marker)
-	if err != nil || applied {
-		return err
-	}
-	hasBackupCodes, err := s.schemaColumnExists(ctx, s.usersWriteDB, "totp_secrets", "backup_codes")
-	if err != nil || !hasBackupCodes {
-		return err
-	}
-	tx, err := s.usersWriteDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin legacy TOTP recovery-key migration: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `SELECT user_type,user_id,backup_codes FROM totp_secrets WHERE backup_codes IS NOT NULL AND backup_codes<>'' AND backup_codes<>'[]'`)
-	if err != nil {
-		return fmt.Errorf("read legacy TOTP recovery keys: %w", err)
-	}
-	type legacyRecoverySet struct {
-		userType string
-		userID   any
-		encoded  string
-	}
-	sets := make([]legacyRecoverySet, 0)
-	for rows.Next() {
-		var set legacyRecoverySet
-		if err := rows.Scan(&set.userType, &set.userID, &set.encoded); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan legacy TOTP recovery keys: %w", err)
-		}
-		sets = append(sets, set)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return fmt.Errorf("iterate legacy TOTP recovery keys: %w", err)
-	}
-	for _, set := range sets {
-		if set.userType != "admin" && set.userType != "user" {
-			slog.Error("legacy TOTP recovery set has an unknown account type; preserving it", "source_table", "totp_secrets", "user_type", set.userType)
-			continue
-		}
-		var hashes []string
-		if err := json.Unmarshal([]byte(set.encoded), &hashes); err != nil {
-			continue
-		}
-		validHashes := make([]string, 0, len(hashes))
-		for _, hash := range hashes {
-			decoded, err := hex.DecodeString(strings.TrimSpace(hash))
-			if err == nil && len(decoded) == sha256.Size {
-				validHashes = append(validHashes, strings.ToLower(strings.TrimSpace(hash)))
-			}
-		}
-		if len(validHashes) == 0 {
-			continue
-		}
-		var existing int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM recovery_keys WHERE user_type=? AND user_id=?`, set.userType, set.userID).Scan(&existing); err != nil {
-			return fmt.Errorf("check existing %s recovery-key set: %w", set.userType, err)
-		}
-		if existing != 0 {
-			continue
-		}
-		setID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("caslink:legacy-totp-recovery:%s:%v", set.userType, set.userID))).String()
-		for _, hash := range validHashes {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO recovery_keys(user_type,user_id,set_id,key_hash,state,used_at) VALUES(?,?,?,?,'active',NULL)`, set.userType, set.userID, setID, hash); err != nil {
-				return fmt.Errorf("copy %s TOTP recovery key: %w", set.userType, err)
-			}
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(id,applied_at) VALUES(?,?)`, marker, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return fmt.Errorf("mark legacy TOTP recovery-key migration: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit legacy TOTP recovery-key migration: %w", err)
-	}
-	return nil
-}
-
-func parseLegacyMFATimestamp(value string) (int64, error) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0, nil
-	}
-	if timestamp, err := strconv.ParseInt(value, 10, 64); err == nil {
-		return timestamp, nil
-	}
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00", "2006-01-02 15:04:05.999999999", "2006-01-02 15:04:05"} {
-		if parsed, err := time.Parse(layout, value); err == nil {
-			return parsed.UTC().Unix(), nil
-		}
-	}
-	return 0, fmt.Errorf("unsupported timestamp")
-}
-
-func (s *Store) finalizeRecoveryKeysSwap(ctx context.Context, legacyArchived bool) error {
-	return s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		if s.driver == "mysql" || s.driver == "mariadb" {
-			from := "mfa_recovery_keys_new"
-			if legacyArchived {
-				_, err := tx.ExecContext(ctx, `RENAME TABLE `+s.usersTableName(from)+` TO `+s.usersTableName("recovery_keys"))
-				if err != nil {
-					return fmt.Errorf("activate canonical recovery-key table: %w", err)
-				}
-				return nil
-			}
-			_, err := tx.ExecContext(ctx, `RENAME TABLE `+s.usersTableName("recovery_keys")+` TO `+s.usersTableName("legacy_mfa_recovery_keys")+`, `+s.usersTableName(from)+` TO `+s.usersTableName("recovery_keys"))
-			if err != nil {
-				return fmt.Errorf("atomically swap canonical recovery-key table: %w", err)
-			}
-			return nil
-		}
-		if !legacyArchived {
-			if err := s.renameUsersTable(ctx, tx, "recovery_keys", "legacy_mfa_recovery_keys"); err != nil {
-				return fmt.Errorf("archive legacy recovery-key table: %w", err)
-			}
-		}
-		if err := s.renameUsersTable(ctx, tx, "mfa_recovery_keys_new", "recovery_keys"); err != nil {
-			return fmt.Errorf("activate canonical recovery-key table: %w", err)
-		}
-		return nil
-	})
-}
-
-func (s *Store) MigrateLegacyPasskeys(rpID string) error {
-	rpID = strings.TrimSpace(strings.Trim(rpID, "."))
-	if rpID == "" || net.ParseIP(strings.Trim(rpID, "[]")) != nil || strings.ContainsAny(rpID, "/?#@ \t\n") {
-		slog.Warn("legacy passkey migration is deferred until a valid relying-party ID is available")
-		return nil
-	}
-	if err := s.migrateReducedPasskeysTable(context.Background(), rpID); err != nil {
-		return err
-	}
-	for _, source := range []struct{ table, userType string }{
-		{"passkey_credentials", "user"},
-		{"admin_passkey_credentials", "admin"},
-	} {
-		if err := s.migrateLegacyPasskeySource(context.Background(), source.table, source.userType, rpID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) migrateReducedPasskeysTable(ctx context.Context, rpID string) error {
-	canonicalColumns := []struct{ name, ddl string }{
-		{"credential_id", "TEXT"}, {"rp_id", "TEXT"}, {"credential_json", "TEXT"},
-		{"state", "TEXT NOT NULL DEFAULT 'active'"}, {"pending_expires_at", "INTEGER"},
-		{"aaguid", "TEXT"}, {"last_used", "INTEGER"}, {"transports", "TEXT"},
-	}
-	missing := make([]struct{ name, ddl string }, 0, len(canonicalColumns))
-	for _, column := range canonicalColumns {
-		exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, "passkeys", column.name)
-		if err != nil {
-			return fmt.Errorf("inspect passkeys.%s: %w", column.name, err)
-		}
-		if !exists {
-			missing = append(missing, column)
-		}
-	}
-	if len(missing) == 0 {
-		return nil
-	}
-	for _, column := range []string{"id", "user_type", "user_id", "name", "public_key", "sign_count", "created_at"} {
-		exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, "passkeys", column)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			slog.Error("reduced passkeys table has an unknown schema; preserving it without migration", "source_table", "passkeys", "missing_column", column)
-			return fmt.Errorf("reduced passkeys table is missing required column %s", column)
-		}
-	}
-	err := s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		for _, column := range missing {
-			if _, err := tx.ExecContext(ctx, `ALTER TABLE passkeys ADD COLUMN `+column.name+` `+column.ddl); err != nil {
-				return fmt.Errorf("add passkeys.%s: %w", column.name, err)
-			}
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT id,user_type,user_id,name,public_key,sign_count,aaguid,created_at,last_used,credential_id,rp_id FROM passkeys`)
-		if err != nil {
-			return fmt.Errorf("read reduced passkeys: %w", err)
-		}
-		type credential struct {
-			id, userType, name, publicKey, aaguid sql.NullString
-			userID, signCount                     sql.NullString
-			createdAt, lastUsed                   sql.NullString
-			credentialID, relyingParty            sql.NullString
-		}
-		legacy := make([]credential, 0)
-		for rows.Next() {
-			var row credential
-			if err := rows.Scan(&row.id, &row.userType, &row.userID, &row.name, &row.publicKey, &row.signCount, &row.aaguid, &row.createdAt, &row.lastUsed, &row.credentialID, &row.relyingParty); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan reduced passkey: %w", err)
-			}
-			legacy = append(legacy, row)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("iterate reduced passkeys: %w", err)
-		}
-		for _, row := range legacy {
-			var serialized struct {
-				ID        string `json:"id"`
-				PublicKey string `json:"publicKey"`
-			}
-			credentialJSON := row.publicKey.String
-			parseErr := json.Unmarshal([]byte(credentialJSON), &serialized)
-			credentialID, state, publicKey := row.credentialID.String, "active", row.publicKey.String
-			if credentialID == "" && parseErr == nil {
-				credentialID = serialized.ID
-			}
-			if credentialID == "" || parseErr != nil || serialized.ID == "" {
-				credentialID, state = row.id.String, "unreadable"
-			}
-			if parseErr == nil && serialized.PublicKey != "" {
-				publicKey = serialized.PublicKey
-			}
-			relyingParty := row.relyingParty.String
-			if relyingParty == "" {
-				relyingParty = rpID
-			}
-			createdAt, err := parseLegacyMFATimestamp(row.createdAt.String)
-			if err != nil {
-				return fmt.Errorf("reduced passkey %q has invalid creation time: %w", row.id.String, err)
-			}
-			lastUsed, err := parseLegacyMFATimestamp(row.lastUsed.String)
-			if err != nil {
-				return fmt.Errorf("reduced passkey %q has invalid last-used time: %w", row.id.String, err)
-			}
-			var duplicate int
-			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM passkeys WHERE credential_id=? AND id<>?`, credentialID, row.id.String).Scan(&duplicate); err == nil {
-				credentialID, state = uuid.NewString(), "unreadable"
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("check duplicate reduced passkey %q: %w", row.id.String, err)
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE passkeys SET credential_id=?,rp_id=?,credential_json=?,state=?,pending_expires_at=NULL,public_key=?,created_at=?,last_used=? WHERE id=?`, credentialID, relyingParty, credentialJSON, state, publicKey, createdAt, nullableUnix(lastUsed), row.id.String); err != nil {
-				return fmt.Errorf("migrate reduced passkey %q: %w", row.id.String, err)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if err := s.rebuildReducedPasskeysTable(ctx); err != nil {
-		return err
-	}
-	if _, err := s.execSchemaStatement(ctx, s.usersWriteDB, `CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_type,user_id)`); err != nil {
-		return fmt.Errorf("index migrated passkey owners: %w", err)
-	}
-	if _, err := s.execSchemaStatement(ctx, s.usersWriteDB, `CREATE UNIQUE INDEX IF NOT EXISTS idx_passkeys_credential_id ON passkeys(credential_id)`); err != nil {
-		return fmt.Errorf("index migrated passkey credential IDs: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) rebuildReducedPasskeysTable(ctx context.Context) error {
-	userIDType, err := s.schemaColumnType(ctx, s.usersWriteDB, "passkeys", "user_id")
-	if err != nil {
-		return fmt.Errorf("inspect passkeys.user_id type: %w", err)
-	}
-	var dialectIDType string
-	switch {
-	case strings.Contains(strings.ToLower(userIDType), "char"), strings.Contains(strings.ToLower(userIDType), "text"), strings.Contains(strings.ToLower(userIDType), "clob"):
-		dialectIDType = "TEXT"
-	case strings.Contains(strings.ToLower(userIDType), "int"), strings.Contains(strings.ToLower(userIDType), "serial"):
-		dialectIDType = "INTEGER"
-	default:
-		return fmt.Errorf("passkeys.user_id has unsupported stored key type %q", userIDType)
-	}
-	if s.driver != "sqlite" && s.driver != "sqlite2" && s.driver != "sqlite3" && s.driver != "libsql" && s.driver != "turso" && s.driver != "" {
-		if dialectIDType == "TEXT" {
-			dialectIDType = "VARCHAR(255)"
-		} else {
-			dialectIDType = "BIGINT"
-		}
-	}
-	stage := s.usersTableName("passkeys_migration_new")
-	old := s.usersTableName("passkeys")
-	if err := s.takePremigrationSnapshot(ctx, s.usersWriteDB, UsersRole, old); err != nil {
-		return fmt.Errorf("snapshot passkeys before schema rebuild: %w", err)
-	}
-	ddl := `CREATE TABLE ` + stage + ` (
-		id VARCHAR(255) PRIMARY KEY,
-		credential_id VARCHAR(512) NOT NULL UNIQUE,
-		user_type VARCHAR(32) NOT NULL,
-		user_id ` + dialectIDType + ` NOT NULL,
-		name VARCHAR(255) NOT NULL,
-		public_key TEXT NOT NULL,
-		sign_count BIGINT NOT NULL DEFAULT 0,
-		transports TEXT,
-		aaguid VARCHAR(64),
-		rp_id VARCHAR(253) NOT NULL,
-		credential_json TEXT NOT NULL,
-		state VARCHAR(32) NOT NULL DEFAULT 'active' CHECK (state IN ('pending_ack','active','unreadable')),
-		pending_expires_at BIGINT,
-		created_at BIGINT NOT NULL DEFAULT 0,
-		last_used BIGINT
-	)`
-	if s.driver == "sqlite" || s.driver == "sqlite2" || s.driver == "sqlite3" || s.driver == "libsql" || s.driver == "turso" || s.driver == "" {
-		ddl = `CREATE TABLE ` + stage + ` (
-			id TEXT PRIMARY KEY,
-			credential_id TEXT NOT NULL UNIQUE,
-			user_type TEXT NOT NULL,
-			user_id ` + dialectIDType + ` NOT NULL,
-			name TEXT NOT NULL,
-			public_key TEXT NOT NULL,
-			sign_count INTEGER NOT NULL DEFAULT 0,
-			transports TEXT,
-			aaguid TEXT,
-			rp_id TEXT NOT NULL,
-			credential_json TEXT NOT NULL,
-			state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('pending_ack','active','unreadable')),
-			pending_expires_at INTEGER,
-			created_at INTEGER NOT NULL DEFAULT 0,
-			last_used INTEGER
-		)`
-	}
-	tx, err := s.usersWriteDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin reduced passkeys table rebuild: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, ddl); err != nil {
-		return fmt.Errorf("create passkeys migration table: %w", err)
-	}
-	columns := `id,credential_id,user_type,user_id,name,public_key,sign_count,transports,aaguid,rp_id,credential_json,state,pending_expires_at,created_at,last_used`
-	if _, err := tx.ExecContext(ctx, `INSERT INTO `+stage+` (`+columns+`) SELECT `+columns+` FROM `+old); err != nil {
-		return fmt.Errorf("copy passkeys into constrained migration table: %w", err)
-	}
-	var oldCount, newCount int64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+old).Scan(&oldCount); err != nil {
-		return fmt.Errorf("count existing passkeys: %w", err)
-	}
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+stage).Scan(&newCount); err != nil {
-		return fmt.Errorf("count migrated passkeys: %w", err)
-	}
-	if oldCount != newCount {
-		return fmt.Errorf("passkeys rebuild copied %d of %d rows", newCount, oldCount)
-	}
-	switch s.driver {
-	case "mysql", "mariadb":
-		archive := s.usersTableName("passkeys_migration_old")
-		if _, err := tx.ExecContext(ctx, `RENAME TABLE `+old+` TO `+archive+`, `+stage+` TO `+old); err != nil {
-			return fmt.Errorf("swap constrained passkeys table: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `DROP TABLE `+archive); err != nil {
-			return fmt.Errorf("remove rebuilt passkeys source table: %w", err)
-		}
-	case "sqlserver", "mssql":
-		if _, err := tx.ExecContext(ctx, `DROP TABLE `+old); err != nil {
-			return fmt.Errorf("replace reduced passkeys table: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `EXEC sp_rename ?, ?`, stage, old); err != nil {
-			return fmt.Errorf("activate constrained passkeys table: %w", err)
-		}
-	default:
-		if _, err := tx.ExecContext(ctx, `DROP TABLE `+old); err != nil {
-			return fmt.Errorf("replace reduced passkeys table: %w", err)
-		}
-		if err := s.renameUsersTable(ctx, tx, "passkeys_migration_new", "passkeys"); err != nil {
-			return fmt.Errorf("activate constrained passkeys table: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit reduced passkeys table rebuild: %w", err)
-	}
-	for _, column := range []string{"credential_id", "rp_id", "credential_json"} {
-		notNull, err := s.schemaColumnNotNull(ctx, s.usersWriteDB, "passkeys", column)
-		if err != nil {
-			return fmt.Errorf("inspect passkeys.%s constraint: %w", column, err)
-		}
-		if !notNull {
-			return fmt.Errorf("passkeys.%s remains nullable after migration backfill", column)
-		}
-	}
-	return nil
-}
-
-func (s *Store) schemaColumnType(ctx context.Context, db *sql.DB, table, column string) (string, error) {
-	prefix := ""
-	if driver, ok := db.Driver().(rebindingDriver); ok {
-		prefix = driver.prefix
-	} else if s.driver == "libsql" || s.driver == "turso" {
-		if db == s.usersWriteDB {
-			prefix = "usr_"
-		}
-	}
-	table = prefix + table
-	switch s.driver {
-	case "sqlite", "sqlite2", "sqlite3", "libsql", "turso", "":
-		rows, err := db.QueryContext(ctx, `PRAGMA table_info("`+strings.ReplaceAll(table, `"`, `""`)+`")`)
-		if err != nil {
-			return "", err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var cid, notNull, primary int
-			var name, kind string
-			var defaultValue sql.NullString
-			if err := rows.Scan(&cid, &name, &kind, &notNull, &defaultValue, &primary); err != nil {
-				return "", err
-			}
-			if strings.EqualFold(name, column) {
-				return kind, nil
-			}
-		}
-		return "", rows.Err()
-	case "postgres", "postgresql":
-		var kind string
-		err := db.QueryRowContext(ctx, `SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? AND column_name=?`, table, column).Scan(&kind)
-		return kind, err
-	case "mysql", "mariadb":
-		var kind string
-		err := db.QueryRowContext(ctx, `SELECT data_type FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?`, table, column).Scan(&kind)
-		return kind, err
-	case "sqlserver", "mssql":
-		var kind string
-		err := db.QueryRowContext(ctx, `SELECT TYPE_NAME(system_type_id) FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?`, table, column).Scan(&kind)
-		return kind, err
-	default:
-		return "", fmt.Errorf("unsupported database driver %q", s.driver)
-	}
-}
-
-func (s *Store) migrateLegacyPasskeySource(ctx context.Context, sourceTable, userType, fallbackRPID string) error {
-	marker := "mfa:passkeys:" + sourceTable + ":v1"
-	applied, err := s.migrationApplied(ctx, marker)
-	if err != nil {
-		return err
-	}
-	if applied {
-		return nil
-	}
-	exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, sourceTable, "id")
-	if err != nil || !exists {
-		return err
-	}
-	shared, err := s.schemaColumnExists(ctx, s.usersWriteDB, sourceTable, "user_type")
-	if err != nil || shared {
-		return err
-	}
-	for _, column := range []string{"user_id", "credential_id", "public_key", "sign_count", "name", "aaguid", "created_at"} {
-		present, err := s.schemaColumnExists(ctx, s.usersWriteDB, sourceTable, column)
-		if err != nil {
-			return err
-		}
-		if !present {
-			slog.Error("legacy passkey table has an unknown schema; preserving it without migration", "source_table", sourceTable, "missing_column", column)
-			return fmt.Errorf("legacy passkey table %s is missing required column %s", sourceTable, column)
-		}
-	}
-	transportsPresent, err := s.schemaColumnExists(ctx, s.usersWriteDB, sourceTable, "transports")
-	if err != nil {
-		return err
-	}
-	activePresent, err := s.schemaColumnExists(ctx, s.usersWriteDB, sourceTable, "active")
-	if err != nil {
-		return err
-	}
-	rpIDPresent, err := s.schemaColumnExists(ctx, s.usersWriteDB, sourceTable, "rp_id")
-	if err != nil {
-		return err
-	}
-	transportExpr, activeExpr := `NULL`, `1`
-	rpIDExpr := `NULL`
-	if transportsPresent {
-		transportExpr = `transports`
-	}
-	if activePresent {
-		activeExpr = `active`
-	}
-	if rpIDPresent {
-		rpIDExpr = `rp_id`
-	}
-	return s.WriteUsers(ctx, func(tx *sql.Tx) error {
-		query := `SELECT id,user_id,credential_id,public_key,sign_count,name,aaguid,` + transportExpr + `,created_at,last_used,` + activeExpr + `,` + rpIDExpr + ` FROM ` + sourceTable
-		rows, err := tx.QueryContext(ctx, query)
-		if err != nil {
-			return fmt.Errorf("read legacy %s credentials: %w", sourceTable, err)
-		}
-		type legacyCredential struct {
-			id, userID, credentialID, name, aaguid, transports, createdAt, lastUsed, rpID sql.NullString
-			publicKey                                                                     []byte
-			signCount, active                                                             sql.NullInt64
-		}
-		credentials := make([]legacyCredential, 0)
-		for rows.Next() {
-			var credential legacyCredential
-			if err := rows.Scan(&credential.id, &credential.userID, &credential.credentialID, &credential.publicKey, &credential.signCount, &credential.name, &credential.aaguid, &credential.transports, &credential.createdAt, &credential.lastUsed, &credential.active, &credential.rpID); err != nil {
-				_ = rows.Close()
-				return fmt.Errorf("scan legacy %s credential: %w", sourceTable, err)
-			}
-			credentials = append(credentials, credential)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-			return fmt.Errorf("iterate legacy %s credentials: %w", sourceTable, err)
-		}
-		for _, credential := range credentials {
-			userID := strings.TrimSpace(credential.userID.String)
-			if userID == "" {
-				return fmt.Errorf("legacy %s credential %q has an empty account ID", sourceTable, credential.id.String)
-			}
-			accountTable := "users"
-			if userType == "admin" {
-				accountTable = "admins"
-			}
-			var accountExists int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+accountTable+` WHERE id=?`, userID).Scan(&accountExists); err != nil {
-				return fmt.Errorf("check owner of legacy %s credential %q: %w", sourceTable, credential.id.String, err)
-			}
-			if accountExists != 1 {
-				return fmt.Errorf("legacy %s credential %q references a missing account", sourceTable, credential.id.String)
-			}
-			credentialID := credential.credentialID.String
-			if credentialID == "" {
-				return fmt.Errorf("legacy %s credential %q has no credential ID", sourceTable, credential.id.String)
-			}
-			var existingUserType string
-			var existingUserID sql.NullString
-			err := tx.QueryRowContext(ctx, `SELECT user_type,user_id FROM passkeys WHERE credential_id=?`, credentialID).Scan(&existingUserType, &existingUserID)
-			if err == nil {
-				if existingUserType == userType && existingUserID.String == userID {
-					continue
-				}
-				return fmt.Errorf("legacy %s credential %q conflicts with a canonical credential owner", sourceTable, credential.id.String)
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("check legacy %s credential %q: %w", sourceTable, credential.id.String, err)
-			}
-			credentialJSON := string(credential.publicKey)
-			var serialized struct {
-				ID        string `json:"id"`
-				PublicKey string `json:"publicKey"`
-			}
-			parseErr := json.Unmarshal(credential.publicKey, &serialized)
-			state := "active"
-			publicKey := base64.StdEncoding.EncodeToString(credential.publicKey)
-			if parseErr == nil && serialized.PublicKey != "" {
-				publicKey = serialized.PublicKey
-			} else {
-				state = "unreadable"
-			}
-			if credential.active.Valid && credential.active.Int64 == 0 {
-				state = "unreadable"
-			}
-			createdAt, err := parseLegacyMFATimestamp(credential.createdAt.String)
-			if err != nil {
-				return fmt.Errorf("legacy %s credential %q has invalid creation time: %w", sourceTable, credential.id.String, err)
-			}
-			lastUsed, err := parseLegacyMFATimestamp(credential.lastUsed.String)
-			if err != nil {
-				return fmt.Errorf("legacy %s credential %q has invalid last-used time: %w", sourceTable, credential.id.String, err)
-			}
-			id := credential.id.String
-			var duplicateID int
-			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM passkeys WHERE id=?`, id).Scan(&duplicateID); err == nil {
-				id = uuid.NewString()
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("check legacy %s passkey ID %q: %w", sourceTable, id, err)
-			}
-			rpID := fallbackRPID
-			if credential.rpID.Valid && strings.TrimSpace(credential.rpID.String) != "" {
-				rpID = strings.TrimSpace(credential.rpID.String)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO passkeys(id,credential_id,user_type,user_id,name,public_key,sign_count,transports,aaguid,rp_id,credential_json,state,pending_expires_at,created_at,last_used) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,NULL,?,?)`, id, credentialID, userType, userID, credential.name.String, publicKey, credential.signCount.Int64, nullableLegacyText(credential.transports.String), nullableLegacyText(credential.aaguid.String), rpID, credentialJSON, state, createdAt, nullableUnix(lastUsed)); err != nil {
-				return fmt.Errorf("copy legacy %s credential %q: %w", sourceTable, credential.id.String, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(id,applied_at) VALUES(?,?)`, marker, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("mark legacy %s passkey migration: %w", sourceTable, err)
-		}
-		return nil
-	})
-}
-
-func (s *Store) schemaColumnNotNull(ctx context.Context, db *sql.DB, table, column string) (bool, error) {
-	prefix := ""
-	if driver, ok := db.Driver().(rebindingDriver); ok {
-		prefix = driver.prefix
-	} else if s.driver == "libsql" {
-		switch db {
-		case s.serverWriteDB:
-			prefix = "srv_"
-		case s.usersWriteDB:
-			prefix = "usr_"
-		}
-	}
-	actualTable := prefix + table
-	switch s.driver {
-	case "sqlite", "sqlite2", "sqlite3", "libsql", "turso", "":
-		rows, err := db.QueryContext(ctx, `PRAGMA table_info("`+strings.ReplaceAll(actualTable, `"`, `""`)+`")`)
-		if err != nil {
-			return false, err
-		}
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var cid, notnull, primary int
-			var name, kind string
-			var defaultValue sql.NullString
-			if err := rows.Scan(&cid, &name, &kind, &notnull, &defaultValue, &primary); err != nil {
-				return false, err
-			}
-			if strings.EqualFold(name, column) {
-				return notnull != 0, nil
-			}
-		}
-		return false, rows.Err()
-	case "postgres", "postgresql":
-		var notNull bool
-		err := db.QueryRowContext(ctx, `SELECT is_nullable='NO' FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=? AND column_name=?`, actualTable, column).Scan(&notNull)
-		return notNull, err
-	case "mysql", "mariadb":
-		var notNull bool
-		err := db.QueryRowContext(ctx, `SELECT is_nullable='NO' FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?`, actualTable, column).Scan(&notNull)
-		return notNull, err
-	case "sqlserver", "mssql":
-		var notNull bool
-		err := db.QueryRowContext(ctx, `SELECT is_nullable=0 FROM sys.columns WHERE object_id=OBJECT_ID(?) AND name=?`, actualTable, column).Scan(&notNull)
-		return notNull, err
-	default:
-		return false, fmt.Errorf("unsupported database driver %q", s.driver)
-	}
-}
-
-func (s *Store) migrateLegacyTOTPColumns(table, userType string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-	defer cancel()
-	columns := func(names ...string) ([]string, error) {
-		found := make([]string, 0, len(names))
-		for _, name := range names {
-			exists, err := s.schemaColumnExists(ctx, s.usersWriteDB, table, name)
-			if err != nil {
-				return nil, fmt.Errorf("inspect %s.%s: %w", table, name, err)
-			}
-			if exists {
-				found = append(found, name)
-			}
-		}
-		return found, nil
-	}
-	secrets, err := columns("totp_secret", "two_factor_secret", "two_fa_secret")
-	if err != nil {
-		return err
-	}
-	enabled, err := columns("totp_enabled", "two_factor_enabled", "two_fa_enabled")
-	if err != nil {
-		return err
-	}
-	if len(secrets) == 0 && len(enabled) == 0 {
-		return nil
-	}
-	if len(secrets) > 1 || len(enabled) > 1 {
-		slog.Error("legacy TOTP columns have conflicting aliases; table was not changed", "source_table", table)
-		return errors.New("legacy TOTP columns have conflicting aliases")
-	}
-	secretColumn, enabledColumn := "", ""
-	if len(secrets) == 1 {
-		secretColumn = secrets[0]
-	}
-	if len(enabled) == 1 {
-		enabledColumn = enabled[0]
-	}
-	if secretColumn == "" || enabledColumn == "" {
-		slog.Error("legacy TOTP table is missing its secret or enabled column; table was not changed", "source_table", table)
-		return errors.New("legacy TOTP table is missing required secret or enabled column")
-	}
-	secretNullable, err := s.schemaColumnNotNull(ctx, s.usersWriteDB, table, secretColumn)
-	if err != nil {
-		return fmt.Errorf("inspect %s.%s nullability: %w", table, secretColumn, err)
-	}
-	secretReset := secretColumn + "=NULL"
-	if secretNullable {
-		secretReset = secretColumn + "=''"
-	}
-	tx, err := s.usersWriteDB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin %s TOTP migration: %w", table, err)
-	}
-	defer func() { _ = tx.Rollback() }()
-	enabledPredicate := enabledColumn + `<>0`
-	if s.driver == "postgres" || s.driver == "postgresql" {
-		enabledPredicate = enabledColumn + ` IS TRUE`
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT id,`+secretColumn+`,`+enabledColumn+` FROM `+table+` WHERE `+secretColumn+` IS NOT NULL OR `+enabledPredicate)
-	if err != nil {
-		return fmt.Errorf("read legacy %s TOTP records: %w", table, err)
-	}
-	type legacyTOTP struct {
-		id      any
-		secret  sql.NullString
-		enabled sql.NullBool
-	}
-	legacy := make([]legacyTOTP, 0)
-	for rows.Next() {
-		var row legacyTOTP
-		if err := rows.Scan(&row.id, &row.secret, &row.enabled); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan legacy %s TOTP record: %w", table, err)
-		}
-		if row.secret.Valid && row.secret.String != "" && row.enabled.Valid && row.enabled.Bool {
-			legacy = append(legacy, row)
-		}
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return fmt.Errorf("iterate legacy %s TOTP records: %w", table, err)
-	}
-	key := s.encryptionKeySnapshot()
-	for _, row := range legacy {
-		secret := row.secret.String
-		if !strings.HasPrefix(secret, "enc:v1:") {
-			if len(key) != appcrypto.KeySize {
-				return fmt.Errorf("legacy %s TOTP secret for account %v is plaintext and the encryption key is unavailable", table, row.id)
-			}
-			ciphertext, err := appcrypto.EncryptGCM(key, []byte(secret))
-			if err != nil {
-				return fmt.Errorf("encrypt legacy %s TOTP secret for account %v: %w", table, row.id, err)
-			}
-			secret = "enc:v1:" + ciphertext
-		}
-		var existing int
-		err := tx.QueryRowContext(ctx, `SELECT 1 FROM totp_secrets WHERE user_type=? AND user_id=?`, userType, row.id).Scan(&existing)
-		if err == nil {
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check canonical %s TOTP record %v: %w", table, row.id, err)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO totp_secrets(user_type,user_id,secret,state,pending_expires_at,created_at) VALUES(?,?,?,'active',NULL,?)`, userType, row.id, secret, time.Now().UTC().Unix()); err != nil {
-			return fmt.Errorf("copy legacy %s TOTP record %v: %w", table, row.id, err)
-		}
-	}
-	enabledReset := enabledColumn + `=0`
-	if s.driver == "postgres" || s.driver == "postgresql" {
-		enabledReset = enabledColumn + `=FALSE`
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET `+secretReset+`,`+enabledReset); err != nil {
-		return fmt.Errorf("clear legacy %s TOTP columns: %w", table, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit %s TOTP migration: %w", table, err)
-	}
 	return nil
 }

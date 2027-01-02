@@ -3,27 +3,23 @@ package server
 import (
 	"net"
 	"net/http"
-	"net/netip"
 	"strings"
 
+	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/geoip"
 )
 
 func (s *Server) geoIPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAllowlistedRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if s.geoip == nil {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ipText, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ipText = r.RemoteAddr
-		}
-		address, err := netip.ParseAddr(strings.Trim(ipText, "[]"))
-		if err == nil && s.blocklistAllowlisted(address) {
-			next.ServeHTTP(w, r)
-			return
-		}
+		ipText := config.NormalizeClientIP(realIP(r))
 		if s.requestTargetsTorService(r) {
 			if !s.geoip.TorAllowed() {
 				s.rejectGeoIPRequest(w, r, "tor")
@@ -32,7 +28,7 @@ func (s *Server) geoIPMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r.WithContext(geoip.WithTorRequest(r.Context())))
 			return
 		}
-		ip := net.ParseIP(strings.Trim(ipText, "[]"))
+		ip := net.ParseIP(ipText)
 		if !s.geoip.CountryAllowed(ip) {
 			s.rejectGeoIPRequest(w, r, "country")
 			return

@@ -80,7 +80,7 @@ func TestAPIConfigNetworkI2PReportsCurrentStateAndValidationWithoutSaving(t *tes
 		OK   bool `json:"ok"`
 		Data struct {
 			Status i2psvc.Status    `json:"status"`
-			Config config.I2PConfig `json:"config"`
+			Config i2pAdminSettings `json:"config"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(get.Body.Bytes(), &result); err != nil {
@@ -89,7 +89,7 @@ func TestAPIConfigNetworkI2PReportsCurrentStateAndValidationWithoutSaving(t *tes
 	if get.Code != http.StatusOK || !result.OK || result.Data.Status.State != i2psvc.StateDisabled || result.Data.Status.Provider != i2psvc.ProviderNone {
 		t.Fatalf("default I2P response status=%d result=%+v body=%s", get.Code, result, get.Body.String())
 	}
-	if strings.Contains(get.Body.String(), "virtual_port") || strings.Contains(get.Body.String(), "bootstrap_timeout") || !strings.Contains(get.Body.String(), "expose") {
+	if strings.Contains(get.Body.String(), "virtual_port") || strings.Contains(get.Body.String(), "bootstrap_timeout") || strings.Contains(get.Body.String(), "expose") || !strings.Contains(get.Body.String(), "enabled") {
 		t.Fatalf("I2P response must expose only configurable settings: %s", get.Body.String())
 	}
 
@@ -97,6 +97,11 @@ func TestAPIConfigNetworkI2PReportsCurrentStateAndValidationWithoutSaving(t *tes
 	h.APIConfigNetworkI2PValidate(badJSON, httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/network/i2p/validate", strings.NewReader("{")))
 	if badJSON.Code != http.StatusBadRequest || !strings.Contains(badJSON.Body.String(), "INVALID_JSON") {
 		t.Fatalf("invalid JSON response = %d %s", badJSON.Code, badJSON.Body.String())
+	}
+	badBoolean := httptest.NewRecorder()
+	h.APIConfigNetworkI2PValidate(badBoolean, httptest.NewRequest(http.MethodPost, "/api/v1/server/admin/network/i2p/validate", strings.NewReader(`{"enabled":"maybe"}`)))
+	if badBoolean.Code != http.StatusUnprocessableEntity || !strings.Contains(badBoolean.Body.String(), `"enabled"`) {
+		t.Fatalf("invalid enablement boolean response = %d %s", badBoolean.Code, badBoolean.Body.String())
 	}
 	candidate := h.cfg.Server.I2P
 	candidate.SAMAddress = "localhost:0"
@@ -127,6 +132,7 @@ func TestAPIConfigNetworkI2PSavePersistsAndRestartsDisabledManager(t *testing.T)
 	h.SetI2PManager(func() *i2psvc.Manager { return nil })
 	candidate := h.cfg.Server.I2P
 	candidate.Enabled = true
+	candidate.Expose = true
 	candidate.SetEnabled(true, true)
 	body, err := json.Marshal(candidate)
 	if err != nil {
@@ -142,7 +148,7 @@ func TestAPIConfigNetworkI2PSavePersistsAndRestartsDisabledManager(t *testing.T)
 	if err != nil {
 		t.Fatalf("reload saved I2P config: %v", err)
 	}
-	if !reloaded.Server.I2P.Enabled || !h.cfg.Server.I2P.Enabled {
+	if !reloaded.Server.I2P.Enabled || !h.cfg.Server.I2P.Enabled || reloaded.Server.I2P.Expose || h.cfg.Server.I2P.Expose {
 		t.Fatalf("I2P config not updated: persisted=%+v live=%+v", reloaded.Server.I2P, h.cfg.Server.I2P)
 	}
 
@@ -167,7 +173,6 @@ func TestI2PWebSaveRequiresAdminAndPersistsValidatedSettings(t *testing.T) {
 	cookie := seedAdminSession(t, h, auth)
 	values := url.Values{
 		"enabled": {"true"}, "binary": {""}, "sam_address": {"127.0.0.1:7656"},
-		"expose": {"false"},
 	}
 	request := httptest.NewRequest(http.MethodPost, "/server/admin/network/i2p", strings.NewReader(values.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -181,7 +186,7 @@ func TestI2PWebSaveRequiresAdminAndPersistsValidatedSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.Server.I2P.Enabled || reloaded.Server.I2P.SAMAddress != "127.0.0.1:7656" {
+	if !reloaded.Server.I2P.Enabled || reloaded.Server.I2P.SAMAddress != "127.0.0.1:7656" || reloaded.Server.I2P.Expose {
 		t.Fatalf("saved I2P config = %+v", reloaded.Server.I2P)
 	}
 

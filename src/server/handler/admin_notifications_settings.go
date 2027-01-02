@@ -22,20 +22,21 @@ var notificationEmailEvents = []struct {
 	{key: "ssl_expiring", labelKey: "event_ssl_expiring"},
 	{key: "ssl_renewed", labelKey: "event_ssl_renewed"},
 	{key: "ssl_renewal_failed", labelKey: "event_ssl_renewal_failed"},
-	{key: "login_alert", labelKey: "event_login_alert"},
 	{key: "security_alert", labelKey: "event_security_alert"},
 	{key: "scheduler_error", labelKey: "event_scheduler_error"},
-	{key: "password_changed", labelKey: "event_password_changed"},
 	{key: "token_regenerated", labelKey: "event_token_regenerated"},
 	{key: "update_available", labelKey: "event_update_available"},
 	{key: "update_installed", labelKey: "event_update_installed"},
 	{key: "update_failed", labelKey: "event_update_failed"},
 	{key: "update_staged", labelKey: "event_update_staged"},
+	{key: "welcome", labelKey: "event_welcome"},
+	{key: "maintenance_entered", labelKey: "event_maintenance_entered"},
+	{key: "maintenance_recovered", labelKey: "event_maintenance_recovered"},
 }
 
 type adminNotificationSettings struct {
-	RetentionDays int             `json:"retention_days"`
-	EmailEvents   map[string]bool `json:"email_events"`
+	EmailEvents      map[string]bool `json:"email_events"`
+	DiskLowThreshold int             `json:"disk_low_threshold"`
 }
 
 // APIAdminNotifications exposes the server-wide notification policy to
@@ -44,8 +45,8 @@ func (h *AdminHandler) APIAdminNotifications(w http.ResponseWriter, r *http.Requ
 	switch r.Method {
 	case http.MethodGet:
 		jsonAdminOK(w, adminNotificationSettings{
-			RetentionDays: h.cfg.Server.Notifications.RetentionDays,
-			EmailEvents:   cloneNotificationEmailEvents(h.cfg.Server.Notifications.Email.Events),
+			EmailEvents:      cloneNotificationEmailEvents(h.cfg.Server.Notifications.Email.Events),
+			DiskLowThreshold: h.cfg.Notify.DiskLow.Threshold,
 		})
 	case http.MethodPatch:
 		var body adminNotificationSettings
@@ -60,16 +61,31 @@ func (h *AdminHandler) APIAdminNotifications(w http.ResponseWriter, r *http.Requ
 			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save notification settings")
 			return
 		}
-		if err := h.persistAdminNotificationSettings(body); err != nil {
+		for _, event := range notificationEmailEvents {
+			if err := h.store.SetConfigValue("notify.email.events."+event.key, strconv.FormatBool(body.EmailEvents[event.key]), "api"); err != nil {
+				jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save notification settings")
+				return
+			}
+		}
+		if err := h.store.SetConfigValue("notify.disk_low.threshold", strconv.Itoa(body.DiskLowThreshold), "api"); err != nil {
 			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save notification settings")
 			return
 		}
-		h.cfg.Server.Notifications.RetentionDays = body.RetentionDays
-		h.cfg.Server.Notifications.Email.Events = cloneNotificationEmailEvents(body.EmailEvents)
-		if h.notificationService != nil {
-			h.notificationService.SetRetentionDays(body.RetentionDays)
+		if err := config.SetDropInValues(h.configDir, "notifications.yml", map[string]any{
+			"notify.email.events":       body.EmailEvents,
+			"notify.disk_low.threshold": body.DiskLowThreshold,
+		}); err != nil {
+			jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", "Unable to save notification settings")
+			return
 		}
-		h.recordAudit(r, adminActorID(r), "notification_settings_updated", "server.notifications", fmt.Sprintf("retention_days=%d; email_events=%d", body.RetentionDays, len(body.EmailEvents)))
+		h.cfg.Server.Notifications.Email.Events = cloneNotificationEmailEvents(body.EmailEvents)
+		h.cfg.Notify.DiskLow.Threshold = body.DiskLowThreshold
+		h.cfg.Notify.DiskLow.Enabled = body.DiskLowThreshold > 0
+		h.cfg.Notify.DiskLow.ThresholdPercent = body.DiskLowThreshold
+		if h.scheduler != nil {
+			h.scheduler.SetDiskLowConfig(h.cfg.Notify.DiskLow)
+		}
+		h.recordAudit(r, adminActorID(r), "notification_settings_updated", "notify", fmt.Sprintf("email_events=%d; disk_low_threshold=%d", len(body.EmailEvents), body.DiskLowThreshold))
 		jsonAdminOK(w, map[string]bool{"saved": true})
 	default:
 		adminWebMethodNotAllowed(w)
@@ -77,7 +93,7 @@ func (h *AdminHandler) APIAdminNotifications(w http.ResponseWriter, r *http.Requ
 }
 
 func validAdminNotificationSettings(settings adminNotificationSettings) bool {
-	if settings.RetentionDays < 1 || settings.RetentionDays > 3650 || len(settings.EmailEvents) != len(notificationEmailEvents) {
+	if settings.DiskLowThreshold < 0 || settings.DiskLowThreshold > 100 || len(settings.EmailEvents) != len(notificationEmailEvents) {
 		return false
 	}
 	for _, event := range notificationEmailEvents {
@@ -96,25 +112,25 @@ func cloneNotificationEmailEvents(events map[string]bool) map[string]bool {
 	return cloned
 }
 
-func (h *AdminHandler) persistAdminNotificationSettings(settings adminNotificationSettings) error {
+func (h *AdminHandler) persistAdminNotificationSettings(events map[string]bool, threshold int, actor string) error {
 	for _, event := range notificationEmailEvents {
-		if err := h.store.SetConfigValue("server.notifications.email.events."+event.key, strconv.FormatBool(settings.EmailEvents[event.key]), "api"); err != nil {
+		if err := h.store.SetConfigValue("notify.email.events."+event.key, strconv.FormatBool(events[event.key]), actor); err != nil {
 			return err
 		}
 	}
-	if err := h.store.SetConfigValue("server.notifications.retention_days", strconv.Itoa(settings.RetentionDays), "api"); err != nil {
+	if err := h.store.SetConfigValue("notify.disk_low.threshold", strconv.Itoa(threshold), actor); err != nil {
 		return err
 	}
-	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "retention_days"}, settings.RetentionDays); err != nil {
-		return err
-	}
-	return config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "email", "events"}, settings.EmailEvents)
+	return config.SetDropInValues(h.configDir, "notifications.yml", map[string]any{
+		"notify.email.events":       events,
+		"notify.disk_low.threshold": threshold,
+	})
 }
 
 // ConfigNotifications edits notification retention and server-wide email defaults.
 func (h *AdminHandler) ConfigNotifications(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
-		h.saveConfigNotifications(w, r)
+		h.saveCanonicalNotifications(w, r)
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -126,17 +142,17 @@ func (h *AdminHandler) ConfigNotifications(w http.ResponseWriter, r *http.Reques
 	if r.URL.Query().Get("saved") == "1" {
 		flash = i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_saved")
 	}
-	h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, flash, "")
+	h.renderCanonicalNotifications(w, r, flash, "")
 }
 
-func (h *AdminHandler) saveConfigNotifications(w http.ResponseWriter, r *http.Request) {
+func (h *AdminHandler) saveCanonicalNotifications(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_invalid"))
+		h.renderCanonicalNotifications(w, r, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_invalid"))
 		return
 	}
-	days, err := strconv.Atoi(r.PostFormValue("retention_days"))
-	if err != nil || days < 1 || days > 3650 {
-		h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_invalid"))
+	threshold, err := strconv.Atoi(r.PostFormValue("disk_low_threshold"))
+	if err != nil || threshold < 0 || threshold > 100 {
+		h.renderCanonicalNotifications(w, r, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_invalid"))
 		return
 	}
 	admin := h.getAdminFromSession(r)
@@ -148,79 +164,58 @@ func (h *AdminHandler) saveConfigNotifications(w http.ResponseWriter, r *http.Re
 	for _, event := range notificationEmailEvents {
 		events[event.key] = r.PostFormValue("email_event_"+event.key) == "on"
 	}
-	if err := h.store.SetConfigValue("server.notifications.retention_days", strconv.Itoa(days), admin.Username); err != nil {
-		h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_failed"))
+	if err := h.persistAdminNotificationSettings(events, threshold, admin.Username); err != nil {
+		h.renderCanonicalNotifications(w, r, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_failed"))
 		return
 	}
-	for _, event := range notificationEmailEvents {
-		if err := h.store.SetConfigValue("server.notifications.email.events."+event.key, strconv.FormatBool(events[event.key]), admin.Username); err != nil {
-			h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_failed"))
-			return
-		}
-	}
-	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "retention_days"}, days); err != nil {
-		h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_failed"))
-		return
-	}
-	if err := config.SetDropInValue(h.configDir, "notifications.yml", []string{"server", "notifications", "email", "events"}, events); err != nil {
-		h.renderConfigNotifications(w, r, h.cfg.Server.Notifications.RetentionDays, "", i18n.T(i18n.LangFromContext(r.Context()), "admin.notifications.settings_failed"))
-		return
-	}
-	h.cfg.Server.Notifications.RetentionDays = days
 	h.cfg.Server.Notifications.Email.Events = events
-	if h.notificationService != nil {
-		h.notificationService.SetRetentionDays(days)
+	h.cfg.Notify.DiskLow.Threshold = threshold
+	h.cfg.Notify.DiskLow.Enabled = threshold > 0
+	h.cfg.Notify.DiskLow.ThresholdPercent = threshold
+	if h.scheduler != nil {
+		h.scheduler.SetDiskLowConfig(h.cfg.Notify.DiskLow)
 	}
-	h.recordAudit(r, &admin.ID, "notification_settings_updated", "server.notifications", fmt.Sprintf("retention_days=%d; email_events=%d", days, len(events)))
+	h.recordAudit(r, &admin.ID, "notification_settings_updated", "notify", fmt.Sprintf("email_events=%d; disk_low_threshold=%d", len(events), threshold))
 	http.Redirect(w, r, h.basePath()+"/notifications?saved=1", http.StatusSeeOther)
 }
 
-func (h *AdminHandler) renderConfigNotifications(w http.ResponseWriter, r *http.Request, days int, flash, errMsg string) {
+func (h *AdminHandler) renderCanonicalNotifications(w http.ResponseWriter, r *http.Request, flash, errMsg string) {
 	admin := h.getAdminFromSession(r)
 	if admin == nil {
 		http.Redirect(w, r, h.basePath(), http.StatusSeeOther)
 		return
 	}
 	lang := i18n.LangFromContext(r.Context())
-	eventRows := strings.Builder{}
+	var rows strings.Builder
 	for _, event := range notificationEmailEvents {
 		checked := ""
 		if h.cfg.Server.Notifications.Email.Events[event.key] {
 			checked = " checked"
 		}
-		fmt.Fprintf(&eventRows, `<tr><th scope="row"><label for="email-event-%s">%s</label></th><td><input id="email-event-%s" type="checkbox" name="email_event_%s"%s></td></tr>`,
-			template.HTMLEscapeString(event.key), template.HTMLEscapeString(i18n.T(lang, "admin.notifications."+event.labelKey)),
-			template.HTMLEscapeString(event.key), template.HTMLEscapeString(event.key), checked)
+		label := i18n.T(lang, "admin.notifications."+event.labelKey)
+		if label == "admin.notifications."+event.labelKey {
+			label = strings.ReplaceAll(event.key, "_", " ")
+		}
+		fmt.Fprintf(&rows, `<tr><th scope="row"><label for="email-event-%s">%s</label></th><td><input id="email-event-%s" type="checkbox" name="email_event_%s"%s></td></tr>`,
+			template.HTMLEscapeString(event.key), template.HTMLEscapeString(label), template.HTMLEscapeString(event.key), template.HTMLEscapeString(event.key), checked)
 	}
-	content := fmt.Sprintf(`<h1 class="page-title">%s</h1>
-<form method="POST" action="%s/notifications">
-<input type="hidden" name="csrf_token" value="%s">
-<section class="section-card">
-  <div class="form-group">
-    <label for="notification-retention-days">%s</label>
-    <input class="input" id="notification-retention-days" name="retention_days" type="number" min="1" max="3650" required value="%d" aria-describedby="notification-retention-help">
-    <div id="notification-retention-help" class="help-text">%s</div>
-  </div>
-</section>
-<section class="section-card" aria-labelledby="notification-email-events-title">
-  <h2 id="notification-email-events-title">%s</h2>
-  <p>%s</p>
-  <div class="table-wrapper"><table class="data-table"><thead><tr><th scope="col">%s</th><th scope="col">%s</th></tr></thead><tbody>%s</tbody></table></div>
-</section>
-<div class="form-actions"><button class="btn btn-primary" type="submit">%s</button></div>
-</form>`,
-		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.settings_title")),
-		template.HTMLEscapeString(h.basePath()),
-		template.HTMLEscapeString(csrfTokenFromRequest(r)),
-		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.retention_days")),
-		days,
-		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.retention_help")),
+	threshold := h.cfg.Notify.DiskLow.Threshold
+	if threshold == 0 && h.cfg.Notify.DiskLow.Enabled {
+		threshold = h.cfg.Notify.DiskLow.ThresholdPercent
+	}
+	feedback := ""
+	if flash != "" {
+		feedback += `<p class="alert alert-success" role="status">` + template.HTMLEscapeString(flash) + `</p>`
+	}
+	if errMsg != "" {
+		feedback += `<p class="alert alert-error" role="alert">` + template.HTMLEscapeString(errMsg) + `</p>`
+	}
+	content := fmt.Sprintf(`<header class="page-header"><h1>%s</h1></header>%s<section class="section-card" aria-labelledby="notification-email-events"><h2 id="notification-email-events">%s</h2><form method="post" action="%s/notifications"><input type="hidden" name="csrf_token" value="%s"><table class="table"><thead><tr><th scope="col">%s</th><th scope="col">%s</th></tr></thead><tbody>%s</tbody></table><label for="disk-low-threshold">%s</label><input class="input" id="disk-low-threshold" name="disk_low_threshold" type="number" min="0" max="100" value="%d" required><p class="help-text">%s</p><button class="btn btn-primary" type="submit">%s</button></form></section>`,
+		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.settings_title")), feedback,
 		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.email_events_title")),
-		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.email_events_help")),
-		template.HTMLEscapeString(i18n.T(lang, "notifications.event")),
-		template.HTMLEscapeString(i18n.T(lang, "notifications.email")),
-		eventRows.String(),
-		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.save_settings")),
-	)
-	h.adminLayout(w, r, i18n.T(lang, "admin.notifications.settings_title"), "/notifications", template.HTML(content), flash, errMsg)
+		template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(csrfTokenFromRequest(r)),
+		template.HTMLEscapeString(i18n.T(lang, "notifications.event")), template.HTMLEscapeString(i18n.T(lang, "common.enabled")),
+		rows.String(), template.HTMLEscapeString(i18n.T(lang, "admin.notifications.disk_low_threshold")), threshold,
+		template.HTMLEscapeString(i18n.T(lang, "admin.notifications.email_events_help")), template.HTMLEscapeString(i18n.T(lang, "admin.notifications.save_settings")))
+	h.adminLayout(w, r, i18n.T(lang, "admin.notifications.settings_title"), "/notifications", template.HTML(content), "", "")
 }

@@ -14,6 +14,43 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// CurrentUpdateUserID is unused for Windows ACL-backed per-user markers.
+func CurrentUpdateUserID() uint32 { return 0 }
+
+// WriteUpdateAttemptMarker creates the per-user handoff with the caller's
+// default Windows security descriptor. The service-install path uses the
+// explicitly service-owned Windows marker instead.
+func WriteUpdateAttemptMarker(dataDir, version string, _ uint32) error {
+	path, err := WindowsAttemptMarkerPath(dataDir, version)
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create per-user update attempt marker: %w", err)
+	}
+	if _, err := file.WriteString(version + "\n"); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("write per-user update attempt marker: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("sync per-user update attempt marker: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("close per-user update attempt marker: %w", err)
+	}
+	return nil
+}
+
+// ConsumeUpdateAttemptMarker claims the service-start handoff exactly once.
+func ConsumeUpdateAttemptMarker(dataDir, version string, _ uint32) (bool, error) {
+	return ConsumeWindowsUpdateAttemptMarker(dataDir, version)
+}
+
 // WriteWindowsUpdateAttemptMarker writes the service-writable one-shot
 // handoff used when the SCM starts the updated binary.
 func WriteWindowsUpdateAttemptMarker(dataDir, version, serviceName string) error {

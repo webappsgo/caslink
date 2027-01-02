@@ -4,7 +4,8 @@ package svcmgr
 import (
 	"fmt"
 	"os"
-	"runtime"
+
+	"github.com/webappsgo/caslink/src/common/i18n"
 )
 
 // Manager handles service install/uninstall/start/stop/restart/reload.
@@ -13,6 +14,14 @@ type Manager struct {
 	ServiceName string
 	DisplayName string
 	Description string
+	DataDir     string
+}
+
+type helpStatus struct {
+	installed bool
+	state     string
+	autoStart string
+	pid       string
 }
 
 // New returns a Manager configured for caslink.
@@ -61,6 +70,12 @@ func (m *Manager) Restart() error {
 	return restartSvc(m.ServiceName)
 }
 
+// HasUserService reports whether this user's service manager has an installed
+// service entry that can be restarted for an update handoff.
+func (m *Manager) HasUserService() bool {
+	return hasUserService(m.ServiceName)
+}
+
 // Reload sends a reload signal to the service.
 func (m *Manager) Reload() error {
 	return reloadSvc(m.ServiceName)
@@ -68,22 +83,27 @@ func (m *Manager) Reload() error {
 
 // PrintHelp prints the --service --help text.
 func (m *Manager) PrintHelp() {
-	status := m.Status()
-	fmt.Printf(`Service management commands:
-
-  start       Start the service
-  stop        Stop the service
-  restart     Restart the service
-  reload      Reload configuration without restart
-
-  --install   Install, enable, and start service
-  --disable   Stop and disable service (keeps data)
-  --uninstall Stop, disable, and remove everything (keeps binary)
-  --help      Show this help
-
-Current status:
-  Platform:   %s
-  Service:    %s
-  Binary:     %s
-`, runtime.GOOS, status, m.BinaryPath)
+	lang := i18n.DefaultLanguage()
+	tr := func(key string) string { return i18n.T(lang, "cli.service."+key) }
+	status := serviceHelpStatusFor(m.ServiceName)
+	fmt.Printf("%s:\n\n", tr("management"))
+	fmt.Printf("start                                 - %s\n", tr("start"))
+	fmt.Printf("stop                                  - %s\n", tr("stop"))
+	fmt.Printf("restart                               - %s\n", tr("restart"))
+	fmt.Printf("reload                                - %s\n", tr("reload"))
+	fmt.Printf("--install                              - %s\n", tr("install"))
+	fmt.Printf("--disable                              - %s\n", tr("disable"))
+	fmt.Printf("--uninstall                            - %s\n", tr("uninstall"))
+	fmt.Printf("--help                                 - %s\n\n", tr("help"))
+	fmt.Printf("%s:\n", tr("current_status"))
+	if status.installed {
+		fmt.Printf("  %s:    %s\n", tr("service"), tr("installed"))
+	} else {
+		fmt.Printf("  %s:    %s\n", tr("service"), tr("not_installed"))
+	}
+	fmt.Printf("  %s:      %s\n", tr("state"), tr(status.state))
+	fmt.Printf("  %s: %s\n", tr("auto_start"), tr(status.autoStart))
+	fmt.Printf("  %s:        %s\n\n", tr("pid"), status.pid)
+	fmt.Printf("%s\n", tr("exit_codes"))
+	fmt.Printf("69  %s     77  %s\n", tr("manager_unavailable"), tr("permission_denied"))
 }

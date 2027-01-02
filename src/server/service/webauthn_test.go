@@ -12,11 +12,61 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/google/uuid"
 
 	"github.com/webappsgo/caslink/src/server/store"
 )
+
+func TestDiscoverableLoginChallengeIsOpaqueAndSingleUse(t *testing.T) {
+	svc, st := newWebAuthnTestService(t)
+	options, session, err := svc.BeginDiscoverableLogin()
+	if err != nil {
+		t.Fatalf("BeginDiscoverableLogin: %v", err)
+	}
+	if len(session.UserID) != 0 || len(options.Response.AllowedCredentials) != 0 || options.Response.UserVerification != "required" {
+		t.Fatalf("discoverable challenge leaks user or weakens verification: user=%q credentials=%d verification=%q", session.UserID, len(options.Response.AllowedCredentials), options.Response.UserVerification)
+	}
+	challengeID, err := svc.StoreDiscoverableLoginSession(session)
+	if err != nil {
+		t.Fatalf("StoreDiscoverableLoginSession: %v", err)
+	}
+	var userType sql.NullString
+	var userID sql.NullInt64
+	if err := st.UsersDB.QueryRow(`SELECT user_type,user_id FROM webauthn_challenges WHERE id=?`, challengeID).Scan(&userType, &userID); err != nil {
+		t.Fatalf("read discoverable challenge owner: %v", err)
+	}
+	if userType.Valid || userID.Valid {
+		t.Fatalf("discoverable challenge is associated with an account: %q/%d", userType.String, userID.Int64)
+	}
+	loaded, err := svc.LoadDiscoverableLoginSession(challengeID)
+	if err != nil {
+		t.Fatalf("LoadDiscoverableLoginSession: %v", err)
+	}
+	if loaded == nil || loaded.Challenge != session.Challenge {
+		t.Fatalf("LoadDiscoverableLoginSession challenge=%v, want %q", loaded, session.Challenge)
+	}
+	if _, err := svc.LoadDiscoverableLoginSession(challengeID); err == nil {
+		t.Fatal("discoverable challenge was replayed")
+	}
+}
+
+func TestPasskeyRegistrationRequestsDiscoverableCredentialAndUserVerification(t *testing.T) {
+	svc, st := newWebAuthnTestService(t)
+	insertUser(t, st, "82", "discoverable-owner")
+	options, _, err := svc.BeginRegistration("82", "discoverable-owner", "Discoverable Owner")
+	if err != nil {
+		t.Fatalf("BeginRegistration: %v", err)
+	}
+	selection := options.Response.AuthenticatorSelection
+	if selection.ResidentKey != protocol.ResidentKeyRequirementPreferred {
+		t.Fatalf("resident key requirement = %q, want preferred", selection.ResidentKey)
+	}
+	if selection.UserVerification != protocol.VerificationRequired {
+		t.Fatalf("user verification requirement = %q, want required", selection.UserVerification)
+	}
+}
 
 func TestReauthenticationChallengeBindsCredentialAndIsSingleUse(t *testing.T) {
 	svc, st := newWebAuthnTestService(t)
@@ -33,6 +83,9 @@ func TestReauthenticationChallengeBindsCredentialAndIsSingleUse(t *testing.T) {
 	}
 	if string(options.Response.Challenge) == "" {
 		t.Fatal("WebAuthn options contain no challenge")
+	}
+	if options.Response.UserVerification != "required" {
+		t.Fatalf("reauthentication user verification = %q, want required", options.Response.UserVerification)
 	}
 	fingerprintHash := sha256.Sum256([]byte("credential-fingerprint-a"))
 	var purpose, bindingHash, origin, rpID string

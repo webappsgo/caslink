@@ -178,3 +178,33 @@ func TestUserDataDeletionBrowserShowsNewCapabilityOnce(t *testing.T) {
 		t.Fatalf("stored capability hash length=%d disclosed=%t", len(storedHash), strings.Contains(response.Body.String(), storedHash))
 	}
 }
+
+func TestUserDataDeletionRequestRevokesCurrentBrowserSession(t *testing.T) {
+	h, auth, _, _, st := newUserTestHandler(t)
+	data := service.NewUserDataService(st)
+	h.SetUserDataServices(data, nil, nil)
+	user := seedUser(t, auth, "deletion-session-user", "deletion-session@example.test")
+	sessionID, err := auth.CreateUserSession(context.Background(), user.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"confirm": {"on"}, "password": {"correct-horse-battery-staple"}}
+	request := httptest.NewRequest(http.MethodPost, "/users/data/delete", strings.NewReader(form.Encode()))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(&http.Cookie{Name: "user_session", Value: sessionID})
+	request = requestWithFingerprint(withUser(request, user), strings.Repeat("h", 64))
+	response := httptest.NewRecorder()
+	h.UserDataDeletionPageAction(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("deletion response = %d: %s", response.Code, response.Body.String())
+	}
+	if _, err := auth.ValidateUserSession(context.Background(), sessionID); err == nil {
+		t.Fatal("deletion request left the current browser session active")
+	}
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == "user_session" && cookie.MaxAge < 0 {
+			return
+		}
+	}
+	t.Fatal("deletion response did not expire the user session cookie")
+}

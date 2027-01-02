@@ -70,8 +70,8 @@ func TestPrintHelp_OutputContainsExpectedSections(t *testing.T) {
 	for _, want := range []string{
 		"start", "stop", "restart", "reload",
 		"--install", "--disable", "--uninstall", "--help",
-		"Current status:",
-		"/usr/local/bin/caslink",
+		"Current status:", "Service:", "State:", "Auto-start:", "PID:",
+		"Exit Codes (0 success, 1 error, 2 usage; the codes above 2 this command can return):",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("PrintHelp() output missing %q; got:\n%s", want, out)

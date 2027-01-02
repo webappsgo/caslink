@@ -91,7 +91,7 @@ async function offlineFallbackResponse(url) {
     message: 'This page could not be loaded and no cached copy is available. Check your connection and try again.',
     unavailable_title: 'Unavailable',
     unavailable_heading: 'This page could not be loaded',
-    unavailable_message: 'The site did not respond. It may be restarting; this page tries again automatically.',
+    unavailable_message: 'The site did not respond. It may be restarting; use the link below to retry.',
     reload: 'Try again'
   };
   try {
@@ -108,7 +108,7 @@ async function offlineFallbackResponse(url) {
   var target = url ? url.pathname + url.search : appPath('/');
   var documentText = '<!doctype html><html lang="' + escapeHTML(strings.lang) + '" dir="' + (strings.dir === 'rtl' ? 'rtl' : 'ltr') + '"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<meta name="color-scheme" content="dark light"><meta http-equiv="refresh" content="10">' +
+    '<meta name="color-scheme" content="dark light">' +
     '<meta name="theme-color" content="#282a36"><link rel="stylesheet" href="' + appPath('/static/css/common.css?v=' + BUILD_STAMP) + '"><link rel="stylesheet" href="' + appPath('/static/css/components.css?v=' + BUILD_STAMP) + '"><link rel="stylesheet" href="' + appPath('/static/css/public.css?v=' + BUILD_STAMP) + '"><title>' + escapeHTML(title || APP_NAME) +
     '</title></head><body class="page-offline">' +
     '<main><h1>' + escapeHTML(heading || APP_NAME) + '</h1><p role="status">' + escapeHTML(message) +

@@ -10,7 +10,7 @@ Billing is an optional operator monetization module from IDEA.md. It never gates
 ### Data and money
 
 - Link each billing account to exactly one existing regular-user or organization owner. Server Admins manage the instance billing configuration; they are not customer billing accounts.
-- Use SQLite in single-node mode and the selected cluster database in cluster mode, following the existing store transaction and migration conventions. Tables are `billing_accounts`, `billing_plans`, `billing_subscriptions`, `billing_events`, `billing_providers`, `billing_payment_methods`, `billing_payment_attempts`, `billing_invoices`, `billing_invoice_items`, `billing_credit_notes`, `billing_usage_meters`, `billing_usage_records`, `billing_tax_rates`, `billing_tax_records`, `billing_webhook_events`, and append-only `billing_audit_log`.
+- Use SQLite in single-node mode and the selected cluster database in cluster mode, following the existing store transaction conventions. Tables are `billing_accounts`, `billing_plans`, `billing_subscriptions`, `billing_events`, `billing_providers`, `billing_payment_methods`, `billing_payment_attempts`, `billing_invoices`, `billing_invoice_items`, `billing_credit_notes`, `billing_usage_meters`, `billing_usage_records`, `billing_tax_rates`, `billing_tax_records`, `billing_webhook_events`, and append-only `billing_audit_log`.
 - Persist all amounts as signed 64-bit integers in the currency's smallest unit. Persist ISO 4217 currency codes uppercase and timestamps as UTC Unix seconds. Never use floating-point for money.
 - Provider credentials and payment tokens are encrypted with the installation's at-rest encryption key and stored only in the database. Never store card or bank account numbers, security codes, credentials in YAML, environment variables, logs, templates, or source. Credential changes and access are audited.
 - Invoice numbering is sequential per installation and invoice prefix, allocated atomically. Issued invoices are immutable. Corrections, refunds, and cancellations use linked credit notes or explicit state transitions; they never rewrite issued line items or totals.
@@ -82,3 +82,9 @@ Federation implements the optional IDEA.md capability to discover approved Casli
 - The built-in scheduler syncs enabled peers every five minutes. It uses the standard retry schedule (0s, 1s, 2s, 4s, 8s, then at most 30s), request timeouts, per-peer rate limits, and idempotency keys. A failed peer never blocks local shortening or changes local links.
 - Admin routes below `/api/{api_version}/server/{admin_path}/federation` and server-rendered pages manage peers, key verification/rotation, enable state, and sync status. User routes expose an explicit publish/unpublish action for eligible public links. All writes are authenticated, CSRF-protected where cookie-authenticated, validated, localized, and audited without logging full URLs that contain user data.
 - Federation data is never used to overwrite a locally owned link. Imported announcements remain in a separate read-only collection and retain their signed origin. Disabling federation stops outbound sync and feed requests immediately but preserves records for an explicit admin purge.
+
+## App reset
+
+app_reset: true
+reset_cutoff: 202701010841
+set_by: specification

@@ -17,11 +17,17 @@ type RateLimitCounter struct {
 	UpdatedAt   time.Time
 }
 
+func rateLimitSnapshotContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 60*time.Second)
+}
+
 // LoadRateLimitCounters restores the last durable rate-limit snapshot.
 func (s *Store) LoadRateLimitCounters(ctx context.Context) ([]RateLimitCounter, error) {
+	queryCtx, cancel := rateLimitSnapshotContext(ctx)
+	defer cancel()
 	var counters []RateLimitCounter
-	err := s.ReadServer(ctx, func(q ReadQuerier) error {
-		rows, err := q.QueryContext(ctx, `SELECT key,count,prev_count,window_start,updated_at FROM rate_limits`)
+	err := s.ReadServer(queryCtx, func(q ReadQuerier) error {
+		rows, err := q.QueryContext(queryCtx, `SELECT key,count,prev_count,window_start,updated_at FROM rate_limits`)
 		if err != nil {
 			return err
 		}

@@ -112,7 +112,7 @@ func (h *AdminHandler) persistAuth() error {
 		publicAuth.SAML.Providers[index].SPCertificate = h.cfg.Server.Auth.SAML.Providers[index].SPCertificate
 		publicAuth.SAML.Providers[index].SPPrivateKey = ""
 	}
-	return config.SetConfigValues(h.configDir, map[string]any{"server.auth": publicAuth})
+	return config.SetConfigValues(h.configDir, map[string]any{"auth": publicAuth})
 }
 
 // --------------------------------------------------------------------------

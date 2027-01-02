@@ -232,6 +232,9 @@ func TestFederationAdminPagePrimaryActionsAndDestructiveConfirmations(t *testing
 	if !strings.Contains(body, "Remove all imported announcements? Local links and peers will be kept.") || !strings.Contains(body, `popovertarget="purge-federation-imports"`) {
 		t.Fatal("imported-announcement purge is missing its native confirmation")
 	}
+	if !strings.Contains(body, `id="purge-federation-confirm" name="confirm"`) || !strings.Contains(body, "Type all imported announcements to confirm deletion") {
+		t.Fatal("imported-announcement purge is missing its typed confirmation")
+	}
 }
 
 func TestFederationPeersAPIAndBrowse(t *testing.T) {
@@ -265,6 +268,68 @@ func TestFederationPeersAPIAndBrowse(t *testing.T) {
 	h.PurgeReceivedForm(purge, httptest.NewRequest(http.MethodPost, "/admin/federation/purge", nil))
 	if purge.Code != http.StatusFound {
 		t.Fatalf("unauthenticated purge form status = %d, want 302", purge.Code)
+	}
+}
+
+func TestFederationPurgeFormRejectsMissingTypedConfirmation(t *testing.T) {
+	h, _, _, admin, auth := newFederationTestHandler(t, true)
+	request := httptest.NewRequest(http.MethodPost, "/admin/federation/imported/purge", strings.NewReader(""))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(seedAdminSession(t, admin, auth))
+	response := httptest.NewRecorder()
+	h.PurgeReceivedForm(response, request)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "Invalid format") {
+		t.Fatalf("missing purge confirmation response = %d: %s", response.Code, response.Body.String())
+	}
+}
+
+func TestFederationPurgeFormRendersFailureWithoutRedirect(t *testing.T) {
+	h, _, _, admin, auth := newFederationTestHandler(t, true)
+	_, err := h.admin.store.UsersDB.ExecContext(t.Context(), `CREATE TRIGGER reject_federation_purge BEFORE DELETE ON federation_received BEGIN SELECT RAISE(ABORT, 'purge blocked'); END`)
+	if err != nil {
+		t.Fatalf("create purge failure trigger: %v", err)
+	}
+	if _, err := h.admin.store.UsersDB.ExecContext(t.Context(), `INSERT INTO federation_received (origin_node_id, announcement_id, url, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, "peer-node", "announcement-1", "https://destination.example.test/", time.Now().UTC(), time.Now().UTC()); err != nil {
+		t.Fatalf("seed imported announcement: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/admin/federation/imported/purge", strings.NewReader("confirm=all+imported+announcements"))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.AddCookie(seedAdminSession(t, admin, auth))
+	response := httptest.NewRecorder()
+	h.PurgeReceivedForm(response, request)
+	if response.Code != http.StatusInternalServerError || response.Header().Get("Location") != "" {
+		t.Fatalf("failed purge response = %d, Location=%q; want same-page 500", response.Code, response.Header().Get("Location"))
+	}
+	if !strings.Contains(response.Body.String(), "Could not purge imported announcements") {
+		t.Fatalf("failed purge did not show the translated page error: %s", response.Body.String())
+	}
+}
+
+func TestFederationPurgeAPIRequiresTypedConfirmation(t *testing.T) {
+	h, _, _, _, _ := newFederationTestHandler(t, true)
+	for _, body := range []string{"", `{"confirm":"wrong"}`, `{"confirm":"all imported announcements","extra":true}`} {
+		request := httptest.NewRequest(http.MethodDelete, "/api/server/federation/imported", strings.NewReader(body))
+		response := httptest.NewRecorder()
+		h.PurgeReceivedAPI(response, request)
+		if response.Code != http.StatusUnprocessableEntity {
+			t.Errorf("invalid confirmation %q status = %d, want 422", body, response.Code)
+		}
+	}
+
+	request := httptest.NewRequest(http.MethodDelete, "/api/server/federation/imported", strings.NewReader(`{"confirm":"all imported announcements"}`))
+	response := httptest.NewRecorder()
+	h.PurgeReceivedAPI(response, request)
+	var result struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Purged int64 `json:"purged"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode confirmed purge response: %v", err)
+	}
+	if response.Code != http.StatusOK || !result.OK || result.Data.Purged != 0 {
+		t.Fatalf("confirmed purge status = %d, body = %s", response.Code, response.Body.String())
 	}
 }
 

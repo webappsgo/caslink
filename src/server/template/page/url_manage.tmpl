@@ -150,6 +150,10 @@
     <form method="POST" action="{{path "/users/urls/" .URL.ShortCode}}" data-confirm="{{t .Lang "pages.delete_link_confirm"}}">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="action" value="delete">
+      <div class="form-group">
+        <label for="delete-link-confirm">{{tf .Lang "pages.type_slug_confirm" "slug" .URL.ShortCode}}</label>
+        <input class="input" id="delete-link-confirm" name="confirm" type="text" autocomplete="off" required>
+      </div>
       <button type="submit" class="btn btn-danger">{{t .Lang "pages.delete_link"}}</button>
     </form>
   </section>

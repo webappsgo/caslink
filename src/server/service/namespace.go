@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/webappsgo/caslink/src/server/store"
 	"github.com/webappsgo/caslink/src/server/validate"
@@ -34,18 +35,24 @@ func CheckNameAvailable(ctx context.Context, st *store.Store, name string) error
 	}
 
 	var count int
-	if err := st.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	if err := st.UsersDB.QueryRowContext(queryCtx,
 		"SELECT COUNT(*) FROM users WHERE username = ?", name).Scan(&count); err != nil {
+		cancelQuery()
 		return fmt.Errorf("failed to check username namespace: %w", err)
 	}
+	cancelQuery()
 	if count > 0 {
 		return ErrNameTaken
 	}
 
-	if err := st.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	if err := st.UsersDB.QueryRowContext(queryCtx,
 		"SELECT COUNT(*) FROM organizations WHERE slug = ?", name).Scan(&count); err != nil {
+		cancelQuery()
 		return fmt.Errorf("failed to check org-slug namespace: %w", err)
 	}
+	cancelQuery()
 	if count > 0 {
 		return ErrNameTaken
 	}

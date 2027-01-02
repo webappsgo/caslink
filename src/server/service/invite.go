@@ -22,7 +22,7 @@ const (
 	InviteKindOrgCreation       = "org_creation"
 )
 
-// InviteDefaultTTL is the default lifetime of a new invite (PART 17/34/35: 7 days).
+// InviteDefaultTTL is the default lifetime for user and organization invites.
 const InviteDefaultTTL = 7 * 24 * time.Hour
 
 // Invite-related sentinel errors.
@@ -43,6 +43,12 @@ type InviteService struct {
 	store *store.Store
 }
 
+func (s *InviteService) execUsersWrite(ctx context.Context, timeout time.Duration, query string, args ...any) (sql.Result, error) {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, timeout)
+	defer cancelWrite()
+	return s.store.UsersDB.ExecContext(writeCtx, query, args...)
+}
+
 // NewInviteService constructs an InviteService.
 func NewInviteService(st *store.Store) *InviteService {
 	return &InviteService{store: st}
@@ -61,6 +67,7 @@ type Invite struct {
 	CreatedBy int64
 	CreatedAt time.Time
 	ExpiresAt time.Time
+	HasExpiry bool
 	MaxUses   int
 	UseCount  int
 	Revoked   bool
@@ -84,7 +91,7 @@ type CreateInviteParams struct {
 	Label string
 	// CreatedBy is the actor id that issued the invite (0 = system).
 	CreatedBy int64
-	// TTL overrides the default 7-day lifetime when > 0.
+	// TTL overrides the user/org default lifetime when > 0; zero leaves Server Admin invites without expiry.
 	TTL time.Duration
 	// ExpiresAt selects an exact UTC expiry when the caller accepts a timestamp.
 	ExpiresAt *time.Time
@@ -104,14 +111,21 @@ func (s *InviteService) CreateInvite(ctx context.Context, p CreateInviteParams) 
 		return "", nil, ErrInviteBadKind
 	}
 
+	now := time.Now().UTC()
+	var expiresAt time.Time
+	hasExpiry := true
 	ttl := p.TTL
-	if ttl <= 0 {
+	if p.Kind == InviteKindAdminRegistration && p.ExpiresAt == nil && ttl <= 0 {
+		hasExpiry = false
+	} else if ttl <= 0 {
 		ttl = InviteDefaultTTL
 	}
-	now := time.Now().UTC()
-	expiresAt := now.Add(ttl)
+	if hasExpiry {
+		expiresAt = now.Add(ttl)
+	}
 	if p.ExpiresAt != nil {
 		expiresAt = p.ExpiresAt.UTC()
+		hasExpiry = true
 		if !expiresAt.After(now) {
 			return "", nil, ErrInviteExpired
 		}
@@ -145,6 +159,10 @@ func (s *InviteService) CreateInvite(ctx context.Context, p CreateInviteParams) 
 	}
 
 	username := strings.ToLower(strings.TrimSpace(p.Username))
+	var expiresAtValue any
+	if hasExpiry {
+		expiresAtValue = expiresAt.Unix()
+	}
 	var id int64
 	err = s.store.WriteWithOptions(ctx, store.UsersRole, 10*time.Second, &sql.TxOptions{Isolation: sql.LevelSerializable}, func(tx *sql.Tx) error {
 		if p.Kind == InviteKindOrgMembership {
@@ -160,7 +178,7 @@ func (s *InviteService) CreateInvite(ctx context.Context, p CreateInviteParams) 
 		result, insertErr := tx.ExecContext(ctx,
 			`INSERT INTO invites (token_hash, kind, username, email, org_id, role, label, created_by, expires_at, max_uses)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			tokenHash, p.Kind, username, email, orgID, p.Role, strings.TrimSpace(p.Label), p.CreatedBy, expiresAt.Unix(), maxUses,
+			tokenHash, p.Kind, username, email, orgID, p.Role, strings.TrimSpace(p.Label), p.CreatedBy, expiresAtValue, maxUses,
 		)
 		if insertErr != nil {
 			return fmt.Errorf("insert invite: %w", insertErr)
@@ -186,6 +204,7 @@ func (s *InviteService) CreateInvite(ctx context.Context, p CreateInviteParams) 
 		CreatedBy: p.CreatedBy,
 		CreatedAt: now,
 		ExpiresAt: expiresAt,
+		HasExpiry: hasExpiry,
 		MaxUses:   maxUses,
 		UseCount:  0,
 		Revoked:   false,
@@ -199,17 +218,19 @@ func (s *InviteService) getByHash(ctx context.Context, tokenHash string) (*Invit
 		inv       Invite
 		orgID     sql.NullInt64
 		createdAt int64
-		expiresAt int64
+		expiresAt sql.NullInt64
 		revoked   int64
 		usedAt    sql.NullInt64
 		usedBy    sql.NullInt64
 	)
-	err := s.store.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT id, kind, username, email, org_id, role, label, created_by, created_at, expires_at,
 		        max_uses, use_count, revoked, used_at, used_by
 		 FROM invites WHERE token_hash = ?`, tokenHash).
 		Scan(&inv.ID, &inv.Kind, &inv.Username, &inv.Email, &orgID, &inv.Role, &inv.Label, &inv.CreatedBy,
 			&createdAt, &expiresAt, &inv.MaxUses, &inv.UseCount, &revoked, &usedAt, &usedBy)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInviteInvalid
 	}
@@ -218,7 +239,10 @@ func (s *InviteService) getByHash(ctx context.Context, tokenHash string) (*Invit
 	}
 	inv.OrgID = orgID.Int64
 	inv.CreatedAt = time.Unix(createdAt, 0)
-	inv.ExpiresAt = time.Unix(expiresAt, 0)
+	if expiresAt.Valid {
+		inv.ExpiresAt = time.Unix(expiresAt.Int64, 0)
+		inv.HasExpiry = true
+	}
 	inv.Revoked = revoked != 0
 	if usedAt.Valid {
 		t := time.Unix(usedAt.Int64, 0)
@@ -234,7 +258,7 @@ func (inv *Invite) checkUsable(now time.Time) error {
 	if inv.Revoked {
 		return ErrInviteRevoked
 	}
-	if !now.Before(inv.ExpiresAt) {
+	if inv.HasExpiry && !now.Before(inv.ExpiresAt) {
 		return ErrInviteExpired
 	}
 	if inv.MaxUses != 0 && inv.UseCount >= inv.MaxUses {
@@ -278,16 +302,16 @@ func (s *InviteService) ConsumeInvite(ctx context.Context, plaintext, kind strin
 		return nil, err
 	}
 
-	res, err := s.store.UsersDB.ExecContext(ctx,
+	res, err := s.execUsersWrite(ctx, 10*time.Second,
 		`UPDATE invites
 		 SET use_count = use_count + 1,
 		     used_at = COALESCE(used_at, ?),
 		     used_by = ?
 		 WHERE token_hash = ?
 		   AND revoked = 0
-		   AND expires_at > ?
+		   AND (expires_at > ? OR (kind = ? AND expires_at IS NULL))
 		   AND (max_uses = 0 OR use_count < max_uses)`,
-		now.Unix(), usedBy, tokenHash, now.Unix(),
+		now.Unix(), usedBy, tokenHash, now.Unix(), InviteKindAdminRegistration,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to consume invite: %w", err)
@@ -321,7 +345,8 @@ func (s *InviteService) AcceptOrgInvite(ctx context.Context, plaintext string, u
 	var accepted Invite
 	err := s.store.WriteWithOptions(ctx, store.UsersRole, 10*time.Second, &sql.TxOptions{Isolation: sql.LevelSerializable}, func(tx *sql.Tx) error {
 		var orgID sql.NullInt64
-		var createdAt, expiresAt int64
+		var createdAt int64
+		var expiresAt sql.NullInt64
 		var revoked int64
 		var usedAt, usedBy sql.NullInt64
 		if err := tx.QueryRowContext(ctx,
@@ -337,7 +362,10 @@ func (s *InviteService) AcceptOrgInvite(ctx context.Context, plaintext string, u
 		}
 		accepted.OrgID = orgID.Int64
 		accepted.CreatedAt = time.Unix(createdAt, 0)
-		accepted.ExpiresAt = time.Unix(expiresAt, 0)
+		if expiresAt.Valid {
+			accepted.ExpiresAt = time.Unix(expiresAt.Int64, 0)
+			accepted.HasExpiry = true
+		}
 		accepted.Revoked = revoked != 0
 		accepted.UsedBy = usedBy.Int64
 		if usedAt.Valid {
@@ -398,7 +426,7 @@ func (s *InviteService) AcceptOrgInvite(ctx context.Context, plaintext string, u
 
 // RevokeInvite marks a specific invite revoked so it can no longer be consumed.
 func (s *InviteService) RevokeInvite(ctx context.Context, id int64) error {
-	_, err := s.store.UsersDB.ExecContext(ctx,
+	_, err := s.execUsersWrite(ctx, 10*time.Second,
 		`UPDATE invites SET revoked = 1 WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("failed to revoke invite: %w", err)
@@ -410,7 +438,7 @@ func (s *InviteService) RevokeInvite(ctx context.Context, id int64) error {
 // Organization membership invitations are never persisted without successful
 // synchronous email delivery.
 func (s *InviteService) DiscardUnsentOrgInvite(ctx context.Context, id int64) error {
-	result, err := s.store.UsersDB.ExecContext(ctx,
+	result, err := s.execUsersWrite(ctx, 10*time.Second,
 		`DELETE FROM invites WHERE id = ? AND kind = ? AND use_count = 0`, id, InviteKindOrgMembership)
 	if err != nil {
 		return fmt.Errorf("discard undelivered organization invite: %w", err)
@@ -429,17 +457,19 @@ func (s *InviteService) GetInviteByID(ctx context.Context, id int64) (*Invite, e
 		inv       Invite
 		orgID     sql.NullInt64
 		createdAt int64
-		expiresAt int64
+		expiresAt sql.NullInt64
 		revoked   int64
 		usedAt    sql.NullInt64
 		usedBy    sql.NullInt64
 	)
-	err := s.store.UsersDB.QueryRowContext(ctx,
-		`SELECT id, kind, email, org_id, role, created_by, created_at, expires_at,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
+		`SELECT id, kind, username, email, org_id, role, created_by, created_at, expires_at,
 		        max_uses, use_count, revoked, used_at, used_by
 		 FROM invites WHERE id = ?`, id).
-		Scan(&inv.ID, &inv.Kind, &inv.Email, &orgID, &inv.Role, &inv.CreatedBy,
+		Scan(&inv.ID, &inv.Kind, &inv.Username, &inv.Email, &orgID, &inv.Role, &inv.CreatedBy,
 			&createdAt, &expiresAt, &inv.MaxUses, &inv.UseCount, &revoked, &usedAt, &usedBy)
+	cancelQuery()
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrInviteInvalid
 	}
@@ -448,7 +478,10 @@ func (s *InviteService) GetInviteByID(ctx context.Context, id int64) (*Invite, e
 	}
 	inv.OrgID = orgID.Int64
 	inv.CreatedAt = time.Unix(createdAt, 0)
-	inv.ExpiresAt = time.Unix(expiresAt, 0)
+	if expiresAt.Valid {
+		inv.ExpiresAt = time.Unix(expiresAt.Int64, 0)
+		inv.HasExpiry = true
+	}
 	inv.Revoked = revoked != 0
 	if usedAt.Valid {
 		usedAtTime := time.Unix(usedAt.Int64, 0)
@@ -462,7 +495,7 @@ func (s *InviteService) GetInviteByID(ctx context.Context, id int64) (*Invite, e
 // Used when a registration/org-creation mode changes to "disabled", which must
 // invalidate outstanding invite links (PART 34/35). Returns the count revoked.
 func (s *InviteService) RevokeUnusedByKind(ctx context.Context, kind string) (int64, error) {
-	res, err := s.store.UsersDB.ExecContext(ctx,
+	res, err := s.execUsersWrite(ctx, 60*time.Second,
 		`UPDATE invites SET revoked = 1 WHERE kind = ? AND revoked = 0 AND use_count = 0`, kind)
 	if err != nil {
 		return 0, fmt.Errorf("failed to revoke invites: %w", err)
@@ -474,7 +507,7 @@ func (s *InviteService) RevokeUnusedByKind(ctx context.Context, kind string) (in
 // CleanupExpired deletes invites whose expiry has passed. Invoked by the
 // scheduler's token-cleanup task. Returns the number of rows removed.
 func (s *InviteService) CleanupExpired(ctx context.Context) (int64, error) {
-	res, err := s.store.UsersDB.ExecContext(ctx,
+	res, err := s.execUsersWrite(ctx, 60*time.Second,
 		`DELETE FROM invites WHERE expires_at < ?`, time.Now().Unix())
 	if err != nil {
 		return 0, fmt.Errorf("failed to clean up expired invites: %w", err)
@@ -486,9 +519,13 @@ func (s *InviteService) CleanupExpired(ctx context.Context) (int64, error) {
 // ListInvitesByKind returns non-revoked, unexpired invites of a kind, newest
 // first, for admin display. org scoping is applied when orgID > 0.
 func (s *InviteService) ListInvitesByKind(ctx context.Context, kind string, orgID int64) ([]*Invite, error) {
-	query := `SELECT id, kind, email, org_id, role, created_by, created_at, expires_at,
+	expiryFilter := `expires_at > ?`
+	if kind == InviteKindAdminRegistration {
+		expiryFilter = `(expires_at IS NULL OR expires_at > ?)`
+	}
+	query := `SELECT id, kind, username, email, org_id, role, created_by, created_at, expires_at,
 	                 max_uses, use_count, revoked, used_at, used_by
-	          FROM invites WHERE kind = ? AND revoked = 0 AND expires_at > ?`
+	          FROM invites WHERE kind = ? AND revoked = 0 AND ` + expiryFilter
 	args := []any{kind, time.Now().Unix()}
 	if orgID > 0 {
 		query += ` AND org_id = ?`
@@ -496,7 +533,9 @@ func (s *InviteService) ListInvitesByKind(ctx context.Context, kind string, orgI
 	}
 	query += ` ORDER BY created_at DESC`
 
-	rows, err := s.store.UsersDB.QueryContext(ctx, query, args...)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list invites: %w", err)
 	}
@@ -506,19 +545,22 @@ func (s *InviteService) ListInvitesByKind(ctx context.Context, kind string, orgI
 			inv       Invite
 			orgIDCol  sql.NullInt64
 			createdAt int64
-			expiresAt int64
+			expiresAt sql.NullInt64
 			revoked   int64
 			usedAt    sql.NullInt64
 			usedBy    sql.NullInt64
 		)
-		if err := rows.Scan(&inv.ID, &inv.Kind, &inv.Email, &orgIDCol, &inv.Role,
+		if err := rows.Scan(&inv.ID, &inv.Kind, &inv.Username, &inv.Email, &orgIDCol, &inv.Role,
 			&inv.CreatedBy, &createdAt, &expiresAt, &inv.MaxUses, &inv.UseCount,
 			&revoked, &usedAt, &usedBy); err != nil {
 			return nil, fmt.Errorf("failed to scan invite: %w", errors.Join(err, rows.Close()))
 		}
 		inv.OrgID = orgIDCol.Int64
 		inv.CreatedAt = time.Unix(createdAt, 0)
-		inv.ExpiresAt = time.Unix(expiresAt, 0)
+		if expiresAt.Valid {
+			inv.ExpiresAt = time.Unix(expiresAt.Int64, 0)
+			inv.HasExpiry = true
+		}
 		inv.Revoked = revoked != 0
 		if usedAt.Valid {
 			t := time.Unix(usedAt.Int64, 0)
@@ -539,7 +581,9 @@ func (s *InviteService) ListInvitesByKind(ctx context.Context, kind string, orgI
 // ListInviteHistoryByKind returns every invite of a kind so operators can see
 // active, used, expired, and revoked creation codes without exposing hashes.
 func (s *InviteService) ListInviteHistoryByKind(ctx context.Context, kind string) ([]*Invite, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id, kind, email, org_id, role, label, created_by, created_at, expires_at, max_uses, use_count, revoked, used_at, used_by FROM invites WHERE kind=? ORDER BY created_at DESC`, kind)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id, kind, username, email, org_id, role, label, created_by, created_at, expires_at, max_uses, use_count, revoked, used_at, used_by FROM invites WHERE kind=? ORDER BY created_at DESC`, kind)
 	if err != nil {
 		return nil, fmt.Errorf("list invite history: %w", err)
 	}
@@ -548,15 +592,19 @@ func (s *InviteService) ListInviteHistoryByKind(ctx context.Context, kind string
 	for rows.Next() {
 		var inv Invite
 		var orgID sql.NullInt64
-		var createdAt, expiresAt int64
+		var createdAt int64
+		var expiresAt sql.NullInt64
 		var revoked int
 		var usedAt, usedBy sql.NullInt64
-		if err := rows.Scan(&inv.ID, &inv.Kind, &inv.Email, &orgID, &inv.Role, &inv.Label, &inv.CreatedBy, &createdAt, &expiresAt, &inv.MaxUses, &inv.UseCount, &revoked, &usedAt, &usedBy); err != nil {
+		if err := rows.Scan(&inv.ID, &inv.Kind, &inv.Username, &inv.Email, &orgID, &inv.Role, &inv.Label, &inv.CreatedBy, &createdAt, &expiresAt, &inv.MaxUses, &inv.UseCount, &revoked, &usedAt, &usedBy); err != nil {
 			return nil, fmt.Errorf("scan invite history: %w", err)
 		}
 		inv.OrgID = orgID.Int64
 		inv.CreatedAt = time.Unix(createdAt, 0).UTC()
-		inv.ExpiresAt = time.Unix(expiresAt, 0).UTC()
+		if expiresAt.Valid {
+			inv.ExpiresAt = time.Unix(expiresAt.Int64, 0).UTC()
+			inv.HasExpiry = true
+		}
 		inv.Revoked = revoked != 0
 		if usedAt.Valid {
 			value := time.Unix(usedAt.Int64, 0).UTC()
@@ -576,7 +624,9 @@ func (s *InviteService) ListInviteHistoryByKind(ctx context.Context, kind string
 
 // ListInviteHistoryByCreator returns invite history owned by one administrator.
 func (s *InviteService) ListInviteHistoryByCreator(ctx context.Context, kind string, creatorID int64) ([]*Invite, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id, kind, created_by, created_at, expires_at, max_uses, use_count, revoked, used_at, used_by FROM invites WHERE kind=? AND created_by=? ORDER BY created_at DESC`, kind, creatorID)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT id, kind, created_by, created_at, expires_at, max_uses, use_count, revoked, used_at, used_by FROM invites WHERE kind=? AND created_by=? ORDER BY created_at DESC`, kind, creatorID)
 	if err != nil {
 		return nil, fmt.Errorf("list owned invite history: %w", err)
 	}
@@ -584,14 +634,18 @@ func (s *InviteService) ListInviteHistoryByCreator(ctx context.Context, kind str
 	invites := make([]*Invite, 0)
 	for rows.Next() {
 		var invite Invite
-		var createdAt, expiresAt int64
+		var createdAt int64
+		var expiresAt sql.NullInt64
 		var revoked int
 		var usedAt, usedBy sql.NullInt64
 		if err := rows.Scan(&invite.ID, &invite.Kind, &invite.CreatedBy, &createdAt, &expiresAt, &invite.MaxUses, &invite.UseCount, &revoked, &usedAt, &usedBy); err != nil {
 			return nil, fmt.Errorf("scan owned invite history: %w", err)
 		}
 		invite.CreatedAt = time.Unix(createdAt, 0).UTC()
-		invite.ExpiresAt = time.Unix(expiresAt, 0).UTC()
+		if expiresAt.Valid {
+			invite.ExpiresAt = time.Unix(expiresAt.Int64, 0).UTC()
+			invite.HasExpiry = true
+		}
 		invite.Revoked = revoked != 0
 		if usedAt.Valid {
 			value := time.Unix(usedAt.Int64, 0).UTC()
@@ -608,7 +662,7 @@ func (s *InviteService) ListInviteHistoryByCreator(ctx context.Context, kind str
 
 // RevokeInviteByCreator revokes an invite only when it belongs to the creator.
 func (s *InviteService) RevokeInviteByCreator(ctx context.Context, id int64, kind string, creatorID int64) error {
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE invites SET revoked=1 WHERE id=? AND kind=? AND created_by=?`, id, kind, creatorID)
+	result, err := s.execUsersWrite(ctx, 10*time.Second, `UPDATE invites SET revoked=1 WHERE id=? AND kind=? AND created_by=?`, id, kind, creatorID)
 	if err != nil {
 		return fmt.Errorf("revoke owned invite: %w", err)
 	}
@@ -625,7 +679,7 @@ func (s *InviteService) RevokeInviteByCreator(ctx context.Context, id int64, kin
 // RevokeInviteByKind revokes one invite only when it belongs to the requested
 // invite flow.
 func (s *InviteService) RevokeInviteByKind(ctx context.Context, id int64, kind string) error {
-	result, err := s.store.UsersDB.ExecContext(ctx, `UPDATE invites SET revoked=1 WHERE id=? AND kind=? AND revoked=0`, id, kind)
+	result, err := s.execUsersWrite(ctx, 10*time.Second, `UPDATE invites SET revoked=1 WHERE id=? AND kind=? AND revoked=0`, id, kind)
 	if err != nil {
 		return fmt.Errorf("revoke invite: %w", err)
 	}

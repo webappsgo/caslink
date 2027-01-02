@@ -46,7 +46,7 @@ func TestAdminSecurityPolicyEditorPersistsAndResetsPolicy(t *testing.T) {
 		}
 		if node.Data == "nav" && hasClass(node, "breadcrumb") && nodeAttr(node, "aria-label") == i18n.T("en", "nav.breadcrumb") {
 			for child := node.FirstChild; child != nil; child = child.NextSibling {
-				if child.Type == html.ElementNode && child.Data == "a" && nodeAttr(child, "href") == "/server/admin/security" {
+				if child.Type == html.ElementNode && child.Data == "a" && nodeAttr(child, "href") == "/server/admin/security/reports" {
 					breadcrumbCount++
 				}
 			}

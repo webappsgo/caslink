@@ -64,6 +64,45 @@ func TestGetBytesWithFailoverAndBusinessError(t *testing.T) {
 	}
 }
 
+func TestGetBytesWithFailoverRetriesTruncatedResponseBody(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if requests == 1 {
+			w.Header().Set("Content-Length", "128")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial"))
+			return
+		}
+		_, _ = w.Write([]byte("complete"))
+	}))
+	defer server.Close()
+	c := &client{base: server.URL, apiVersion: "v1", retry: 3, http: server.Client()}
+
+	data, err := c.getBytesWithFailover("/qr/abc")
+	if err != nil {
+		t.Fatalf("getBytesWithFailover() error = %v", err)
+	}
+	if requests != 2 || string(data) != "complete" {
+		t.Fatalf("getBytesWithFailover() requests=%d data=%q, want 2 requests and complete body", requests, data)
+	}
+}
+
+func TestClientUsesConfiguredAPIVersion(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/server/healthz" {
+			t.Errorf("request path = %q, want configured v2 API path", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{}}`))
+	}))
+	defer server.Close()
+
+	client := &client{base: server.URL, apiVersion: "v2", http: server.Client()}
+	if _, err := client.doWithFailover(http.MethodGet, "/server/healthz", nil); err != nil {
+		t.Fatalf("request with configured API version: %v", err)
+	}
+}
+
 func TestRenderQRAndWriterErrors(t *testing.T) {
 	img := image.NewGray(image.Rect(0, 0, 2, 2))
 	img.SetGray(0, 0, color.Gray{Y: 0})
@@ -518,6 +557,68 @@ func TestDoWithFailover_4xxNotRetried(t *testing.T) {
 	}
 	if clusterHits != 0 {
 		t.Errorf("cluster hit %d times, want 0 (a business error from a reachable primary must not trigger failover)", clusterHits)
+	}
+}
+
+func TestDoWithFailoverRetriesGETOnRetryableStatus(t *testing.T) {
+	hits := 0
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		if hits == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"UNAVAILABLE","message":"restart"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"data":{"ready":true}}`))
+	}))
+	defer primary.Close()
+	c := newTestClient(primary)
+	c.retry = 3
+	c.retryDelay = 0
+	response, err := c.doWithFailover(http.MethodGet, "/server/healthz", nil)
+	if err != nil || response == nil || !response.OK {
+		t.Fatalf("doWithFailover() = (%+v, %v), want successful response after retry", response, err)
+	}
+	if hits != 2 {
+		t.Fatalf("primary requests = %d, want 2", hits)
+	}
+}
+
+func TestDoWithFailoverDoesNotRetryPostOrHTTP500(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		method string
+		status int
+	}{
+		{name: "POST with 503", method: http.MethodPost, status: http.StatusServiceUnavailable},
+		{name: "GET with 500", method: http.MethodGet, status: http.StatusInternalServerError},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			primaryHits := 0
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				primaryHits++
+				w.WriteHeader(test.status)
+				_, _ = w.Write([]byte(`{"ok":false,"error":"UNAVAILABLE","message":"failed"}`))
+			}))
+			defer primary.Close()
+			clusterHits := 0
+			cluster := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				clusterHits++
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			defer cluster.Close()
+			c := newTestClient(primary)
+			c.cluster = []string{cluster.URL}
+			c.retry = 3
+			c.retryDelay = 0
+			_, err := c.doWithFailover(test.method, "/urls", strings.NewReader(`{"url":"https://example.test"}`))
+			if err == nil {
+				t.Fatal("doWithFailover() error = nil, want final response error")
+			}
+			if primaryHits != 1 || clusterHits != 0 {
+				t.Fatalf("primary/cluster requests = %d/%d, want 1/0", primaryHits, clusterHits)
+			}
+		})
 	}
 }
 

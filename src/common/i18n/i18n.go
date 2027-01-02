@@ -17,6 +17,7 @@ import (
 	"golang.org/x/text/message"
 	"golang.org/x/text/number"
 
+	"github.com/webappsgo/caslink/src/common/langreg"
 	"github.com/webappsgo/caslink/src/config"
 )
 
@@ -30,22 +31,24 @@ type contextKey struct{}
 
 var langKey = contextKey{}
 
-// supportedLanguages lists every language code embedded in the binary.
-var supportedLanguages = []string{"en", "es", "fr", "de", "it", "zh", "ar", "ja"}
+// supportedLanguages is derived from the shared supported-language registry.
+var supportedLanguages = langreg.Codes()
 
 // defaultLanguage is the fallback language used when no Accept-Language
 // header, cookie, or query parameter selects one. Set via SetDefaultLanguage.
 var defaultLanguage = "en"
 
-// SetDefaultLanguage sets the process-wide fallback language. Invalid codes
-// are silently ignored so a bogus --lang flag never breaks startup.
+// SetDefaultLanguage sets the process-wide fallback language. Unsupported
+// explicit values resolve to English so a bogus --lang flag cannot affect
+// another configured preference.
 func SetDefaultLanguage(lang string) {
 	lang = strings.ToLower(strings.TrimSpace(lang))
-	if isSupported(lang) {
-		mu.Lock()
-		defaultLanguage = lang
-		mu.Unlock()
+	if !isSupported(lang) {
+		lang = "en"
 	}
+	mu.Lock()
+	defaultLanguage = lang
+	mu.Unlock()
 }
 
 // DefaultLanguage returns the currently-configured fallback language.
@@ -111,25 +114,34 @@ func LanguageMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lang := ""
 
-		// 1. Query parameter — highest priority; also sets a persistent cookie.
-		if q := r.URL.Query().Get("lang"); q != "" && isSupported(q) {
-			lang = q
-			if hasPreferencesConsent(r) {
-				http.SetCookie(w, &http.Cookie{
-					Name:     "lang",
-					Value:    lang,
-					Path:     "/",
-					MaxAge:   365 * 24 * 60 * 60, // 1 year
-					SameSite: http.SameSiteLaxMode,
-					Secure:   config.RequestProto(r) == "https",
-				})
+		// 1. Query parameter — highest priority; unsupported values select English.
+		if q := r.URL.Query().Get("lang"); q != "" {
+			if isSupported(q) {
+				lang = q
+				if r.Method != http.MethodHead && hasPreferencesConsent(r) {
+					// The preference cookie lasts one year.
+					http.SetCookie(w, &http.Cookie{
+						Name:     "lang",
+						Value:    lang,
+						Path:     "/",
+						MaxAge:   365 * 24 * 60 * 60,
+						SameSite: http.SameSiteLaxMode,
+						Secure:   config.RequestProto(r) == "https",
+					})
+				}
+			} else {
+				lang = "en"
 			}
 		}
 
 		// 2. Persistent cookie.
-		if lang == "" {
-			if c, err := r.Cookie("lang"); err == nil && isSupported(c.Value) && hasPreferencesConsent(r) {
-				lang = c.Value
+		if lang == "" && hasPreferencesConsent(r) {
+			if c, err := r.Cookie("lang"); err == nil && c.Value != "" {
+				if isSupported(c.Value) {
+					lang = c.Value
+				} else {
+					lang = "en"
+				}
 			}
 		}
 
@@ -301,38 +313,17 @@ type LanguageInfo struct {
 
 // Languages returns display metadata for all supported languages.
 func Languages() []LanguageInfo {
-	mu.RLock()
-	defer mu.RUnlock()
-
-	var out []LanguageInfo
-	for _, code := range supportedLanguages {
-		m := translations[code]
-		info := LanguageInfo{Code: code, Direction: "ltr"}
-		if meta, ok := m["meta"].(map[string]any); ok {
-			if v, ok := meta["name"].(string); ok {
-				info.Name = v
-			}
-			if v, ok := meta["native_name"].(string); ok {
-				info.NativeName = v
-			}
-			if v, ok := meta["direction"].(string); ok {
-				info.Direction = v
-			}
-		}
-		out = append(out, info)
+	entries := langreg.All()
+	out := make([]LanguageInfo, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, LanguageInfo{
+			Code:       entry.Code,
+			Name:       entry.Name,
+			NativeName: entry.NativeName,
+			Direction:  entry.Direction,
+		})
 	}
 	return out
-}
-
-// LocaleJSON returns the raw JSON bytes for the given language code.
-// Returns an error when the language is unsupported or the file is missing.
-// Used by the /locales/{lang}.json HTTP endpoint (AI.md PART 31).
-func LocaleJSON(lang string) ([]byte, error) {
-	lang = strings.ToLower(strings.TrimSpace(lang))
-	if !isSupported(lang) {
-		return nil, fmt.Errorf("unsupported language: %s", lang)
-	}
-	return localeFS.ReadFile(fmt.Sprintf("locales/%s.json", lang))
 }
 
 // lookup resolves a dot-separated key path inside a nested map.

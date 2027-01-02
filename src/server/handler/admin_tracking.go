@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	servertracking "github.com/webappsgo/caslink/src/server/tracking"
@@ -88,7 +89,7 @@ func (h *AdminHandler) saveTracking(candidate config.TrackingConfig) error {
 	if err := config.ValidateTracking(&candidate); err != nil {
 		return err
 	}
-	if err := config.SetDropInValue(h.configDir, "privacy.yml", []string{"server", "tracking"}, candidate); err != nil {
+	if err := config.SetDropInValue(h.configDir, "privacy.yml", []string{"analytics"}, candidate); err != nil {
 		return err
 	}
 	h.cfg.Server.Tracking = candidate
@@ -134,7 +135,7 @@ func (h *AdminHandler) AdminTrackingTest(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	resp, err := httpretry.DoRequest(client, req, 3, time.Second)
 	if err != nil {
 		http.Error(w, i18n.T(lang, "admin.tracking.connection_failed"), http.StatusBadGateway)
 		return

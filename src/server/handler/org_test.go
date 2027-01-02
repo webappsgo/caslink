@@ -14,6 +14,7 @@ import (
 
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
+	"github.com/webappsgo/caslink/src/server/model"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/store"
 	"github.com/webappsgo/caslink/src/server/tmpl"
@@ -60,6 +61,15 @@ func registerTestUser(t *testing.T, authService *service.AuthService, username, 
 		t.Fatalf("seed RegisterUser(%q) failed: %v", username, err)
 	}
 	return u
+}
+
+func verifyOrgTestUsers(t *testing.T, st *store.Store, users ...*service.User) {
+	t.Helper()
+	for _, user := range users {
+		if _, err := st.UsersDB.ExecContext(context.Background(), `UPDATE users SET email_verified = 1 WHERE id = ?`, user.ID); err != nil {
+			t.Fatalf("verify test user %q: %v", user.Username, err)
+		}
+	}
 }
 
 // makeOrgPrivate flips an org's visibility to private via the real service,
@@ -812,6 +822,7 @@ func TestOrgAuditUsesCanonicalSettingsAndMembershipEvents(t *testing.T) {
 	h.SetOrgAuditService(service.NewOrgAuditService(st))
 	owner := registerTestUser(t, authService, "org-audit-owner", "org-audit-owner@caslink.test")
 	member := registerTestUser(t, authService, "org-audit-member", "org-audit-member@caslink.test")
+	verifyOrgTestUsers(t, st, owner, member)
 	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "Audit Contract Org", "audit-contract-org")
 	if err != nil {
 		t.Fatal(err)
@@ -927,7 +938,7 @@ func TestOrgMemberInviteActionDeliveryFailureDoesNotCreateMembership(t *testing.
 func TestOrgMemberInvitePageLimitsAdminRoleToOwner(t *testing.T) {
 	h, orgService, authService, _ := newOrgTestHandler(t)
 	owner := registerTestUser(t, authService, "invite-page-owner", "invite-page-owner@caslink.test")
-	admin := registerTestUser(t, authService, "invite-page-admin", "invite-page-admin@caslink.test")
+	admin := registerTestUser(t, authService, "invite-page-nina", "invite-page-nina@caslink.test")
 	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "Invite Page Org", "invite-page-org")
 	if err != nil {
 		t.Fatal(err)
@@ -1113,6 +1124,7 @@ func TestOrgMembersActionDirectAddValidatesActiveUserAndAdminRole(t *testing.T) 
 	admin := registerTestUser(t, authService, "yara", "yara@caslink.test")
 	active := registerTestUser(t, authService, "xander", "xander@caslink.test")
 	otherActive := registerTestUser(t, authService, "wanda", "wanda@caslink.test")
+	verifyOrgTestUsers(t, st, owner, admin, active, otherActive)
 	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "Zoe Org", "zoe-org")
 	if err != nil {
 		t.Fatalf("seed CreateOrganization failed: %v", err)
@@ -1488,7 +1500,7 @@ func TestAPICreateOrgInviteForbiddenMember(t *testing.T) {
 func TestAPICreateOrgInviteAdminCannotGrantAdminRole(t *testing.T) {
 	h, orgService, authService, st := newOrgTestHandler(t)
 	owner := registerTestUser(t, authService, "invite-owner", "invite-owner@caslink.test")
-	admin := registerTestUser(t, authService, "invite-admin", "invite-admin@caslink.test")
+	admin := registerTestUser(t, authService, "invite-nina", "invite-nina@caslink.test")
 	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "Invite Role Org", "invite-role-org")
 	if err != nil {
 		t.Fatal(err)
@@ -1664,6 +1676,10 @@ func TestAPIListOrgsSuccess(t *testing.T) {
 	if len(env.Data.Organizations) != 1 {
 		t.Fatalf("expected 1 organization, got %d", len(env.Data.Organizations))
 	}
+	organization := env.Data.Organizations[0]
+	if organization["name"] != "Amy Org" || organization["slug"] != "amy-org" || organization["role"] != "owner" || organization["member_count"] != float64(1) {
+		t.Fatalf("organization list item omitted public fields: %#v", organization)
+	}
 }
 
 func TestAPICreateOrgUnauthorized(t *testing.T) {
@@ -1677,6 +1693,31 @@ func TestAPICreateOrgUnauthorized(t *testing.T) {
 
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", w.Code)
+	}
+}
+
+func TestAPICreateOrgReturnsOrganizationIdentity(t *testing.T) {
+	h, _, authService, _ := newOrgTestHandler(t)
+	user := registerTestUser(t, authService, "org-api-owner", "org-api-owner@caslink.test")
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/orgs", strings.NewReader(`{"name":"API Organization","slug":"api-organization"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request = withUser(request, user)
+	response := httptest.NewRecorder()
+	h.APICreateOrg(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201: %s", response.Code, response.Body.String())
+	}
+	var envelope struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Organization model.Organization `json:"organization"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	if !envelope.OK || envelope.Data.Organization.ID <= 0 || envelope.Data.Organization.Name != "API Organization" || envelope.Data.Organization.Slug != "api-organization" {
+		t.Fatalf("create response organization = %+v (ok=%t)", envelope.Data.Organization, envelope.OK)
 	}
 }
 
@@ -2587,9 +2628,10 @@ func TestAPITransferOrgOwnershipSuccess(t *testing.T) {
 func TestAPIAddOrgMemberEnforcesRoleAndAccountRules(t *testing.T) {
 	h, orgService, authService, st := newOrgTestHandler(t)
 	owner := registerTestUser(t, authService, "member-owner", "member-owner@caslink.test")
-	orgAdmin := registerTestUser(t, authService, "member-admin", "member-admin@caslink.test")
+	orgAdmin := registerTestUser(t, authService, "member-nina", "member-nina@caslink.test")
 	newMember := registerTestUser(t, authService, "member-target", "member-target@caslink.test")
 	suspended := registerTestUser(t, authService, "member-disabled", "member-disabled@caslink.test")
+	verifyOrgTestUsers(t, st, owner, orgAdmin, newMember, suspended)
 	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "Member API Org", "member-api-org")
 	if err != nil {
 		t.Fatal(err)
@@ -2622,5 +2664,26 @@ func TestAPIAddOrgMemberEnforcesRoleAndAccountRules(t *testing.T) {
 	}
 	if got := post(owner, newMember.ID, "member").Code; got != http.StatusConflict {
 		t.Fatalf("duplicate membership status=%d, want 409", got)
+	}
+}
+
+func TestAPIAddOrgMemberDoesNotRequireEmailWhenSMTPIsUnavailable(t *testing.T) {
+	h, orgService, authService, _ := newOrgTestHandler(t)
+	h.config.Server.Users.Registration.RequireEmailVerification = true
+	owner := registerTestUser(t, authService, "member-no-smtp-owner", "member-no-smtp-owner@caslink.test")
+	member := registerTestUser(t, authService, "member-no-smtp-target", "member-no-smtp-target@caslink.test")
+	org, err := orgService.CreateOrganization(context.Background(), owner.ID, "No SMTP Org", "no-smtp-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"user_id":` + strconv.FormatInt(member.ID, 10) + `}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/orgs/"+org.Slug+"/members", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request = withChiURLParam(request, "slug", org.Slug)
+	request = withUser(request, owner)
+	response := httptest.NewRecorder()
+	h.APIAddOrgMember(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("direct-add status=%d, want 201 when SMTP is unavailable: %s", response.Code, response.Body.String())
 	}
 }

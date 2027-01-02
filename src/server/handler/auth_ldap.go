@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/common/i18n"
 	"github.com/webappsgo/caslink/src/config"
 	"github.com/webappsgo/caslink/src/server/service/extauth"
@@ -26,15 +27,27 @@ func (h *OIDCHandler) ldapProvider(name string) (config.LDAPProvider, bool) {
 	}
 	for _, provider := range h.config.Server.Auth.LDAP.Providers {
 		if strings.EqualFold(provider.Name, name) {
-			password, err := h.decryptConfiguredSecret(provider.BindPassword)
-			if err != nil {
-				return config.LDAPProvider{}, false
-			}
-			provider.BindPassword = password
-			return provider, provider.IsEnabled() && strings.TrimSpace(provider.Server) != "" && strings.TrimSpace(provider.BaseDN) != ""
+			return resolveLDAPProvider(h.config, provider)
 		}
 	}
 	return config.LDAPProvider{}, false
+}
+
+func resolveLDAPProvider(cfg *config.ServerConfig, provider config.LDAPProvider) (config.LDAPProvider, bool) {
+	if cfg == nil || !cfg.Server.Auth.LDAP.Enabled || !provider.IsEnabled() || strings.TrimSpace(provider.Server) == "" || strings.TrimSpace(provider.BaseDN) == "" {
+		return config.LDAPProvider{}, false
+	}
+	if provider.BindPassword != "" {
+		key, err := appcrypto.DecodeKey(cfg.Server.Security.RuntimeEncryptionKey())
+		if err != nil {
+			return config.LDAPProvider{}, false
+		}
+		provider.BindPassword, err = config.DecryptSecret(key, provider.BindPassword)
+		if err != nil {
+			return config.LDAPProvider{}, false
+		}
+	}
+	return provider, true
 }
 
 func (h *OIDCHandler) enabledLDAPLinks() []oidcProviderLink {
@@ -273,7 +286,7 @@ func (h *OIDCHandler) completeLDAPAPILogin(w http.ResponseWriter, r *http.Reques
 			return err
 		}
 		userType, userID = "user", user.ID
-	} else if account.Admin == nil && account.User == nil && !adminAllowed && (!h.config.Server.Users.Enabled || !provider.AutoRegister) {
+	} else if account.Admin == nil && account.User == nil && !adminAllowed && !provider.AutoRegister {
 		return errLDAPLoginUnmapped
 	} else {
 		principal := oidcPreAuthState{
@@ -379,7 +392,7 @@ func (h *OIDCHandler) completeLDAPLogin(w http.ResponseWriter, r *http.Request, 
 		h.finishExternalLogin(w, r, nil, account.User, "", "ldap")
 		return
 	}
-	if account.Admin == nil && account.User == nil && !adminAllowed && (!h.config.Server.Users.Enabled || !provider.AutoRegister) {
+	if account.Admin == nil && account.User == nil && !adminAllowed && !provider.AutoRegister {
 		h.oidcError(w, r, http.StatusForbidden, "This identity is not provisioned for sign-in")
 		return
 	}

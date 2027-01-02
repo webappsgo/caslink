@@ -69,10 +69,14 @@ func (m *mockOIDCFlow) EndSessionURL(_ context.Context, _, _, idToken, redirectU
 	if m.endSessionURL != "" {
 		return m.endSessionURL, nil
 	}
-	if idToken == "" || redirectURI == "" || state == "" {
+	if redirectURI == "" || state == "" {
 		return "", context.Canceled
 	}
-	return "https://idp.example.test/logout?id_token_hint=" + url.QueryEscape(idToken) + "&post_logout_redirect_uri=" + url.QueryEscape(redirectURI) + "&state=" + url.QueryEscape(state), nil
+	query := "post_logout_redirect_uri=" + url.QueryEscape(redirectURI) + "&state=" + url.QueryEscape(state)
+	if idToken != "" {
+		query = "id_token_hint=" + url.QueryEscape(idToken) + "&" + query
+	}
+	return "https://idp.example.test/logout?" + query, nil
 }
 
 func (m *mockOIDCFlow) Exchange(_ context.Context, _, _, _, _, _, state string, tx extauth.OIDCTransaction) (extauth.OIDCIdentity, error) {
@@ -136,7 +140,11 @@ func TestOIDCBackchannelLogoutRevokesMatchingAdminAndUserSessions(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.SetOIDCSessionIdentity(ctx, "admin", adminSession, "corp", "idp-session-1", "subject-12345", "enc:v1:token"); err != nil {
+	adminSessionID, err := auth.SessionIDFromCookie(ctx, "admin", adminSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.SetOIDCSessionIdentity(ctx, "admin", adminSession, "corp", "idp-session-1", "subject-12345"); err != nil {
 		t.Fatal(err)
 	}
 	user, err := auth.RegisterUser(ctx, "oidc-user", "oidc-user@example.test", "correct-horse-battery-staple")
@@ -147,10 +155,18 @@ func TestOIDCBackchannelLogoutRevokesMatchingAdminAndUserSessions(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.SetOIDCSessionIdentity(ctx, "user", userSession, "corp", "idp-session-1", "subject-12345", "enc:v1:token"); err != nil {
+	userSessionID, err := auth.SessionIDFromCookie(ctx, "user", userSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.SetOIDCSessionIdentity(ctx, "user", userSession, "corp", "idp-session-1", "subject-12345"); err != nil {
 		t.Fatal(err)
 	}
 	localUserSession, _, err := auth.CreateUserSessionWithMetadata(ctx, user.ID, false, "192.0.2.12", "local browser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	localUserSessionID, err := auth.SessionIDFromCookie(ctx, "user", localUserSession)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,13 +180,13 @@ func TestOIDCBackchannelLogoutRevokesMatchingAdminAndUserSessions(t *testing.T) 
 		t.Fatalf("logout response = %d headers=%v body=%q", response.Code, response.Header(), response.Body.String())
 	}
 	var count int
-	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE id=?`, adminSession).Scan(&count); err != nil || count != 0 {
+	if err := st.ServerDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM admin_sessions WHERE id=?`, adminSessionID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("matching admin session count = %d, err=%v", count, err)
 	}
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_sessions WHERE id=?`, userSession).Scan(&count); err != nil || count != 0 {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_sessions WHERE id=?`, userSessionID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("matching user session count = %d, err=%v", count, err)
 	}
-	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_sessions WHERE id=?`, localUserSession).Scan(&count); err != nil || count != 1 {
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_sessions WHERE id=?`, localUserSessionID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("local user session count = %d, err=%v", count, err)
 	}
 	var details string
@@ -198,12 +214,12 @@ func TestOIDCBackchannelLogoutRejectsDisabledProviderAndBadContentType(t *testin
 	request.Header.Set("Content-Type", "application/json")
 	response = httptest.NewRecorder()
 	h.BackchannelLogout(response, request)
-	if response.Code != http.StatusUnsupportedMediaType || !strings.Contains(response.Body.String(), `"error":"invalid_request"`) {
+	if response.Code != http.StatusUnsupportedMediaType || !strings.Contains(compactJSONForTest(t, response.Body.String()), `"error":"invalid_request"`) {
 		t.Fatalf("bad content type response = %d %s", response.Code, response.Body.String())
 	}
 }
 
-func TestOIDCRPLogoutRedirectUsesStoredIDTokenAndFixedReturnURI(t *testing.T) {
+func TestOIDCRPLogoutRedirectDoesNotRequireStoredIDToken(t *testing.T) {
 	_, auth, st := newAuthUserTestHandler(t)
 	cfg := config.DefaultConfig()
 	cfg.Server.Security.EncryptionKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
@@ -236,11 +252,7 @@ func TestOIDCRPLogoutRedirectUsesStoredIDTokenAndFixedReturnURI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	encryptedIDToken, err := h.encryptSessionIDToken("signed.id.token")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := auth.SetOIDCSessionIdentity(ctx, "admin", sessionID, "corp", "idp-session", "subject", encryptedIDToken); err != nil {
+	if err := auth.SetOIDCSessionIdentity(ctx, "admin", sessionID, "corp", "idp-session", "subject"); err != nil {
 		t.Fatal(err)
 	}
 	request := httptest.NewRequest(http.MethodPost, "https://caslink.example.com/server/auth/logout", nil)
@@ -253,7 +265,7 @@ func TestOIDCRPLogoutRedirectUsesStoredIDTokenAndFixedReturnURI(t *testing.T) {
 	if _, ok := h.provider("corp"); !ok {
 		t.Fatal("OIDC provider was unavailable for logout")
 	}
-	if _, _, _, err := auth.OIDCLogoutSession(ctx, "admin", sessionID); err != nil {
+	if _, _, err := auth.OIDCLogoutSession(ctx, "admin", sessionID); err != nil {
 		t.Fatalf("OIDC logout session lookup failed: %v", err)
 	}
 	logoutURL := h.RPLogoutRedirect(ctx, request, "admin", sessionID)
@@ -261,7 +273,7 @@ func TestOIDCRPLogoutRedirectUsesStoredIDTokenAndFixedReturnURI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RP logout URL %q is invalid: %v", logoutURL, err)
 	}
-	if u.Query().Get("id_token_hint") != "signed.id.token" || u.Query().Get("post_logout_redirect_uri") != "https://caslink.example.com/app/server/auth/login" || u.Query().Get("state") == "" {
+	if u.Query().Get("id_token_hint") != "" || u.Query().Get("post_logout_redirect_uri") != "https://caslink.example.com/app/server/auth/login" || u.Query().Get("state") == "" {
 		t.Fatalf("RP logout URL omitted required values: %q", logoutURL)
 	}
 	var details string
@@ -676,7 +688,6 @@ func TestOIDCNativeBrowserCallbackAndExchangeAreOneTime(t *testing.T) {
 	if err := h.authService.CreatePrimaryAdmin(t.Context(), "steward", "SuperSecret123!", "admin@caslink.test"); err != nil {
 		t.Fatal(err)
 	}
-	h.config.Server.Users.Enabled = true
 	h.config.Server.Auth.OIDC.Enabled = true
 	h.config.Server.Auth.OIDC.Providers = []config.OIDCProvider{{Name: "work", Issuer: "https://idp.example.test", ClientID: "client", AutoRegister: true}}
 	user, err := h.authService.CreateExternalUser(t.Context(), "oidc:work", "subject-123", "external-user", "user@example.test", "External User", "user", true, nil)
@@ -743,7 +754,6 @@ func TestOIDCNativeLoginReturnsMFAChallengeWhenAccountRequiresIt(t *testing.T) {
 	}
 	cfg := config.DefaultConfig()
 	cfg.Server.Security.EncryptionKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
-	cfg.Server.Users.Enabled = true
 	cfg.Server.Auth.OIDC.Enabled = true
 	cfg.Server.Auth.OIDC.Providers = []config.OIDCProvider{{Name: "work", Issuer: "https://idp.example.test", ClientID: "client", AutoRegister: true}}
 	h, err := NewOIDCHandler(authService, cfg, authHandler.renderer)
@@ -809,7 +819,6 @@ func TestOIDCNativeFirstLoginWaitsForBrowserUsernameConfirmation(t *testing.T) {
 	if err := h.authService.CreatePrimaryAdmin(t.Context(), "steward", "SuperSecret123!", "admin@caslink.test"); err != nil {
 		t.Fatal(err)
 	}
-	h.config.Server.Users.Enabled = true
 	h.config.Server.Auth.OIDC.Enabled = true
 	h.config.Server.Auth.OIDC.Providers = []config.OIDCProvider{{
 		Name: "work", Issuer: "https://idp.example.test", ClientID: "client", AutoRegister: true,

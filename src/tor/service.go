@@ -94,6 +94,7 @@ type TorManager struct {
 	backendListener      net.Listener
 	backendListenerReady func(net.Listener) error
 	started              bool
+	restartRequested     bool
 	closed               bool
 	binaryPath           string
 	vanity               *VanitySearch
@@ -287,6 +288,11 @@ func (tm *TorManager) Start() error {
 		tm.mu.Unlock()
 		return nil
 	}
+	if tm.cfg != nil && tm.cfg.EnabledSet && !tm.cfg.Enabled {
+		tm.setHealth(TorHealthStatus{State: "disabled", Status: "disabled"})
+		tm.mu.Unlock()
+		return nil
+	}
 	torBin := findTorBinary(tm.configBinary())
 	if torBin == "" {
 		tm.setHealth(TorHealthStatus{State: "no_provider", Status: "disabled"})
@@ -444,6 +450,36 @@ func (tm *TorManager) Restart() error {
 		return err
 	}
 	return tm.Start()
+}
+
+// RequestRestart queues a manager-owned restart and returns without waiting for
+// the Tor process or its restart backoff.
+func (tm *TorManager) RequestRestart(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tm.mu.Lock()
+	if tm.closed {
+		tm.mu.Unlock()
+		return errors.New("tor manager is closed")
+	}
+	if tm.restartRequested {
+		tm.mu.Unlock()
+		return nil
+	}
+	tm.restartRequested = true
+	tm.mu.Unlock()
+	go func() {
+		defer func() {
+			tm.mu.Lock()
+			tm.restartRequested = false
+			tm.mu.Unlock()
+		}()
+		if err := tm.Restart(); err != nil {
+			log.Printf("[tor] WARN: requested restart failed: %v", err)
+		}
+	}()
+	return nil
 }
 
 // UpdateConfig applies new settings and restarts the Tor process.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1248,7 +1249,7 @@ func TestWebURLManagePostDeleteNotOwner(t *testing.T) {
 	}
 
 	stranger := &service.User{ID: 2, Username: "mallory"}
-	form := strings.NewReader("action=delete")
+	form := strings.NewReader("action=delete&confirm=" + url.QueryEscape(owned.ShortCode))
 	r := httptest.NewRequest(http.MethodPost, "/users/urls/"+owned.ShortCode, form)
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r = withChiURLParam(r, "code", owned.ShortCode)
@@ -1275,8 +1276,21 @@ func TestWebURLManagePostDeleteByOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateURLForUser failed: %v", err)
 	}
+	invalidForm := strings.NewReader("action=delete&confirm=wrong")
+	invalidRequest := httptest.NewRequest(http.MethodPost, "/users/urls/"+owned.ShortCode, invalidForm)
+	invalidRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	invalidRequest = withChiURLParam(invalidRequest, "code", owned.ShortCode)
+	invalidRequest = withUser(invalidRequest, user)
+	invalidResponse := httptest.NewRecorder()
+	h.WebURLManage(invalidResponse, invalidRequest)
+	if invalidResponse.Code != http.StatusUnprocessableEntity || !strings.Contains(invalidResponse.Body.String(), "Invalid format") {
+		t.Fatalf("wrong delete confirmation response = %d: %s", invalidResponse.Code, invalidResponse.Body.String())
+	}
+	if _, err := urlService.GetURLByCodeAny(context.Background(), owned.ShortCode); err != nil {
+		t.Fatalf("link was deleted after rejected confirmation: %v", err)
+	}
 
-	form := strings.NewReader("action=delete")
+	form := strings.NewReader("action=delete&confirm=" + url.QueryEscape(owned.ShortCode))
 	r := httptest.NewRequest(http.MethodPost, "/users/urls/"+owned.ShortCode, form)
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r = withChiURLParam(r, "code", owned.ShortCode)

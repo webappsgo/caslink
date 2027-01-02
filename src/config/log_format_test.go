@@ -7,10 +7,10 @@ func TestLogFormatTypesMatchDocumentedChannels(t *testing.T) {
 		kind string
 		want []string
 	}{
-		{kind: "access", want: []string{"apache", "nginx", "json", "custom"}},
+		{kind: "access", want: []string{"apache", "apache_common", "nginx", "json", "custom"}},
 		{kind: "server", want: []string{"text", "json"}},
 		{kind: "error", want: []string{"text", "json"}},
-		{kind: "audit", want: []string{"json"}},
+		{kind: "audit", want: []string{"ocsf", "cef"}},
 		{kind: "security", want: []string{"fail2ban", "syslog", "cef", "json", "text"}},
 		{kind: "debug", want: []string{"text", "json"}},
 	}

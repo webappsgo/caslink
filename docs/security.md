@@ -6,7 +6,7 @@ This page describes Caslink's authentication boundaries, data protection, and vu
 
 - Account passwords are hashed with Argon2id. API tokens are stored as SHA-256 hashes and displayed only when created or rotated.
 - Server administrators and regular users are separate account types. The primary server administrator cannot be deleted.
-- Server administrators can view only their own account details and the aggregate administrator count at `/server/{admin_path}/admins`; the page does not expose other administrators' identities or credentials.
+- Server administrators can view only their own account details and the aggregate administrator count at `/server/{admin_path}/admins`; that page does not expose other administrators' identities or credentials. The admin header has the sole exception: a dropdown shows usernames of admins with unexpired web sessions and their online status, without IP addresses, session age, activity, or device details.
 - Server Admin invitation links are hash-stored and time-limited, with one use by default. An administrator can choose 1–100 uses or explicitly request unlimited uses (`0`). Acceptance creates an account after validating the invite and submitted username, email, and password; it does not issue an API token.
 - Browser sessions are opaque, server-side session IDs in `HttpOnly` cookies. Admin and user sessions are stored and validated separately; API tokens are not browser session tokens.
 - Admin sessions have a fixed 30-day absolute lifetime and user sessions a fixed 7-day absolute lifetime. Both expire after 24 hours of inactivity by default; activity extends the idle timeout without extending the absolute lifetime. The administrator's Session Timeout setting applies to both account types. Refreshing a browser session rotates its ID and invalidates the previous ID immediately; bearer tokens cannot use the refresh endpoint. Cookies use `Secure` on HTTPS, `HttpOnly`, and `SameSite=Strict` by default.
@@ -37,7 +37,7 @@ CSRF settings are `server.csrf.enabled`, `server.csrf.secure`, and `server.csrf.
 
 ## Operator token and key rotation
 
-The operator token (`server.token`) is the built-in global `adm_` credential for
+The operator token (`server.operator_token`) is the built-in global `adm_` credential for
 operator-only APIs, debug endpoints, and maintenance actions. It is generated
 and saved in `secrets.yml` on first start, then shown once in the startup
 banner. The admin security page at `/server/{admin_path}/security` shows only a
@@ -67,7 +67,7 @@ Serve public traffic over HTTPS. Caslink can manage certificates for configured 
 
 Request URLs use only trusted origins. A request `Host` is accepted only when it belongs to the configured or inferred host set; otherwise the resolver falls back to configured values. MCP and browser WebSocket origin checks do not trust a matching `Origin` and `Host` by themselves, which prevents DNS-rebinding requests from treating an attacker-controlled hostname as this server. Own origins come from `server.public_origin`, configured `DOMAIN` hosts and their inferred wildcard, exposed Tor or I2P addresses, trusted-proxy observations, and (only when no public origin or `DOMAIN` is set) the node's own hostnames and interface addresses.
 
-Tor hidden-service support starts automatically when a Tor executable is available; there is no enable/disable setting. Overlay startup is best-effort and does not prevent the HTTP listener from starting.
+Tor hidden-service support is enabled by default and starts when a Tor executable is available. Server Admins can disable it with `tor.enabled` on the **Network → Tor** page or in configuration. Overlay startup is best-effort and does not prevent the HTTP listener from starting.
 
 ## Public endpoints
 

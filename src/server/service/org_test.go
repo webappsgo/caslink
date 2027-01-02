@@ -688,11 +688,8 @@ func TestTransferOwnership(t *testing.T) {
 	}
 }
 
-// Deleting an org's row directly must cascade-delete its org_members rows
-// (schema-level ON DELETE CASCADE) — the service has no dedicated delete
-// method, so this exercises the FK contract the service relies on for
-// consistent membership state.
-func TestDeleteOrganizationCascadesMembers(t *testing.T) {
+// Organization deletion removes members explicitly before the parent row.
+func TestDeleteOrganizationExplicitlyDeletesMembers(t *testing.T) {
 	st := newFullSchemaStore(t)
 	svc := NewOrgService(st)
 	ctx := context.Background()
@@ -715,8 +712,8 @@ func TestDeleteOrganizationCascadesMembers(t *testing.T) {
 		t.Fatalf("expected 2 members before delete, got %d", len(members))
 	}
 
-	if _, err := st.UsersDB.ExecContext(ctx, `DELETE FROM organizations WHERE id = ?`, org.ID); err != nil {
-		t.Fatalf("failed to delete organization: %v", err)
+	if err := svc.DeleteOrganization(ctx, org.ID); err != nil {
+		t.Fatalf("DeleteOrganization failed: %v", err)
 	}
 
 	membersAfter, err := svc.GetOrgMembers(ctx, org.ID)
@@ -724,7 +721,7 @@ func TestDeleteOrganizationCascadesMembers(t *testing.T) {
 		t.Fatalf("GetOrgMembers after delete failed: %v", err)
 	}
 	if len(membersAfter) != 0 {
-		t.Errorf("expected 0 members after org delete (FK cascade), got %d", len(membersAfter))
+		t.Errorf("expected 0 members after org delete, got %d", len(membersAfter))
 	}
 
 	if _, err := svc.GetOrganizationBySlug(ctx, "delete-org"); err == nil {

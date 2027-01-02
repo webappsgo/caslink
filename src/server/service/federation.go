@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/webappsgo/caslink/src/common/httpretry"
 	"github.com/webappsgo/caslink/src/server/store"
 )
 
@@ -84,6 +85,30 @@ type FederationService struct {
 	enabled atomic.Bool
 }
 
+func writeFederationSchema(ctx context.Context, st *store.Store, statement string) error {
+	return st.WriteSchema(ctx, store.UsersRole, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, statement)
+		return err
+	})
+}
+
+func execFederationWrite(ctx context.Context, db store.DatabaseAccess, statement string, args ...any) (sql.Result, error) {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWrite()
+	return db.ExecContext(writeCtx, statement, args...)
+}
+
+func execFederationBulkWrite(ctx context.Context, db store.DatabaseAccess, statement string, args ...any) (sql.Result, error) {
+	if writer, ok := db.(interface {
+		ExecContextWithTimeout(context.Context, time.Duration, string, ...any) (sql.Result, error)
+	}); ok {
+		return writer.ExecContextWithTimeout(ctx, 60*time.Second, statement, args...)
+	}
+	writeCtx, cancelWrite := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelWrite()
+	return db.ExecContext(writeCtx, statement, args...)
+}
+
 func NewFederationService(st *store.Store, dataDir string, enabled bool) (*FederationService, error) {
 	if st == nil || st.UsersDB == nil {
 		return nil, errors.New("federation requires a users database")
@@ -91,37 +116,40 @@ func NewFederationService(st *store.Store, dataDir string, enabled bool) (*Feder
 	if err := initFederationTombstoneOutbox(st); err != nil {
 		return nil, err
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_publications (
+	schemaCtx, schemaCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer schemaCancel()
+	if err := writeFederationSchema(schemaCtx, st, `CREATE TABLE IF NOT EXISTS federation_publications (
 		announcement_id TEXT PRIMARY KEY, url_id INTEGER NOT NULL UNIQUE, origin_node_id TEXT NOT NULL,
 		created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, tombstone BOOLEAN NOT NULL DEFAULT 0)`); err != nil {
 		return nil, err
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_received (
+	if err := writeFederationSchema(schemaCtx, st, `CREATE TABLE IF NOT EXISTS federation_received (
 		origin_node_id TEXT NOT NULL, announcement_id TEXT NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
 		description TEXT NOT NULL DEFAULT '', created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,
 		tombstone BOOLEAN NOT NULL DEFAULT 0, PRIMARY KEY(origin_node_id, announcement_id))`); err != nil {
 		return nil, err
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_peers (
+	if err := writeFederationSchema(schemaCtx, st, `CREATE TABLE IF NOT EXISTS federation_peers (
 		origin TEXT PRIMARY KEY, node_id TEXT NOT NULL UNIQUE, key_id TEXT NOT NULL, public_key TEXT NOT NULL,
 		enabled BOOLEAN NOT NULL DEFAULT 1, sync_cursor TEXT NOT NULL DEFAULT '', last_success DATETIME,
 		last_error TEXT NOT NULL DEFAULT '', retry_at DATETIME, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)`); err != nil {
 		return nil, err
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_nonces (
+	if err := writeFederationSchema(schemaCtx, st, `CREATE TABLE IF NOT EXISTS federation_nonces (
 		peer_node_id TEXT NOT NULL, nonce_hash TEXT NOT NULL, expires_at DATETIME NOT NULL,
 		PRIMARY KEY(peer_node_id, nonce_hash))`); err != nil {
 		return nil, err
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_rate_limits (
+	if err := writeFederationSchema(schemaCtx, st, `CREATE TABLE IF NOT EXISTS federation_rate_limits (
 		peer_node_id TEXT PRIMARY KEY, window_started_at DATETIME NOT NULL, request_count INTEGER NOT NULL)`); err != nil {
 		return nil, err
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_cursors (
+	if err := writeFederationSchema(schemaCtx, st, `CREATE TABLE IF NOT EXISTS federation_cursors (
 		cursor_hash TEXT PRIMARY KEY, peer_node_id TEXT NOT NULL, since_at DATETIME NOT NULL,
 		until_at DATETIME NOT NULL, offset_value INTEGER NOT NULL, expires_at DATETIME NOT NULL)`); err != nil {
 		return nil, err
 	}
+	schemaCancel()
 	keyDir := filepath.Join(dataDir, "federation")
 	if err := os.MkdirAll(keyDir, 0700); err != nil {
 		return nil, fmt.Errorf("create federation key directory: %w", err)
@@ -172,65 +200,12 @@ func NewFederationService(st *store.Store, dataDir string, enabled bool) (*Feder
 }
 
 func initFederationTombstoneOutbox(st *store.Store) error {
-	if st == nil || st.ServerDB == nil || st.UsersDB == nil {
+	if st == nil || st.UsersDB == nil {
 		return errors.New("federation tombstone storage is unavailable")
 	}
-	if _, err := st.UsersDB.Exec(`CREATE TABLE IF NOT EXISTS federation_tombstone_outbox (announcement_id TEXT PRIMARY KEY, updated_at DATETIME NOT NULL)`); err != nil {
-		return fmt.Errorf("create federation tombstone outbox: %w", err)
-	}
-	if st.DriverName() == "sqlite" && !st.UsesSeparateSQLiteDatabases() {
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	rows, err := st.ServerDB.QueryContext(ctx, `SELECT announcement_id,updated_at FROM federation_tombstone_outbox`)
-	if err != nil && isMissingFederationSchema(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read legacy federation tombstone outbox: %w", err)
-	}
-	type item struct {
-		id string
-		at time.Time
-	}
-	items := make([]item, 0)
-	for rows.Next() {
-		var pending item
-		if err := rows.Scan(&pending.id, &pending.at); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("read legacy federation tombstone: %w", err)
-		}
-		items = append(items, pending)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("read legacy federation tombstones: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close legacy federation tombstones: %w", err)
-	}
-	for _, pending := range items {
-		var exists int
-		err := st.UsersDB.QueryRowContext(ctx, `SELECT 1 FROM federation_tombstone_outbox WHERE announcement_id=?`, pending.id).Scan(&exists)
-		if err == nil {
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("check migrated federation tombstone: %w", err)
-		}
-		if _, err := st.UsersDB.ExecContext(ctx, `INSERT INTO federation_tombstone_outbox(announcement_id,updated_at) VALUES(?,?)`, pending.id, pending.at); err != nil {
-			if checkErr := st.UsersDB.QueryRowContext(ctx, `SELECT 1 FROM federation_tombstone_outbox WHERE announcement_id=?`, pending.id).Scan(&exists); checkErr == nil {
-				continue
-			}
-			return fmt.Errorf("migrate federation tombstone: %w", err)
-		}
-	}
-	if _, err := st.ServerDB.ExecContext(ctx, `DROP TABLE IF EXISTS federation_tombstone_outbox`); err != nil {
-		return fmt.Errorf("remove legacy federation tombstone outbox: %w", err)
-	}
-	return nil
+	return writeFederationSchema(ctx, st, `CREATE TABLE IF NOT EXISTS federation_tombstone_outbox (announcement_id TEXT PRIMARY KEY, updated_at DATETIME NOT NULL)`)
 }
 
 func (s *FederationService) Enabled() bool { return s != nil && s.enabled.Load() }
@@ -263,7 +238,9 @@ func (s *FederationService) AuthenticateRequest(ctx context.Context, method, uri
 		return errors.New("invalid federation nonce")
 	}
 	var raw string
-	err = s.store.UsersDB.QueryRowContext(ctx, `SELECT public_key FROM federation_peers WHERE node_id=? AND key_id=? AND enabled=1`, nodeID, keyID).Scan(&raw)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT public_key FROM federation_peers WHERE node_id=? AND key_id=? AND enabled=1`, nodeID, keyID).Scan(&raw)
+	cancelQuery()
 	if err != nil {
 		return errors.New("untrusted federation peer")
 	}
@@ -311,23 +288,28 @@ func (s *FederationService) PublishURL(ctx context.Context, urlID int64, ownerID
 	var password sql.NullString
 	var expiry sql.NullTime
 	var uid sql.NullInt64
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT visibility,password_hash,expires_at,user_id FROM urls WHERE id=?`, urlID).Scan(&visibility, &password, &expiry, &uid); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT visibility,password_hash,expires_at,user_id FROM urls WHERE id=?`, urlID).Scan(&visibility, &password, &expiry, &uid)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
 	if visibility != "public" || password.Valid || (expiry.Valid && expiry.Time.Before(time.Now())) || !uid.Valid || uid.Int64 != ownerID {
 		return errors.New("link is not eligible for federation")
 	}
 	var id string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT announcement_id FROM federation_publications WHERE url_id=?`, urlID).Scan(&id)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT announcement_id FROM federation_publications WHERE url_id=?`, urlID).Scan(&id)
+	cancelQuery()
 	switch err {
 	case sql.ErrNoRows:
 		id, err = randomFederationID()
 		if err != nil {
 			return err
 		}
-		_, err = s.store.UsersDB.ExecContext(ctx, `INSERT INTO federation_publications(announcement_id,url_id,origin_node_id,created_at,updated_at,tombstone) VALUES(?,?,?,?,?,0)`, id, urlID, s.nodeID, time.Now().UTC(), time.Now().UTC())
+		_, err = execFederationWrite(ctx, s.store.UsersDB, `INSERT INTO federation_publications(announcement_id,url_id,origin_node_id,created_at,updated_at,tombstone) VALUES(?,?,?,?,?,0)`, id, urlID, s.nodeID, time.Now().UTC(), time.Now().UTC())
 	case nil:
-		_, err = s.store.UsersDB.ExecContext(ctx, `UPDATE federation_publications SET tombstone=0,updated_at=? WHERE url_id=?`, time.Now().UTC(), urlID)
+		_, err = execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_publications SET tombstone=0,updated_at=? WHERE url_id=?`, time.Now().UTC(), urlID)
 	}
 	return err
 }
@@ -337,10 +319,13 @@ func (s *FederationService) UnpublishURL(ctx context.Context, urlID int64, owner
 		return ErrFederationDisabled
 	}
 	var ok int
-	if err := s.store.UsersDB.QueryRowContext(ctx, `SELECT 1 FROM urls WHERE id=? AND user_id=?`, urlID, ownerID).Scan(&ok); err != nil {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT 1 FROM urls WHERE id=? AND user_id=?`, urlID, ownerID).Scan(&ok)
+	cancelQuery()
+	if err != nil {
 		return err
 	}
-	res, err := s.store.UsersDB.ExecContext(ctx, `UPDATE federation_publications SET tombstone=1,updated_at=? WHERE url_id=?`, time.Now().UTC(), urlID)
+	res, err := execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_publications SET tombstone=1,updated_at=? WHERE url_id=?`, time.Now().UTC(), urlID)
 	if err != nil {
 		return err
 	}
@@ -353,7 +338,9 @@ func (s *FederationService) UnpublishURL(ctx context.Context, urlID int64, owner
 
 func (s *FederationService) IsPublished(ctx context.Context, urlID int64) bool {
 	var published bool
-	return s.store.UsersDB.QueryRowContext(ctx, `SELECT (tombstone=0) FROM federation_publications WHERE url_id=?`, urlID).Scan(&published) == nil && published
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	return s.store.UsersDB.QueryRowContext(queryCtx, `SELECT (tombstone=0) FROM federation_publications WHERE url_id=?`, urlID).Scan(&published) == nil && published
 }
 
 func (s *FederationService) Feed(ctx context.Context, peerID string, since, until time.Time, limit int, cursor string) (*SignedFederationFeed, error) {
@@ -374,12 +361,16 @@ func (s *FederationService) Feed(ctx context.Context, peerID string, since, unti
 		h := sha256.Sum256([]byte(cursor))
 		key := hex.EncodeToString(h[:])
 		var storedSince, storedUntil, expiresAt time.Time
-		err := s.store.UsersDB.QueryRowContext(ctx, `SELECT offset_value,since_at,until_at,expires_at FROM federation_cursors WHERE cursor_hash=? AND peer_node_id=?`, key, peerID).Scan(&offset, &storedSince, &storedUntil, &expiresAt)
+		queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+		err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT offset_value,since_at,until_at,expires_at FROM federation_cursors WHERE cursor_hash=? AND peer_node_id=?`, key, peerID).Scan(&offset, &storedSince, &storedUntil, &expiresAt)
+		cancelQuery()
 		if err != nil || !expiresAt.After(time.Now().UTC()) || !storedSince.Equal(since) || !storedUntil.Equal(until) {
 			return nil, errors.New("invalid or expired cursor")
 		}
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT p.announcement_id,p.origin_node_id,COALESCE(u.long_url,''),COALESCE(u.title,''),COALESCE(u.description,''),p.created_at,p.updated_at,u.updated_at,(p.tombstone OR u.id IS NULL) FROM federation_publications p LEFT JOIN urls u ON u.id=p.url_id WHERE (CASE WHEN u.updated_at>p.updated_at THEN u.updated_at ELSE p.updated_at END)>=? AND (CASE WHEN u.updated_at>p.updated_at THEN u.updated_at ELSE p.updated_at END)<? ORDER BY CASE WHEN u.updated_at>p.updated_at THEN u.updated_at ELSE p.updated_at END,p.announcement_id LIMIT ? OFFSET ?`, since, until, limit+1, offset)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT p.announcement_id,p.origin_node_id,COALESCE(u.long_url,''),COALESCE(u.title,''),COALESCE(u.description,''),p.created_at,p.updated_at,u.updated_at,(p.tombstone OR u.id IS NULL) FROM federation_publications p LEFT JOIN urls u ON u.id=p.url_id WHERE (CASE WHEN u.updated_at>p.updated_at THEN u.updated_at ELSE p.updated_at END)>=? AND (CASE WHEN u.updated_at>p.updated_at THEN u.updated_at ELSE p.updated_at END)<? ORDER BY CASE WHEN u.updated_at>p.updated_at THEN u.updated_at ELSE p.updated_at END,p.announcement_id LIMIT ? OFFSET ?`, since, until, limit+1, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -423,7 +414,7 @@ func (s *FederationService) Feed(ctx context.Context, peerID string, since, unti
 			return nil, err
 		}
 		h := sha256.Sum256([]byte(token))
-		_, err = s.store.UsersDB.ExecContext(ctx, `INSERT INTO federation_cursors(cursor_hash,peer_node_id,since_at,until_at,offset_value,expires_at) VALUES(?,?,?,?,?,?)`, hex.EncodeToString(h[:]), peerID, since, until, offset+limit, time.Now().Add(15*time.Minute))
+		_, err = execFederationWrite(ctx, s.store.UsersDB, `INSERT INTO federation_cursors(cursor_hash,peer_node_id,since_at,until_at,offset_value,expires_at) VALUES(?,?,?,?,?,?)`, hex.EncodeToString(h[:]), peerID, since, until, offset+limit, time.Now().Add(15*time.Minute))
 		if err != nil {
 			return nil, err
 		}
@@ -433,7 +424,9 @@ func (s *FederationService) Feed(ctx context.Context, peerID string, since, unti
 }
 
 func (s *FederationService) pruneFederationCursors(ctx context.Context, now time.Time) error {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT cursor_hash,expires_at FROM federation_cursors`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT cursor_hash,expires_at FROM federation_cursors`)
 	if err != nil {
 		return err
 	}
@@ -455,7 +448,7 @@ func (s *FederationService) pruneFederationCursors(ctx context.Context, now time
 		return err
 	}
 	for _, hash := range expired {
-		if _, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM federation_cursors WHERE cursor_hash=?`, hash); err != nil {
+		if _, err := execFederationWrite(ctx, s.store.UsersDB, `DELETE FROM federation_cursors WHERE cursor_hash=?`, hash); err != nil {
 			return err
 		}
 	}
@@ -463,7 +456,9 @@ func (s *FederationService) pruneFederationCursors(ctx context.Context, now time
 }
 
 func (s *FederationService) drainTombstoneOutbox(ctx context.Context) error {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT announcement_id,updated_at FROM federation_tombstone_outbox`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT announcement_id,updated_at FROM federation_tombstone_outbox`)
 	if err != nil {
 		return err
 	}
@@ -550,7 +545,9 @@ func (s *FederationService) Receive(ctx context.Context, peer FederationPeer, fe
 }
 
 func (s *FederationService) ListPeers(ctx context.Context) ([]FederationPeer, error) {
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT origin,node_id,key_id,public_key,enabled,sync_cursor,last_success,last_error,retry_at FROM federation_peers ORDER BY origin`)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT origin,node_id,key_id,public_key,enabled,sync_cursor,last_success,last_error,retry_at FROM federation_peers ORDER BY origin`)
 	if err != nil {
 		return nil, err
 	}
@@ -582,7 +579,9 @@ func (s *FederationService) ListReceived(ctx context.Context, limit int) ([]Fede
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT origin_node_id,announcement_id,url,title,description,created_at,updated_at FROM federation_received WHERE tombstone=0 ORDER BY updated_at DESC,announcement_id LIMIT ?`, limit)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
+	rows, err := s.store.UsersDB.QueryContext(queryCtx, `SELECT origin_node_id,announcement_id,url,title,description,created_at,updated_at FROM federation_received WHERE tombstone=0 ORDER BY updated_at DESC,announcement_id LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -604,7 +603,7 @@ func (s *FederationService) ListReceived(ctx context.Context, limit int) ([]Fede
 }
 
 func (s *FederationService) PurgeReceived(ctx context.Context) (int64, error) {
-	result, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM federation_received`)
+	result, err := execFederationBulkWrite(ctx, s.store.UsersDB, `DELETE FROM federation_received`)
 	if err != nil {
 		return 0, err
 	}
@@ -640,7 +639,7 @@ func (s *FederationService) syncPeerWithRetry(ctx context.Context, peer Federati
 	var last error
 	for attempt, delay := range delays {
 		if delay > 0 {
-			_, _ = s.store.UsersDB.ExecContext(ctx, `UPDATE federation_peers SET retry_at=?,updated_at=? WHERE origin=?`, time.Now().Add(delay), time.Now().UTC(), peer.Origin)
+			_, _ = execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_peers SET retry_at=?,updated_at=? WHERE origin=?`, time.Now().Add(delay), time.Now().UTC(), peer.Origin)
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -657,7 +656,7 @@ func (s *FederationService) syncPeerWithRetry(ctx context.Context, peer Federati
 		if next >= len(delays) {
 			next = len(delays) - 1
 		}
-		_, _ = s.store.UsersDB.ExecContext(ctx, `UPDATE federation_peers SET last_error=?,retry_at=?,updated_at=? WHERE origin=?`, federationErrorCode(last), time.Now().Add(delays[next]), time.Now().UTC(), peer.Origin)
+		_, _ = execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_peers SET last_error=?,retry_at=?,updated_at=? WHERE origin=?`, federationErrorCode(last), time.Now().Add(delays[next]), time.Now().UTC(), peer.Origin)
 	}
 	return last
 }
@@ -699,34 +698,37 @@ func (s *FederationService) syncPeer(ctx context.Context, peer FederationPeer, a
 			q.Set("cursor", cursor)
 		}
 		path := strings.TrimRight(apiPath, "/") + "/federation/announcements"
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.ResolveReference(&url.URL{Path: path, RawQuery: q.Encode()}).String(), nil)
-		if err != nil {
-			return err
-		}
-		timestamp := time.Now().UTC().Format(time.RFC3339)
-		nonce, err := randomFederationToken()
-		if err != nil {
-			return err
-		}
-		req.Header.Set("X-Caslink-Node-ID", s.nodeID)
-		req.Header.Set("X-Caslink-Key-ID", s.keyID)
-		req.Header.Set("X-Caslink-Timestamp", timestamp)
-		req.Header.Set("X-Caslink-Nonce", nonce)
-		req.Header.Set("X-Caslink-Signature", s.Sign(CanonicalFederationRequest(req.Method, req.URL.RequestURI(), timestamp, nonce, nil)))
-		resp, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		closeErr := resp.Body.Close()
-		if readErr != nil {
+		target := base.ResolveReference(&url.URL{Path: path, RawQuery: q.Encode()}).String()
+		var raw []byte
+		err := httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+			req, requestErr := http.NewRequestWithContext(requestCtx, http.MethodGet, target, nil)
+			if requestErr != nil {
+				return nil, requestErr
+			}
+			timestamp := time.Now().UTC().Format(time.RFC3339)
+			nonce, nonceErr := randomFederationToken()
+			if nonceErr != nil {
+				return nil, nonceErr
+			}
+			req.Header.Set("X-Caslink-Node-ID", s.nodeID)
+			req.Header.Set("X-Caslink-Key-ID", s.keyID)
+			req.Header.Set("X-Caslink-Timestamp", timestamp)
+			req.Header.Set("X-Caslink-Nonce", nonce)
+			req.Header.Set("X-Caslink-Signature", s.Sign(CanonicalFederationRequest(req.Method, req.URL.RequestURI(), timestamp, nonce, nil)))
+			return req, nil
+		}, func(resp *http.Response) error {
+			if resp.StatusCode != http.StatusOK {
+				return httpretry.StatusError(resp)
+			}
+			var readErr error
+			raw, readErr = io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+			if readErr == nil && len(raw) > 2<<20 {
+				return errors.New("federation response exceeds size limit")
+			}
 			return readErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("peer returned status %d", resp.StatusCode)
+		})
+		if err != nil {
+			return err
 		}
 		var envelope struct {
 			OK   bool `json:"ok"`
@@ -759,7 +761,7 @@ func (s *FederationService) syncPeer(ctx context.Context, peer FederationPeer, a
 			return errors.New("peer feed exceeded page limit")
 		}
 	}
-	_, err = s.store.UsersDB.ExecContext(ctx, `UPDATE federation_peers SET last_success=?,last_error='',retry_at=NULL,updated_at=? WHERE origin=?`, until, until, peer.Origin)
+	_, err = execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_peers SET last_success=?,last_error='',retry_at=NULL,updated_at=? WHERE origin=?`, until, until, peer.Origin)
 	return err
 }
 
@@ -791,7 +793,9 @@ func (s *FederationService) AddPeer(ctx context.Context, origin string, id Feder
 		return err
 	}
 	var oldKey string
-	err = s.store.UsersDB.QueryRowContext(ctx, `SELECT key_id FROM federation_peers WHERE origin=?`, origin).Scan(&oldKey)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx, `SELECT key_id FROM federation_peers WHERE origin=?`, origin).Scan(&oldKey)
+	cancelQuery()
 	if err == nil && oldKey != id.KeyID {
 		return errors.New("peer key change requires explicit rotation")
 	}
@@ -799,10 +803,10 @@ func (s *FederationService) AddPeer(ctx context.Context, origin string, id Feder
 		return err
 	}
 	if err == sql.ErrNoRows {
-		_, err = s.store.UsersDB.ExecContext(ctx, `INSERT INTO federation_peers(origin,node_id,key_id,public_key,enabled,created_at,updated_at) VALUES(?,?,?,?,1,?,?)`, origin, id.NodeID, id.KeyID, id.PublicKey, time.Now().UTC(), time.Now().UTC())
+		_, err = execFederationWrite(ctx, s.store.UsersDB, `INSERT INTO federation_peers(origin,node_id,key_id,public_key,enabled,created_at,updated_at) VALUES(?,?,?,?,1,?,?)`, origin, id.NodeID, id.KeyID, id.PublicKey, time.Now().UTC(), time.Now().UTC())
 		return err
 	}
-	_, err = s.store.UsersDB.ExecContext(ctx, `UPDATE federation_peers SET enabled=1,updated_at=? WHERE origin=?`, time.Now().UTC(), origin)
+	_, err = execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_peers SET enabled=1,updated_at=? WHERE origin=?`, time.Now().UTC(), origin)
 	return err
 }
 
@@ -814,7 +818,7 @@ func (s *FederationService) RotatePeerKey(ctx context.Context, origin string, id
 	if err != nil {
 		return err
 	}
-	res, err := s.store.UsersDB.ExecContext(ctx, `UPDATE federation_peers SET node_id=?,key_id=?,public_key=?,enabled=1,last_error='',retry_at=NULL,updated_at=? WHERE origin=?`, id.NodeID, id.KeyID, id.PublicKey, time.Now().UTC(), origin)
+	res, err := execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_peers SET node_id=?,key_id=?,public_key=?,enabled=1,last_error='',retry_at=NULL,updated_at=? WHERE origin=?`, id.NodeID, id.KeyID, id.PublicKey, time.Now().UTC(), origin)
 	if err != nil {
 		return err
 	}
@@ -891,7 +895,7 @@ func publicFederationIP(ip net.IP) bool {
 }
 
 func (s *FederationService) SetPeerEnabled(ctx context.Context, origin string, enabled bool) error {
-	res, err := s.store.UsersDB.ExecContext(ctx, `UPDATE federation_peers SET enabled=?,updated_at=? WHERE origin=?`, enabled, time.Now().UTC(), origin)
+	res, err := execFederationWrite(ctx, s.store.UsersDB, `UPDATE federation_peers SET enabled=?,updated_at=? WHERE origin=?`, enabled, time.Now().UTC(), origin)
 	if err != nil {
 		return err
 	}
@@ -902,7 +906,7 @@ func (s *FederationService) SetPeerEnabled(ctx context.Context, origin string, e
 	return nil
 }
 func (s *FederationService) RemovePeer(ctx context.Context, origin string) error {
-	_, err := s.store.UsersDB.ExecContext(ctx, `DELETE FROM federation_peers WHERE origin=?`, origin)
+	_, err := execFederationWrite(ctx, s.store.UsersDB, `DELETE FROM federation_peers WHERE origin=?`, origin)
 	return err
 }
 func sanitizeFederatedURL(raw string) string {

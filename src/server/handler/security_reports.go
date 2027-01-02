@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log"
@@ -14,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
 	"github.com/webappsgo/caslink/src/common/i18n"
+	"github.com/webappsgo/caslink/src/server/routecontract"
 	"github.com/webappsgo/caslink/src/server/service"
 	"github.com/webappsgo/caslink/src/server/service/securitykey"
 	"github.com/webappsgo/caslink/src/server/store"
@@ -51,7 +54,7 @@ func (h *AdminHandler) AdminSecurityReports(w http.ResponseWriter, r *http.Reque
 	var rows strings.Builder
 	rowCount := 0
 	for _, report := range reports {
-		plain, err := h.decryptSecurityReport(securityReportFromDetail(report))
+		plain, err := h.decryptSecurityReportWithContext(r.Context(), securityReportFromDetail(report))
 		if err != nil {
 			log.Printf("security.report_decrypt_failed tracking_id=%s", report.TrackingID)
 			continue
@@ -88,7 +91,7 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
-	plain, err := h.decryptSecurityReport(securityReportFromDetail(report))
+	plain, err := h.decryptSecurityReportWithContext(r.Context(), securityReportFromDetail(report))
 	if err != nil {
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
@@ -98,8 +101,10 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 		http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 		return
 	}
-	if err := h.auditService.RecordEvent(r.Context(), &admin.ID, "admin", "security.report_viewed", "security_report:"+id, "", r.RemoteAddr, r.UserAgent()); err != nil {
-		log.Printf("security.report_view_audit_failed tracking_id=%s", id)
+	if !routecontract.IsHeadRequest(r.Context()) {
+		if err := h.auditService.RecordEvent(r.Context(), &admin.ID, "admin", "security.report_viewed", "security_report:"+id, "", r.RemoteAddr, r.UserAgent()); err != nil {
+			log.Printf("security.report_view_audit_failed tracking_id=%s", id)
+		}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, `<nav class="breadcrumb" aria-label="%s"><a href="/server/%s/security/reports">%s</a></nav><h1 class="page-title">%s: %s</h1><dl>`, template.HTMLEscapeString(i18n.Tr(r, "nav.breadcrumb")), template.HTMLEscapeString(h.adminPath), template.HTMLEscapeString(t("page_title")), template.HTMLEscapeString(t("detail_title")), template.HTMLEscapeString(id))
@@ -115,14 +120,12 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 	}
 	researcherHasKey := false
 	if report.ContactEncrypted != "" {
-		if key, keyErr := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey()); keyErr == nil {
-			if contactBytes, decErr := appcrypto.DecryptGCM(key, report.ContactEncrypted); decErr == nil {
-				var contact struct {
-					ResearcherGPG string `json:"researcher_gpg"`
-				}
-				if json.Unmarshal(contactBytes, &contact) == nil {
-					researcherHasKey = strings.TrimSpace(contact.ResearcherGPG) != ""
-				}
+		if contactBytes, decErr := h.decryptSecurityReportValue(r.Context(), report.TrackingID, "contact_enc", report.ContactEncrypted); decErr == nil {
+			var contact struct {
+				ResearcherGPG string `json:"researcher_gpg"`
+			}
+			if json.Unmarshal(contactBytes, &contact) == nil {
+				researcherHasKey = strings.TrimSpace(contact.ResearcherGPG) != ""
 			}
 		}
 	}
@@ -151,17 +154,69 @@ func (h *AdminHandler) AdminSecurityReport(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *AdminHandler) decryptSecurityReport(report store.SecurityReport) ([]byte, error) {
+	return h.decryptSecurityReportWithContext(context.Background(), report)
+}
+
+func (h *AdminHandler) decryptSecurityReportWithContext(ctx context.Context, report store.SecurityReport) ([]byte, error) {
 	if report.BodyAlgorithm == "pgp" {
 		if h.pgpManager == nil {
 			return nil, fmt.Errorf("PGP report decryption is unavailable")
 		}
 		return h.pgpManager.DecryptReport(report.BodyEncrypted)
 	}
-	key, err := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
+	return h.decryptSecurityReportValue(ctx, report.TrackingID, "body_enc", report.BodyEncrypted)
+}
+
+func (h *AdminHandler) decryptSecurityReportValue(ctx context.Context, trackingID, column, stored string) ([]byte, error) {
+	if column != "body_enc" && column != "contact_enc" {
+		return nil, fmt.Errorf("unsupported security report encrypted column")
+	}
+	current, err := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
 	if err != nil {
 		return nil, err
 	}
-	return appcrypto.DecryptGCM(key, report.BodyEncrypted)
+	plain, currentErr := appcrypto.DecryptGCM(current, stored)
+	if currentErr == nil {
+		return plain, nil
+	}
+	logFailure := func() {
+		log.Printf("WARN security.decrypt_failed table=security_reports row_id=%s", trackingID)
+	}
+	var wrapped, expires string
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err = h.store.ServerDB.QueryRowContext(queryCtx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='encryption_key_previous_until' WHERE p.name='encryption_key_previous'`).Scan(&wrapped, &expires)
+	cancelQuery()
+	if errors.Is(err, sql.ErrNoRows) {
+		logFailure()
+		return nil, currentErr
+	}
+	if err != nil {
+		logFailure()
+		return nil, err
+	}
+	until, err := time.Parse(time.RFC3339, expires)
+	if err != nil || !time.Now().UTC().Before(until) || !strings.HasPrefix(wrapped, "enc:v1:") {
+		logFailure()
+		return nil, currentErr
+	}
+	previous, err := appcrypto.DecryptGCM(current, strings.TrimPrefix(wrapped, "enc:v1:"))
+	if err != nil || len(previous) != 32 {
+		logFailure()
+		return nil, currentErr
+	}
+	plain, err = appcrypto.DecryptGCM(previous, stored)
+	if err != nil {
+		logFailure()
+		return nil, err
+	}
+	resealed, err := appcrypto.EncryptGCM(current, plain)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := h.store.ServerDB.ExecContext(ctx, `UPDATE security_reports SET `+column+`=? WHERE tracking_id=? AND `+column+`=?`, resealed, trackingID, stored); err != nil {
+		return nil, fmt.Errorf("re-encrypt security report value: %w", err)
+	}
+	return plain, nil
 }
 
 func securityReportFromDetail(report store.SecurityReportDetail) store.SecurityReport {
@@ -214,12 +269,7 @@ func (h *AdminHandler) AdminSecurityReportUpdate(w http.ResponseWriter, r *http.
 			http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusUnprocessableEntity)
 			return
 		}
-		key, keyErr := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
-		if keyErr != nil {
-			http.Error(w, i18n.Tr(r, "errors.maintenance_mode"), http.StatusServiceUnavailable)
-			return
-		}
-		contactBytes, decErr := appcrypto.DecryptGCM(key, report.ContactEncrypted)
+		contactBytes, decErr := h.decryptSecurityReportValue(r.Context(), report.TrackingID, "contact_enc", report.ContactEncrypted)
 		if decErr != nil {
 			http.Error(w, i18n.Tr(r, "errors.maintenance_mode"), http.StatusServiceUnavailable)
 			return
@@ -269,11 +319,7 @@ func (h *AdminHandler) sendSecurityReportCVENotice(report store.SecurityReportDe
 	if report.ContactEncrypted == "" || h.emailService == nil || !h.emailService.SMTPConfigured() {
 		return
 	}
-	key, err := appcrypto.DecodeKey(h.cfg.Server.Security.RuntimeEncryptionKey())
-	if err != nil {
-		return
-	}
-	contactBytes, err := appcrypto.DecryptGCM(key, report.ContactEncrypted)
+	contactBytes, err := h.decryptSecurityReportValue(context.Background(), report.TrackingID, "contact_enc", report.ContactEncrypted)
 	if err != nil {
 		return
 	}

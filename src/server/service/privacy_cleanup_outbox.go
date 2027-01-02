@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
@@ -47,6 +49,52 @@ func decryptPrivacyCleanupReference(key []byte, ciphertext string) (privacyClean
 	return reference, nil
 }
 
+func (s *UserDataService) decryptPrivacyCleanupReferenceForTask(ctx context.Context, id, ciphertext string) (privacyCleanupReference, error) {
+	key := s.exportStorageSnapshotKey()
+	reference, currentErr := decryptPrivacyCleanupReference(key, ciphertext)
+	if currentErr == nil {
+		return reference, nil
+	}
+	logFailure := func() {
+		log.Printf("WARN security.decrypt_failed table=privacy_cleanup_outbox row_id=%s", id)
+	}
+	var wrapped, expires string
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
+	err := s.store.ServerDB.QueryRowContext(queryCtx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='encryption_key_previous_until' WHERE p.name='encryption_key_previous'`).Scan(&wrapped, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		logFailure()
+		return reference, currentErr
+	}
+	if err != nil {
+		logFailure()
+		return reference, err
+	}
+	until, err := time.Parse(time.RFC3339, expires)
+	if err != nil || !time.Now().UTC().Before(until) || !strings.HasPrefix(wrapped, "enc:v1:") {
+		logFailure()
+		return reference, currentErr
+	}
+	previous, err := appcrypto.DecryptGCM(key, strings.TrimPrefix(wrapped, "enc:v1:"))
+	if err != nil || len(previous) != appcrypto.KeySize {
+		logFailure()
+		return reference, currentErr
+	}
+	reference, err = decryptPrivacyCleanupReference(previous, ciphertext)
+	if err != nil {
+		logFailure()
+		return reference, err
+	}
+	resealed, err := encryptPrivacyCleanupReference(key, reference)
+	if err != nil {
+		return reference, err
+	}
+	if _, err := s.store.UsersDB.ExecContext(ctx, `UPDATE privacy_cleanup_outbox SET reference_enc=? WHERE id=? AND reference_enc=?`, resealed, id, ciphertext); err != nil {
+		return reference, fmt.Errorf("re-encrypt privacy cleanup reference: %w", err)
+	}
+	return reference, nil
+}
+
 func enqueuePrivacyCleanup(ctx context.Context, tx *sql.Tx, requestID, subjectRef, targetKind, target, action string, key []byte, reference privacyCleanupReference, now int64) error {
 	if tx == nil || requestID == "" || subjectRef == "" || target == "" || len(target) > 255 {
 		return errors.New("invalid privacy cleanup outbox entry")
@@ -60,82 +108,6 @@ func enqueuePrivacyCleanup(ctx context.Context, tx *sql.Tx, requestID, subjectRe
 		return fmt.Errorf("insert privacy cleanup outbox entry: %w", err)
 	}
 	return nil
-}
-
-func (s *UserDataService) migrateLegacyPrivacyCleanupOutbox(ctx context.Context) error {
-	if s == nil || s.store == nil {
-		return errors.New("user data service unavailable")
-	}
-	hasLegacyColumns := true
-	for _, column := range []string{"database_name", "table_name", "owner_column", "owner_value", "resource_path", "run_after", "error_code"} {
-		exists, err := s.store.UsersTableHasColumn(ctx, "privacy_cleanup_outbox", column)
-		if err != nil {
-			return fmt.Errorf("inspect legacy privacy cleanup column %s: %w", column, err)
-		}
-		hasLegacyColumns = hasLegacyColumns && exists
-	}
-	if !hasLegacyColumns {
-		return nil
-	}
-	type legacyTask struct {
-		id, requestID, subjectRef, action, database, table, ownerColumn, ownerValue, resource string
-		attempts                                                                              int
-		runAfter                                                                              int64
-		errorCode                                                                             string
-	}
-	var tasks []legacyTask
-	rows, err := s.store.UsersDB.QueryContext(ctx, `SELECT id,request_id,subject_ref,action,database_name,table_name,owner_column,owner_value,resource_path,attempts,run_after,error_code FROM privacy_cleanup_outbox WHERE target_kind='' ORDER BY created_at,id LIMIT 100`)
-	if err != nil {
-		return fmt.Errorf("read legacy privacy cleanup entries: %w", err)
-	}
-	for rows.Next() {
-		var task legacyTask
-		if err := rows.Scan(&task.id, &task.requestID, &task.subjectRef, &task.action, &task.database, &task.table, &task.ownerColumn, &task.ownerValue, &task.resource, &task.attempts, &task.runAfter, &task.errorCode); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		tasks = append(tasks, task)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return fmt.Errorf("read legacy privacy cleanup entries: %w", err)
-	}
-	if len(tasks) == 0 {
-		return nil
-	}
-	key := s.exportStorageSnapshotKey()
-	if len(key) != appcrypto.KeySize {
-		return errors.New("privacy cleanup encryption key is unavailable")
-	}
-	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
-		for _, task := range tasks {
-			entry, ok := privacyOwnershipEntryForTarget(task.database, task.table)
-			if !ok || entry.cleanupAction != task.action || task.action != "file" && task.action != "database" && task.action != "provider" {
-				return fmt.Errorf("legacy privacy cleanup entry %s does not match the ownership registry", task.id)
-			}
-			targetKind := task.action
-			target := task.database + "." + task.table
-			reference := privacyCleanupReference{OwnerColumn: task.ownerColumn, OwnerValue: task.ownerValue, Resource: task.resource}
-			if task.action == "provider" {
-				plain, err := appcrypto.DecryptGCM(key, strings.TrimPrefix(task.resource, "enc:v1:"))
-				if err != nil {
-					return fmt.Errorf("decrypt legacy provider reference %s: %w", task.id, err)
-				}
-				reference = privacyCleanupReference{ProviderID: task.ownerValue, Reference: string(plain)}
-			}
-			encrypted, err := encryptPrivacyCleanupReference(key, reference)
-			if err != nil {
-				return err
-			}
-			var lastError any
-			if task.errorCode != "" {
-				lastError = task.errorCode
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE privacy_cleanup_outbox SET target_kind=?,target=?,reference_enc=?,attempts=?,next_attempt_at=?,last_error_code=?,database_name='',table_name='',owner_column='',owner_value='',resource_path='',run_after=0,error_code='' WHERE id=? AND target_kind=''`, targetKind, target, encrypted, task.attempts, task.runAfter, lastError, task.id); err != nil {
-				return fmt.Errorf("migrate legacy privacy cleanup entry %s: %w", task.id, err)
-			}
-		}
-		return nil
-	})
 }
 
 func (s *UserDataService) exportStorageSnapshotKey() []byte {

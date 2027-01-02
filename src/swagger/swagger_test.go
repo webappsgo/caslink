@@ -69,6 +69,98 @@ func TestUserTokenCreateOpenAPISchemaDocumentsCanonicalScopes(t *testing.T) {
 	}
 }
 
+func TestDomainTargetOpenAPISchemaMatchesCurrentMainNamespaceContract(t *testing.T) {
+	schema := operationInputSchema(http.MethodPost, "/users/domains/{domain}/target")
+	properties, _ := schema["properties"].(map[string]interface{})
+	target, _ := properties["target"].(map[string]interface{})
+	required, _ := schema["required"].([]string)
+	if schema["additionalProperties"] != false || target["type"] != "object" || target["nullable"] != true || strings.Join(required, ",") != "target" {
+		t.Fatalf("domain target request schema = %#v", schema)
+	}
+	description, _ := target["description"].(string)
+	if !strings.Contains(description, "no domain-targetable resource type") {
+		t.Fatalf("domain target description = %#v", target["description"])
+	}
+	targetProperties, _ := target["properties"].(map[string]interface{})
+	id, _ := targetProperties["id"].(map[string]interface{})
+	if id["type"] != "string" {
+		t.Fatalf("target.id schema = %#v, want JSON string per PART 36", id)
+	}
+}
+
+func TestCustomDomainOpenAPISchemasCoverUserAndOrgRequests(t *testing.T) {
+	for _, prefix := range []string{"/users/domains", "/orgs/{slug}/domains"} {
+		create := operationInputSchema(http.MethodPost, prefix)
+		createProperties, _ := create["properties"].(map[string]interface{})
+		createRequired, _ := create["required"].([]string)
+		if createProperties["domain"] == nil || strings.Join(createRequired, ",") != "domain" || create["additionalProperties"] != false {
+			t.Errorf("%s create request schema = %#v", prefix, create)
+		}
+		for _, test := range []struct {
+			suffix string
+			field  string
+		}{
+			{suffix: "/subdomains", field: "cover_subdomains"},
+			{suffix: "/web", field: "web_enabled"},
+		} {
+			schema := operationInputSchema(http.MethodPost, prefix+"/{domain}"+test.suffix)
+			properties, _ := schema["properties"].(map[string]interface{})
+			field, _ := properties[test.field].(map[string]interface{})
+			required, _ := schema["required"].([]string)
+			if field["type"] != "boolean" || strings.Join(required, ",") != test.field || schema["additionalProperties"] != false {
+				t.Errorf("%s request schema = %#v", test.field, schema)
+			}
+		}
+		ssl := operationInputSchema(http.MethodPost, prefix+"/{domain}/ssl")
+		sslProperties, _ := ssl["properties"].(map[string]interface{})
+		challenge, _ := sslProperties["challenge"].(map[string]interface{})
+		credentials, _ := sslProperties["credentials"].(map[string]interface{})
+		if challenge["enum"] == nil || credentials["writeOnly"] != true {
+			t.Errorf("SSL request schema omits challenge choices or write-only credentials: %#v", ssl)
+		}
+	}
+}
+
+func TestCustomDomainOpenAPIResponseDocumentsPublicTokenAndOmitsSecrets(t *testing.T) {
+	response := schemaForModel(domainOperationResponse(http.MethodPost, "/users/domains"))
+	if response["type"] != "object" {
+		t.Fatalf("domain response schema = %#v", response)
+	}
+	if !schemaHasProperty(response, "verification_token") {
+		t.Fatal("domain response schema omits the public TXT verification token")
+	}
+	if !schemaHasProperty(response, "dns_instructions") {
+		t.Fatal("domain create response schema omits DNS instructions")
+	}
+	for _, name := range []string{"credentials", "ssl_credentials", "ssl_cert_pem", "ssl_key_pem", "private_key"} {
+		if schemaHasProperty(response, name) {
+			t.Errorf("domain response schema exposes secret field %q", name)
+		}
+	}
+	description := appendDomainTokenDescription("Create a custom domain.")
+	if !strings.Contains(description, "public TXT ownership challenge") {
+		t.Fatalf("domain API description does not explain the public verification token: %q", description)
+	}
+}
+
+func schemaHasProperty(schema map[string]interface{}, name string) bool {
+	properties, _ := schema["properties"].(map[string]interface{})
+	if _, exists := properties[name]; exists {
+		return true
+	}
+	for _, child := range properties {
+		if childSchema, ok := child.(map[string]interface{}); ok && schemaHasProperty(childSchema, name) {
+			return true
+		}
+		if childSchema, ok := child.(map[string]interface{}); ok {
+			if items, ok := childSchema["items"].(map[string]interface{}); ok && schemaHasProperty(items, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func TestAdminMetricsOpenAPISchemaDocumentsLokiFieldsAsWriteOnly(t *testing.T) {
 	schema := operationInputSchema(http.MethodPatch, "/server/admin/metrics")
 	properties, ok := schema["properties"].(map[string]interface{})

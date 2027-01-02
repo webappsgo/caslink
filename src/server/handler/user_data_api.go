@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -206,7 +207,11 @@ func (h *UserHandler) createUserDataRequest(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if kind == "deletion" {
-		setClearSiteDataHeader(w, h.cfg.Web.Headers, clearSiteDataAccountDeletion)
+		if err := h.endDeletionRequestSession(w, r, user.ID); err != nil {
+			respondError(w, http.StatusInternalServerError, i18n.Tr(r, "errors.server_error"))
+			return
+		}
+		setClearSiteDataHeader(w, clearSiteDataAccountDeletion)
 	}
 	statusURL := strings.TrimSuffix(h.cfg.Server.APIBasePath(), "/") + "/users/data/requests/" + request.ID
 	response := map[string]any{"request_id": request.ID, "status_url": statusURL, "status": request.Status, "reused": reused}
@@ -214,6 +219,43 @@ func (h *UserHandler) createUserDataRequest(w http.ResponseWriter, r *http.Reque
 		response["status_capability"] = capability
 	}
 	respondJSON(w, http.StatusAccepted, response)
+}
+
+func (h *UserHandler) endDeletionRequestSession(w http.ResponseWriter, r *http.Request, userID int64) error {
+	if h == nil || h.authService == nil || h.cfg == nil {
+		return errors.New("user session service unavailable")
+	}
+	cookieName := h.cfg.Server.Session.User.CookieName
+	if cookieName == "" {
+		cookieName = "user_session"
+	}
+	cookie, err := r.Cookie(cookieName)
+	if errors.Is(err, http.ErrNoCookie) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read user session cookie for deletion: %w", err)
+	}
+	if cookie.Value == "" {
+		return nil
+	}
+	sessionUser, sessionErr := h.authService.ValidateUserSession(r.Context(), cookie.Value)
+	if sessionErr == nil {
+		if sessionUser.ID != userID {
+			return nil
+		}
+		if err := h.authService.RevokeSession(r.Context(), cookie.Value); err != nil {
+			return fmt.Errorf("revoke user session after deletion request: %w", err)
+		}
+	} else if !errors.Is(sessionErr, service.ErrInvalidWebSession) {
+		return fmt.Errorf("validate user session after deletion request: %w", sessionErr)
+	}
+	secure, httpOnly, sameSite := sessionCookieSettings(r, h.cfg.Server.Session)
+	http.SetCookie(w, &http.Cookie{
+		Name: cookieName, Value: "", Path: "/", MaxAge: -1,
+		HttpOnly: httpOnly, Secure: secure, SameSite: sameSite,
+	})
+	return nil
 }
 
 func (h *UserHandler) APIGetUserDataRequest(w http.ResponseWriter, r *http.Request) {

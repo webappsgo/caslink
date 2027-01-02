@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	emailtmpl "github.com/webappsgo/caslink/src/server/template"
 )
 
 func TestEmailTemplateServiceFallbackSaveAndReset(t *testing.T) {
@@ -100,7 +102,7 @@ func TestEmbeddedEmailTemplatesMatchAIInventoryAndVariables(t *testing.T) {
 		"security_alert", "mfa_reminder", "2fa_enabled", "2fa_disabled", "recovery_key_used",
 		"recovery_keys_low", "password_changed", "token_regenerated", "backup_complete",
 		"backup_failed", "ssl_expiring", "ssl_renewed", "ssl_renewal_failed", "scheduler_error",
-		"disk_low", "database_error", "startup", "shutdown", "update_available", "update_installed",
+		"disk_low", "database_error", "database_recovered", "startup", "shutdown", "update_available", "update_installed",
 		"update_failed", "update_staged", "breach_notification", "breach_admin_alert",
 		"maintenance_entered", "self_healing_exhausted", "maintenance_recovered", "test",
 	}
@@ -114,6 +116,26 @@ func TestEmbeddedEmailTemplatesMatchAIInventoryAndVariables(t *testing.T) {
 			if !emailTemplateVariables[match[1]] {
 				t.Errorf("template %q uses unsupported variable {%s}", name, match[1])
 			}
+		}
+	}
+}
+
+func TestDiskLowEmailTemplateRendersVolumeValues(t *testing.T) {
+	template, ok := emailtmpl.Email("disk_low")
+	if !ok {
+		t.Fatal("disk_low template is unavailable")
+	}
+	subject, body := renderTemplate(template, map[string]string{
+		"app_name": "Caslink", "app_url": "https://caslink.test", "fqdn": "caslink.test",
+		"timestamp": "2026-12-24T12:00:00Z", "path": "/data", "used_percent": "90.0",
+		"free": "10 gigabytes", "threshold_percent": "85",
+	})
+	if subject != "Disk Space Low - Caslink" {
+		t.Fatalf("disk_low subject = %q", subject)
+	}
+	for _, value := range []string{"/data", "90.0%", "10 gigabytes", "85%"} {
+		if !strings.Contains(body, value) {
+			t.Errorf("disk_low email body missing %q: %s", value, body)
 		}
 	}
 }

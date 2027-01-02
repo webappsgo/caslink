@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
@@ -611,33 +612,43 @@ func TestRecoveryKeyLowNotificationFiresAtThreeRemaining(t *testing.T) {
 	}
 }
 
-func TestPasskeyPrimaryLoginDoesNotRevealAccountOrCredentialState(t *testing.T) {
+func TestPasskeyPrimaryLoginStartsDiscoverableChallengeWithoutPartialSession(t *testing.T) {
 	f := newTwoFactorTestFixture(t)
 	webauthnService, err := service.NewWebAuthnService(f.store, "localhost", "http://localhost")
 	if err != nil {
 		t.Fatalf("NewWebAuthnService failed: %v", err)
 	}
 	f.handler.webauthnService = webauthnService
-	var bodies []string
-	for _, identifier := range []string{"bob", "missing@example.test"} {
-		body := `{"identifier":"` + identifier + `"}`
-		r := httptest.NewRequest(http.MethodPost, "/server/auth/passkey/challenge", strings.NewReader(body))
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		f.handler.PasskeyChallenge(w, r)
-		if w.Code != http.StatusUnauthorized {
-			t.Fatalf("passkey challenge for %q returned %d, want 401: %s", identifier, w.Code, w.Body.String())
-		}
-		bodies = append(bodies, w.Body.String())
+	r := httptest.NewRequest(http.MethodPost, "/server/auth/passkey/challenge", strings.NewReader(`{}`))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	f.handler.PasskeyChallenge(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("discoverable passkey challenge returned %d: %s", w.Code, w.Body.String())
 	}
-	if bodies[0] != bodies[1] {
-		t.Fatalf("passkey challenge disclosed account or credential state: registered=%q unknown=%q", bodies[0], bodies[1])
+	var response struct {
+		Data struct {
+			ChallengeID string `json:"challenge_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode discoverable challenge response: %v", err)
+	}
+	if response.Data.ChallengeID == "" {
+		t.Fatal("discoverable passkey challenge response omitted its opaque challenge ID")
+	}
+	var challengeOwner sql.NullString
+	if err := f.store.UsersDB.QueryRow(`SELECT user_type FROM webauthn_challenges WHERE id=?`, response.Data.ChallengeID).Scan(&challengeOwner); err != nil {
+		t.Fatalf("read discoverable challenge owner: %v", err)
+	}
+	if challengeOwner.Valid {
+		t.Fatalf("discoverable challenge revealed an account owner: %q", challengeOwner.String)
 	}
 	var pending int
 	if err := f.store.UsersDB.QueryRow(`SELECT COUNT(*) FROM partial_sessions`).Scan(&pending); err != nil {
 		t.Fatal(err)
 	}
 	if pending != 0 {
-		t.Fatalf("failed primary passkey attempts left %d partial sessions", pending)
+		t.Fatalf("primary passkey challenge created %d partial sessions", pending)
 	}
 }

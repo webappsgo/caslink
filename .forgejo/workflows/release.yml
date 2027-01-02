@@ -67,7 +67,7 @@ jobs:
           if [ -f site.txt ]; then SITE="$(head -n 1 site.txt)"; else SITE="${SECRET_OFFICIAL_SITE}"; fi
           # One line, empty or an http(s) URL without quotes, spaces or shell characters: it is data for -ldflags and the environment file, never shell source
           case "$SITE" in ''|http://*|https://*) ;; *) echo "::error::OFFICIAL_SITE must be an http(s) URL"; exit 1 ;; esac
-          if printf '%s' "$SITE" | grep -q '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
+          if printf '%s' "$SITE" | grep -q -- '[^A-Za-z0-9._~:/?#@!&()*+,;=%-]'; then echo "::error::OFFICIAL_SITE has characters outside a URL"; exit 1; fi
           printf 'OFFICIAL_SITE=%s\n' "$SITE" >> "$FORGEJO_ENV"
 
       - name: Build server
@@ -154,6 +154,10 @@ jobs:
           path: ${{ env.PROJECT_NAME }}-sbom.cdx.json
           retention-days: 30
 
+      - name: Restore workspace ownership
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE"
+
   release:
     needs: build
     runs-on: ubuntu-26.04
@@ -176,7 +180,7 @@ jobs:
             echo "::error::Tag '$tag' is not a stable release tag (MAJOR.MINOR.PATCH, optional leading v or V; beta tags belong to beta.yml)."
             exit 1
           fi
-          if printf '%s' "$tag" | grep -qP '[[:space:][:cntrl:]]'; then
+          if printf '%s' "$tag" | grep -qP -- '[[:space:][:cntrl:]]'; then
             echo "::error::Tag '$tag' contains whitespace or control characters and is not a valid GitHub tag name."
             exit 1
           fi
@@ -216,7 +220,7 @@ jobs:
       - name: Generate release notes
         run: |
           tag="${FORGEJO_REF_NAME}"
-          previous_tag="$(git tag --list --merged "${tag}^" --sort=-version:refname | grep -E '^[vV]?[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p' || true)"
+          previous_tag="$(git tag --list --merged "${tag}^" --sort=-version:refname | grep -E -- '^[vV]?[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p' || true)"
           revision_range="${previous_tag:+$previous_tag..}${tag}"
           {
             echo "## Changes"

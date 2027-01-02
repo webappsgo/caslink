@@ -39,9 +39,17 @@ func (h *AdminHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, i18n.Tr(r, "admin.user_list.service_unavailable"), http.StatusServiceUnavailable)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, i18n.Tr(r, "admin.user_list.invalid_request"), http.StatusBadRequest)
+		return
+	}
+	if action := r.PostFormValue("action"); action != "" {
+		if action != "save_reserved_names" {
+			http.Error(w, i18n.Tr(r, "admin_config.invalid_form"), http.StatusUnprocessableEntity)
+			return
+		}
+		h.saveReservedUsernames(w, r, admin)
 		return
 	}
 	state := adminUserListState{
@@ -93,7 +101,7 @@ func (h *AdminHandler) createPendingUser(r *http.Request, username, email, role 
 	if role == "" {
 		role = "user"
 	}
-	if validate.ValidateUsername(username, false) != nil || validate.ValidateEmail(email) != nil || (role != "admin" && role != "moderator" && role != "user") {
+	if validate.ValidateUsernameWithCustomNames(username, false, h.cfg.Server.Users.ReservedNames) != nil || validate.ValidateEmail(email) != nil || (role != "admin" && role != "moderator" && role != "user") {
 		return nil, errInvalidUserRequest
 	}
 	baseURL := config.ActivationBaseURL(h.cfg)

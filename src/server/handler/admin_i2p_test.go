@@ -35,7 +35,7 @@ func TestI2PAdminPageRendersForAuthenticatedAdmin(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "I2P") || !strings.Contains(w.Body.String(), "name=\"sam_address\"") {
 		t.Fatalf("expected I2P status and settings form, got %q", w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `name="expose"`) || strings.Contains(w.Body.String(), `name="virtual_port"`) || strings.Contains(w.Body.String(), `name="bootstrap_timeout"`) {
+	if !strings.Contains(w.Body.String(), `name="enabled"`) || strings.Contains(w.Body.String(), `name="expose"`) || strings.Contains(w.Body.String(), `name="virtual_port"`) || strings.Contains(w.Body.String(), `name="bootstrap_timeout"`) {
 		t.Fatalf("I2P form should expose configurable settings and omit fixed values: %s", w.Body.String())
 	}
 }

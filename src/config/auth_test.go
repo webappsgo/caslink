@@ -350,11 +350,11 @@ func TestDecryptSecretPlaintextPassthrough(t *testing.T) {
 func TestMaskedCopy(t *testing.T) {
 	c := AuthConfig{
 		OIDC: OIDCAuthConfig{Providers: []OIDCProvider{
-			{Name: "a", ClientSecret: "enc:xyz"},
+			{Name: "a", ClientSecret: "enc:v1:xyz"},
 			{Name: "b", ClientSecret: ""},
 		}},
-		LDAP: LDAPAuthConfig{Providers: []LDAPProvider{{Name: "c", BindPassword: "enc:pw"}}},
-		SAML: SAMLAuthConfig{Providers: []SAMLProvider{{Name: "d", SPPrivateKey: "enc:k"}}},
+		LDAP: LDAPAuthConfig{Providers: []LDAPProvider{{Name: "c", BindPassword: "enc:v1:pw"}}},
+		SAML: SAMLAuthConfig{Providers: []SAMLProvider{{Name: "d", SPPrivateKey: "enc:v1:k"}}},
 	}
 	masked := c.MaskedCopy()
 
@@ -372,7 +372,7 @@ func TestMaskedCopy(t *testing.T) {
 	}
 
 	// Original must be untouched (deep copy, not aliased).
-	if c.OIDC.Providers[0].ClientSecret != "enc:xyz" {
+	if c.OIDC.Providers[0].ClientSecret != "enc:v1:xyz" {
 		t.Errorf("MaskedCopy mutated original: %q", c.OIDC.Providers[0].ClientSecret)
 	}
 }

@@ -78,54 +78,61 @@ The client stores `cli.yml` and the optional standalone `token` file under the u
 - Unix: `$XDG_CONFIG_HOME/webappsgo/caslink/`, or `~/.config/webappsgo/caslink/` when `XDG_CONFIG_HOME` is unset.
 - Windows: `%APPDATA%\webappsgo\caslink\`.
 
-At startup it creates and secures its user-scoped data, cache, and log
+Before a work command it creates and secures its user-scoped data, cache, and log
 directories. On Unix these are `~/.local/share/webappsgo/caslink/`,
 `~/.cache/webappsgo/caslink/`, and `~/.local/log/webappsgo/caslink/`; on
-Windows they are under `%LOCALAPPDATA%\webappsgo\caslink\`. The CLI audit log
-is `cli.log` in the log directory.
+Windows they are under `%LOCALAPPDATA%\webappsgo\caslink\`. CLI output is
+written to `cli.log` in the log directory.
 
 Example `cli.yml`:
 
 ```yaml
 server:
-  primary: https://caslink.casapps.us
+  url: https://caslink.casapps.us
   cluster: []
   api_version: v1
   admin_path: administration
   timeout: 30s
-  retry: 3
-  retry_delay: 1s
+app:
+  spec_version: "202701010841"
 auth:
-  token: usr_…
+  token: ""
   token_file: ""
 output:
   format: table
-  color: auto
-  # Optional; explicit true/false overrides NO_COLOR on a non-dumb TTY.
-  emoji: false
-  pager: auto
   quiet: false
   verbose: false
+terminal:
+  color: auto
+  pager: auto
 tui:
   enabled: true
   theme: dark
   mouse: true
   unicode: true
 update:
-  auto: false
-  check_interval: per_invocation
-lang: en
+  auto_install: false
+display:
+  mode: auto
 logging:
   level: warn
   file: ""
   rotate: weekly,50MB
-  keep: none
+  retention: none
 cache:
-  enabled: true
-  ttl: 5m
+  response_expiry: 5m
   max_size: 100MB
 debug: false
+defaults:
+  lang: auto
 ```
+
+The client records its current spec version in `app.spec_version` on first
+run. A stale client resets before commands that do work, deleting client
+profiles and tokens, response-cache entries, and CLI logs. It then starts with
+default settings and no saved server connection. Help, version, and shell
+completion commands do not access or reset client state. The client reset has
+no backup; configure it again.
 
 The client refuses to use a config or standalone token file accessible to group or other users (or a Windows ACL that grants access to `Everyone`, `Users`, or `Authenticated Users`). Keep both credential files private; the CLI creates its config directory and file with restrictive permissions.
 

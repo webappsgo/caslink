@@ -750,6 +750,11 @@ func (h *URLHandler) WebURLManage(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.PostFormValue("action") {
 		case "delete":
+			if r.PostFormValue("confirm") != code {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				h.renderURLManage(w, r, user, code, &tmpl.Flash{Type: "danger", Message: i18n.Tr(r, "errors.invalid_format")})
+				return
+			}
 			if err := h.urlService.DeleteURL(r.Context(), code); err != nil {
 				h.renderURLManage(w, r, user, code, &tmpl.Flash{Type: "danger", Message: "Failed to delete link."})
 				return

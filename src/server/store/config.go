@@ -8,8 +8,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/webappsgo/caslink/src/config"
 )
 
 // ErrSecurityThanksOptIn rejects acknowledgments edited beyond the researcher's credit preference.
@@ -37,7 +40,9 @@ var ErrClusterEncryptionKeyNotShared = errors.New("cluster encryption key cannot
 
 // ListClusterSecrets returns the current encrypted shared-secret snapshot.
 func (s *Store) ListClusterSecrets(ctx context.Context) ([]ClusterSecret, error) {
-	rows, err := s.ServerDB.QueryContext(ctx, `SELECT key,value_enc,version,updated_at,updated_by FROM srv_secrets ORDER BY key`)
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, err := s.ServerDB.QueryContext(queryCtx, `SELECT key,value_enc,version,updated_at,updated_by FROM srv_secrets ORDER BY key`)
 	if err != nil {
 		return nil, err
 	}
@@ -59,8 +64,10 @@ func (s *Store) ListClusterSecrets(ctx context.Context) ([]ClusterSecret, error)
 // GetClusterSecretVersion returns the shared configuration version used by
 // nodes to detect secret changes, including removals.
 func (s *Store) GetClusterSecretVersion(ctx context.Context) (int64, error) {
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	var version int64
-	err := s.ServerDB.QueryRowContext(ctx, `SELECT version FROM `+s.clusterConfigMetaTable()+` WHERE id=1`).Scan(&version)
+	err := s.ServerDB.QueryRowContext(queryCtx, `SELECT version FROM `+s.clusterConfigMetaTable()+` WHERE id=1`).Scan(&version)
 	return version, err
 }
 
@@ -172,7 +179,9 @@ func (s *Store) DeleteClusterSecret(ctx context.Context, key string, expectedVer
 
 // ExportAppSecrets returns every app_secrets row, including grace-period keys.
 func (s *Store) ExportAppSecrets(ctx context.Context) ([]AppSecret, error) {
-	rows, err := s.ServerDB.QueryContext(ctx, `SELECT name,value,version,updated_at FROM app_secrets ORDER BY name`)
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, err := s.ServerDB.QueryContext(queryCtx, `SELECT name,value,version,updated_at FROM app_secrets ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -199,6 +208,12 @@ func validateRequiredAppSecrets(secrets []AppSecret) error {
 	for _, secret := range secrets {
 		if secret.Name == "" || secret.Value == "" || secret.Version < 1 || secret.UpdatedAt == "" {
 			return fmt.Errorf("application secrets contain invalid row metadata")
+		}
+		if !strings.HasSuffix(secret.UpdatedAt, "Z") {
+			return fmt.Errorf("application secret %q updated_at is not RFC 3339 UTC text", secret.Name)
+		}
+		if _, err := ParseAppSecretTimestamp(secret.UpdatedAt); err != nil {
+			return fmt.Errorf("application secret %q updated_at is invalid: %w", secret.Name, err)
 		}
 		seen[secret.Name] = true
 	}
@@ -243,8 +258,10 @@ func (s *Store) EnsureInstallationSecret() ([]byte, error) {
 	if err := s.EnsureGeneratedAppSecrets(context.Background()); err != nil {
 		return nil, err
 	}
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	var encoded string
-	err := s.ServerDB.QueryRow(`SELECT value FROM app_secrets WHERE name = ?`, "installation_secret").Scan(&encoded)
+	err := s.ServerDB.QueryRowContext(lookupCtx, `SELECT value FROM app_secrets WHERE name = ?`, "installation_secret").Scan(&encoded)
+	cancel()
 	if err == nil {
 		return base64.StdEncoding.DecodeString(encoded)
 	}
@@ -256,10 +273,17 @@ func (s *Store) EnsureInstallationSecret() ([]byte, error) {
 		return nil, err
 	}
 	encoded = base64.StdEncoding.EncodeToString(secret)
-	if _, err := s.ServerDB.Exec(`INSERT INTO app_secrets(name,value) VALUES(?,?) ON CONFLICT(name) DO NOTHING`, "installation_secret", encoded); err != nil {
+	updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	_, err = s.ServerDB.ExecContext(writeCtx, `INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING`, "installation_secret", encoded, updatedAt)
+	cancel()
+	if err != nil {
 		return nil, err
 	}
-	if err := s.ServerDB.QueryRow(`SELECT value FROM app_secrets WHERE name = ?`, "installation_secret").Scan(&encoded); err != nil {
+	verifyCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err = s.ServerDB.QueryRowContext(verifyCtx, `SELECT value FROM app_secrets WHERE name = ?`, "installation_secret").Scan(&encoded)
+	cancel()
+	if err != nil {
 		return nil, err
 	}
 	return base64.StdEncoding.DecodeString(encoded)
@@ -268,8 +292,10 @@ func (s *Store) EnsureInstallationSecret() ([]byte, error) {
 // InstallationSecretGrace returns the previous cluster installation secret
 // only while its recorded validation window remains active.
 func (s *Store) InstallationSecretGrace(ctx context.Context, now time.Time) ([]byte, time.Time, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelQuery()
 	var encoded, until string
-	err := s.ServerDB.QueryRowContext(ctx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='installation_secret_previous_until' WHERE p.name='installation_secret_previous'`).Scan(&encoded, &until)
+	err := s.ServerDB.QueryRowContext(queryCtx, `SELECT p.value,u.value FROM app_secrets p JOIN app_secrets u ON u.name='installation_secret_previous_until' WHERE p.name='installation_secret_previous'`).Scan(&encoded, &until)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, time.Time{}, nil
 	}
@@ -307,7 +333,8 @@ func (s *Store) EnsureGeneratedAppSecrets(ctx context.Context) error {
 				return err
 			}
 			encoded := base64.StdEncoding.EncodeToString(secret)
-			if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value) VALUES(?,?) ON CONFLICT(name) DO NOTHING`, name, encoded); err != nil {
+			updatedAt := time.Now().UTC().Format(time.RFC3339Nano)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,updated_at) VALUES(?,?,?) ON CONFLICT(name) DO NOTHING`, name, encoded, updatedAt); err != nil {
 				return err
 			}
 		}
@@ -318,16 +345,21 @@ func (s *Store) EnsureGeneratedAppSecrets(ctx context.Context) error {
 // CSRFTokenSecrets returns the current HMAC key and a previous key while its
 // configured grace period remains active.
 func (s *Store) CSRFTokenSecrets(ctx context.Context) ([]byte, []byte, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	var currentEncoded string
-	if err := s.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name='csrf_token_secret'`).Scan(&currentEncoded); err != nil {
+	if err := s.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM app_secrets WHERE name='csrf_token_secret'`).Scan(&currentEncoded); err != nil {
 		return nil, nil, err
 	}
+	cancelQuery()
 	current, err := base64.StdEncoding.DecodeString(currentEncoded)
 	if err != nil || len(current) != 32 {
 		return nil, nil, fmt.Errorf("invalid stored CSRF token secret")
 	}
 	var previousEncoded, previousUntil string
-	err = s.ServerDB.QueryRowContext(ctx, `SELECT value,(SELECT value FROM app_secrets WHERE name='csrf_token_secret_previous_until') FROM app_secrets WHERE name='csrf_token_secret_previous'`).Scan(&previousEncoded, &previousUntil)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 15*time.Second)
+	err = s.ServerDB.QueryRowContext(queryCtx, `SELECT value,(SELECT value FROM app_secrets WHERE name='csrf_token_secret_previous_until') FROM app_secrets WHERE name='csrf_token_secret_previous'`).Scan(&previousEncoded, &previousUntil)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return current, nil, nil
 	}
@@ -348,16 +380,21 @@ func (s *Store) CSRFTokenSecrets(ctx context.Context) ([]byte, []byte, error) {
 // CookieSigningSecrets returns the active session-cookie key and its previous
 // value while the configured rotation grace period remains in effect.
 func (s *Store) CookieSigningSecrets(ctx context.Context) ([]byte, []byte, error) {
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelQuery()
 	var currentEncoded string
-	if err := s.ServerDB.QueryRowContext(ctx, `SELECT value FROM app_secrets WHERE name='cookie_signing_key'`).Scan(&currentEncoded); err != nil {
+	if err := s.ServerDB.QueryRowContext(queryCtx, `SELECT value FROM app_secrets WHERE name='cookie_signing_key'`).Scan(&currentEncoded); err != nil {
 		return nil, nil, err
 	}
+	cancelQuery()
 	current, err := base64.StdEncoding.DecodeString(currentEncoded)
 	if err != nil || len(current) != 32 {
 		return nil, nil, fmt.Errorf("invalid stored cookie signing key")
 	}
 	var previousEncoded, previousUntil string
-	err = s.ServerDB.QueryRowContext(ctx, `SELECT value,(SELECT value FROM app_secrets WHERE name='cookie_signing_key_previous_until') FROM app_secrets WHERE name='cookie_signing_key_previous'`).Scan(&previousEncoded, &previousUntil)
+	queryCtx, cancelQuery = context.WithTimeout(ctx, 15*time.Second)
+	err = s.ServerDB.QueryRowContext(queryCtx, `SELECT value,(SELECT value FROM app_secrets WHERE name='cookie_signing_key_previous_until') FROM app_secrets WHERE name='cookie_signing_key_previous'`).Scan(&previousEncoded, &previousUntil)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return current, nil, nil
 	}
@@ -455,7 +492,7 @@ func (s *Store) rotateCookieSigningKeyIfDueLocked(ctx context.Context, now time.
 		if err := tx.QueryRowContext(ctx, `SELECT updated_at FROM app_secrets WHERE name='cookie_signing_key'`).Scan(&updated); err != nil {
 			return err
 		}
-		updatedAt, err := parseSecretUpdatedAt(updated)
+		updatedAt, err := ParseAppSecretTimestamp(updated)
 		if err != nil {
 			return err
 		}
@@ -470,14 +507,15 @@ func (s *Store) rotateCookieSigningKeyIfDueLocked(ctx context.Context, now time.
 		if _, err := rand.Read(secret); err != nil {
 			return err
 		}
-		until := now.UTC().Add(grace).Format(time.RFC3339)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('cookie_signing_key_previous',?,1,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=CURRENT_TIMESTAMP`, current); err != nil {
+		updatedAtText := now.UTC().Format(time.RFC3339Nano)
+		until := now.UTC().Add(grace).Format(time.RFC3339Nano)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('cookie_signing_key_previous',?,1,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=excluded.updated_at`, current, updatedAtText); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('cookie_signing_key_previous_until',?,1,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=CURRENT_TIMESTAMP`, until); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('cookie_signing_key_previous_until',?,1,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=excluded.updated_at`, until, updatedAtText); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE app_secrets SET value=?,version=version+1,updated_at=CURRENT_TIMESTAMP WHERE name='cookie_signing_key'`, base64.StdEncoding.EncodeToString(secret)); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE app_secrets SET value=?,version=version+1,updated_at=? WHERE name='cookie_signing_key'`, base64.StdEncoding.EncodeToString(secret), updatedAtText); err != nil {
 			return err
 		}
 		rotated = true
@@ -530,7 +568,7 @@ func (s *Store) rotateCSRFTokenSecretIfDueLocked(ctx context.Context, now time.T
 		if err := tx.QueryRowContext(ctx, `SELECT updated_at FROM app_secrets WHERE name='csrf_token_secret'`).Scan(&updated); err != nil {
 			return err
 		}
-		updatedAt, err := parseSecretUpdatedAt(updated)
+		updatedAt, err := ParseAppSecretTimestamp(updated)
 		if err != nil {
 			return err
 		}
@@ -555,18 +593,19 @@ func rotateCSRFTokenSecretTx(ctx context.Context, tx *sql.Tx, now time.Time, gra
 	if _, err := rand.Read(secret); err != nil {
 		return err
 	}
-	until := now.Add(grace).Format(time.RFC3339)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('csrf_token_secret_previous',?,1,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=CURRENT_TIMESTAMP`, current); err != nil {
+	updatedAt := now.UTC().Format(time.RFC3339Nano)
+	until := now.UTC().Add(grace).Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('csrf_token_secret_previous',?,1,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=excluded.updated_at`, current, updatedAt); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('csrf_token_secret_previous_until',?,1,CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=CURRENT_TIMESTAMP`, until); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO app_secrets(name,value,version,updated_at) VALUES('csrf_token_secret_previous_until',?,1,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value,version=app_secrets.version+1,updated_at=excluded.updated_at`, until, updatedAt); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE app_secrets SET value=?,version=version+1,updated_at=CURRENT_TIMESTAMP WHERE name='csrf_token_secret'`, base64.StdEncoding.EncodeToString(secret))
+	_, err := tx.ExecContext(ctx, `UPDATE app_secrets SET value=?,version=version+1,updated_at=? WHERE name='csrf_token_secret'`, base64.StdEncoding.EncodeToString(secret), updatedAt)
 	return err
 }
 
-func parseSecretUpdatedAt(value string) (time.Time, error) {
+func ParseAppSecretTimestamp(value string) (time.Time, error) {
 	for _, layout := range []string{
 		time.RFC3339Nano,
 		"2006-01-02 15:04:05.999999999-07:00",
@@ -580,7 +619,7 @@ func parseSecretUpdatedAt(value string) (time.Time, error) {
 			return parsed.UTC(), nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("invalid CSRF secret updated_at timestamp")
+	return time.Time{}, fmt.Errorf("invalid application secret timestamp")
 }
 
 // SecurityReport is the encrypted report record stored in server.db.
@@ -604,7 +643,9 @@ func (s *Store) ListSecurityReports(status string) ([]SecurityReportDetail, erro
 		args = append(args, status)
 	}
 	query += ` ORDER BY created_at DESC`
-	rows, err := s.ServerDB.Query(query, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rows, err := s.ServerDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -621,8 +662,10 @@ func (s *Store) ListSecurityReports(status string) ([]SecurityReportDetail, erro
 }
 
 func (s *Store) GetSecurityReport(trackingID string) (SecurityReportDetail, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
 	var v SecurityReportDetail
-	err := s.ServerDB.QueryRow(`SELECT tracking_id,severity,component,status,body_enc,body_alg,COALESCE(contact_enc,''),credit_pref,COALESCE(credit_name,''),researcher_comment,COALESCE(disclosure_date,''),COALESCE(closed_at,''),COALESCE(cve_id,'') FROM security_reports WHERE tracking_id = ?`, trackingID).Scan(&v.TrackingID, &v.Severity, &v.Component, &v.Status, &v.BodyEncrypted, &v.BodyAlgorithm, &v.ContactEncrypted, &v.CreditPreference, &v.CreditName, &v.Comment, &v.DisclosureDate, &v.ClosedAt, &v.CVEID)
+	err := s.ServerDB.QueryRowContext(ctx, `SELECT tracking_id,severity,component,status,body_enc,body_alg,COALESCE(contact_enc,''),credit_pref,COALESCE(credit_name,''),researcher_comment,COALESCE(disclosure_date,''),COALESCE(closed_at,''),COALESCE(cve_id,'') FROM security_reports WHERE tracking_id = ?`, trackingID).Scan(&v.TrackingID, &v.Severity, &v.Component, &v.Status, &v.BodyEncrypted, &v.BodyAlgorithm, &v.ContactEncrypted, &v.CreditPreference, &v.CreditName, &v.Comment, &v.DisclosureDate, &v.ClosedAt, &v.CVEID)
 	return v, err
 }
 
@@ -662,7 +705,9 @@ func nullableString(s string) any {
 
 // InsertCaptchaChallenge stores only the challenge answer hash and expiry.
 func (s *Store) InsertCaptchaChallenge(id, answerHash string, expiresAt time.Time) error {
-	_, err := s.ServerDB.Exec(`INSERT INTO captcha_challenges (id, answer_hash, expires_at) VALUES (?, ?, ?)`, id, answerHash, expiresAt.UTC())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := s.ServerDB.ExecContext(ctx, `INSERT INTO captcha_challenges (id, answer_hash, expires_at) VALUES (?, ?, ?)`, id, answerHash, expiresAt.UTC())
 	return err
 }
 
@@ -697,7 +742,9 @@ func (s *Store) CleanupCaptchaChallenges(ctx context.Context, now time.Time) (in
 
 // InsertSecurityReport persists only encrypted report and contact payloads.
 func (s *Store) InsertSecurityReport(report SecurityReport) error {
-	_, err := s.ServerDB.Exec(`INSERT INTO security_reports (tracking_id,id_window,severity,component,status,body_enc,body_alg,contact_enc,credit_pref,credit_name,token_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?)`, report.TrackingID, report.IDWindow, report.Severity, report.Component, report.Status, report.BodyEncrypted, report.BodyAlgorithm, report.ContactEncrypted, report.CreditPreference, report.CreditName, report.TokenHash)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := s.ServerDB.ExecContext(ctx, `INSERT INTO security_reports (tracking_id,id_window,severity,component,status,body_enc,body_alg,contact_enc,credit_pref,credit_name,token_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?)`, report.TrackingID, report.IDWindow, report.Severity, report.Component, report.Status, report.BodyEncrypted, report.BodyAlgorithm, report.ContactEncrypted, report.CreditPreference, report.CreditName, report.TokenHash)
 	return err
 }
 
@@ -716,7 +763,9 @@ func (s *Store) CleanupSecurityReports(ctx context.Context, retentionDays int) (
 
 // ListSecurityThanks returns published researcher credits, newest first.
 func (s *Store) ListSecurityThanks() ([]map[string]string, error) {
-	rows, err := s.ServerDB.Query(`SELECT credit,severity,disclosed_on FROM security_thanks WHERE visible=1 ORDER BY disclosed_on DESC`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := s.ServerDB.QueryContext(ctx, `SELECT credit,severity,disclosed_on FROM security_thanks WHERE visible=1 ORDER BY disclosed_on DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -748,7 +797,9 @@ func (s *Store) ListAdminSecurityThanks(sortBy string) ([]SecurityThanksEntry, e
 	if sortBy == "severity" {
 		query = `SELECT tracking_id,credit,COALESCE(handle,''),credit_pref,severity,disclosed_on,visible FROM security_thanks ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, disclosed_on DESC, tracking_id`
 	}
-	rows, err := s.ServerDB.Query(query)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := s.ServerDB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -901,19 +952,75 @@ func (s *Store) GetConfigValue(key string) (string, bool, error) {
 func (s *Store) SetConfigValue(key, value, updatedBy string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
-	return s.writeConfigValue(ctx, key, value, updatedBy, nil)
+	return s.writeConfigValue(ctx, key, value, updatedBy, nil, false)
+}
+
+// SetConfigValues inserts or updates several configuration keys atomically.
+// Each row keeps the same revision semantics as SetConfigValue, while the
+// shared configuration version advances once for the complete write.
+func (s *Store) SetConfigValues(values map[string]string, updatedBy string) error {
+	if len(values) == 0 || updatedBy == "" {
+		return errors.New("configuration values and writer are required")
+	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		if key == "" {
+			return errors.New("configuration key is required")
+		}
+		if len(key) > 255 {
+			return fmt.Errorf("configuration key exceeds 255 characters")
+		}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+	now := time.Now().UTC().Unix()
+	return s.WriteServer(ctx, func(tx *sql.Tx) error {
+		for _, key := range keys {
+			var revision int64
+			err := tx.QueryRowContext(ctx, `SELECT revision FROM config WHERE key=?`, key).Scan(&revision)
+			if errors.Is(err, sql.ErrNoRows) {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO config(key,value,revision,updated_at,updated_by) VALUES(?,?,1,?,?)`, key, values[key], now, updatedBy); err != nil {
+					if isDuplicateKeyError(err) {
+						return ErrConfigRevisionConflict
+					}
+					return fmt.Errorf("insert configuration value %q: %w", key, err)
+				}
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("read configuration revision for %q: %w", key, err)
+			}
+			result, err := tx.ExecContext(ctx, `UPDATE config SET value=?,revision=revision+1,updated_at=?,updated_by=? WHERE key=? AND revision=?`, values[key], now, updatedBy, key, revision)
+			if err != nil {
+				return fmt.Errorf("update configuration value %q: %w", key, err)
+			}
+			rows, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("read configuration update result for %q: %w", key, err)
+			}
+			if rows != 1 {
+				return ErrConfigRevisionConflict
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE config_meta SET version=version+1,updated_at=? WHERE id=1`, now); err != nil {
+			return fmt.Errorf("advance configuration version: %w", err)
+		}
+		return nil
+	})
 }
 
 // CompareAndSwapConfigValue updates an observed config row only when its
 // revision is unchanged. A nil revision means the key must not already exist.
 func (s *Store) CompareAndSwapConfigValue(ctx context.Context, key, value, updatedBy string, revision *int64) error {
-	return s.writeConfigValue(ctx, key, value, updatedBy, revision)
+	return s.writeConfigValue(ctx, key, value, updatedBy, revision, true)
 }
 
 // ErrConfigRevisionConflict reports a concurrent write to the same config key.
 var ErrConfigRevisionConflict = errors.New("configuration revision conflict")
 
-func (s *Store) writeConfigValue(ctx context.Context, key, value, updatedBy string, expectedRevision *int64) error {
+func (s *Store) writeConfigValue(ctx context.Context, key, value, updatedBy string, expectedRevision *int64, compareAndSwap bool) error {
 	if key == "" || updatedBy == "" {
 		return fmt.Errorf("configuration key and writer are required")
 	}
@@ -925,7 +1032,7 @@ func (s *Store) writeConfigValue(ctx context.Context, key, value, updatedBy stri
 		var revision int64
 		err := tx.QueryRowContext(ctx, `SELECT revision FROM config WHERE key=?`, key).Scan(&revision)
 		if err == sql.ErrNoRows {
-			if expectedRevision != nil {
+			if compareAndSwap && expectedRevision != nil {
 				return ErrConfigRevisionConflict
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO config(key,value,revision,updated_at,updated_by) VALUES(?,?,1,?,?)`, key, value, now, updatedBy); err != nil {
@@ -937,6 +1044,9 @@ func (s *Store) writeConfigValue(ctx context.Context, key, value, updatedBy stri
 		} else if err != nil {
 			return fmt.Errorf("read configuration revision: %w", err)
 		} else {
+			if compareAndSwap && expectedRevision == nil {
+				return ErrConfigRevisionConflict
+			}
 			if expectedRevision != nil && revision != *expectedRevision {
 				return ErrConfigRevisionConflict
 			}
@@ -1007,6 +1117,21 @@ type ConfigRecord struct {
 	Revision int64
 }
 
+// GetConfigRecord returns one shared configuration row and whether it exists.
+func (s *Store) GetConfigRecord(ctx context.Context, key string) (ConfigRecord, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	var record ConfigRecord
+	err := s.ServerDB.QueryRowContext(ctx, `SELECT key,value,revision FROM config WHERE key=?`, key).Scan(&record.Key, &record.Value, &record.Revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConfigRecord{}, false, nil
+	}
+	if err != nil {
+		return ConfigRecord{}, false, err
+	}
+	return record, true, nil
+}
+
 // ListConfigRecords reads the current configuration snapshot in stable key
 // order so a joining node can create deterministic area files.
 func (s *Store) ListConfigRecords(ctx context.Context) ([]ConfigRecord, error) {
@@ -1026,4 +1151,43 @@ func (s *Store) ListConfigRecords(ctx context.Context) ([]ConfigRecord, error) {
 		records = append(records, record)
 	}
 	return records, rows.Err()
+}
+
+// SeedClusterConfigIfEmpty writes the first node's shared settings only while
+// the shared table is empty. The driver-scoped initialization lock keeps two
+// first nodes from both seeding their local configuration.
+func (s *Store) SeedClusterConfigIfEmpty(ctx context.Context, values map[string]string, updatedBy string) (bool, error) {
+	if !s.ClusterEnabled() {
+		return false, errors.New("cluster configuration initialization requires a cluster database")
+	}
+	if len(values) == 0 || updatedBy == "" {
+		return false, errors.New("cluster configuration values and writer are required")
+	}
+	if _, err := config.BuildClusterSharedFiles(values); err != nil {
+		return false, fmt.Errorf("validate first-node shared configuration: %w", err)
+	}
+	seeded := false
+	err := s.WithClusterInitializationLock(ctx, func(lockCtx context.Context) error {
+		return s.WriteServer(lockCtx, func(tx *sql.Tx) error {
+			var count int64
+			if err := tx.QueryRowContext(lockCtx, `SELECT COUNT(*) FROM config`).Scan(&count); err != nil {
+				return fmt.Errorf("check shared configuration table: %w", err)
+			}
+			if count != 0 {
+				return nil
+			}
+			now := time.Now().UTC().Unix()
+			for key, value := range values {
+				if _, err := tx.ExecContext(lockCtx, `INSERT INTO config(key,value,revision,updated_at,updated_by) VALUES(?,?,1,?,?)`, key, value, now, updatedBy); err != nil {
+					return fmt.Errorf("seed shared configuration key %q: %w", key, err)
+				}
+			}
+			if err := s.advanceClusterConfigVersion(lockCtx, tx); err != nil {
+				return fmt.Errorf("advance shared configuration version: %w", err)
+			}
+			seeded = true
+			return nil
+		})
+	})
+	return seeded, err
 }

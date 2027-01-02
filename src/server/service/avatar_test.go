@@ -2,14 +2,19 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 func TestAvatarURLsRenderConfiguredVariants(t *testing.T) {
 	gravatar := AvatarURLs(AvatarSettings{Type: "gravatar"}, " User@Example.test ", "user", 17)
-	if !strings.Contains(gravatar["256"], "gravatar.com/avatar/") || !strings.Contains(gravatar["256"], "s=256") || gravatar["32"] == "" {
+	wantHash := sha256.Sum256([]byte("user@example.test"))
+	if !strings.Contains(gravatar["256"], "gravatar.com/avatar/"+hex.EncodeToString(wantHash[:])) || !strings.Contains(gravatar["256"], "s=256") || gravatar["32"] == "" {
 		t.Fatalf("Gravatar variants = %#v", gravatar)
 	}
 	upload := AvatarURLs(AvatarSettings{Type: "upload"}, "", "user", 17)
@@ -18,19 +23,58 @@ func TestAvatarURLsRenderConfiguredVariants(t *testing.T) {
 	}
 	external := "https://images.example.test/avatar.png"
 	urlVariants := AvatarURLs(AvatarSettings{Type: "url", URL: &external}, "", "org", 5)
-	if len(urlVariants) != 4 || urlVariants["64"] != external {
-		t.Fatalf("external URL variants = %#v", urlVariants)
+	if strings.Contains(urlVariants["64"], "images.example.test") {
+		t.Fatalf("external avatar URL was rendered: %#v", urlVariants)
+	}
+	if isPublicAvatarIP(net.ParseIP("127.0.0.1")) || isPublicAvatarIP(net.ParseIP("192.0.2.1")) || isPublicAvatarIP(net.ParseIP("::1")) || !isPublicAvatarIP(net.ParseIP("8.8.8.8")) {
+		t.Fatal("public-address classification does not match the expected ranges")
 	}
 }
 
-func TestValidateAvatarURLRequiresPublicHTTPSImage(t *testing.T) {
-	if err := ValidateAvatarURL(context.Background(), "http://images.example.test/avatar.png"); err == nil {
-		t.Fatal("HTTP avatar URL was accepted")
+func TestSetUserAvatarWithAssetsPersistsRegisteredReferences(t *testing.T) {
+	st := newFullSchemaStore(t)
+	ctx := context.Background()
+	result, err := st.UsersDB.ExecContext(ctx, `INSERT INTO users(username,email,password_hash) VALUES('avatar-owner','avatar@example.test','hash')`)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if isPublicAvatarIP(net.ParseIP("127.0.0.1")) || isPublicAvatarIP(net.ParseIP("192.0.2.1")) || isPublicAvatarIP(net.ParseIP("::1")) {
-		t.Fatal("non-public IP address was accepted for avatar URL")
+	userID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !isPublicAvatarIP(net.ParseIP("8.8.8.8")) {
-		t.Fatal("public IP address was rejected")
+	paths := []string{
+		"user_" + strconv.FormatInt(userID, 10) + "_original.png",
+		"user_" + strconv.FormatInt(userID, 10) + "_256.png",
+		"user_" + strconv.FormatInt(userID, 10) + "_128.png",
+		"user_" + strconv.FormatInt(userID, 10) + "_64.png",
+		"user_" + strconv.FormatInt(userID, 10) + "_32.png",
+	}
+	if err := NewAuthService(st).SetUserAvatarWithAssets(ctx, userID, AvatarSettings{Type: "upload"}, paths); err != nil {
+		t.Fatalf("persist uploaded avatar references: %v", err)
+	}
+	var encoded string
+	if err := st.UsersDB.QueryRowContext(ctx, `SELECT avatar_paths FROM users WHERE id=?`, userID).Scan(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := json.Unmarshal([]byte(encoded), &got); err != nil {
+		t.Fatalf("decode persisted avatar references: %v", err)
+	}
+	if len(got) != len(paths) {
+		t.Fatalf("persisted avatar references = %#v", got)
+	}
+	for i := range paths {
+		if got[i] != paths[i] {
+			t.Fatalf("persisted avatar references = %#v, want %#v", got, paths)
+		}
+	}
+	if err := NewAuthService(st).SetUserAvatarWithAssets(ctx, userID, AvatarSettings{Type: "upload"}, []string{"../../outside.png"}); err == nil {
+		t.Fatal("out-of-owner avatar reference was accepted")
+	}
+}
+
+func TestValidateAvatarURLRejectsExternalAvatarURL(t *testing.T) {
+	if err := ValidateAvatarURL("https://images.example.test/avatar.png"); err == nil {
+		t.Fatal("external avatar URL was accepted")
 	}
 }

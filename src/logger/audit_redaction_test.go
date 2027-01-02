@@ -16,12 +16,11 @@ func TestAppendAuditMasksSensitiveValuesAndDerivesMetadata(t *testing.T) {
 	}
 	defer appLogger.Close()
 	if _, err := appLogger.AppendAudit(AuditEvent{
-		Action:    "admin.settings_changed",
-		ActorType: "admin",
-		ActorID:   "john@example.com",
-		Resource:  "api_token:adm_0123456789abcdefghij0123456789ab",
-		Details:   map[string]any{"email": "john@example.com", "password": "plain-secret", "note": "contact jane@example.org; token=raw-token-value"},
-		Result:    "error",
+		Event:   "admin.settings_changed",
+		Actor:   AuditActor{Type: "admin", ID: "john@example.com"},
+		Target:  &AuditTarget{Type: "api_token", ID: "adm_0123456789abcdefghij0123456789ab"},
+		Details: map[string]any{"email": "john@example.com", "password": "plain-secret", "note": "contact jane@example.org; token=raw-token-value"},
+		Result:  "failure",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +70,7 @@ func TestAuditConfigurationFiltersEventsAndMasksFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), "browser") || strings.Contains(string(data), "steward") || !strings.Contains(string(data), `"id":"s***"`) || !strings.Contains(string(data), `"admin_username":"s***"`) {
+	if strings.Contains(string(data), "browser") || strings.Contains(string(data), "steward") || !strings.Contains(string(data), `"uid":"s***"`) || !strings.Contains(string(data), `"admin_username":"s***"`) {
 		t.Errorf("audit field policy was not applied: %s", data)
 	}
 }
@@ -86,9 +85,9 @@ func TestAuditRedactionPreservesConfigurationKeyNames(t *testing.T) {
 	if _, err := appLogger.AppendAudit(AuditEvent{
 		Event: "config.file_changed", Actor: AuditActor{Type: "system"},
 		Details: map[string]any{
-			"changed_keys":  []string{"server.port", "log.level"},
-			"rejected_keys": []string{"server.admin_path"},
-			"server.token":  "sensitive-token-value",
+			"changed_keys":          []string{"server.port", "logging.level"},
+			"rejected_keys":         []string{"server.admin_path"},
+			"server.operator_token": "sensitive-token-value",
 		},
 		Source: "config_file", Result: "success",
 	}); err != nil {
@@ -99,7 +98,7 @@ func TestAuditRedactionPreservesConfigurationKeyNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	encoded := string(data)
-	for _, field := range []string{`"changed_keys":["server.port","log.level"]`, `"rejected_keys":["server.admin_path"]`, `"server.token":"xxxxx"`} {
+	for _, field := range []string{`"changed_keys":["server.port","logging.level"]`, `"rejected_keys":["server.admin_path"]`, `"server.operator_token":"xxxxx"`} {
 		if !strings.Contains(encoded, field) {
 			t.Errorf("audit log is missing safe key names or secret masking %s: %s", field, encoded)
 		}

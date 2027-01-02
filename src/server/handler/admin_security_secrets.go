@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"html/template"
 	"net/http"
 	"strings"
@@ -16,9 +17,35 @@ import (
 type adminEncryptionData struct {
 	adminPageData
 	Version     int
+	RotatedAt   string
 	Fingerprint string
 	Error       string
 	Success     string
+}
+
+type operatorTokenReauthentication struct {
+	CurrentPassword string
+	ServerToken     string
+	TOTPCode        string
+	ChallengeID     string
+	Assertion       string
+}
+
+func parseOperatorTokenReauthentication(r *http.Request, totpEnabled bool) (operatorTokenReauthentication, error) {
+	input := operatorTokenReauthentication{
+		CurrentPassword: r.FormValue("current_password"),
+		ServerToken:     r.FormValue("server_token"),
+		TOTPCode:        strings.TrimSpace(r.FormValue("totp_code")),
+		ChallengeID:     strings.TrimSpace(r.FormValue("reauth_challenge_id")),
+		Assertion:       strings.TrimSpace(r.FormValue("reauth_assertion")),
+	}
+	passkeyAuth := input.ChallengeID != "" && input.Assertion != ""
+	if (input.ChallengeID == "") != (input.Assertion == "") ||
+		(passkeyAuth && (input.CurrentPassword != "" || input.ServerToken != "" || input.TOTPCode != "")) ||
+		(!passkeyAuth && ((input.CurrentPassword == "") == (input.ServerToken == "") || (totpEnabled && input.TOTPCode == ""))) {
+		return operatorTokenReauthentication{}, errors.New("invalid reauthentication fields")
+	}
+	return input, nil
 }
 
 func validRootSecretRotationName(name string) bool {
@@ -37,7 +64,7 @@ func (h *AdminHandler) AdminSecurityEncryption(w http.ResponseWriter, r *http.Re
 		return
 	}
 	lang := i18n.LangFromContext(r.Context())
-	data := adminEncryptionData{adminPageData: h.adminTemplateData(r, admin, i18n.T(lang, "admin.security_encryption.title"), "security/encryption"), Version: h.cfg.Server.Security.RuntimeEncryptionKeyVersion()}
+	data := adminEncryptionData{adminPageData: h.adminTemplateData(r, admin, i18n.T(lang, "admin.security_encryption.title"), "security/encryption"), Version: h.cfg.Server.Security.RuntimeEncryptionKeyVersion(), RotatedAt: h.cfg.Server.Security.EncryptionKeyRotatedAt}
 	if key, err := base64.StdEncoding.DecodeString(h.cfg.Server.Security.RuntimeEncryptionKey()); err == nil && len(key) == 32 {
 		digest := sha256.Sum256(key)
 		data.Fingerprint = hex.EncodeToString(digest[:8])
@@ -91,7 +118,7 @@ func (h *AdminHandler) AdminSecuritySecretRotate(w http.ResponseWriter, r *http.
 			h.renderer.Render(w, "template/admin/security/keypair.tmpl", data)
 			return
 		}
-		data := adminEncryptionData{adminPageData: h.adminTemplateData(r, admin, i18n.T(lang, "admin.security_encryption.title"), "security/encryption"), Version: h.cfg.Server.Security.RuntimeEncryptionKeyVersion(), Error: i18n.T(lang, "admin.security_encryption."+key)}
+		data := adminEncryptionData{adminPageData: h.adminTemplateData(r, admin, i18n.T(lang, "admin.security_encryption.title"), "security/encryption"), Version: h.cfg.Server.Security.RuntimeEncryptionKeyVersion(), RotatedAt: h.cfg.Server.Security.EncryptionKeyRotatedAt, Error: i18n.T(lang, "admin.security_encryption."+key)}
 		h.renderer.Render(w, "template/admin/security/encryption.tmpl", data)
 	}
 	if h.authService == nil || h.store == nil {
@@ -167,14 +194,12 @@ func (h *AdminHandler) AdminSecurityTokenRegenerate(w http.ResponseWriter, r *ht
 		http.Error(w, i18n.Tr(r, "errors.bad_request"), http.StatusBadRequest)
 		return
 	}
-	currentPassword := r.FormValue("current_password")
-	serverToken := r.FormValue("server_token")
-	totpCode := strings.TrimSpace(r.FormValue("totp_code"))
-	if (currentPassword == "") == (serverToken == "") || (admin.TOTPEnabled && totpCode == "") {
+	credentials, err := parseOperatorTokenReauthentication(r, admin.TOTPEnabled)
+	if err != nil {
 		http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "admin.operator_token.reauthentication_failed"), http.StatusUnauthorized)
 		return
 	}
-	token, err := h.operatorTokenRegenerator(r.Context(), admin, r, currentPassword, serverToken, totpCode)
+	token, err := h.operatorTokenRegenerator(r.Context(), admin, r, credentials.CurrentPassword, credentials.ServerToken, credentials.TOTPCode, credentials.ChallengeID, credentials.Assertion)
 	if err != nil || token == "" {
 		http.Error(w, i18n.T(i18n.LangFromContext(r.Context()), "admin.operator_token.reauthentication_failed"), http.StatusUnauthorized)
 		return

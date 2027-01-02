@@ -78,7 +78,7 @@ func TestAPIAdminContactPageReadsAndPersistsSettings(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	h.APIAdminContactPage(response, request)
-	if response.Code != http.StatusOK || cfg.Server.Pages.Contact.Enabled || cfg.Server.Pages.Contact.SuccessMessage != "Received" || cfg.Server.Contact.General.Email != "reports@example.com" {
+	if response.Code != http.StatusOK || cfg.Server.Pages.Contact.Enabled || cfg.Server.Pages.Contact.SuccessMessage != "Received" || cfg.Server.Contact.General.Email != "reports@example.com" || cfg.Server.Pages.Contact.CaptchaSecretKey != "must-not-be-returned" {
 		t.Fatalf("PATCH status=%d settings=%+v contact=%+v body=%s", response.Code, cfg.Server.Pages.Contact, cfg.Server.Contact.General, response.Body.String())
 	}
 	reloaded, err := config.LoadServerConfigFromDir(configDir)

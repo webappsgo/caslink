@@ -55,32 +55,22 @@ temporary directory printed by the script.
 
 Run `tests/database_compatibility.sh` manually when a database driver, schema,
 or date/time mapping changes. It checks SQLite, PostgreSQL, MySQL, MariaDB,
-MSSQL, and libSQL against the year-2038 and year-9999 timestamp values from
-`AI.md`. The script is separate from `make test` and the ordinary push and pull
-request gates.
+MSSQL, and libSQL against the project's initialized schema, including the
+year-2038 and year-9999 timestamp values from `AI.md`. The script is separate
+from `make test` and the ordinary push and pull request gates. It requires a
+Docker daemon and starts disposable local containers for each database engine;
+no remote DSNs, database accounts, CI secrets, or managed-service credentials
+are used. MSSQL gets a password generated for that run, which is not printed.
+The optional `CASLINK_DATABASE_COMPAT_TIMEOUT` value sets the timeout in
+seconds; the default is 14400.
 
-The local run requires Docker and these environment variables for remote
-databases: `CASLINK_DB_COMPAT_POSTGRES_DSN`, `CASLINK_DB_COMPAT_MYSQL_DSN`,
-`CASLINK_DB_COMPAT_MARIADB_DSN`, `CASLINK_DB_COMPAT_MSSQL_DSN`, and
-`CASLINK_DB_COMPAT_LIBSQL_URL`. `CASLINK_DB_COMPAT_LIBSQL_TOKEN` supplies the
-libSQL authentication token. Each SQL account needs permission to create and
-drop a uniquely named compatibility table in its selected database. Keep DSNs
-and tokens in the provider's secret store; do not put credentials in the
-repository.
-
-GitHub, Gitea, and Forgejo run the suite from their scheduled CI workflow and
-allow a manual workflow dispatch. Configure the six `CASLINK_DB_COMPAT_*`
-secret values listed above in each provider. GitLab runs it in scheduled
-pipelines, using the same names as masked CI/CD variables. Jenkins runs it on
-the first day of January, April, July, and October during its existing scheduled
-build; add Jenkins Secret Text credentials with IDs `caslink-db-compat-postgres-dsn`,
-`caslink-db-compat-mysql-dsn`, `caslink-db-compat-mariadb-dsn`,
-`caslink-db-compat-mssql-dsn`, `caslink-db-compat-libsql-url`, and
-`caslink-db-compat-libsql-token`.
-
-The test scripts place runtime data in the project-scoped system temporary
-directory and clean up the containers and successful-run artifacts they create.
-Failure diagnostics may be retained there for troubleshooting.
+GitHub, Gitea, and Forgejo run the standalone suite on an additional quarterly
+schedule (`0 6 1 1,4,7,10 *`); manually dispatching the CI workflow runs it too.
+For GitLab, create a quarterly pipeline schedule with the non-secret variable
+`RUN_DATABASE_COMPATIBILITY=true`. Jenkins' daily timer enables the job only on
+the first day of each quarter. Each job runs on the host runner and needs no
+secrets. The script removes its containers, private network, and project-scoped
+temporary run directory on exit.
 
 `make docker` loads the current-machine image into the local Docker image store,
 checks the required runtime commands, then starts the image and waits up to 180

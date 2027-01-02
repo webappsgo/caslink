@@ -199,8 +199,10 @@ func (h *AdminHandler) sendBreachAdminAlert(r *http.Request, breach service.Brea
 		return
 	}
 	var recipients []string
-	if err := h.store.ReadServer(r.Context(), func(q store.ReadQuerier) error {
-		rows, err := q.QueryContext(r.Context(), `SELECT email FROM admins WHERE disabled=0 AND COALESCE(email,'')<>'' ORDER BY id`)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if err := h.store.ReadServer(ctx, func(q store.ReadQuerier) error {
+		rows, err := q.QueryContext(ctx, `SELECT email FROM admins WHERE disabled=0 AND COALESCE(email,'')<>'' ORDER BY id`)
 		if err != nil {
 			return err
 		}

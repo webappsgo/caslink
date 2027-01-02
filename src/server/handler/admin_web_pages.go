@@ -38,7 +38,7 @@ type adminWebPageData struct {
 
 func (h *AdminHandler) ConfigWeb(w http.ResponseWriter, r *http.Request) {
 	settings := h.currentAdminWebSettings()
-	data := adminWebPageData{RootHealthz: settings.Server.Healthz.Root.Enabled}
+	data := adminWebPageData{RootHealthz: settings.Healthz.RootAlias}
 	h.renderWebPage(w, r, "/web", data, webSaved(r), "")
 }
 
@@ -48,7 +48,7 @@ func (h *AdminHandler) ConfigWebAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings := h.currentAdminWebSettings()
-	settings.Server.Healthz.Root.Enabled = r.FormValue("root_healthz") == "true"
+	settings.Healthz.RootAlias = r.FormValue("root_healthz") == "true"
 	if err := h.saveAdminWebSettings(settings); err != nil {
 		h.webPageError(w, r, "/web", "save_failed")
 		return
@@ -177,7 +177,7 @@ func (h *AdminHandler) wellKnownRows(r *http.Request) []adminWellKnownRow {
 		{Name: "security.txt", Path: "/.well-known/security.txt", Enabled: true, Source: webPageText(r, "source_generated")},
 		{Name: "llms.txt", Path: "/.well-known/llms.txt", Enabled: true, Source: webPageText(r, "source_generated_override")},
 		{Name: "pgp-key.asc", Path: "/.well-known/pgp-key.asc", Enabled: pgpEnabled, Source: webPageText(r, "source_config")},
-		{Name: "change-password", Path: "/.well-known/change-password", Enabled: h.cfg.Server.Users.Enabled, Source: webPageText(r, "source_redirect")},
+		{Name: "change-password", Path: "/.well-known/change-password", Enabled: true, Source: webPageText(r, "source_redirect")},
 		{Name: "acme-challenge", Path: "/.well-known/acme-challenge/{token}", Enabled: h.cfg.Server.SSL.LetsEncrypt.Enabled, Source: webPageText(r, "source_dynamic")},
 		{Name: "caslink", Path: "/.well-known/caslink", Enabled: h.cfg.Server.Features.Federation.Enabled, Source: webPageText(r, "source_dynamic")},
 	}

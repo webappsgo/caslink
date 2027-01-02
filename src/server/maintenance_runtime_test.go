@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/webappsgo/caslink/src/logger"
 	"github.com/webappsgo/caslink/src/mode"
 	"github.com/webappsgo/caslink/src/server/handler"
+	"github.com/webappsgo/caslink/src/server/store"
 )
 
 func TestMaintenanceFallbackHealthAndWriteResponses(t *testing.T) {
@@ -84,6 +86,106 @@ func TestMaintenanceFallbackHealthAndWriteResponses(t *testing.T) {
 	}
 }
 
+func TestDatabaseBackedStartupReadsAreClassifiedForMaintenance(t *testing.T) {
+	for _, operation := range []string{"load IP allowlist", "initialize rate limit persistence"} {
+		err := databaseStartupFailure(operation, errors.New("database read failed"))
+		var startupErr *databaseStartupError
+		if !errors.As(err, &startupErr) {
+			t.Errorf("%s failure type = %T, want databaseStartupError", operation, err)
+			continue
+		}
+		if startupErr.operation != operation {
+			t.Errorf("database startup operation = %q, want %q", startupErr.operation, operation)
+		}
+		if !strings.Contains(err.Error(), operation) {
+			t.Errorf("%s failure message = %q, want operation name", operation, err)
+		}
+	}
+}
+
+func TestDatabaseBackedStartupReadFailuresEnterMaintenance(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	st := store.NewTestStore(db)
+	cfg := config.DefaultConfig()
+
+	srv := &Server{store: st, config: cfg, allowlist: NewAllowlistLookup()}
+	if err := srv.reloadAllowlistFrom(cfg); err == nil {
+		t.Fatal("missing persisted allowlist table did not fail startup read")
+	} else {
+		var startupErr *databaseStartupError
+		if !errors.As(databaseStartupFailure("load IP allowlist", err), &startupErr) {
+			t.Fatalf("allowlist startup error = %T, want databaseStartupError", err)
+		}
+	}
+
+	if err := NewRateLimiter().StartPersistence(context.Background(), st); err == nil {
+		t.Fatal("missing persisted rate-limit table did not fail startup read")
+	} else {
+		var startupErr *databaseStartupError
+		if !errors.As(databaseStartupFailure("initialize rate limit persistence", err), &startupErr) {
+			t.Fatalf("rate-limit startup error = %T, want databaseStartupError", err)
+		}
+	}
+}
+
+func TestClusterAPIKeyInitializationSkipsStandaloneSQLite(t *testing.T) {
+	t.Setenv("CLUSTER_API_KEY", strings.Repeat("k", 64))
+	t.Setenv("CLUSTER_API_SERVER", "")
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	st := store.NewTestStore(db)
+	if st.ClusterEnabled() {
+		t.Fatal("SQLite test store unexpectedly enabled cluster mode")
+	}
+	if err := initializeClusterAPIKey(st, t.TempDir(), "Caslink"); err != nil {
+		t.Fatalf("initialize standalone cluster API key state: %v", err)
+	}
+	var table string
+	err = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='srv_cluster_state'`).Scan(&table)
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("standalone cluster state table lookup = %q, err=%v; want no table", table, err)
+	}
+}
+
+func TestNewEntersMaintenanceWhenSQLiteStartupFails(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "config")
+	dataDir := filepath.Join(root, "data")
+	logDir := filepath.Join(root, "logs")
+	backupDir := filepath.Join(root, "backups")
+	for _, dir := range []string{configDir, dataDir, logDir, backupDir, filepath.Join(dataDir, "db")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatalf("create %s: %v", dir, err)
+		}
+	}
+	cfg := config.DefaultConfig()
+	cfg.Server.Mode = "development"
+	cfg.Server.Scheduler.GeoIPUpdateEnabled = false
+	geoIPTask := cfg.Server.Scheduler.Tasks["geoip_update"]
+	geoIPTask.Enabled = false
+	cfg.Server.Scheduler.Tasks["geoip_update"] = geoIPTask
+	writeTestEncryptionKey(t, configDir, cfg)
+	if err := os.WriteFile(filepath.Join(dataDir, "db", "server.db"), []byte("not a sqlite database"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := New(cfg, mode.Development, dataDir, logDir, "", nil, "test", "commit", "date", "", configDir, backupDir)
+	if err != nil {
+		t.Fatalf("New returned %v instead of falling back to maintenance", err)
+	}
+	if srv.maintenance == nil || srv.maintenance.reason != "database_connection" {
+		t.Fatalf("New returned server without database maintenance state: %+v", srv.maintenance)
+	}
+}
+
 func TestMaintenanceRecoveryRetriesThenHandsOff(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -132,7 +234,7 @@ func TestMaintenanceListenerHandsOffToRecoveredServer(t *testing.T) {
 	writeTestEncryptionKey(t, filepath.Join(root, "config"), cfg)
 	cfg.Server.Address = "127.0.0.1"
 	cfg.Server.Port = listener.Addr().(*net.TCPAddr).Port
-	cfg.Server.Healthz.Root.Enabled = true
+	cfg.Healthz.RootAlias = true
 	cfg.Server.FQDN = "localhost"
 	cfg.Server.Domains = []string{"localhost"}
 	cfg.Server.Mode = "development"
@@ -245,5 +347,46 @@ func TestMaintenanceExhaustionNotificationRunsOnce(t *testing.T) {
 	m.notifyExhausted()
 	if notifications != 1 {
 		t.Fatalf("exhaustion notifications = %d, want 1", notifications)
+	}
+}
+
+func TestMaintenanceRecoveryAuditsSelfHealingAndOperatorRestart(t *testing.T) {
+	for _, cause := range []string{"self_healing", "operator_restart"} {
+		t.Run(cause, func(t *testing.T) {
+			logDir := t.TempDir()
+			appLogger, err := logger.New(logDir, false)
+			if err != nil {
+				t.Fatalf("create logger: %v", err)
+			}
+			defer appLogger.Close()
+			appLogger.ConfigureAudit(logger.AuditConfig{Enabled: true, Events: map[string]bool{"server": true}})
+
+			since := time.Now().UTC().Add(-2 * time.Minute)
+			srv := &Server{log: appLogger}
+			srv.sendMaintenanceRecoveryEmail(cause, since, "healthy")
+
+			data, err := os.ReadFile(filepath.Join(logDir, "audit.log"))
+			if err != nil {
+				t.Fatalf("read audit log: %v", err)
+			}
+			var event logger.AuditEvent
+			if err := json.Unmarshal([]byte(strings.TrimSpace(string(data))), &event); err != nil {
+				t.Fatalf("decode audit event: %v", err)
+			}
+			if event.Event != "server.maintenance_exited" || event.Category != "server" || event.Result != "success" {
+				t.Fatalf("maintenance recovery event = %+v", event)
+			}
+			if event.Actor.Type != "system" {
+				t.Errorf("maintenance recovery actor = %+v, want system", event.Actor)
+			}
+			details, ok := event.Details.(map[string]any)
+			if !ok || details["disabled_by"] != cause {
+				t.Fatalf("maintenance recovery details = %#v, want disabled_by %q", event.Details, cause)
+			}
+			duration, ok := details["duration_seconds"].(float64)
+			if !ok || duration < 120 {
+				t.Errorf("maintenance recovery duration = %#v, want >= 120 seconds", details["duration_seconds"])
+			}
+		})
 	}
 }

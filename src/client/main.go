@@ -30,6 +30,27 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error parsing flags: %v\n", err)
 		os.Exit(2)
 	}
+	if flags.Shell != "" {
+		if flags.Shell == "help" || flags.Shell == "--help" {
+			printShellHelp()
+			os.Exit(0)
+		}
+		os.Exit(handleShellCommand(append([]string{flags.Shell}, shellArgs...)))
+	}
+	if flags.Help {
+		printHelp()
+		os.Exit(0)
+	}
+	if flags.Version {
+		printVersion()
+		os.Exit(0)
+	}
+	unlock, err := clientcfg.BeginWork(flags.Config)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error preparing client state: %v\n", err)
+		os.Exit(78)
+	}
+	defer unlock()
 	if err := clientcfg.EnsureDirs(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error initializing client directories: %v\n", err)
 		os.Exit(78)
@@ -53,26 +74,6 @@ func main() {
 	}
 	if flags.Lang != "" {
 		i18n.SetDefaultLanguage(flags.Lang)
-	}
-
-	if flags.Shell != "" {
-		if flags.Shell == "help" || flags.Shell == "--help" {
-			printShellHelp()
-			os.Exit(0)
-		}
-		os.Exit(handleShellCommand(append([]string{flags.Shell}, shellArgs...)))
-	}
-
-	// Fast-path: -h / --help
-	if flags.Help {
-		printHelp()
-		os.Exit(0)
-	}
-
-	// Fast-path: -v / --version
-	if flags.Version {
-		printVersion()
-		os.Exit(0)
 	}
 
 	// Apply flag overrides for server / token before any other logic.

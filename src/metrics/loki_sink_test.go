@@ -134,6 +134,26 @@ func TestLokiSinkStatusUsesStableFailureCode(t *testing.T) {
 	}
 }
 
+func TestLokiSinkDoesNotRetryNonIdempotentPostAfterResponse(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	sink, err := NewLokiSink(LokiSinkConfig{Enabled: true, URL: server.URL + "/loki/api/v1/push"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = sink.sendBatch([]LokiLogEvent{{Level: "error", Line: "message"}})
+	if err == nil {
+		t.Fatal("sendBatch succeeded after HTTP 503")
+	}
+	if requests != 1 {
+		t.Fatalf("Loki POST attempts = %d, want one attempt without an idempotency key", requests)
+	}
+}
+
 func TestLokiSinkQueueDropsNewestAndFiltersDebug(t *testing.T) {
 	sink := &LokiSink{config: LokiSinkConfig{}, queue: make(chan LokiLogEvent, 1)}
 	sink.redactions.Store([]string{"private-value"})

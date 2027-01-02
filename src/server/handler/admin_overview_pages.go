@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/webappsgo/caslink/src/common/i18n"
@@ -89,17 +90,20 @@ func (h *AdminHandler) AdminSecurityOverview(w http.ResponseWriter, r *http.Requ
 	content.WriteString(`</ul></nav>`)
 	operatorToken, tokenFound, tokenErr := "", false, fmt.Errorf("configuration directory unavailable")
 	if h.configDir != "" {
-		operatorToken, tokenFound, tokenErr = config.GetSecretValue(h.configDir, "server.token")
+		operatorToken, tokenFound, tokenErr = config.GetSecretValue(h.configDir, "server.operator_token")
 	}
 	maskedToken := i18n.T(i18n.LangFromContext(r.Context()), "admin.operator_token.unavailable")
 	if tokenErr == nil && tokenFound && len(operatorToken) >= 4 {
 		maskedToken = "adm_••••••••••••••••••••••••••••" + operatorToken[len(operatorToken)-4:]
 	}
-	content.WriteString(`<section class="section-card" aria-labelledby="operator-token-section"><h2 id="operator-token-section">` + template.HTMLEscapeString(i18n.T(i18n.LangFromContext(r.Context()), "admin.operator_token.title")) + `</h2><p><code class="break-anywhere">` + template.HTMLEscapeString(maskedToken) + `</code></p><form method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/token/regenerate") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfTokenFromRequest(r)) + `"><div class="form-group"><label for="operator-token-current-password">` + template.HTMLEscapeString(i18n.T(i18n.LangFromContext(r.Context()), "pages.current_password")) + `</label><input id="operator-token-current-password" type="password" name="current_password" autocomplete="current-password" class="input"></div><div class="form-group"><label for="operator-token-server-token">` + template.HTMLEscapeString(i18n.T(i18n.LangFromContext(r.Context()), "admin.operator_token.title")) + `</label><input id="operator-token-server-token" type="password" name="server_token" autocomplete="current-password" class="input"></div>`)
+	lang := i18n.LangFromContext(r.Context())
+	csrfToken := csrfTokenFromRequest(r)
+	reauthURL := h.basePath() + "/" + url.PathEscape(admin.Username) + "/profile/security/reauthenticate/passkey/challenge"
+	content.WriteString(`<section class="section-card" aria-labelledby="operator-token-section" id="operator-token-reauth" data-reauth-url="` + template.HTMLEscapeString(reauthURL) + `" data-csrf-token="` + template.HTMLEscapeString(csrfToken) + `" data-unsupported-label="` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.passkey_unsupported")) + `" data-waiting-label="` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.passkey_waiting")) + `" data-error-label="` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.passkey_failed")) + `"><h2 id="operator-token-section">` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.title")) + `</h2><p><code class="break-anywhere">` + template.HTMLEscapeString(maskedToken) + `</code></p><form id="operator-token-regenerate-form" method="post" action="` + template.HTMLEscapeString(h.basePath()+"/security/token/regenerate") + `"><input type="hidden" name="csrf_token" value="` + template.HTMLEscapeString(csrfToken) + `"><input type="hidden" name="reauth_challenge_id"><input type="hidden" name="reauth_assertion"><div class="form-group"><label for="operator-token-current-password">` + template.HTMLEscapeString(i18n.T(lang, "pages.current_password")) + `</label><input id="operator-token-current-password" type="password" name="current_password" autocomplete="current-password" class="input"></div><div class="form-group"><label for="operator-token-server-token">` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.title")) + `</label><input id="operator-token-server-token" type="password" name="server_token" autocomplete="current-password" class="input"></div>`)
 	if admin.TOTPEnabled {
-		content.WriteString(`<div class="form-group"><label for="operator-token-totp">` + template.HTMLEscapeString(i18n.T(i18n.LangFromContext(r.Context()), "pages.authenticator_app")) + `</label><input id="operator-token-totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code" required class="input"></div>`)
+		content.WriteString(`<div class="form-group"><label for="operator-token-totp">` + template.HTMLEscapeString(i18n.T(lang, "pages.authenticator_app")) + `</label><input id="operator-token-totp" name="totp_code" inputmode="numeric" autocomplete="one-time-code" class="input"></div>`)
 	}
-	content.WriteString(`<div class="form-actions"><button type="submit" class="btn btn-danger">` + template.HTMLEscapeString(i18n.T(i18n.LangFromContext(r.Context()), "admin.operator_token.rotate")) + `</button></div></form></section>`)
+	content.WriteString(`<div class="form-actions"><button type="submit" class="btn btn-danger">` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.rotate")) + `</button><button type="button" class="btn btn-secondary" data-operator-token-passkey hidden>` + template.HTMLEscapeString(i18n.T(lang, "admin.operator_token.passkey_button")) + `</button></div><p id="operator-token-passkey-status" role="status" aria-live="polite"></p></form></section>`)
 	title := i18n.Tr(r, "admin.nav.security")
 	h.adminLayout(w, r, title, "/security", template.HTML(content.String()), "", "")
 }

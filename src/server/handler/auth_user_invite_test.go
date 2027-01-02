@@ -15,6 +15,7 @@ import (
 
 func TestUserInvitePageLocksUsernameAndCompletesWithoutJavaScript(t *testing.T) {
 	h, auth, st := newAuthUserTestHandler(t)
+	h.cfg.Server.Users.Registration.Mode = "private"
 	invites := service.NewInviteService(st)
 	code, _, err := invites.CreateInvite(t.Context(), service.CreateInviteParams{
 		Kind: service.InviteKindUserRegistration, Username: "fixed-name",
@@ -31,7 +32,21 @@ func TestUserInvitePageLocksUsernameAndCompletesWithoutJavaScript(t *testing.T) 
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `value="fixed-name" readonly`) {
 		t.Fatalf("invite page = %d %s", page.Code, page.Body.String())
 	}
-	form := url.Values{"email": {"fixed@example.test"}, "password": {"correct-horse-battery"}}
+	if !strings.Contains(page.Body.String(), `name="confirm_password"`) {
+		t.Fatal("invite page omitted the required password confirmation control")
+	}
+	mismatchForm := url.Values{"email": {"fixed@example.test"}, "password": {"correct-horse-battery"}, "confirm_password": {"different-password"}}
+	mismatchRequest := withChiParam(httptest.NewRequest(http.MethodPost, "/server/auth/invite/user/"+code, strings.NewReader(mismatchForm.Encode())), "token", code)
+	mismatchRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mismatchResponse := httptest.NewRecorder()
+	h.CompleteUserInviteWeb(mismatchResponse, mismatchRequest)
+	if mismatchResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched invite password confirmation status=%d body=%s", mismatchResponse.Code, mismatchResponse.Body.String())
+	}
+	if _, err := invites.ValidateInvite(t.Context(), code, service.InviteKindUserRegistration); err != nil {
+		t.Fatalf("mismatched password confirmation consumed invite: %v", err)
+	}
+	form := url.Values{"email": {"fixed@example.test"}, "password": {"correct-horse-battery"}, "confirm_password": {"correct-horse-battery"}}
 	post := withChiParam(httptest.NewRequest(http.MethodPost, "/server/auth/invite/user/"+code, strings.NewReader(form.Encode())), "token", code)
 	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	response := httptest.NewRecorder()
@@ -63,6 +78,17 @@ func TestAPIUserInviteValidationAndCompletion(t *testing.T) {
 	compact := compactJSONForTest(t, validation.Body.String())
 	if validation.Code != http.StatusOK || !strings.Contains(compact, `"valid":true`) || !strings.Contains(compact, `"username":"api-fixed"`) || !strings.Contains(compact, `"expires_at":`) {
 		t.Fatalf("validation = %d %s", validation.Code, validation.Body.String())
+	}
+	invalidBody := `{"email":"api-fixed@example.test","password":"correct-horse-battery","confirm_password":"different-password"}`
+	invalidPost := withChiParam(httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/invite/user/"+code, strings.NewReader(invalidBody)), "token", code)
+	invalidPost.Header.Set("Content-Type", "application/json")
+	strictResponse := httptest.NewRecorder()
+	h.APICompleteUserInvite(strictResponse, invalidPost)
+	if strictResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched optional API invite confirmation status=%d body=%s", strictResponse.Code, strictResponse.Body.String())
+	}
+	if _, err := invites.ValidateInvite(t.Context(), code, service.InviteKindUserRegistration); err != nil {
+		t.Fatalf("invalid API body consumed invite: %v", err)
 	}
 	body := `{"email":"api-fixed@example.test","password":"correct-horse-battery"}`
 	post := withChiParam(httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/invite/user/"+code, strings.NewReader(body)), "token", code)
@@ -149,12 +175,23 @@ func TestAdminInviteWebAcceptanceCollectsEmailAndConsumesInvite(t *testing.T) {
 	if page.Code != http.StatusOK || page.Header().Get("Cache-Control") != "no-store" || page.Header().Get("Referrer-Policy") != "no-referrer" {
 		t.Fatalf("invite page = %d, headers %#v", page.Code, page.Header())
 	}
-	for _, field := range []string{`name="username"`, `name="email"`, `name="password"`} {
+	for _, field := range []string{`name="username"`, `name="email"`, `name="password"`, `name="confirm_password"`} {
 		if !strings.Contains(page.Body.String(), field) {
 			t.Errorf("invite page missing field %s", field)
 		}
 	}
-	form := url.Values{"username": {"newadmin"}, "email": {"newadmin@example.test"}, "password": {"StrongPass123!"}}
+	mismatchForm := url.Values{"username": {"newadmin"}, "email": {"newadmin@example.test"}, "password": {"StrongPass123!"}, "confirm_password": {"different-password"}}
+	mismatchPost := withChiParam(httptest.NewRequest(http.MethodPost, "/server/auth/invite/server/one-time", strings.NewReader(mismatchForm.Encode())), "token", code)
+	mismatchPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mismatchResponse := httptest.NewRecorder()
+	h.AdminInvitePage(mismatchResponse, mismatchPost)
+	if mismatchResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched admin invite password confirmation = %d %s", mismatchResponse.Code, mismatchResponse.Body.String())
+	}
+	if _, err := invites.ValidateInvite(t.Context(), code, service.InviteKindAdminRegistration); err != nil {
+		t.Fatalf("mismatched password confirmation consumed admin invite: %v", err)
+	}
+	form := url.Values{"username": {"newadmin"}, "email": {"newadmin@example.test"}, "password": {"StrongPass123!"}, "confirm_password": {"StrongPass123!"}}
 	post := withChiParam(httptest.NewRequest(http.MethodPost, "/server/auth/invite/server/one-time", strings.NewReader(form.Encode())), "token", code)
 	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	response := httptest.NewRecorder()
@@ -180,6 +217,17 @@ func TestAPICompleteAdminInviteReturnsMaskedIdentityWithoutCredential(t *testing
 	code, _, err := invites.CreateInvite(t.Context(), service.CreateInviteParams{Kind: service.InviteKindAdminRegistration, CreatedBy: 1})
 	if err != nil {
 		t.Fatal(err)
+	}
+	mismatch := `{"username":"newadmin","email":"newadmin@example.test","password":"StrongPass123!","confirm_password":"different-password"}`
+	mismatchRequest := withChiParam(httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/invite/server/one-time", strings.NewReader(mismatch)), "token", code)
+	mismatchRequest.Header.Set("Content-Type", "application/json")
+	mismatchResponse := httptest.NewRecorder()
+	h.APICompleteAdminInvite(mismatchResponse, mismatchRequest)
+	if mismatchResponse.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mismatched optional admin invite confirmation status=%d body=%s", mismatchResponse.Code, mismatchResponse.Body.String())
+	}
+	if _, err := invites.ValidateInvite(t.Context(), code, service.InviteKindAdminRegistration); err != nil {
+		t.Fatalf("mismatched confirmation consumed admin invite: %v", err)
 	}
 	body := `{"username":"newadmin","email":"newadmin@example.test","password":"StrongPass123!"}`
 	request := withChiParam(httptest.NewRequest(http.MethodPost, "/api/v1/server/auth/invite/server/one-time", strings.NewReader(body)), "token", code)

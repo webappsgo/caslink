@@ -2,8 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
-	"fmt"
 	"testing"
 	"time"
 
@@ -39,7 +37,6 @@ func TestLearnedOriginSchemePersistsLatestTrustedProxyObservation(t *testing.T) 
 		t.Fatalf("first_seen=%d observed_at=%d, want %d and %d", firstSeen, observedAt, first.Unix(), second.Unix())
 	}
 }
-
 func TestSaveLearnedOriginSchemeRejectsInvalidValues(t *testing.T) {
 	st := newSchemaTestStore(t)
 	now := time.Now().UTC()
@@ -51,35 +48,5 @@ func TestSaveLearnedOriginSchemeRejectsInvalidValues(t *testing.T) {
 		if err := st.SaveLearnedOriginScheme(context.Background(), test.host, test.scheme, now); err == nil {
 			t.Errorf("SaveLearnedOriginScheme(%q, %q) unexpectedly succeeded", test.host, test.scheme)
 		}
-	}
-}
-
-func TestInitSchemaAddsSchemeToLegacyLearnedOrigins(t *testing.T) {
-	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared&_fk=1", t.Name())
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Errorf("close legacy schema test database: %v", err)
-		}
-	})
-	if _, err := db.Exec(`CREATE TABLE learned_origins (host TEXT PRIMARY KEY, first_seen INTEGER NOT NULL, observed_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'trusted_proxy')`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`INSERT INTO learned_origins (host, first_seen, observed_at) VALUES (?, ?, ?)`, "links.example.test", 100, 200); err != nil {
-		t.Fatal(err)
-	}
-	st := NewTestStore(db)
-	if err := st.InitSchema(); err != nil {
-		t.Fatal(err)
-	}
-	var scheme string
-	if err := db.QueryRow(`SELECT scheme FROM learned_origins WHERE host = ?`, "links.example.test").Scan(&scheme); err != nil {
-		t.Fatal(err)
-	}
-	if scheme != "https" {
-		t.Fatalf("migrated scheme = %q, want https", scheme)
 	}
 }

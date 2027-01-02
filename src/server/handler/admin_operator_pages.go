@@ -17,7 +17,7 @@ import (
 
 const maxOperatorPageBytes = 256 << 10
 
-var operatorPageNames = []string{"header", "about", "privacy", "terms", "footer"}
+var operatorPageNames = []string{"about", "privacy", "terms"}
 
 func (h *AdminHandler) AdminOperatorPages(w http.ResponseWriter, r *http.Request) {
 	lang := i18n.LangFromContext(r.Context())
@@ -26,6 +26,7 @@ func (h *AdminHandler) AdminOperatorPages(w http.ResponseWriter, r *http.Request
 	for _, name := range operatorPageNames {
 		fmt.Fprintf(&links, `<li><a href="%s/pages/%s">%s</a></li>`, template.HTMLEscapeString(h.basePath()), name, template.HTMLEscapeString(operatorPageTitle(lang, name)))
 	}
+	fmt.Fprintf(&links, `<li><a href="%s/footer">%s</a></li>`, template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(operatorPageTitle(lang, "footer")))
 	fmt.Fprintf(&links, `</ul><p><a href="%s/pages/contact">%s</a></p><p><a href="%s/pages/help">%s</a></p>`, template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(i18n.T(lang, "admin.operator_pages.contact")), template.HTMLEscapeString(h.basePath()), template.HTMLEscapeString(i18n.T(lang, "admin.operator_pages.help")))
 	title := i18n.T(lang, "admin.operator_pages.title")
 	h.adminLayout(w, r, title, "/pages", template.HTML(links.String()), "", "")
@@ -153,7 +154,7 @@ func (h *AdminHandler) AdminOperatorPageSave(w http.ResponseWriter, r *http.Requ
 		h.adminLayout(w, r, title, activePath, "", "", i18n.T(lang, "admin.operator_pages.invalid_content"))
 		return
 	}
-	h.recordAudit(r, nil, "admin.pages.content_updated", "server.branding.content."+name, "")
+	h.recordAudit(r, nil, "admin.pages.content_updated", "branding.content."+name, "")
 	http.Redirect(w, r, h.basePath()+activePath+"?saved=1", http.StatusSeeOther)
 }
 
@@ -168,7 +169,7 @@ func (h *AdminHandler) AdminOperatorPageDelete(w http.ResponseWriter, r *http.Re
 		return
 	}
 	if name == "help" {
-		if err := config.DeleteDropInValue(h.configDir, "pages.yml", []string{"server", "pages", "help", "content"}); err != nil {
+		if err := config.DeleteDropInValue(h.configDir, "pages.yml", []string{"page", "help", "content"}); err != nil {
 			http.Error(w, i18n.Tr(r, "errors.server_error"), http.StatusInternalServerError)
 			return
 		}
@@ -245,7 +246,7 @@ func (h *AdminHandler) APIAdminOperatorPage(w http.ResponseWriter, r *http.Reque
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", i18n.Tr(r, "admin.operator_pages.save_failed"))
 		return
 	}
-	h.recordAudit(r, nil, "admin.pages.content_updated", "server.branding.content."+name, "")
+	h.recordAudit(r, nil, "admin.pages.content_updated", "branding.content."+name, "")
 	jsonAdminOK(w, map[string]any{"saved": true})
 }
 
@@ -284,7 +285,7 @@ func (h *AdminHandler) APIAdminFooter(w http.ResponseWriter, r *http.Request) {
 		jsonAdminErr(w, http.StatusInternalServerError, "SAVE_FAILED", i18n.Tr(r, "admin.operator_pages.save_failed"))
 		return
 	}
-	h.recordAudit(r, nil, "admin.pages.content_updated", "server.branding.content.footer", "")
+	h.recordAudit(r, nil, "admin.pages.content_updated", "branding.content.footer", "")
 	renderer := &PagesHandler{cfg: h.cfg}
 	preview := renderer.renderOperatorContent(r, "footer", body.HTML, "html")
 	jsonAdminOK(w, map[string]any{"html": body.HTML, "preview": string(preview)})
@@ -295,7 +296,7 @@ func (h *AdminHandler) APIAdminPageReset(w http.ResponseWriter, r *http.Request)
 	var err error
 	switch name {
 	case "help":
-		err = config.DeleteDropInValue(h.configDir, "pages.yml", []string{"server", "pages", "help", "content"})
+		err = config.DeleteDropInValue(h.configDir, "pages.yml", []string{"page", "help", "content"})
 		if err == nil {
 			h.cfg.Server.Pages.Help.Content = ""
 		}
@@ -434,7 +435,7 @@ func (h *AdminHandler) saveOperatorPage(name, format string, body any) error {
 		return fmt.Errorf("unsupported page content format")
 	}
 	entryValue := map[string]any{"format": format, "body": body}
-	if err := config.SetDropInValue(h.configDir, "branding.yml", []string{"server", "branding", "content", name}, entryValue); err != nil {
+	if err := config.SetDropInValue(h.configDir, "branding.yml", []string{"branding", "content", name}, entryValue); err != nil {
 		return err
 	}
 	entry.Format, entry.Body = format, body
@@ -491,7 +492,7 @@ func (h *AdminHandler) resetOperatorPage(name string) error {
 	if h.operatorPage(name) == nil {
 		return fmt.Errorf("unknown page content entry")
 	}
-	if err := config.DeleteDropInValue(h.configDir, "branding.yml", []string{"server", "branding", "content", name}); err != nil {
+	if err := config.DeleteDropInValue(h.configDir, "branding.yml", []string{"branding", "content", name}); err != nil {
 		return err
 	}
 	*h.operatorPage(name) = config.OperatorContentConfig{}

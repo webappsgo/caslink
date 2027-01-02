@@ -2,13 +2,12 @@ package service
 
 import (
 	"context"
-	"crypto/md5"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -25,13 +24,6 @@ func AvatarURLs(settings AvatarSettings, email, ownerType string, ownerID int64)
 	if settings.Type == "" {
 		settings.Type = "gravatar"
 	}
-	if settings.Type == "url" && settings.URL != nil {
-		out := map[string]string{}
-		for _, size := range []int{256, 128, 64, 32} {
-			out[strconv.Itoa(size)] = *settings.URL
-		}
-		return out
-	}
 	if settings.Type == "upload" {
 		prefix := "user"
 		if ownerType == "org" {
@@ -44,7 +36,7 @@ func AvatarURLs(settings AvatarSettings, email, ownerType string, ownerID int64)
 		return out
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
-	hash := md5.Sum([]byte(email))
+	hash := sha256.Sum256([]byte(email))
 	out := map[string]string{}
 	for _, size := range []int{256, 128, 64, 32} {
 		out[strconv.Itoa(size)] = fmt.Sprintf("https://www.gravatar.com/avatar/%x?s=%d&d=identicon", hash, size)
@@ -57,9 +49,11 @@ func (s *AuthService) GetUserAvatar(ctx context.Context, userID int64) (AvatarSe
 	var settings AvatarSettings
 	var rawURL sql.NullString
 	var email string
-	err := s.store.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT avatar_type, avatar_url, email FROM users WHERE id = ?`, userID,
 	).Scan(&settings.Type, &rawURL, &email)
+	cancelQuery()
 	if err != nil {
 		return AvatarSettings{}, "", err
 	}
@@ -94,6 +88,52 @@ func (s *AuthService) SetUserAvatar(ctx context.Context, userID int64, settings 
 	return nil
 }
 
+// SetUserAvatarWithAssets persists the avatar selection and its owned file references together.
+func (s *AuthService) SetUserAvatarWithAssets(ctx context.Context, userID int64, settings AvatarSettings, paths []string) error {
+	settings = normalizeAvatarSettings(settings)
+	if settings.Type != "upload" || userID <= 0 || len(paths) != 5 {
+		return errors.New("uploaded avatar references are invalid")
+	}
+	if err := validateAvatarSettings(ctx, settings); err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, variant := range []string{"original", "256", "128", "64", "32"} {
+		want[fmt.Sprintf("user_%d_%s.png", userID, variant)] = true
+	}
+	for _, path := range paths {
+		if !want[path] {
+			return errors.New("uploaded avatar reference is outside the account asset set")
+		}
+		delete(want, path)
+	}
+	if len(want) != 0 {
+		return errors.New("uploaded avatar references are incomplete")
+	}
+	encoded, err := json.Marshal(paths)
+	if err != nil {
+		return fmt.Errorf("encode uploaded avatar references: %w", err)
+	}
+	var avatarURL any
+	if settings.URL != nil {
+		avatarURL = *settings.URL
+	}
+	return s.store.WriteUsers(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE users SET avatar_type=?,avatar_url=?,avatar_paths=? WHERE id=?`, settings.Type, avatarURL, string(encoded), userID)
+		if err != nil {
+			return fmt.Errorf("update uploaded user avatar: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check uploaded user avatar update: %w", err)
+		}
+		if changed == 0 {
+			return errors.New("user not found")
+		}
+		return nil
+	})
+}
+
 // GetOrganizationAvatar loads persisted avatar settings and the contact email
 // used to produce the organization's default Gravatar URL.
 func (s *OrgService) GetOrganizationAvatar(ctx context.Context, slug string) (AvatarSettings, string, *Organization, error) {
@@ -104,9 +144,11 @@ func (s *OrgService) GetOrganizationAvatar(ctx context.Context, slug string) (Av
 	var settings AvatarSettings
 	var rawURL sql.NullString
 	var email string
-	err = s.store.UsersDB.QueryRowContext(ctx,
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 15*time.Second)
+	err = s.store.UsersDB.QueryRowContext(queryCtx,
 		`SELECT o.avatar_type, o.avatar_url, u.email FROM organizations o JOIN users u ON o.owner_id = u.id WHERE o.id = ?`, org.ID,
 	).Scan(&settings.Type, &rawURL, &email)
+	cancelQuery()
 	if err != nil {
 		return AvatarSettings{}, "", nil, err
 	}
@@ -147,13 +189,8 @@ func validateAvatarSettings(ctx context.Context, settings AvatarSettings) error 
 		return nil
 	case "upload":
 		return nil
-	case "url":
-		if settings.URL == nil {
-			return errors.New("avatar URL is required")
-		}
-		return ValidateAvatarURL(ctx, *settings.URL)
 	default:
-		return errors.New("avatar type must be gravatar, upload, or url")
+		return errors.New("avatar type must be gravatar or upload")
 	}
 }
 
@@ -162,80 +199,15 @@ func normalizeAvatarSettings(settings AvatarSettings) AvatarSettings {
 	if settings.Type == "" {
 		settings.Type = "gravatar"
 	}
-	if settings.URL != nil {
-		trimmed := strings.TrimSpace(*settings.URL)
-		settings.URL = &trimmed
+	if settings.Type == "gravatar" || settings.Type == "upload" {
+		settings.URL = nil
 	}
 	return settings
 }
 
-// ValidateAvatarURL requires HTTPS and validates the image response while
-// blocking redirects and connections to non-public IP addresses.
-func ValidateAvatarURL(ctx context.Context, raw string) error {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Hostname() == "" || parsed.User != nil {
-		return errors.New("avatar URL must be a valid HTTPS URL")
-	}
-	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(ips) == 0 {
-			return nil, errors.New("avatar host cannot be resolved")
-		}
-		var dialErr error
-		for _, ip := range ips {
-			if !isPublicAvatarIP(ip.IP) {
-				continue
-			}
-			conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			dialErr = err
-		}
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		return nil, errors.New("avatar host resolves to a non-public address")
-	}}
-	client := &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodHead, parsed.String(), nil)
-	if err != nil {
-		return errors.New("avatar URL is invalid")
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return errors.New("cannot reach avatar URL")
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("avatar URL did not return an image")
-	}
-	if !allowedAvatarContentType(response.Header.Get("Content-Type")) {
-		return errors.New("avatar URL does not point to a supported raster image")
-	}
-	if response.ContentLength > 2*1024*1024 {
-		return errors.New("avatar too large (max 2 MB)")
-	}
-	return nil
-}
-
-func allowedAvatarContentType(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0])) {
-	case "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp", "image/x-icon", "image/vnd.microsoft.icon":
-		return true
-	default:
-		return false
-	}
+// ValidateAvatarURL rejects external avatar URLs by policy.
+func ValidateAvatarURL(string) error {
+	return errors.New("external avatar URLs are not supported; upload a raster image")
 }
 
 func isPublicAvatarIP(ip net.IP) bool {

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -38,11 +39,11 @@ func TestSharedSecretsUsesEncryptedDatabaseSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]string{
-		"server.token":                           "shared-token",
-		"server.paths.data":                      "/node-local/data",
-		"server.contact.abuse.email":             "local@example.test",
-		"security.encryption_key":                encodedKey,
-		"server.contact.abuse.webhooks.telegram": "https://hooks.example.test",
+		"server.operator_token":           "shared-token",
+		"server.paths.data":               "/node-local/data",
+		"contact.abuse.email":             "local@example.test",
+		"security.encryption_key":         encodedKey,
+		"contact.abuse.webhooks.telegram": "https://hooks.example.test",
 	} {
 		serialized, err := yaml.Marshal(value)
 		if err != nil {
@@ -60,7 +61,7 @@ func TestSharedSecretsUsesEncryptedDatabaseSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sharedSecrets() error = %v", err)
 	}
-	if got := shared["server"].(map[string]any)["token"]; got != "shared-token" {
+	if got := shared["server"].(map[string]any)["operator_token"]; got != "shared-token" {
 		t.Fatalf("shared token = %#v", got)
 	}
 	if got := shared["server"].(map[string]any)["paths"].(map[string]any)["data"]; got != "/node-local/data" {
@@ -77,7 +78,7 @@ func TestSharedAppSecretsReadsAllSharedRows(t *testing.T) {
 		"installation_secret": "secret-value",
 		"cookie_signing_key":  "cookie-value",
 	} {
-		if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version) VALUES(?,?,1)`, name, value); err != nil {
+		if _, err := svc.store.ServerDB.Exec(`INSERT INTO app_secrets(name,value,version,updated_at) VALUES(?,?,1,?)`, name, value, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -172,7 +173,7 @@ func TestEnsureClusterIDValidationAndPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	first, err := svc.EnsureClusterID(t.Context())
-	if err != nil || !strings.HasPrefix(first, "cluster_") {
+	if err != nil || len(first) != len("cluster_")+12 || !strings.HasPrefix(first, "cluster_") {
 		t.Fatalf("EnsureClusterID() = %q, %v", first, err)
 	}
 	second, err := svc.EnsureClusterID(t.Context())

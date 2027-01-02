@@ -33,7 +33,9 @@ type AdminSecurityRecipient struct {
 // GetAdminSecurityPublicKey returns the authenticated admin's registered key.
 func (s *Store) GetAdminSecurityPublicKey(ctx context.Context, adminID int64) (string, error) {
 	var publicKey string
-	err := s.UsersDB.QueryRowContext(ctx, `SELECT public_key FROM admin_security_pubkeys WHERE admin_id=?`, adminID).Scan(&publicKey)
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.UsersDB.QueryRowContext(queryCtx, `SELECT public_key FROM admin_security_pubkeys WHERE admin_id=?`, adminID).Scan(&publicKey)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -52,7 +54,9 @@ func (s *Store) SetAdminSecurityPublicKey(ctx context.Context, adminID int64, pu
 
 // ListAdminSecurityRecipients returns every administrator and registered key.
 func (s *Store) ListAdminSecurityRecipients(ctx context.Context) ([]AdminSecurityRecipient, error) {
-	rows, err := s.UsersDB.QueryContext(ctx, `SELECT a.id,a.username,a.email,COALESCE(k.public_key,'') FROM admins a LEFT JOIN admin_security_pubkeys k ON k.admin_id=a.id ORDER BY a.id`)
+	queryCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	rows, err := s.UsersDB.QueryContext(queryCtx, `SELECT a.id,a.username,a.email,COALESCE(k.public_key,'') FROM admins a LEFT JOIN admin_security_pubkeys k ON k.admin_id=a.id ORDER BY a.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +78,9 @@ func (s *Store) GetSecurityPGPMetadata(ctx context.Context) (SecurityPGPMetadata
 	var created, expires string
 	var rotated sql.NullString
 	var revoked bool
-	err := s.ServerDB.QueryRowContext(ctx, `SELECT fingerprint,created_at,expires_at,last_rotated_at,keyservers_published,revoked FROM security_pgp_key WHERE id=1`).Scan(&meta.Fingerprint, &created, &expires, &rotated, &meta.KeyserversPublished, &revoked)
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := s.ServerDB.QueryRowContext(queryCtx, `SELECT fingerprint,created_at,expires_at,last_rotated_at,keyservers_published,revoked FROM security_pgp_key WHERE id=1`).Scan(&meta.Fingerprint, &created, &expires, &rotated, &meta.KeyserversPublished, &revoked)
 	if err == sql.ErrNoRows {
 		return SecurityPGPMetadata{}, false, nil
 	}

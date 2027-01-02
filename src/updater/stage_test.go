@@ -52,12 +52,16 @@ func TestStageUpdateUsesOfficialMetadataAndVerifyRefetchesChecksum(t *testing.T)
 	if err != nil || string(staged) != string(binary) {
 		t.Fatalf("staged binary = %q, %v; want official payload", staged, err)
 	}
-	metadata, err := os.ReadFile(filepath.Join(updateDir, "release.json"))
+	metadata, err := os.ReadFile(StagedUpdateMetadataPath(dataDir))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(metadata)) != `{"tag":"v1.2.3"}` {
-		t.Fatalf("staged release metadata = %s, want only validated tag", metadata)
+	if string(metadata) != "v1.2.3\n" {
+		t.Fatalf("staged version selector = %q, want version and newline", metadata)
+	}
+	digest, err := os.ReadFile(StagedDigestPath(dataDir))
+	if err != nil || strings.TrimSpace(string(digest)) != fmt.Sprintf("%x", sha256.Sum256(binary)) {
+		t.Fatalf("informational staged digest = %q, %v", digest, err)
 	}
 	verifiedRelease, err := LoadAndVerifyStagedUpdate(t.Context(), dataDir)
 	if err != nil {
@@ -69,21 +73,42 @@ func TestStageUpdateUsesOfficialMetadataAndVerifyRefetchesChecksum(t *testing.T)
 	if apiCalls != 2 {
 		t.Fatalf("official metadata calls after root verification = %d, want 2", apiCalls)
 	}
-	if err := StageUpdate(t.Context(), callerRelease, dataDir); err == nil {
-		t.Fatal("StageUpdate() overwrote an existing staged update")
+	if err := StageUpdate(t.Context(), callerRelease, dataDir); err != nil {
+		t.Fatalf("StageUpdate() did not replace stale staged files: %v", err)
 	}
-	if apiCalls != 2 {
-		t.Fatalf("duplicate StageUpdate() made an unnecessary API call: %d calls", apiCalls)
+	if apiCalls != 3 {
+		t.Fatalf("new StageUpdate() did not fetch trusted release metadata: %d calls", apiCalls)
 	}
 	staged, err = os.ReadFile(filepath.Join(updateDir, "caslink.new"))
 	if err != nil || string(staged) != string(binary) {
-		t.Fatalf("staged binary changed after duplicate stage attempt: %q, %v", staged, err)
+		t.Fatalf("staged binary after replacement = %q, %v", staged, err)
 	}
 	if err := os.WriteFile(filepath.Join(updateDir, "caslink.new"), []byte("tampered"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := VerifyStagedUpdate(t.Context(), dataDir); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("VerifyStagedUpdate() for tampered binary = %v, want checksum mismatch", err)
+	}
+}
+
+func TestStageUpdateDoesNotRetryFailedRelease(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := WriteStagedUpdateFailure(dataDir, StagedUpdateFailure{
+		Version: "v1.2.3", FailureStage: "checksum", Reason: "staged update failed verification",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	defer server.Close()
+	originalAPIBase := apiBaseURL
+	apiBaseURL = server.URL
+	defer func() { apiBaseURL = originalAPIBase }()
+	if err := StageUpdate(t.Context(), &Release{TagName: "v1.2.3"}, dataDir); err == nil {
+		t.Fatal("StageUpdate() retried a release already recorded as failed")
+	}
+	if called {
+		t.Fatal("StageUpdate() made a network request for a failed release")
 	}
 }
 
@@ -108,13 +133,46 @@ func TestVerifyStagedUpdateRejectsCallerSuppliedChecksumURLMetadata(t *testing.T
 	if err := os.Mkdir(updateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(updateDir, "release.json"), []byte(`{"tag":"v1.2.3","checksum_url":"http://attacker.invalid/sums"}`), 0o600); err != nil {
+	if err := os.WriteFile(StagedUpdateMetadataPath(root), []byte(`{"tag":"v1.2.3","checksum_url":"http://attacker.invalid/sums"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(updateDir, "caslink.new"), []byte("payload"), 0o700); err != nil {
+	if err := os.WriteFile(StagedBinaryPath(root), []byte("payload"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyStagedUpdate(t.Context(), root); err == nil || !strings.Contains(err.Error(), "unknown field") {
-		t.Fatalf("VerifyStagedUpdate() accepted caller-supplied checksum URL metadata: %v", err)
+	if err := VerifyStagedUpdate(t.Context(), root); err == nil || !strings.Contains(err.Error(), "version selector is invalid") {
+		t.Fatalf("VerifyStagedUpdate() accepted a non-version selector: %v", err)
+	}
+}
+
+func TestPrepareStagedUpdateRejectsSymlinkAndUnexpectedOwnerBeforeNetwork(t *testing.T) {
+	root := t.TempDir()
+	updateDir := filepath.Join(root, "update")
+	if err := os.Mkdir(updateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(StagedUpdateMetadataPath(root), []byte("v1.2.3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "outside")
+	if err := os.WriteFile(target, []byte("candidate"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, StagedBinaryPath(root)); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	originalAPIBase := apiBaseURL
+	apiBaseURL = srv.URL
+	defer func() { apiBaseURL = originalAPIBase }()
+	if _, _, err := PrepareStagedUpdate(t.Context(), root, t.TempDir(), "stable", uint32(os.Getuid())); err == nil {
+		t.Fatal("PrepareStagedUpdate() accepted a symlinked staged binary")
+	}
+	if called {
+		t.Fatal("PrepareStagedUpdate() fetched release metadata before rejecting the staged binary")
 	}
 }

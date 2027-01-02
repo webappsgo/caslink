@@ -23,6 +23,7 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	openpgp "github.com/ProtonMail/go-crypto/openpgp/v2"
 	appcrypto "github.com/webappsgo/caslink/src/common/crypto"
+	"github.com/webappsgo/caslink/src/common/httpretry"
 )
 
 const (
@@ -655,24 +656,22 @@ func fetchPublicKey(ctx context.Context, rawURL string) (string, error) {
 		return nil, errors.New("researcher key URL resolves to no public addresses")
 	}}
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := client.Do(req)
+	var body []byte
+	err = httpretry.DoWithResponse(ctx, client, 3, time.Second, func(requestCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(requestCtx, http.MethodGet, u.String(), nil)
+	}, func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return httpretry.StatusError(resp)
+		}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, 256*1024+1))
+		if readErr == nil && len(body) > 256*1024 {
+			return errors.New("researcher OpenPGP key exceeds size limit")
+		}
+		return readErr
+	})
 	if err != nil {
 		return "", fmt.Errorf("fetch researcher OpenPGP key: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("researcher OpenPGP key server returned HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024+1))
-	if err != nil {
-		return "", err
-	}
-	if len(body) > 256*1024 {
-		return "", errors.New("researcher OpenPGP key exceeds size limit")
 	}
 	return string(body), nil
 }

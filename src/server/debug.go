@@ -187,7 +187,7 @@ func summarizeStacks(stack string) []string {
 }
 
 func (s *Server) handleDebugVars(w http.ResponseWriter, _ *http.Request) {
-	values := map[string]any{"cmdline": filepathBase(os.Args[0]), "memstats": memoryStats()}
+	values := map[string]any{"memstats": memoryStats()}
 	expvar.Do(func(v expvar.KeyValue) {
 		if v.Key == "cmdline" {
 			return
@@ -299,6 +299,7 @@ func (s *Server) handleDebugComponents(w http.ResponseWriter, r *http.Request) {
 		Version: s.Version, BuildStamp: s.buildStamp(), Title: i18n.T(lang, "debug.gallery.title"),
 		Theme: "dark", Lang: lang, Direction: direction, ActiveLanguageName: activeLanguageName, CurrentPath: r.URL.Path,
 		CurrentRoute: r.URL.Path, RobotsNoIndex: true, HasConsentCookie: true,
+		PageScripts:   []string{"debug-gallery"},
 		BuildDateTime: s.BuildDate,
 	}, GalleryComponents: componentGalleryComponents(lang), GalleryThemes: []string{"dark", "light"}, GalleryDirections: []string{"ltr", "rtl"}}
 	if cookie, err := r.Cookie("theme"); err == nil && cookie.Value == "light" {
@@ -552,7 +553,11 @@ func componentExample(lang, component, state, size string) string {
 		}
 		rows := `<tr><td>` + debugGalleryText(lang, "one") + `</td></tr>`
 		if state == "many-rows" {
-			rows = `<tr><td>` + debugGalleryText(lang, "one") + `</td></tr><tr><td>` + debugGalleryText(lang, "two") + `</td></tr><tr><td>` + debugGalleryText(lang, "three") + `</td></tr>`
+			var manyRows strings.Builder
+			for range 25 {
+				manyRows.WriteString(`<tr><td>` + debugGalleryText(lang, "one") + `</td></tr>`)
+			}
+			rows = manyRows.String()
 		}
 		sort := ``
 		if state == "sorted" {

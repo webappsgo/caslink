@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 var ErrInvalidUserAppearance = errors.New("invalid user appearance preferences")
@@ -29,11 +30,13 @@ func (s *AuthService) GetUserAppearancePreferences(ctx context.Context, userID i
 		return UserAppearancePreferences{}, ErrInvalidUserAppearance
 	}
 	prefs := DefaultUserAppearancePreferences()
-	if _, err := s.store.UsersDB.ExecContext(ctx, `INSERT OR IGNORE INTO user_preferences(user_id) VALUES(?)`, userID); err != nil {
+	if _, err := execContextWithTimeout(ctx, s.store.UsersDB, `INSERT OR IGNORE INTO user_preferences(user_id) VALUES(?)`, userID); err != nil {
 		return UserAppearancePreferences{}, err
 	}
 	var raw string
-	err := s.store.UsersDB.QueryRowContext(ctx, `SELECT preferences FROM user_preferences WHERE user_id=?`, userID).Scan(&raw)
+	queryCtx, cancelQuery := context.WithTimeout(ctx, 5*time.Second)
+	err := s.store.UsersDB.QueryRowContext(queryCtx, `SELECT preferences FROM user_preferences WHERE user_id=?`, userID).Scan(&raw)
+	cancelQuery()
 	if err == sql.ErrNoRows {
 		return prefs, nil
 	}
